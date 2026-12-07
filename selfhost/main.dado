@@ -18,7 +18,12 @@ type DfsFrame = enum(Enter(str) | Exit({ path: str, deps: list<DepRef> }))
 fn norm_path(raw: str) -> str {
   let mut s = txt.replace(text: raw, from: "\\", to: "/")
   if txt.starts_with(text: s, prefix: "//?/") {
-    s = txt.slice(text: s, start: 4)
+    let rest = txt.slice(text: s, start: 4)
+    if txt.starts_with(text: txt.lower(txt.slice(text: rest, start: 0, end: 4)), prefix: "unc/") {
+      s = "//" + txt.slice(text: rest, start: 4)
+    } else {
+      s = rest
+    }
   }
   let mut prefix = ""
   let mut body = s

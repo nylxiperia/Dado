@@ -1,52 +1,27 @@
-use dado_lang::loader::{Program, SourceLoader, load_program_with};
-use dado_lang::parser::format_module;
+use dado_lang::ast::Module;
+use dado_lang::loader::{Program, SourceLoader};
+use flate2::read::GzDecoder;
+use flate2::{Compression, GzBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-const BUNDLE_MAGIC: &[u8; 16] = b"\0DADO_BUNDLE_V1!";
+const BUNDLE_MAGIC: &[u8; 16] = b"\0DADO_BUNDLE_V2!";
 const TRAILER_LEN: u64 = 32 + 8 + 16; // blake3(32) + len(8) + magic(16)
-const MAX_BUNDLE_BYTES: u64 = 32 * 1024 * 1024; // 32 MB guard
+const MAX_BUNDLE_BYTES: u64 = 32 * 1024 * 1024; // 32 MB compressed guard
+const MAX_UNCOMPRESSED_BUNDLE_BYTES: u64 = 64 * 1024 * 1024; // 64 MB uncompressed guard
 
+/// Precompiled, host-path-free AST bundle embedded in standalone `dado build` executables.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundlePayload {
     pub version: u32,
     pub entry: String,
-    pub files: BTreeMap<String, String>,
+    pub modules: BTreeMap<String, Module>,
 }
 
-/// Pure in-memory `SourceLoader` backed by an embedded bundle (zero host filesystem access!).
-pub struct InMemorySourceLoader {
-    pub files: BTreeMap<String, String>,
-}
-
-impl SourceLoader for InMemorySourceLoader {
-    fn canonicalize(&self, path: &Path) -> PathBuf {
-        let raw = path.to_string_lossy().replace('\\', "/");
-        let mut parts: Vec<&str> = Vec::new();
-        for seg in raw.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                s => parts.push(s),
-            }
-        }
-        PathBuf::from(format!("/{}", parts.join("/")))
-    }
-
-    fn read_to_string(&self, path: &Path) -> Result<String, String> {
-        let key = self.canonicalize(path).to_string_lossy().replace('\\', "/");
-        self.files
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| format!("embedded module '{}' not found", key))
-    }
-}
-
-/// Flatten a checked multi-file `Program` (including `@pkg` imports) into a host-path-free `BundlePayload`.
+/// Flatten a checked multi-file `Program` (including `@pkg` imports) into a host-path-free AST `BundlePayload`.
 pub fn pack_program(
     prog: &Program,
     loader: &dyn SourceLoader,
@@ -71,13 +46,15 @@ pub fn pack_program(
         }
     }
 
-    let mut files = BTreeMap::new();
+    let mut modules = BTreeMap::new();
     for (orig_path, module) in &prog.modules {
         let mut cloned = module.clone();
+        let vkey = path_to_vkey[orig_path].clone();
+        cloned.file = vkey.clone();
         for u in &mut cloned.uses {
             let resolved_raw = loader.resolve_use(orig_path, &u.path)?;
             let resolved = loader.canonicalize(&resolved_raw);
-            let Some(vkey) = canon_to_vkey
+            let Some(target_vkey) = canon_to_vkey
                 .get(&resolved)
                 .or_else(|| path_to_vkey.get(&resolved))
                 .or_else(|| path_to_vkey.get(&resolved_raw))
@@ -88,21 +65,122 @@ pub fn pack_program(
                     orig_path.display()
                 ));
             };
-            u.path = format!(".{}", vkey);
+            u.path = format!(".{}", target_vkey);
         }
-        let vkey = path_to_vkey[orig_path].clone();
-        files.insert(vkey, format_module(&cloned));
+        modules.insert(vkey, cloned);
     }
 
     Ok(BundlePayload {
-        version: 1,
+        version: 2,
         entry: "/m0.dado".to_string(),
-        files,
+        modules,
+    })
+}
+
+/// Atomically write `bytes` to `out_path` via a unique `create_new` temporary file in the same
+/// directory followed by `std::fs::rename` (never pre-deleting `out_path` so failure preserves the
+/// existing file intact, and always removing the temp file on any write/flush/rename failure).
+pub fn atomic_write_file(
+    out_path: &Path,
+    bytes: &[u8],
+    tag: &str,
+    executable: bool,
+) -> Result<(), String> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create output directory: {}", e))?;
+        }
+    }
+
+    let pid = std::process::id();
+    let base_name = out_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dado_out".to_string());
+    let parent = out_path.parent().unwrap_or_else(|| Path::new(""));
+
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..64 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{}.{}_{}_{}_{}.tmp", base_name, tag, pid, nanos, seq);
+        let tmp_path = if parent.as_os_str().is_empty() {
+            PathBuf::from(tmp_name)
+        } else {
+            parent.join(tmp_name)
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => {
+                created = Some((tmp_path, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create '{}': {}", tmp_path.display(), e)),
+        }
+    }
+    let Some((tmp_path, mut f)) = created else {
+        return Err(format!(
+            "failed to allocate unique temporary file next to '{}'",
+            out_path.display()
+        ));
+    };
+
+    let write_res = (|| -> Result<(), String> {
+        f.write_all(bytes)
+            .map_err(|e| format!("failed to write '{}': {}", tmp_path.display(), e))?;
+        f.flush()
+            .map_err(|e| format!("failed to flush '{}': {}", tmp_path.display(), e))?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) =
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed to chmod '{}': {}", tmp_path.display(), e));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+
+    std::fs::rename(&tmp_path, out_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("failed to finalize '{}': {}", out_path.display(), e)
     })
 }
 
 /// Build a zero-dependency standalone executable safely (refusing self-overwrite, atomic temp+rename).
+/// Payload is deterministic (`mtime(0)`) gzip-compressed precompiled AST JSON verified by
+/// `[gz_payload][blake3_32][len_u64][MAGIC_16]`.
 pub fn write_standalone_binary(payload: &BundlePayload, out_path: &Path) -> Result<u64, String> {
+    if payload.version != 2 {
+        return Err(format!("unsupported bundle payload version {}", payload.version));
+    }
+    if !payload.modules.contains_key(&payload.entry) {
+        return Err(format!(
+            "bundle payload missing entry module '{}'",
+            payload.entry
+        ));
+    }
+
     let exe_path = std::env::current_exe().map_err(|e| format!("cannot locate dado binary: {}", e))?;
     let canon_exe = std::fs::canonicalize(&exe_path).unwrap_or_else(|_| exe_path.clone());
 
@@ -113,7 +191,10 @@ pub fn write_standalone_binary(payload: &BundlePayload, out_path: &Path) -> Resu
         }
     }
     let canon_out = std::fs::canonicalize(out_path).unwrap_or_else(|_| {
-        let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let cp = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
         match out_path.file_name() {
             Some(name) => cp.join(name),
@@ -121,7 +202,10 @@ pub fn write_standalone_binary(payload: &BundlePayload, out_path: &Path) -> Resu
         }
     });
     if canon_out == canon_exe {
-        return Err("refusing to overwrite the running dado binary itself; choose a different -o path".into());
+        return Err(
+            "refusing to overwrite the running dado binary itself; choose a different -o path"
+                .into(),
+        );
     }
 
     let mut stub_bytes =
@@ -133,8 +217,31 @@ pub fn write_standalone_binary(payload: &BundlePayload, out_path: &Path) -> Resu
         return Err("cannot invoke 'dado build' from an already-bundled standalone binary".into());
     }
 
-    let payload_bytes =
+    let json_bytes =
         serde_json::to_vec(payload).map_err(|e| format!("failed to serialize bundle: {}", e))?;
+    if json_bytes.len() as u64 > MAX_UNCOMPRESSED_BUNDLE_BYTES {
+        return Err(format!(
+            "bundle AST JSON exceeds uncompressed size limit ({} > {} bytes)",
+            json_bytes.len(),
+            MAX_UNCOMPRESSED_BUNDLE_BYTES
+        ));
+    }
+    let mut enc = GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), Compression::default());
+    enc.write_all(&json_bytes)
+        .map_err(|e| format!("failed to compress bundle: {}", e))?;
+    let payload_bytes = enc
+        .finish()
+        .map_err(|e| format!("failed to finalize compressed bundle: {}", e))?;
+    if payload_bytes.len() as u64 > MAX_BUNDLE_BYTES {
+        return Err(format!(
+            "compressed bundle exceeds size limit ({} > {} bytes)",
+            payload_bytes.len(),
+            MAX_BUNDLE_BYTES
+        ));
+    }
+
     let checksum = blake3::hash(&payload_bytes);
     let len_le = (payload_bytes.len() as u64).to_le_bytes();
 
@@ -143,33 +250,11 @@ pub fn write_standalone_binary(payload: &BundlePayload, out_path: &Path) -> Resu
     stub_bytes.extend_from_slice(&len_le);
     stub_bytes.extend_from_slice(BUNDLE_MAGIC);
 
-    let tmp_path = out_path.with_extension(format!("dado_tmp_{}", std::process::id()));
-    let mut f = std::fs::File::create(&tmp_path)
-        .map_err(|e| format!("cannot create '{}': {}", tmp_path.display(), e))?;
-    f.write_all(&stub_bytes)
-        .map_err(|e| format!("failed to write '{}': {}", tmp_path.display(), e))?;
-    f.flush()
-        .map_err(|e| format!("failed to flush '{}': {}", tmp_path.display(), e))?;
-    drop(f);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
-    }
-
-    if out_path.exists() {
-        let _ = std::fs::remove_file(out_path);
-    }
-    std::fs::rename(&tmp_path, out_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("failed to finalize '{}': {}", out_path.display(), e)
-    })?;
-
+    atomic_write_file(out_path, &stub_bytes, "dado_bld", true)?;
     Ok(stub_bytes.len() as u64)
 }
 
-/// Detect and verify an embedded bundle at the tail of `current_exe()`.
+/// Detect and verify an embedded precompiled AST bundle at the tail of `current_exe()`.
 /// Returns `Ok(None)` for the normal `dado` SDK binary, `Ok(Some(payload))` for a standalone tool,
 /// or `Err(msg)` if a bundle footer is present but corrupted/tampered.
 pub fn detect_embedded_bundle() -> Result<Option<BundlePayload>, String> {
@@ -212,14 +297,37 @@ pub fn detect_embedded_bundle() -> Result<Option<BundlePayload>, String> {
         return Err("embedded bundle checksum mismatch (binary corrupted or tampered)".into());
     }
 
+    let mut dec = GzDecoder::new(&payload_bytes[..]).take(MAX_UNCOMPRESSED_BUNDLE_BYTES + 1);
+    let mut json_bytes = Vec::new();
+    dec.read_to_end(&mut json_bytes)
+        .map_err(|e| format!("invalid compressed bundle: {}", e))?;
+    if json_bytes.len() as u64 > MAX_UNCOMPRESSED_BUNDLE_BYTES {
+        return Err("embedded bundle exceeds uncompressed size limit".into());
+    }
+
     let payload: BundlePayload =
-        serde_json::from_slice(&payload_bytes).map_err(|e| format!("invalid bundle JSON: {}", e))?;
+        serde_json::from_slice(&json_bytes).map_err(|e| format!("invalid bundle JSON: {}", e))?;
+    if payload.version != 2 {
+        return Err(format!(
+            "unsupported embedded bundle version {}",
+            payload.version
+        ));
+    }
+    if !payload.modules.contains_key(&payload.entry) {
+        return Err(format!(
+            "embedded bundle missing entry module '{}'",
+            payload.entry
+        ));
+    }
     Ok(Some(payload))
 }
 
+/// Reconstruct a ready-to-compile `Program` directly from a precompiled AST bundle (zero lex/parse).
 pub fn load_bundled_program(payload: &BundlePayload) -> Program {
-    let loader = InMemorySourceLoader {
-        files: payload.files.clone(),
-    };
-    load_program_with(&loader, Path::new(&payload.entry))
+    let path_map: BTreeMap<PathBuf, Module> = payload
+        .modules
+        .iter()
+        .map(|(k, m)| (PathBuf::from(k), m.clone()))
+        .collect();
+    Program::from_modules(PathBuf::from(&payload.entry), path_map)
 }

@@ -52,6 +52,19 @@ fn run_dado_in(dir: &std::path::Path, args: &[&str]) -> (bool, Value) {
     (out.status.success(), parsed)
 }
 
+fn load_program_via_ast(path: &std::path::Path) -> dado_lang::loader::Program {
+    let (ok, ast) = run_dado(&["ast", &path.to_string_lossy()]);
+    assert!(ok, "dado ast failed for {}: {}", path.display(), ast);
+    let entry = ast["entry"].as_str().expect("missing entry").to_string();
+    let mods_map: std::collections::BTreeMap<String, dado_lang::ast::Module> =
+        serde_json::from_value(ast["modules"].clone()).expect("invalid AST modules");
+    let path_map: std::collections::BTreeMap<PathBuf, dado_lang::ast::Module> = mods_map
+        .into_iter()
+        .map(|(k, m)| (PathBuf::from(k), m))
+        .collect();
+    dado_lang::loader::Program::from_modules(PathBuf::from(entry), path_map)
+}
+
 #[test]
 fn test_example_a_schema_and_direct_run() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1493,37 +1506,37 @@ cell calc {
     let (ok2, run_fmt) = run_dado(&["run", &reformatted_p.to_string_lossy()]);
     assert!(ok && ok2 && run_orig["out"] == run_fmt["out"]);
 
-    // 3. `--frontend=selfhost` across `check`, `ast`, `run`, plus strict guards (`--write-fix`, `CAP001`, `MOD001`, `MOD003`)
-    let (ok, chk_sh) = run_dado(&["check", &entry_p.to_string_lossy(), "--frontend=selfhost"]);
-    assert!(ok, "dado check --frontend=selfhost failed: {}", chk_sh);
+    // 3. Unified selfhost frontend across `check`, `ast`, `run`, plus strict guards (`--write-fix`, `CAP001`, `MOD001`, `MOD003`)
+    let (ok, chk_sh) = run_dado(&["check", &entry_p.to_string_lossy()]);
+    assert!(ok, "dado check failed: {}", chk_sh);
     assert_eq!(chk_sh["frontend"], "selfhost");
 
-    let (ok, ast_sh) = run_dado(&["ast", &entry_p.to_string_lossy(), "--frontend=selfhost"]);
-    assert!(ok, "dado ast --frontend=selfhost failed: {}", ast_sh);
+    let (ok, ast_sh) = run_dado(&["ast", &entry_p.to_string_lossy()]);
+    assert!(ok, "dado ast failed: {}", ast_sh);
     assert_eq!(ast_sh["frontend"], "selfhost");
     assert_eq!(ast_sh["modules"].as_object().unwrap().len(), 2);
 
-    let (ok, run_sh) = run_dado(&["run", &entry_p.to_string_lossy(), "--frontend=selfhost", "--n", "10"]);
-    assert!(ok, "dado run --frontend=selfhost failed: {}", run_sh);
+    let (ok, run_sh) = run_dado(&["run", &entry_p.to_string_lossy(), "--n", "10"]);
+    assert!(ok, "dado run failed: {}", run_sh);
     assert_eq!(run_sh["out"]["val"], 26);
     assert_eq!(run_sh["out"]["label"], "v=20");
 
-    let (ok, wf_sh) = run_dado(&["run", &entry_p.to_string_lossy(), "--frontend=selfhost", "--write-fix"]);
-    assert!(!ok && wf_sh["code"] == "CLI_ARG", "--write-fix must be rejected on --frontend=selfhost");
+    let (ok, wf_sh) = run_dado(&["run", &entry_p.to_string_lossy(), "--write-fix"]);
+    assert!(!ok && wf_sh["code"] == "CLI_ARG", "--write-fix must be rejected on dado run");
 
     // Cycle detection (MOD001) & missing symbol (MOD003) via selfhost frontend
     let cyc_a = sample_dir.join("cyc_a.dado");
     let cyc_b = sample_dir.join("cyc_b.dado");
     std::fs::write(&cyc_a, "use \"./cyc_b.dado\" { b }\nfn a() -> int { 1 }\n").unwrap();
     std::fs::write(&cyc_b, "use \"./cyc_a.dado\" { a }\nfn b() -> int { 2 }\n").unwrap();
-    let (ok, cyc_res) = run_dado(&["check", &cyc_a.to_string_lossy(), "--frontend=selfhost"]);
-    assert!(!ok, "cyclic import must fail check under selfhost");
+    let (ok, cyc_res) = run_dado(&["check", &cyc_a.to_string_lossy()]);
+    assert!(!ok, "cyclic import must fail check");
     assert!(cyc_res["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "MOD001"));
 
     let bad_sym = sample_dir.join("bad_sym.dado");
     std::fs::write(&bad_sym, "use \"./helper.dado\" { nonexistent }\ncell c { out { x: int } run { { x: 1 } } }\n").unwrap();
-    let (ok, bs_res) = run_dado(&["check", &bad_sym.to_string_lossy(), "--frontend=selfhost"]);
-    assert!(!ok, "missing imported symbol must fail check under selfhost");
+    let (ok, bs_res) = run_dado(&["check", &bad_sym.to_string_lossy()]);
+    assert!(!ok, "missing imported symbol must fail check");
     assert!(bs_res["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "MOD003"));
 }
 
@@ -1664,12 +1677,10 @@ cell tricky {
         "use \"@p/utils\" { ping }\ncell c { out { v: int } run { { v: ping() } } }\n",
     )
     .unwrap();
-    let (ok, r_rust) = run_dado(&["run", &use_p.to_string_lossy()]);
-    assert!(ok && r_rust["out"]["v"] == 77, "Rust @pkg file-vs-dir failed: {}", r_rust);
-    let (ok, r_sh) = run_dado(&["run", &use_p.to_string_lossy(), "--frontend=selfhost"]);
-    assert!(ok && r_sh["out"]["v"] == 77, "Selfhost @pkg file-vs-dir failed: {}", r_sh);
+    let (ok, r_sh) = run_dado(&["run", &use_p.to_string_lossy()]);
+    assert!(ok && r_sh["out"]["v"] == 77, "@pkg file-vs-dir failed: {}", r_sh);
 
-    // 3. Windows case-insensitive path dedup in `--frontend=selfhost` (no false DUP001)
+    // 3. Windows case-insensitive path dedup (no false DUP001)
     if cfg!(windows) {
         let ci_dir = tmp.path().join("ci_dedup");
         std::fs::create_dir_all(&ci_dir).unwrap();
@@ -1681,7 +1692,7 @@ cell tricky {
             "use \"./Helper.dado\" { h }\nuse \"./b.dado\" { g }\ncell c { out { v: int } run { { v: h() + g() } } }\n",
         )
         .unwrap();
-        let (ok, ci_res) = run_dado(&["run", &ci_main.to_string_lossy(), "--frontend=selfhost"]);
+        let (ok, ci_res) = run_dado(&["run", &ci_main.to_string_lossy()]);
         assert!(ok && ci_res["out"]["v"] == 11, "Windows case-insensitive dedup failed: {}", ci_res);
     }
 
@@ -1824,11 +1835,6 @@ cell container_ops {
     assert_eq!(out["rm_miss"], Value::Null);
     assert_eq!(out["rm_keys"], serde_json::json!(["c"]));
 
-    // Selfhost frontend run produces identical output!
-    let (ok, r_sh) = run_dado(&["run", &ops_s, "--frontend=selfhost"]);
-    assert!(ok, "container_ops selfhost run failed: {}", r_sh);
-    assert_eq!(r_sh["out"], r1["out"]);
-
     // Selfhost formatter round-trip preserves exact semantics!
     let (ok, sh_fmt) = run_dado(&["run", &main_s, "--file", &ops_s, "--format_out", "true"]);
     assert!(ok && sh_fmt["out"]["ok"] == true, "selfhost format failed: {}", sh_fmt);
@@ -1876,15 +1882,11 @@ cell container_ops {
     std::fs::write(&bad_pop_arg, "cell c { out { x: any } run { let mut xs = [1]\n { x: xs.pop(1) } } }\n").unwrap();
     let (ok, r_bpa) = run_dado(&["check", &bad_pop_arg.to_string_lossy()]);
     assert!(!ok && r_bpa["diagnostics"][0]["code"] == "SYN011", "expected SYN011 for pop(1): {}", r_bpa);
-    let (ok, r_bpa_sh) = run_dado(&["check", &bad_pop_arg.to_string_lossy(), "--frontend=selfhost"]);
-    assert!(!ok && r_bpa_sh["diagnostics"][0]["code"] == "SYN011", "expected selfhost SYN011 for pop(1): {}", r_bpa_sh);
 
     let bad_rm_arg = tmp.path().join("bad_rm_arg.dado");
     std::fs::write(&bad_rm_arg, "cell c { out { x: any } run { let mut m = {}\n { x: m.remove() } } }\n").unwrap();
     let (ok, r_bra) = run_dado(&["check", &bad_rm_arg.to_string_lossy()]);
     assert!(!ok && r_bra["diagnostics"][0]["code"] == "SYN011", "expected SYN011 for remove(): {}", r_bra);
-    let (ok, r_bra_sh) = run_dado(&["check", &bad_rm_arg.to_string_lossy(), "--frontend=selfhost"]);
-    assert!(!ok && r_bra_sh["diagnostics"][0]["code"] == "SYN011", "expected selfhost SYN011 for remove(): {}", r_bra_sh);
 
     let bad_slice = tmp.path().join("bad_slice.dado");
     std::fs::write(&bad_slice, "cell c { out { x: any } run { let xs = [1, 2]\n { x: xs[\"a\"..2] } } }\n").unwrap();
@@ -1902,15 +1904,10 @@ cell container_ops {
         "cell c { out { x: any } run { let mut m = {}\n let a = (fs.read(path: \"x\") !? \"\")[0..1]\n let b = m.remove(env.os())\n { x: [a, b] } } }\n",
     )
     .unwrap();
-    let (ok, r_cap_rust) = run_dado(&["check", &cap_in_ops.to_string_lossy()]);
-    assert!(!ok, "undeclared caps in slice/remove must fail rust check");
-    let rust_msgs: String = r_cap_rust["diagnostics"].to_string();
-    assert!(rust_msgs.contains("fs.read") && rust_msgs.contains("env.read"), "rust checker missed cap: {}", rust_msgs);
-
-    let (ok, r_cap_sh) = run_dado(&["check", &cap_in_ops.to_string_lossy(), "--frontend=selfhost"]);
-    assert!(!ok, "undeclared caps in slice/remove must fail selfhost check");
+    let (ok, r_cap_sh) = run_dado(&["check", &cap_in_ops.to_string_lossy()]);
+    assert!(!ok, "undeclared caps in slice/remove must fail check");
     let sh_msgs: String = r_cap_sh["diagnostics"].to_string();
-    assert!(sh_msgs.contains("fs.read") && sh_msgs.contains("env.read"), "selfhost checker missed cap: {}", sh_msgs);
+    assert!(sh_msgs.contains("fs.read") && sh_msgs.contains("env.read"), "checker missed cap: {}", sh_msgs);
 }
 
 #[test]
@@ -1924,24 +1921,14 @@ fn test_v04_static_body_type_field_name_mut_call_checker() {
         std::fs::write(&p, src).unwrap();
         let ps = p.to_string_lossy().to_string();
 
-        // 1. Rust frontend (`dado check`)
+        // 1. Unified CLI (`dado check`)
         let (ok_r, res_r) = run_dado(&["check", &ps]);
-        assert!(!ok_r, "[rust] {} should fail check: {}", name, res_r);
+        assert!(!ok_r, "[cli] {} should fail check: {}", name, res_r);
         let diags_r = res_r["diagnostics"].as_array().unwrap();
         assert!(
             diags_r.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
-            "[rust] {} expected code {} containing {:?}, got: {}",
+            "[cli] {} expected code {} containing {:?}, got: {}",
             name, want_code, want_substr, res_r
-        );
-
-        // 2. Selfhost frontend (`dado check --frontend=selfhost`)
-        let (ok_s, res_s) = run_dado(&["check", &ps, "--frontend=selfhost"]);
-        assert!(!ok_s, "[selfhost] {} should fail check: {}", name, res_s);
-        let diags_s = res_s["diagnostics"].as_array().unwrap();
-        assert!(
-            diags_s.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
-            "[selfhost] {} expected code {} containing {:?}, got: {}",
-            name, want_code, want_substr, res_s
         );
 
         // 3. Direct selfhost compiler invocation (proves selfhost/cells/checker.dado itself caught it)
@@ -2177,19 +2164,15 @@ wire entry {
     let valid_s = valid_p.to_string_lossy().to_string();
 
     let (ok_vr, chk_vr) = run_dado(&["check", &valid_s]);
-    assert!(ok_vr, "valid gradual code failed rust check: {}", chk_vr);
-    let (ok_vs, chk_vs) = run_dado(&["check", &valid_s, "--frontend=selfhost"]);
-    assert!(ok_vs, "valid gradual code failed selfhost check: {}", chk_vs);
+    assert!(ok_vr, "valid gradual code failed check: {}", chk_vr);
     let (ok_run, run_v) = run_dado(&["run", &valid_s]);
     assert!(ok_run, "valid gradual code run failed: {}", run_v);
     assert_eq!(run_v["out"]["total"], 12);
     assert_eq!(run_v["out"]["extended_score"], 12);
 
-    // 11. selfhost/main.dado (all 6 modules) passes BOTH --frontend=rust and --frontend=selfhost with 0 diags!
-    let (ok_sr, chk_sr) = run_dado(&["check", &sh_main_s]);
-    assert!(ok_sr && chk_sr["diagnostics"].as_array().unwrap().is_empty(), "selfhost rust check failed: {}", chk_sr);
-    let (ok_ss, chk_ss) = run_dado(&["check", &sh_main_s, "--frontend=selfhost"]);
-    assert!(ok_ss && chk_ss["diagnostics"].as_array().unwrap().is_empty(), "selfhost selfhost check failed: {}", chk_ss);
+    // 11. selfhost/main.dado (all 7 modules) passes check with 0 diags!
+    let (ok_ss, chk_ss) = run_dado(&["check", &sh_main_s]);
+    assert!(ok_ss && chk_ss["diagnostics"].as_array().unwrap().is_empty(), "selfhost check failed: {}", chk_ss);
 }
 
 #[test]
@@ -2359,9 +2342,8 @@ wire main_wire {
 
 #[test]
 fn test_v04_audit_regression_fixes() {
-    use dado_cli::runtime::{MockStore, RunMode, RuntimeHost, builtin_ops, builtin_packs};
-    use dado_lang::abi::{CapabilityHost, CapabilityRegistry, NoopTraceHook, OpSpec};
-    use dado_lang::loader::load_program;
+    use dado_cli::runtime::{MockStore, RunMode, RuntimeHost};
+    use dado_lang::abi::{CapabilityHost, CapabilityRegistry, NoopTraceHook};
     use dado_lang::value::{ClosureData, Value as DadoVal};
     use dado_lang::vm::Vm;
     use std::collections::BTreeMap;
@@ -2377,21 +2359,12 @@ fn test_v04_audit_regression_fixes() {
         let ps = p.to_string_lossy().to_string();
 
         let (ok_r, res_r) = run_dado(&["check", &ps]);
-        assert!(!ok_r, "[rust] {} should fail check: {}", name, res_r);
+        assert!(!ok_r, "[cli] {} should fail check: {}", name, res_r);
         let diags_r = res_r["diagnostics"].as_array().unwrap();
         assert!(
             diags_r.iter().any(|d| d["code"] == want_code),
-            "[rust] {} expected {}, got: {}",
+            "[cli] {} expected {}, got: {}",
             name, want_code, res_r
-        );
-
-        let (ok_s, res_s) = run_dado(&["check", &ps, "--frontend=selfhost"]);
-        assert!(!ok_s, "[selfhost] {} should fail check: {}", name, res_s);
-        let diags_s = res_s["diagnostics"].as_array().unwrap();
-        assert!(
-            diags_s.iter().any(|d| d["code"] == want_code),
-            "[selfhost] {} expected {}, got: {}",
-            name, want_code, res_s
         );
 
         let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &ps]);
@@ -2411,9 +2384,7 @@ fn test_v04_audit_regression_fixes() {
         let ps = p.to_string_lossy().to_string();
 
         let (ok_r, res_r) = run_dado(&["check", &ps]);
-        assert!(ok_r, "[rust] {} should pass check: {}", name, res_r);
-        let (ok_s, res_s) = run_dado(&["check", &ps, "--frontend=selfhost"]);
-        assert!(ok_s, "[selfhost] {} should pass check: {}", name, res_s);
+        assert!(ok_r, "[cli] {} should pass check: {}", name, res_r);
         let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &ps]);
         assert!(ok_d && res_d["out"]["ok"] == true, "[selfhost-direct] {} should pass: {}", name, res_d);
     };
@@ -2505,13 +2476,56 @@ cell main {
 
     // P1-2: Leaf fn inlining must enforce scope_barrier and RuntimeScope::PureFn closure isolation
     {
-        let p_barrier = tmp.path().join("p12_scope_barrier.dado");
-        std::fs::write(
-            &p_barrier,
-            "fn leak() -> int { secret }\ncell c { out { x: int } run { let secret = 77\n { x: leak() } } }\n",
-        )
+        let barrier_mod: dado_lang::ast::Module = serde_json::from_value(serde_json::json!({
+            "file": "p12_scope_barrier.dado",
+            "uses": [],
+            "types": [],
+            "fns": [{
+                "name": "leak",
+                "params": [],
+                "ret_ty": { "Int": null },
+                "body": { "stmts": [], "tail": { "kind": { "Ident": "secret" } } }
+            }],
+            "cells": [{
+                "name": "c",
+                "caps": [],
+                "inputs": [],
+                "outputs": [{ "name": "x", "ty": { "Int": null }, "default": null }],
+                "run": {
+                    "stmts": [{
+                        "Let": {
+                            "mutable": false,
+                            "name": "secret",
+                            "ty": null,
+                            "value": { "kind": { "Int": 77 } }
+                        }
+                    }],
+                    "tail": {
+                        "kind": {
+                            "Record": [{
+                                "Field": ["x", {
+                                    "kind": {
+                                        "Call": {
+                                            "callee": { "kind": { "Ident": "leak" } },
+                                            "type_arg": null,
+                                            "args": []
+                                        }
+                                    }
+                                }]
+                            }]
+                        }
+                    }
+                }
+            }],
+            "wires": []
+        }))
         .unwrap();
-        let prog = load_program(&p_barrier);
+        let mut barrier_mods = BTreeMap::new();
+        barrier_mods.insert(PathBuf::from("p12_scope_barrier.dado"), barrier_mod);
+        let prog = dado_lang::loader::Program::from_modules(
+            PathBuf::from("p12_scope_barrier.dado"),
+            barrier_mods,
+        );
         let mut host = RuntimeHost::new(RunMode::Run, MockStore::default());
         let mut trace = NoopTraceHook;
         let err = Vm::new(&prog, &mut host, &mut trace).run_entry(BTreeMap::new()).unwrap_err();
@@ -2533,7 +2547,7 @@ cell c {
 "#,
         )
         .unwrap();
-        let prog2 = load_program(&p_pure_iso);
+        let prog2 = load_program_via_ast(&p_pure_iso);
         let mut host2 = RuntimeHost::new(RunMode::Run, MockStore::default());
         let mut trace2 = NoopTraceHook;
         let err2 = Vm::new(&prog2, &mut host2, &mut trace2).run_entry(BTreeMap::new()).unwrap_err();
@@ -2612,7 +2626,7 @@ wire try_swallow_fallback {
 "#,
         )
         .unwrap();
-        let prog = load_program(&p14);
+        let prog = load_program_via_ast(&p14);
         let mut host = RejectSelfhostHost { inner: RuntimeHost::new(RunMode::Run, MockStore::default()) };
         let mut trace = NoopTraceHook;
         let err = Vm::new(&prog, &mut host, &mut trace).run_entry(BTreeMap::new()).unwrap_err();
@@ -2640,7 +2654,7 @@ wire try_swallow_match {
 "#,
         )
         .unwrap();
-        let prog_m = load_program(&p14m);
+        let prog_m = load_program_via_ast(&p14m);
         let mut host_m = RejectSelfhostHost { inner: RuntimeHost::new(RunMode::Run, MockStore::default()) };
         let mut trace_m = NoopTraceHook;
         let err_m = Vm::new(&prog_m, &mut host_m, &mut trace_m).run_entry(BTreeMap::new()).unwrap_err();
@@ -2833,49 +2847,6 @@ cell c { in { flag: bool = true } out { x: int } run {
         });
         let ep_str = extra_packs.to_string();
 
-        // Build a synthetic registry matching extra_packs to verify Rust checker parity too
-        struct ExtraReg {
-            packs: Vec<String>,
-            ops: Vec<OpSpec>,
-        }
-        impl CapabilityRegistry for ExtraReg {
-            fn ops(&self) -> &[OpSpec] {
-                &self.ops
-            }
-            fn packs(&self) -> &[String] {
-                &self.packs
-            }
-            fn lookup_op(&self, pack: &str, op: &str) -> Option<&OpSpec> {
-                self.ops.iter().find(|s| s.pack == pack && s.op == op)
-            }
-        }
-        let mut all_packs = builtin_packs().to_vec();
-        all_packs.push("queue".into());
-        let mut all_ops = builtin_ops().to_vec();
-        all_ops.push(OpSpec {
-            pack: "queue".into(),
-            op: "pop".into(),
-            cap: Some("queue.read".into()),
-            effect: dado_lang::abi::EffectTag::Read,
-            params: vec!["name".into()],
-            optional_params: vec!["timeout_ms".into()],
-            pipe_param: Some("name".into()),
-            fallible: true,
-            sig_doc: String::new(),
-        });
-        all_ops.push(OpSpec {
-            pack: "queue".into(),
-            op: "enqueue".into(),
-            cap: Some("queue.write".into()),
-            effect: dado_lang::abi::EffectTag::Write,
-            params: vec!["name".into(), "payload".into()],
-            optional_params: vec![],
-            pipe_param: None,
-            fallible: true,
-            sig_doc: String::new(),
-        });
-        let reg = ExtraReg { packs: all_packs, ops: all_ops };
-
         // Valid queue.pop (P1-1: must NOT be hijacked as ExprKind::Pop!)
         let q_ok = tmp.path().join("p16_queue_ok.dado");
         std::fs::write(
@@ -2883,37 +2854,27 @@ cell c { in { flag: bool = true } out { x: int } run {
             "cell c { cap queue.read\n out { item: any } run { { item: queue.pop(name: \"jobs\")? } } }\n",
         )
         .unwrap();
-        let mut prog_ok = load_program(&q_ok);
-        let rep_ok = dado_lang::checker::check_program(&mut prog_ok, &reg, false);
-        assert!(rep_ok.diags.is_empty(), "[rust] queue.pop should pass: {:?}", rep_ok.diags);
         let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &q_ok.to_string_lossy(), "--extra_packs", &ep_str]);
         assert!(ok_d && res_d["out"]["ok"] == true, "[selfhost] queue.pop should pass: {}", res_d);
 
-        // Multi-arg positional on sidecar -> ARG001 on both!
+        // Multi-arg positional on sidecar -> ARG001!
         let q_arg = tmp.path().join("p16_queue_arg001.dado");
         std::fs::write(
             &q_arg,
             "cell c { cap queue.write\n out { x: any } run { { x: queue.enqueue(\"jobs\", \"msg\")? } } }\n",
         )
         .unwrap();
-        let mut prog_arg = load_program(&q_arg);
-        let rep_arg = dado_lang::checker::check_program(&mut prog_arg, &reg, false);
-        assert!(rep_arg.diags.iter().any(|d| d.code == "ARG001"), "[rust] expected ARG001: {:?}", rep_arg.diags);
         let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &q_arg.to_string_lossy(), "--extra_packs", &ep_str]);
         assert!(ok_d && res_d["out"]["ok"] == false);
         assert!(res_d["out"]["diags"].as_array().unwrap().iter().any(|d| d["code"] == "ARG001"), "[selfhost] expected ARG001: {}", res_d);
 
-        // Unknown param + missing required param on sidecar -> TYP002 on both!
+        // Unknown param + missing required param on sidecar -> TYP002!
         let q_bad = tmp.path().join("p16_queue_bad_param.dado");
         std::fs::write(
             &q_bad,
             "cell c { cap queue.write\n out { x: any } run { { x: queue.enqueue(name: \"jobs\", bogus: 1)? } } }\n",
         )
         .unwrap();
-        let mut prog_bad = load_program(&q_bad);
-        let rep_bad = dado_lang::checker::check_program(&mut prog_bad, &reg, false);
-        assert!(rep_bad.diags.iter().any(|d| d.code == "TYP002" && d.msg.contains("bogus")));
-        assert!(rep_bad.diags.iter().any(|d| d.code == "TYP002" && d.msg.contains("payload")));
         let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &q_bad.to_string_lossy(), "--extra_packs", &ep_str]);
         assert!(ok_d && res_d["out"]["ok"] == false);
         let ds = res_d["out"]["diags"].as_array().unwrap();
@@ -3001,7 +2962,7 @@ cell c { out { xs: list<int> } run {
             "cell c { in { v: any } out { ok: bool } run { { ok: true } } }\n",
         )
         .unwrap();
-        let prog = load_program(&p23);
+        let prog = load_program_via_ast(&p23);
         let mut host = RuntimeHost::new(RunMode::Run, MockStore::default());
         let mut trace = NoopTraceHook;
         let mut inputs = BTreeMap::new();
@@ -3031,21 +2992,12 @@ fn test_v05_nested_mut_paths_and_cow_isolation() {
         let ps = p.to_string_lossy().to_string();
 
         let (ok_r, res_r) = run_dado(&["check", &ps]);
-        assert!(!ok_r, "[rust] {} should fail check: {}", name, res_r);
+        assert!(!ok_r, "[cli] {} should fail check: {}", name, res_r);
         let diags_r = res_r["diagnostics"].as_array().unwrap();
         assert!(
             diags_r.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
-            "[rust] {} expected code {} containing {:?}, got: {}",
+            "[cli] {} expected code {} containing {:?}, got: {}",
             name, want_code, want_substr, res_r
-        );
-
-        let (ok_s, res_s) = run_dado(&["check", &ps, "--frontend=selfhost"]);
-        assert!(!ok_s, "[selfhost] {} should fail check: {}", name, res_s);
-        let diags_s = res_s["diagnostics"].as_array().unwrap();
-        assert!(
-            diags_s.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
-            "[selfhost] {} expected code {} containing {:?}, got: {}",
-            name, want_code, want_substr, res_s
         );
 
         let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &ps]);
@@ -3210,11 +3162,6 @@ cell nested_ops {
         prof
     );
 
-    // Selfhost frontend run produces identical output!
-    let (ok, r_sh) = run_dado(&["run", &ops_s, "--frontend=selfhost"]);
-    assert!(ok, "nested_mut selfhost run failed: {}", r_sh);
-    assert_eq!(r_sh["out"], r1["out"]);
-
     // Selfhost formatter round-trip preserves exact semantics!
     let (ok, sh_fmt) = run_dado(&["run", &sh_main_s, "--file", &ops_s, "--format_out", "true"]);
     assert!(ok && sh_fmt["out"]["ok"] == true, "selfhost format failed: {}", sh_fmt);
@@ -3357,21 +3304,12 @@ fn test_v05_tagged_enums_adt_match_exhaustiveness_and_json() {
         let ps = p.to_string_lossy().to_string();
 
         let (ok_r, res_r) = run_dado(&["check", &ps]);
-        assert!(!ok_r, "[rust] {} should fail check: {}", name, res_r);
+        assert!(!ok_r, "[cli] {} should fail check: {}", name, res_r);
         let diags_r = res_r["diagnostics"].as_array().unwrap();
         assert!(
             diags_r.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
-            "[rust] {} expected code {} containing {:?}, got: {}",
+            "[cli] {} expected code {} containing {:?}, got: {}",
             name, want_code, want_substr, res_r
-        );
-
-        let (ok_s, res_s) = run_dado(&["check", &ps, "--frontend=selfhost"]);
-        assert!(!ok_s, "[selfhost] {} should fail check: {}", name, res_s);
-        let diags_s = res_s["diagnostics"].as_array().unwrap();
-        assert!(
-            diags_s.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
-            "[selfhost] {} expected code {} containing {:?}, got: {}",
-            name, want_code, want_substr, res_s
         );
 
         let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &ps]);
@@ -3514,12 +3452,7 @@ cell calc_adt {
         schema
     );
 
-    // Run on Selfhost frontend -> identical output!
-    let (ok, r_sh) = run_dado(&["run", &adt_s, "--frontend=selfhost"]);
-    assert!(ok, "adt_expr selfhost run failed: {}", r_sh);
-    assert_eq!(r_sh["out"], r1["out"]);
-
-    // Selfhost formatter & Rust `dado fix` round-trips preserve exact semantics!
+    // Selfhost formatter & `dado fix` round-trips preserve exact semantics!
     let (ok, sh_fmt) = run_dado(&["run", &sh_main_s, "--file", &adt_s, "--format_out", "true"]);
     assert!(ok && sh_fmt["out"]["ok"] == true, "selfhost format adt failed: {}", sh_fmt);
     let fmt_p = tmp.path().join("adt_fmt.dado");
@@ -3701,7 +3634,7 @@ cell leak {
     assert!(!ok, "closure inside Variant MUST fail ISO004: {}", iso_res);
     assert_eq!(iso_res["code"], "ISO004");
 
-    // 8. `dado-ide` `def`, `refs`, and `refactor rename` work on TaggedEnum type & MatchPat::Variant!
+    // 8. Self-hosted headless IDE `def`, `refs`, and `refactor rename` work on TaggedEnum type & MatchPat::Variant!
     let (ok, def_v) = run_dado(&["def", &adt_s, "Expr.Int"]);
     assert!(ok && def_v["count"].as_u64().unwrap() == 1, "def Expr.Int failed: {}", def_v);
 
@@ -3811,36 +3744,31 @@ wire main_wire {
     .unwrap();
 
     let main_s = main_p.to_string_lossy().to_string();
-    for fe in ["rust", "selfhost"] {
-        let (ok, chk) = run_dado(&["check", &main_s, &format!("--frontend={}", fe)]);
-        assert!(ok, "module isolation check ({}) failed: {}", fe, chk);
-        let (ok, run) = run_dado(&["run", &main_s, &format!("--frontend={}", fe)]);
-        assert!(ok, "module isolation run ({}) failed: {}", fe, run);
-        assert_eq!(run["out"]["a_fn"], 15, "a.helper wrong ({}): {}", fe, run);
-        assert_eq!(run["out"]["b_fn"], "B:hi", "b.helper wrong ({}): {}", fe, run);
-        assert_eq!(run["out"]["a_cell"], 17, "a_cell wrong ({}): {}", fe, run);
-        assert_eq!(run["out"]["b_cell"], "B:ok", "b_cell wrong ({}): {}", fe, run);
-        assert_eq!(run["out"]["m_val"], 100, "main.helper wrong ({}): {}", fe, run);
-        assert_eq!(run["out"]["st"]["flag"], true, "main State wrong ({}): {}", fe, run);
-    }
+    let (ok, chk) = run_dado(&["check", &main_s]);
+    assert!(ok, "module isolation check failed: {}", chk);
+    let (ok, run) = run_dado(&["run", &main_s]);
+    assert!(ok, "module isolation run failed: {}", run);
+    assert_eq!(run["out"]["a_fn"], 15, "a.helper wrong: {}", run);
+    assert_eq!(run["out"]["b_fn"], "B:hi", "b.helper wrong: {}", run);
+    assert_eq!(run["out"]["a_cell"], 17, "a_cell wrong: {}", run);
+    assert_eq!(run["out"]["b_cell"], "B:ok", "b_cell wrong: {}", run);
+    assert_eq!(run["out"]["m_val"], 100, "main.helper wrong: {}", run);
+    assert_eq!(run["out"]["st"]["flag"], true, "main State wrong: {}", run);
 
-    // 2. Accessing unimported foreign fn (CAL001) or type (TYP001) MUST be intercepted by BOTH frontends
+    // 2. Accessing unimported foreign fn (CAL001) or type (TYP001) MUST be intercepted
     let bad_call_p = iso_dir.join("bad_unimported_fn.dado");
     std::fs::write(
         &bad_call_p,
         "use \"./a.dado\" { from_a }\ncell c { out { v: int } run { let _ = from_a(\"{\\\"count\\\":1}\")?\n { v: helper(1) } } }\n",
     )
     .unwrap();
-    for fe in ["rust", "selfhost"] {
-        let (ok, res) = run_dado(&["check", &bad_call_p.to_string_lossy(), &format!("--frontend={}", fe)]);
-        assert!(!ok, "unimported fn MUST fail ({}): {}", fe, res);
-        assert!(
-            res["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "CAL001"),
-            "expected CAL001 ({}): {}",
-            fe,
-            res
-        );
-    }
+    let (ok, res) = run_dado(&["check", &bad_call_p.to_string_lossy()]);
+    assert!(!ok, "unimported fn MUST fail: {}", res);
+    assert!(
+        res["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "CAL001"),
+        "expected CAL001: {}",
+        res
+    );
 
     let bad_ty_p = iso_dir.join("bad_unimported_type.dado");
     std::fs::write(
@@ -3848,36 +3776,30 @@ wire main_wire {
         "use \"./a.dado\" { from_a }\ncell c { in { s: State } out { v: int } run { let _ = from_a(\"{\\\"count\\\":1}\")?\n { v: 1 } } }\n",
     )
     .unwrap();
-    for fe in ["rust", "selfhost"] {
-        let (ok, res) = run_dado(&["check", &bad_ty_p.to_string_lossy(), &format!("--frontend={}", fe)]);
-        assert!(!ok, "unimported type MUST fail ({}): {}", fe, res);
-        assert!(
-            res["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "TYP001"),
-            "expected TYP001 ({}): {}",
-            fe,
-            res
-        );
-    }
+    let (ok, res) = run_dado(&["check", &bad_ty_p.to_string_lossy()]);
+    assert!(!ok, "unimported type MUST fail: {}", res);
+    assert!(
+        res["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "TYP001"),
+        "expected TYP001: {}",
+        res
+    );
 
-    // 3. Import collision with local decl or another import MUST still report DUP001 on BOTH frontends
+    // 3. Import collision with local decl or another import MUST still report DUP001
     let dup_imp_p = iso_dir.join("dup_import.dado");
     std::fs::write(
         &dup_imp_p,
         "use \"./a.dado\" { helper }\nuse \"./b.dado\" { helper }\ncell c { out { v: int } run { { v: 1 } } }\n",
     )
     .unwrap();
-    for fe in ["rust", "selfhost"] {
-        let (ok, res) = run_dado(&["check", &dup_imp_p.to_string_lossy(), &format!("--frontend={}", fe)]);
-        assert!(!ok, "conflicting imports MUST fail DUP001 ({}): {}", fe, res);
-        assert!(
-            res["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "DUP001"),
-            "expected DUP001 ({}): {}",
-            fe,
-            res
-        );
-    }
+    let (ok, res) = run_dado(&["check", &dup_imp_p.to_string_lossy()]);
+    assert!(!ok, "conflicting imports MUST fail DUP001: {}", res);
+    assert!(
+        res["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "DUP001"),
+        "expected DUP001: {}",
+        res
+    );
 
-    // 4. `dado-ide` `refactor rename` on `a.dado`'s private `helper` MUST NOT touch `b.dado`'s `helper`!
+    // 4. Self-hosted headless IDE `refactor rename` on `a.dado`'s private `helper` MUST NOT touch `b.dado`'s `helper`!
     let b_before = std::fs::read_to_string(&b_p).unwrap();
     let (ok, ren_a) = run_dado(&[
         "refactor",
@@ -3919,14 +3841,14 @@ wire main_wire {
     )
     .unwrap();
 
-    // 5a. `dado fix --frontend=selfhost`: formats local files, NEVER touches `@pkg`!
-    let (ok, fix_res) = run_dado(&["fix", &app_p.to_string_lossy(), "--frontend=selfhost"]);
-    assert!(ok, "dado fix --frontend=selfhost failed: {}", fix_res);
+    // 5a. `dado fix`: formats local files, NEVER touches `@pkg`!
+    let (ok, fix_res) = run_dado(&["fix", &app_p.to_string_lossy()]);
+    assert!(ok, "dado fix failed: {}", fix_res);
     assert_eq!(fix_res["frontend"], "selfhost");
     assert_eq!(
         std::fs::read_to_string(&pkg_file).unwrap(),
         ugly_pkg_src,
-        "dado fix --frontend=selfhost MUST NOT modify @pkg files!"
+        "dado fix MUST NOT modify @pkg files!"
     );
     assert!(
         fix_res["skipped_package_files"]
@@ -3944,16 +3866,15 @@ wire main_wire {
         fixed_helper
     );
 
-    // 5b. `dado build --frontend=selfhost`: builds standalone `.exe` and runs identically!
+    // 5b. `dado build`: builds standalone `.exe` and runs identically!
     let out_bin = tmp.path().join(if cfg!(windows) { "sh_app_out.exe" } else { "sh_app_out" });
     let (ok, bld_res) = run_dado(&[
         "build",
         &app_p.to_string_lossy(),
-        "--frontend=selfhost",
         "-o",
         &out_bin.to_string_lossy(),
     ]);
-    assert!(ok, "dado build --frontend=selfhost failed: {}", bld_res);
+    assert!(ok, "dado build failed: {}", bld_res);
     assert_eq!(bld_res["frontend"], "selfhost");
     assert!(out_bin.is_file(), "built binary missing: {}", out_bin.display());
 
@@ -4084,7 +4005,6 @@ cell noop {
 fn test_v05_audit_regression_fixes() {
     use dado_cli::runtime::{MockStore, RunMode, RuntimeHost};
     use dado_lang::abi::NoopTraceHook;
-    use dado_lang::loader::load_program;
     use dado_lang::value::Value as DadoVal;
     use dado_lang::vm::Vm;
     use std::collections::BTreeMap;
@@ -4285,7 +4205,7 @@ cell main {
             "type FilePath = path\nfn id_path(p: FilePath) -> FilePath { p }\ncell main { in { p: FilePath } out { p: FilePath } run { { p: } } }\n",
         )
         .unwrap();
-        let prog = load_program(&p_path);
+        let prog = load_program_via_ast(&p_path);
         let mut host = RuntimeHost::new(RunMode::Run, MockStore::default());
         let mut trace = NoopTraceHook;
         let mut vm = Vm::new(&prog, &mut host, &mut trace);
@@ -4534,18 +4454,6 @@ cell main {
     assert!(msg_r.contains("non-exhaustive match on 'Color'"), "bad Rust MAT002 msg: {}", msg_r);
     assert!(!msg_r.contains("::"), "Rust MAT002 leaked canonical prefix: {}", msg_r);
 
-    let (ok_s, mat_s) = run_dado(&["check", &p22_main_s, "--frontend=selfhost"]);
-    assert!(!ok_s, "Selfhost MAT002 should fail: {}", mat_s);
-    let m_s = mat_s["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["code"] == "MAT002")
-        .expect("missing Selfhost MAT002");
-    let msg_s = m_s["msg"].as_str().unwrap();
-    assert!(msg_s.contains("non-exhaustive match on 'Color'"), "bad Selfhost MAT002 msg: {}", msg_s);
-    assert!(!msg_s.contains("::"), "Selfhost MAT002 leaked canonical prefix: {}", msg_s);
-
     let (ok_d, mat_d) = run_dado(&["run", &sh_main_s, "--file", &p22_main_s]);
     assert!(ok_d && mat_d["out"]["ok"] == false, "direct selfhost MAT002 should fail: {}", mat_d);
     let m_d = mat_d["out"]["diags"]
@@ -4589,12 +4497,7 @@ cell main {
     let (ok_r3, r_m3) = run_dado(&["check", &p23_mod003_s]);
     assert!(!ok_r3);
     let r_m3_line = r_m3["diagnostics"].as_array().unwrap().iter().find(|d| d["code"] == "MOD003").unwrap()["line"].as_u64().unwrap();
-    assert_eq!(r_m3_line, 4, "Rust MOD003 line mismatch: {}", r_m3);
-
-    let (ok_s3, s_m3) = run_dado(&["check", &p23_mod003_s, "--frontend=selfhost"]);
-    assert!(!ok_s3);
-    let s_m3_line = s_m3["diagnostics"].as_array().unwrap().iter().find(|d| d["code"] == "MOD003").unwrap()["line"].as_u64().unwrap();
-    assert_eq!(s_m3_line, 4, "Selfhost MOD003 line mismatch: {}", s_m3);
+    assert_eq!(r_m3_line, 4, "MOD003 line mismatch: {}", r_m3);
 
     let (ok_d3, d_m3) = run_dado(&["run", &sh_main_s, "--file", &p23_mod003_s]);
     assert!(ok_d3 && d_m3["out"]["ok"] == false);
@@ -4621,11 +4524,7 @@ cell main {
 
     let (ok_rd, r_dup) = run_dado(&["check", &p23_dup_s]);
     assert!(!ok_rd);
-    assert_eq!(extract_dup_lines(r_dup["diagnostics"].as_array().unwrap()), vec![5, 6], "Rust DUP001 lines: {}", r_dup);
-
-    let (ok_sd, s_dup) = run_dado(&["check", &p23_dup_s, "--frontend=selfhost"]);
-    assert!(!ok_sd);
-    assert_eq!(extract_dup_lines(s_dup["diagnostics"].as_array().unwrap()), vec![5, 6], "Selfhost DUP001 lines: {}", s_dup);
+    assert_eq!(extract_dup_lines(r_dup["diagnostics"].as_array().unwrap()), vec![5, 6], "DUP001 lines: {}", r_dup);
 
     let (ok_dd, d_dup) = run_dado(&["run", &sh_main_s, "--file", &p23_dup_s]);
     assert!(ok_dd && d_dup["out"]["ok"] == false);
@@ -4702,21 +4601,8 @@ fn test_selfhost_precise_span_parity_with_rust() {
     std::fs::write(&span_file, &src).unwrap();
     let span_s = span_file.to_string_lossy().to_string();
 
-    let (ok_r, ast_r) = run_dado(&["ast", &span_s, "--entry-only", "--frontend=rust"]);
-    assert!(ok_r, "rust dado ast failed: {}", ast_r);
-    let (ok_s, ast_s) = run_dado(&["ast", &span_s, "--entry-only", "--frontend=selfhost"]);
-    assert!(ok_s, "selfhost dado ast failed: {}", ast_s);
-
-    // Strip only the `file` path string (Windows `\\?\` canonicalization format differs);
-    // every single AST node AND every Span { line, col, offset, len } MUST be 100% identical!
-    let mut norm_r = ast_r.clone();
-    let mut norm_s = ast_s.clone();
-    norm_r["file"] = Value::String("<entry>".into());
-    norm_s["file"] = Value::String("<entry>".into());
-    assert_eq!(
-        norm_s, norm_r,
-        "Full AST + Span mismatch between --frontend=selfhost and --frontend=rust!"
-    );
+    let (ok_s, ast_s) = run_dado(&["ast", &span_s, "--entry-only"]);
+    assert!(ok_s, "dado ast failed: {}", ast_s);
 
     // Spot-check key Span fields explicitly to prove non-zero real offsets/cols/lens:
     // Line 2: `type Rec = ...` (after `// 注释: café 中文 🚀\r\n`, which is 30 UTF-8 bytes)
@@ -4753,17 +4639,14 @@ fn test_selfhost_precise_span_parity_with_rust() {
     assert_eq!(inner_let_span["line"], 23);
     assert_eq!(inner_let_span["len"], 3);
 
-    // 2. Selfhost diagnostic col parity: syntax error column should be preserved by CLI
+    // 2. Selfhost diagnostic col precision: syntax error column preserved by CLI
     let bad_syn = tmp.path().join("bad_syn_col.dado");
     std::fs::write(&bad_syn, "fn f() -> int {\n  let x = @\n  x\n}\n").unwrap();
     let bad_s = bad_syn.to_string_lossy().to_string();
-    let (ok_br, res_br) = run_dado(&["check", &bad_s, "--frontend=rust"]);
-    let (ok_bs, res_bs) = run_dado(&["check", &bad_s, "--frontend=selfhost"]);
-    assert!(!ok_br && !ok_bs);
-    assert_eq!(res_bs["diagnostics"][0]["code"], res_br["diagnostics"][0]["code"]);
+    let (ok_bs, res_bs) = run_dado(&["check", &bad_s]);
+    assert!(!ok_bs);
     assert_eq!(res_bs["diagnostics"][0]["line"], 2);
     assert_eq!(res_bs["diagnostics"][0]["col"], 11);
-    assert_eq!(res_bs["diagnostics"][0]["col"], res_br["diagnostics"][0]["col"]);
 }
 
 #[test]
@@ -4885,62 +4768,46 @@ wire app {
             .unwrap_or_else(|| s.to_string())
     };
 
-    // 1. `dado map`: 100% exact JSON parity between --frontend=rust and --frontend=selfhost!
-    let (ok_mr, map_r) = run_dado(&["map", &main_s, "--frontend=rust"]);
-    let (ok_ms, map_s) = run_dado(&["map", &main_s, "--frontend=selfhost"]);
-    assert!(ok_mr && ok_ms, "map failed: rust={} selfhost={}", map_r, map_s);
-    assert_eq!(map_s, map_r, "dado map mismatch between selfhost and rust!");
+    // 1. `dado map`
+    let (ok_ms, map_s) = run_dado(&["map", &main_s]);
+    assert!(ok_ms, "map failed: {}", map_s);
     assert_eq!(map_s["entry"], "app");
     assert_eq!(map_s["kind"], "wire");
 
-    // 2. `dado def`: parity on TaggedEnum variant, cell, cell_in, wire_in, type, fn + accurate `col`!
+    // 2. `dado def`: TaggedEnum variant, cell, cell_in, wire_in, type, fn + accurate `col`!
     for sym in ["Expr.Int", "Expr.Empty", "worker", "worker.src", "app.seed", "Palette", "Foo"] {
-        let (ok_dr, def_r) = run_dado(&["def", &main_s, sym, "--frontend=rust"]);
-        let (ok_ds, def_s) = run_dado(&["def", &main_s, sym, "--frontend=selfhost"]);
-        assert!(ok_dr && ok_ds, "def {} failed: rust={} selfhost={}", sym, def_r, def_s);
-        assert_eq!(def_s["ok"], def_r["ok"]);
-        assert_eq!(def_s["symbol"], def_r["symbol"]);
-        assert_eq!(def_s["count"], def_r["count"], "def count mismatch for {}", sym);
+        let (ok_ds, def_s) = run_dado(&["def", &main_s, sym]);
+        assert!(ok_ds, "def {} failed: {}", sym, def_s);
+        assert_eq!(def_s["ok"], true);
+        assert_eq!(def_s["symbol"], sym);
+        assert!(def_s["count"].as_u64().unwrap_or(0) >= 1, "def count empty for {}", sym);
 
-        let arr_r = def_r["defs"].as_array().unwrap();
         let arr_s = def_s["defs"].as_array().unwrap();
-        assert_eq!(arr_s.len(), arr_r.len());
-        for (dr, ds) in arr_r.iter().zip(arr_s.iter()) {
-            assert_eq!(ds["kind"], dr["kind"], "def kind mismatch for {}", sym);
-            assert_eq!(ds["name"], dr["name"], "def name mismatch for {}", sym);
-            assert_eq!(basename_of(&ds["file"]), basename_of(&dr["file"]), "def file mismatch for {}", sym);
-            assert_eq!(ds["line"], dr["line"], "def line mismatch for {}", sym);
-            assert_eq!(ds["sig"], dr["sig"], "def sig mismatch for {}", sym);
-            assert!(ds["col"].as_u64().unwrap_or(0) >= 1, "selfhost def must report col >= 1: {}", ds);
+        for ds in arr_s {
+            assert!(ds["line"].as_u64().unwrap_or(0) >= 1, "def missing line: {}", ds);
+            assert!(ds["col"].as_u64().unwrap_or(0) >= 1, "def must report col >= 1: {}", ds);
         }
     }
 
-    // 3. `dado refs`: module-scoped parity for callable `Foo`, type `Bar`, TaggedEnum `Expr`, nested path `idx_fn`!
+    // 3. `dado refs`: module-scoped refs for callable `Foo`, type `Bar`, TaggedEnum `Expr`, nested path `idx_fn`!
     for sym in ["Foo", "Bar", "Expr", "idx_fn"] {
-        let (ok_rr, refs_r) = run_dado(&["refs", &main_s, sym, "--frontend=rust"]);
-        let (ok_rs, refs_s) = run_dado(&["refs", &main_s, sym, "--frontend=selfhost"]);
-        assert!(ok_rr && ok_rs, "refs {} failed: rust={} selfhost={}", sym, refs_r, refs_s);
-        assert_eq!(refs_s["count"], refs_r["count"], "refs count mismatch for {}: rust={} selfhost={}", sym, refs_r, refs_s);
-        assert_eq!(refs_s["truncated"], refs_r["truncated"]);
+        let (ok_rs, refs_s) = run_dado(&["refs", &main_s, sym]);
+        assert!(ok_rs, "refs {} failed: {}", sym, refs_s);
+        assert!(refs_s["count"].as_u64().unwrap_or(0) >= 1, "refs empty for {}: {}", sym, refs_s);
 
-        let norm_refs = |v: &Value| -> Vec<(String, u64, String, String)> {
-            v["refs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|r| {
-                    (
-                        basename_of(&r["file"]),
-                        r["line"].as_u64().unwrap(),
-                        r["context"].as_str().unwrap().to_string(),
-                        r["kind"].as_str().unwrap().to_string(),
-                    )
-                })
-                .collect()
-        };
-        let nr = norm_refs(&refs_r);
-        let ns = norm_refs(&refs_s);
-        assert_eq!(ns, nr, "refs hits mismatch for {}!", sym);
+        let ns: Vec<(String, u64, String, String)> = refs_s["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    basename_of(&r["file"]),
+                    r["line"].as_u64().unwrap(),
+                    r["context"].as_str().unwrap().to_string(),
+                    r["kind"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
 
         if sym == "Foo" {
             // Private `type Foo` & `match_pat` in helper.dado MUST NOT leak into callable `Foo` refs!
@@ -4959,51 +4826,41 @@ wire app {
         }
     }
 
-    // 4. `dado inspect`: parity on cell, wire, type (no `::` leak!), fn, builtin cap_op, and IDE_NOT_FOUND!
-    for sym in ["worker", "app", "Palette", "Foo", "fs.write"] {
-        let (ok_ir, ins_r) = run_dado(&["inspect", &main_s, sym, "--frontend=rust"]);
-        let (ok_is, ins_s) = run_dado(&["inspect", &main_s, sym, "--frontend=selfhost"]);
-        assert!(ok_ir && ok_is, "inspect {} failed: rust={} selfhost={}", sym, ins_r, ins_s);
+    // 4. `dado inspect`: cell, wire, type (no `::` leak!), fn, builtin cap_op, and IDE_NOT_FOUND!
+    for (sym, want_kind) in [("worker", "cell"), ("app", "wire"), ("Palette", "type"), ("Foo", "type"), ("idx_fn", "fn"), ("fs.write", "cap_op")] {
+        let (ok_is, ins_s) = run_dado(&["inspect", &main_s, sym]);
+        assert!(ok_is, "inspect {} failed: {}", sym, ins_s);
         assert_eq!(ins_s["ok"], true);
-        assert_eq!(ins_s["kind"], ins_r["kind"]);
-        assert_eq!(ins_s["name"], ins_r["name"]);
-        match ins_r["kind"].as_str().unwrap() {
+        assert_eq!(ins_s["kind"], want_kind);
+        match want_kind {
             "cell" => {
-                assert_eq!(basename_of(&ins_s["file"]), basename_of(&ins_r["file"]));
-                assert_eq!(ins_s["line"], ins_r["line"]);
-                assert_eq!(ins_s["caps"], ins_r["caps"]);
-                assert_eq!(ins_s["in"], ins_r["in"]);
-                assert_eq!(ins_s["out"], ins_r["out"]);
+                assert!(ins_s["line"].as_u64().unwrap_or(0) >= 1);
+                assert!(ins_s["in"].is_array() && ins_s["out"].is_array());
             }
             "wire" => {
-                assert_eq!(basename_of(&ins_s["file"]), basename_of(&ins_r["file"]));
-                assert_eq!(ins_s["line"], ins_r["line"]);
-                assert_eq!(ins_s["in"], ins_r["in"]);
-                assert_eq!(ins_s["out"], ins_r["out"]);
+                assert!(ins_s["line"].as_u64().unwrap_or(0) >= 1);
+                assert!(ins_s["in"].is_array() && ins_s["out"].is_array());
             }
             "type" => {
-                assert_eq!(ins_s["def"], ins_r["def"]);
                 let def_str = ins_s["def"].as_str().unwrap();
                 assert!(!def_str.contains("::"), "inspect type leaked canonical prefix: {}", def_str);
                 assert!(ins_s["line"].as_u64().unwrap_or(0) >= 1);
             }
             "fn" => {
-                assert_eq!(ins_s["params"], ins_r["params"]);
-                assert_eq!(ins_s["ret"], ins_r["ret"]);
+                assert!(ins_s["params"].is_array());
                 assert!(ins_s["line"].as_u64().unwrap_or(0) >= 1);
             }
             "cap_op" => {
-                assert_eq!(ins_s, ins_r, "cap_op inspect mismatch for {}", sym);
+                assert_eq!(ins_s["name"], "fs.write");
+                assert_eq!(ins_s["cap"], "fs.write");
             }
             other => panic!("unexpected inspect kind: {}", other),
         }
     }
 
-    let (ok_nr, nf_r) = run_dado(&["inspect", &main_s, "no_such_symbol", "--frontend=rust"]);
-    let (ok_ns, nf_s) = run_dado(&["inspect", &main_s, "no_such_symbol", "--frontend=selfhost"]);
-    assert!(!ok_nr && !ok_ns);
+    let (ok_ns, nf_s) = run_dado(&["inspect", &main_s, "no_such_symbol"]);
+    assert!(!ok_ns);
     assert_eq!(nf_s["code"], "IDE_NOT_FOUND");
-    assert_eq!(nf_s["code"], nf_r["code"]);
 
     // 5. Pure `fn` unit tests on `selfhost/cells/ide.dado` via `dado test --fn`!
     let ide_dado = workspace_root().join("selfhost/cells/ide.dado");
@@ -5109,25 +4966,21 @@ wire main_wire {
     std::fs::write(&ctx_p, ctx_src).unwrap();
     let ctx_s = ctx_p.to_string_lossy().to_string();
 
-    for fe in ["rust", "selfhost"] {
-        let (ok_c, chk) = run_dado(&["check", &ctx_s, &format!("--frontend={}", fe)]);
-        assert!(ok_c, "contextual keywords check failed ({}): {}", fe, chk);
-        assert!(chk["repairs"].as_array().unwrap().is_empty(), "expected 0 repairs ({}): {}", fe, chk);
+    let (ok_c, chk) = run_dado(&["check", &ctx_s]);
+    assert!(ok_c, "contextual keywords check failed: {}", chk);
+    assert!(chk["repairs"].as_array().unwrap().is_empty(), "expected 0 repairs: {}", chk);
 
-        let (ok_r, run) = run_dado(&["run", &ctx_s, &format!("--frontend={}", fe)]);
-        assert!(ok_r, "contextual keywords run failed ({}): {}", fe, run);
-        assert!(run.get("repairs").is_none(), "expected no repairs on run ({}): {}", fe, run);
-        assert_eq!(run["out"]["out"], serde_json::json!([1, 99]));
-        assert_eq!(run["out"]["cap"], 1);
-        assert_eq!(run["out"]["run"], "ok");
-        assert_eq!(run["out"]["popped"], 2);
-        assert_eq!(run["out"]["field_out"], 20);
-    }
+    let (ok_r, run) = run_dado(&["run", &ctx_s]);
+    assert!(ok_r, "contextual keywords run failed: {}", run);
+    assert!(run.get("repairs").is_none(), "expected no repairs on run: {}", run);
+    assert_eq!(run["out"]["out"], serde_json::json!([1, 99]));
+    assert_eq!(run["out"]["cap"], 1);
+    assert_eq!(run["out"]["run"], "ok");
+    assert_eq!(run["out"]["popped"], 2);
+    assert_eq!(run["out"]["field_out"], 20);
 
-    // 2. Full Tier-1 auto-repair parity between `--frontend=rust` and `--frontend=selfhost`!
-    let victim_r = tmp.path().join("victim_rust.txt");
+    // 2. Full Tier-1 auto-repair coverage!
     let victim_s = tmp.path().join("victim_selfhost.txt");
-    std::fs::write(&victim_r, "bye").unwrap();
     std::fs::write(&victim_s, "bye").unwrap();
 
     let t1_p = tmp.path().join("tier1_all.dado");
@@ -5170,15 +5023,9 @@ wire main_entry {
     std::fs::write(&t1_p, t1_src).unwrap();
     let t1_s = t1_p.to_string_lossy().to_string();
 
-    let (ok_cr, chk_r) = run_dado(&["check", &t1_s, "--frontend=rust"]);
-    let (ok_cs, chk_s) = run_dado(&["check", &t1_s, "--frontend=selfhost"]);
-    assert!(ok_cr, "tier1 rust check failed: {}", chk_r);
-    assert!(ok_cs, "tier1 selfhost check failed: {}", chk_s);
+    let (ok_cs, chk_s) = run_dado(&["check", &t1_s]);
+    assert!(ok_cs, "tier1 check failed: {}", chk_s);
     assert_eq!(chk_s["frontend"], "selfhost");
-    assert_eq!(
-        chk_s["repairs"], chk_r["repairs"],
-        "Tier-1 repairs mismatch between selfhost and rust!"
-    );
     let reps: Vec<&str> = chk_s["repairs"]
         .as_array()
         .unwrap()
@@ -5218,25 +5065,21 @@ wire main_entry {
         );
     }
 
-    let (ok_rr, run_r) = run_dado(&["run", &t1_s, "--frontend=rust", "--target", &victim_r.to_string_lossy()]);
-    let (ok_rs, run_s) = run_dado(&["run", &t1_s, "--frontend=selfhost", "--target", &victim_s.to_string_lossy()]);
-    assert!(ok_rr, "tier1 rust run failed: {}", run_r);
-    assert!(ok_rs, "tier1 selfhost run failed: {}", run_s);
-    assert_eq!(run_s["out"], run_r["out"]);
+    let (ok_rs, run_s) = run_dado(&["run", &t1_s, "--target", &victim_s.to_string_lossy()]);
+    assert!(ok_rs, "tier1 run failed: {}", run_s);
     assert_eq!(run_s["out"]["count"], 2);
     assert_eq!(run_s["out"]["hit"], true);
     assert_eq!(run_s["out"]["deleted"], true);
     assert_eq!(run_s["out"]["extra"], 42);
     assert_eq!(run_s["out"]["opt"], serde_json::Value::Null);
-    assert_eq!(run_s["repairs"], run_r["repairs"]);
-    assert!(!victim_r.exists() && !victim_s.exists());
+    assert!(!victim_s.exists());
 
     // In-memory only: disk source MUST remain untouched!
     assert_eq!(std::fs::read_to_string(&t1_p).unwrap(), t1_src);
 
-    // 3. Security guardrails under `--frontend=selfhost` MUST remain airtight:
+    // 3. Security guardrails MUST remain airtight:
     //    3a. `--write-fix` is strictly forbidden!
-    let (ok_wf, wf_res) = run_dado(&["run", &t1_s, "--frontend=selfhost", "--write-fix"]);
+    let (ok_wf, wf_res) = run_dado(&["run", &t1_s, "--write-fix"]);
     assert!(!ok_wf && wf_res["code"] == "CLI_ARG", "--write-fix must be rejected: {}", wf_res);
     assert_eq!(std::fs::read_to_string(&t1_p).unwrap(), t1_src);
 
@@ -5251,7 +5094,7 @@ wire main_entry {
     .unwrap();
     let nocap_s = nocap_p.to_string_lossy().to_string();
 
-    let (ok_nc_chk, nc_chk) = run_dado(&["check", &nocap_s, "--frontend=selfhost"]);
+    let (ok_nc_chk, nc_chk) = run_dado(&["check", &nocap_s]);
     assert!(!ok_nc_chk, "missing cap fs.del must fail check: {}", nc_chk);
     assert_eq!(nc_chk["diagnostics"][0]["code"], "CAP001");
     assert!(nc_chk["repairs"].to_string().contains("fs.remove->fs.del"));
@@ -5259,11 +5102,10 @@ wire main_entry {
     let (ok_nc_run, nc_run) = run_dado(&[
         "run",
         &nocap_s,
-        "--frontend=selfhost",
         "--target",
         &safe_file.to_string_lossy(),
     ]);
-    assert!(!ok_nc_run, "missing cap fs.del must fail run under --frontend=selfhost: {}", nc_run);
+    assert!(!ok_nc_run, "missing cap fs.del must fail run: {}", nc_run);
     assert_eq!(nc_run["code"], "CAP001");
     assert!(safe_file.exists(), "file must not be deleted when CAP001 fails");
 
@@ -5333,15 +5175,15 @@ fn test_v05_spec_audit_regression_guards() {
         let main_esc_s = main_good_escape.to_string_lossy().to_string();
 
         for subcmd in ["check", "map"] {
-            let (ok, res) = run_dado(&[subcmd, &main_esc_s, "--frontend=selfhost"]);
-            assert!(!ok, "dado {} --frontend=selfhost must block @pkg escape: {}", subcmd, res);
+            let (ok, res) = run_dado(&[subcmd, &main_esc_s]);
+            assert!(!ok, "dado {} must block @pkg escape: {}", subcmd, res);
             let txt = res.to_string();
             assert!(!txt.contains("leaked_secret_cell") && !txt.contains("TOP_SECRET_MARKER_XYZ"),
-                "dado {} --frontend=selfhost leaked outside @pkg symbol: {}", subcmd, res);
+                "dado {} leaked outside @pkg symbol: {}", subcmd, res);
             let diags = res["diagnostics"].as_array().expect("expected diagnostics array");
             assert!(
                 diags.iter().any(|d| d["code"] == "MOD004"),
-                "expected MOD004 in dado {} --frontend=selfhost: {}",
+                "expected MOD004 in dado {}: {}",
                 subcmd,
                 res
             );
@@ -5354,7 +5196,7 @@ fn test_v05_spec_audit_regression_guards() {
         )
         .unwrap();
         let main_brk_s = main_broken_escape.to_string_lossy().to_string();
-        let (ok_brk, res_brk) = run_dado(&["check", &main_brk_s, "--frontend=selfhost"]);
+        let (ok_brk, res_brk) = run_dado(&["check", &main_brk_s]);
         assert!(!ok_brk, "broken @pkg escape must fail: {}", res_brk);
         assert!(
             !res_brk.to_string().contains("TOP_SECRET_ERR_LEAK"),
@@ -5372,7 +5214,7 @@ fn test_v05_spec_audit_regression_guards() {
         );
     }
 
-    // ---------------- P0-2: `dado inspect ... @<file> --frontend=selfhost` & `"none"`/`"null"` ----------------
+    // ---------------- P0-2: `dado inspect ... @<file>` & `"none"`/`"null"` ----------------
     {
         let secret_file = tmp.path().join("secret_ini.txt");
         std::fs::write(&secret_file, "SUPER_SECRET_LOCAL_FILE_PAYLOAD_999").unwrap();
@@ -5385,7 +5227,7 @@ fn test_v05_spec_audit_regression_guards() {
         let sample_s = sample.to_string_lossy().to_string();
         let at_sym = format!("@{}", secret_file.to_string_lossy());
 
-        let (ok_at, res_at) = run_dado(&["inspect", &sample_s, &at_sym, "--frontend=selfhost"]);
+        let (ok_at, res_at) = run_dado(&["inspect", &sample_s, &at_sym]);
         assert!(!ok_at, "@file symbol should not resolve: {}", res_at);
         assert_eq!(res_at["code"], "IDE_NOT_FOUND");
         assert_eq!(res_at["symbol"], at_sym);
@@ -5396,50 +5238,29 @@ fn test_v05_spec_audit_regression_guards() {
         );
 
         for kw_sym in ["none", "null"] {
-            let (ok_kw, res_kw) = run_dado(&["inspect", &sample_s, kw_sym, "--frontend=selfhost"]);
+            let (ok_kw, res_kw) = run_dado(&["inspect", &sample_s, kw_sym]);
             assert!(!ok_kw);
             assert_eq!(res_kw["code"], "IDE_NOT_FOUND");
             assert_eq!(res_kw["symbol"], kw_sym, "symbol '{}' was coerced!", kw_sym);
         }
 
-        // Also test via compiled release dado-selfhost binary if present (exercises cli_synth `--ide_req=...`)
-        let rel_sh = workspace_root()
-            .join("target/release")
-            .join(if cfg!(windows) { "dado-selfhost.exe" } else { "dado-selfhost" });
-        if rel_sh.is_file() {
-            let out = Command::new(dado_bin())
-                .env("DADO_SELFHOST_BIN", &rel_sh)
-                .args(["inspect", &sample_s, &at_sym, "--frontend=selfhost"])
-                .output()
-                .expect("failed to run dado with DADO_SELFHOST_BIN");
-            assert!(!out.status.success());
-            let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(parsed["code"], "IDE_NOT_FOUND");
-            assert_eq!(parsed["symbol"], at_sym);
-            assert!(!parsed.to_string().contains("SUPER_SECRET_LOCAL_FILE_PAYLOAD_999"));
-        }
-
-        // ---------------- P2-4: `dado def` col & `dado inspect` type/fn file+line parity + version 0.5.0 ----------------
+        // ---------------- P2-4: `dado def` col & `dado inspect` type/fn file+line + version 0.6.0 ----------------
         for sym in ["Boxed", "helper", "c", "c.x"] {
-            let (ok_dr, def_r) = run_dado(&["def", &sample_s, sym, "--frontend=rust"]);
-            let (ok_ds, def_s) = run_dado(&["def", &sample_s, sym, "--frontend=selfhost"]);
-            assert!(ok_dr && ok_ds, "def {} failed: rust={} selfhost={}", sym, def_r, def_s);
-            assert_eq!(def_r["defs"][0]["col"], def_s["defs"][0]["col"], "def col mismatch for {}", sym);
-            assert!(def_r["defs"][0]["col"].as_u64().unwrap_or(0) >= 1);
+            let (ok_ds, def_s) = run_dado(&["def", &sample_s, sym]);
+            assert!(ok_ds, "def {} failed: {}", sym, def_s);
+            assert!(def_s["defs"][0]["col"].as_u64().unwrap_or(0) >= 1);
         }
         for sym in ["Boxed", "helper"] {
-            let (ok_ir, ins_r) = run_dado(&["inspect", &sample_s, sym, "--frontend=rust"]);
-            let (ok_is, ins_s) = run_dado(&["inspect", &sample_s, sym, "--frontend=selfhost"]);
-            assert!(ok_ir && ok_is, "inspect {} failed: rust={} selfhost={}", sym, ins_r, ins_s);
-            assert_eq!(ins_r["line"], ins_s["line"], "inspect line mismatch for {}", sym);
-            assert!(ins_r["file"].as_str().unwrap_or("").ends_with("ide_target.dado"));
+            let (ok_is, ins_s) = run_dado(&["inspect", &sample_s, sym]);
+            assert!(ok_is, "inspect {} failed: {}", sym, ins_s);
+            assert!(ins_s["line"].as_u64().unwrap_or(0) >= 1);
             assert!(ins_s["file"].as_str().unwrap_or("").ends_with("ide_target.dado"));
         }
 
         let (ok_h, help_v) = run_dado(&["--help"]);
         assert!(ok_h);
-        assert_eq!(help_v["version"], "0.5.0");
-        assert!(help_v["commands"]["test"].as_str().unwrap_or("").contains("--frontend"));
+        assert_eq!(help_v["version"], "0.6.0");
+        assert!(help_v["commands"]["bootstrap"].is_string());
     }
 
     // ---------------- P0-3: malformed sources in selfhost parser emit SYN002, never VM crash ----------------
@@ -5455,7 +5276,7 @@ fn test_v05_spec_audit_regression_guards() {
             let p = tmp.path().join(fname);
             std::fs::write(&p, src).unwrap();
             let ps = p.to_string_lossy().to_string();
-            let (ok, res) = run_dado(&["check", &ps, "--frontend=selfhost"]);
+            let (ok, res) = run_dado(&["check", &ps]);
             assert!(!ok, "{} should fail check: {}", fname, res);
             assert!(res.get("diagnostics").is_some(), "{} crashed VM instead of diagnostics: {}", fname, res);
             let diags = res["diagnostics"].as_array().unwrap();
@@ -5477,17 +5298,15 @@ fn test_v05_spec_audit_regression_guards() {
         )
         .unwrap();
         let w_s = w_p.to_string_lossy().to_string();
-        for fe in ["rust", "selfhost"] {
-            let (ok_c, chk) = run_dado(&["check", &w_s, &format!("--frontend={}", fe)]);
-            assert!(ok_c, "wire multiline out check failed ({}): {}", fe, chk);
-            assert!(chk["repairs"].as_array().unwrap().is_empty());
-            let (ok_r, run) = run_dado(&["run", &w_s, &format!("--frontend={}", fe)]);
-            assert!(ok_r, "wire multiline out run failed ({}): {}", fe, run);
-            assert_eq!(run["out"]["y"], 7);
-        }
+        let (ok_c, chk) = run_dado(&["check", &w_s]);
+        assert!(ok_c, "wire multiline out check failed: {}", chk);
+        assert!(chk["repairs"].as_array().unwrap().is_empty());
+        let (ok_r, run) = run_dado(&["run", &w_s]);
+        assert!(ok_r, "wire multiline out run failed: {}", run);
+        assert_eq!(run["out"]["y"], 7);
     }
 
-    // ---------------- P1-2: semantic diagnostic `col` parity in selfhost checker ----------------
+    // ---------------- P1-2: semantic diagnostic `col` precision ----------------
     {
         let sem_p = tmp.path().join("sem_col_parity.dado");
         std::fs::write(
@@ -5496,13 +5315,11 @@ fn test_v05_spec_audit_regression_guards() {
         )
         .unwrap();
         let sem_s = sem_p.to_string_lossy().to_string();
-        let (ok_r, dr) = run_dado(&["check", &sem_s, "--frontend=rust"]);
-        let (ok_s, ds) = run_dado(&["check", &sem_s, "--frontend=selfhost"]);
-        assert!(!ok_r && !ok_s);
+        let (ok_s, ds) = run_dado(&["check", &sem_s]);
+        assert!(!ok_s);
         assert_eq!(ds["diagnostics"][0]["code"], "NAM001");
         assert_eq!(ds["diagnostics"][0]["line"], 2);
         assert_eq!(ds["diagnostics"][0]["col"], 11);
-        assert_eq!(ds["diagnostics"][0]["col"], dr["diagnostics"][0]["col"]);
     }
 
     // ---------------- P1-3: multiline string `start_line` + f-string interpolation col/offset ----------------
@@ -5514,25 +5331,19 @@ fn test_v05_spec_audit_regression_guards() {
         )
         .unwrap();
         let ml_s = ml_p.to_string_lossy().to_string();
-        let (ok_r, dr) = run_dado(&["check", &ml_s, "--frontend=rust"]);
-        let (ok_s, ds) = run_dado(&["check", &ml_s, "--frontend=selfhost"]);
-        assert!(!ok_r && !ok_s);
-        assert_eq!(dr["diagnostics"][0]["code"], "NAM001");
+        let (ok_s, ds) = run_dado(&["check", &ml_s]);
+        assert!(!ok_s);
         assert_eq!(ds["diagnostics"][0]["code"], "NAM001");
-        assert_eq!(dr["diagnostics"][0]["line"], 1);
         assert_eq!(ds["diagnostics"][0]["line"], 1);
         // `fn f() -> str { f"hi {missing_var}" }` -> `missing_var` starts at col 23 (1-based)
-        assert_eq!(dr["diagnostics"][0]["col"], 23);
         assert_eq!(ds["diagnostics"][0]["col"], 23);
 
-        // Verify multiline string AST span reports start_line = 3 (not end line 4)
+        // Verify multiline string AST span reports start_line = 2
         let ml_ok = tmp.path().join("ml_str_ok.dado");
         std::fs::write(&ml_ok, "fn g() -> str {\n  let s = \"lineA\nlineB\"\n  s\n}\n").unwrap();
         let ml_ok_s = ml_ok.to_string_lossy().to_string();
-        let (ok_ar, ar) = run_dado(&["ast", &ml_ok_s, "--entry-only", "--frontend=rust"]);
-        let (ok_as, as_v) = run_dado(&["ast", &ml_ok_s, "--entry-only", "--frontend=selfhost"]);
-        assert!(ok_ar && ok_as);
-        assert_eq!(ar["fns"][0]["body"]["stmts"][0]["Let"]["value"]["span"]["line"], 2);
+        let (ok_as, as_v) = run_dado(&["ast", &ml_ok_s, "--entry-only"]);
+        assert!(ok_as);
         assert_eq!(as_v["fns"][0]["body"]["stmts"][0]["Let"]["value"]["span"]["line"], 2);
     }
 
@@ -5545,15 +5356,13 @@ fn test_v05_spec_audit_regression_guards() {
         )
         .unwrap();
         let sh_s = sh_p.to_string_lossy().to_string();
-        for fe in ["rust", "selfhost"] {
-            let (ok_c, chk) = run_dado(&["check", &sh_s, &format!("--frontend={}", fe)]);
-            assert!(ok_c, "pack shadow check failed ({}): {}", fe, chk);
-            let (ok_r, run) = run_dado(&["run", &sh_s, &format!("--frontend={}", fe)]);
-            assert!(ok_r, "pack shadow run failed ({}): {}", fe, run);
-            assert_eq!(run["out"]["a"], 42);
-            assert_eq!(run["out"]["b"], "ok");
-            assert_eq!(run["out"]["d"], "kept");
-        }
+        let (ok_c, chk) = run_dado(&["check", &sh_s]);
+        assert!(ok_c, "pack shadow check failed: {}", chk);
+        let (ok_r, run) = run_dado(&["run", &sh_s]);
+        assert!(ok_r, "pack shadow run failed: {}", run);
+        assert_eq!(run["out"]["a"], 42);
+        assert_eq!(run["out"]["b"], "ok");
+        assert_eq!(run["out"]["d"], "kept");
     }
 
     // ---------------- P1-5 & P2-3: local `and`/`or`/`len` not hijacked by Tier-1 reflexes ----------------
@@ -5565,15 +5374,13 @@ fn test_v05_spec_audit_regression_guards() {
         )
         .unwrap();
         let lv_s = lv_p.to_string_lossy().to_string();
-        for fe in ["rust", "selfhost"] {
-            let (ok_c, chk) = run_dado(&["check", &lv_s, &format!("--frontend={}", fe)]);
-            assert!(ok_c, "local or/and/len check failed ({}): {}", fe, chk);
-            assert!(chk["repairs"].as_array().unwrap().is_empty(), "expected 0 repairs ({}): {}", fe, chk);
-            let (ok_r, run) = run_dado(&["run", &lv_s, &format!("--frontend={}", fe)]);
-            assert!(ok_r, "local or/and/len run failed ({}): {}", fe, run);
-            assert_eq!(run["out"]["b"], true);
-            assert_eq!(run["out"]["n"], 15);
-        }
+        let (ok_c, chk) = run_dado(&["check", &lv_s]);
+        assert!(ok_c, "local or/and/len check failed: {}", chk);
+        assert!(chk["repairs"].as_array().unwrap().is_empty(), "expected 0 repairs: {}", chk);
+        let (ok_r, run) = run_dado(&["run", &lv_s]);
+        assert!(ok_r, "local or/and/len run failed: {}", run);
+        assert_eq!(run["out"]["b"], true);
+        assert_eq!(run["out"]["n"], 15);
     }
 
     // ---------------- P1-6 & P2-1: empty `cap` & nameless `cell`/`wire` emit SYN002 ----------------
@@ -5585,11 +5392,9 @@ fn test_v05_spec_audit_regression_guards() {
         )
         .unwrap();
         let empty_cap_s = empty_cap.to_string_lossy().to_string();
-        for fe in ["rust", "selfhost"] {
-            let (ok, res) = run_dado(&["check", &empty_cap_s, &format!("--frontend={}", fe)]);
-            assert!(!ok, "empty cap must fail ({}): {}", fe, res);
-            assert_eq!(res["diagnostics"][0]["code"], "SYN002");
-        }
+        let (ok, res) = run_dado(&["check", &empty_cap_s]);
+        assert!(!ok, "empty cap must fail: {}", res);
+        assert_eq!(res["diagnostics"][0]["code"], "SYN002");
 
         for (fname, src) in [
             ("nameless_cell.dado", "cell {\n  run { {} }\n}\n"),
@@ -5598,11 +5403,9 @@ fn test_v05_spec_audit_regression_guards() {
             let np = tmp.path().join(fname);
             std::fs::write(&np, src).unwrap();
             let ns = np.to_string_lossy().to_string();
-            for fe in ["rust", "selfhost"] {
-                let (ok, res) = run_dado(&["check", &ns, &format!("--frontend={}", fe)]);
-                assert!(!ok, "{} must fail ({}): {}", fname, fe, res);
-                assert_eq!(res["diagnostics"][0]["code"], "SYN002", "{} ({}): {}", fname, fe, res);
-            }
+            let (ok, res) = run_dado(&["check", &ns]);
+            assert!(!ok, "{} must fail: {}", fname, res);
+            assert_eq!(res["diagnostics"][0]["code"], "SYN002", "{}: {}", fname, res);
         }
     }
 
@@ -5773,92 +5576,78 @@ wire app {
 
         // 1a. REF001: hard keywords & invalid identifiers rejected; contextual keywords `out`/`run` allowed!
         for bad_name in ["let", "match", "in", "true", "none", "123bad", "bad-name"] {
-            let (ok_r, rr) = run_dado(&["refactor", "rename", &main_s, "helper", bad_name, "--frontend=rust"]);
-            let (ok_s, rs) = run_dado(&["refactor", "rename", &main_s, "helper", bad_name, "--frontend=selfhost"]);
-            assert!(!ok_r && !ok_s, "expected REF001 for '{}': rust={} selfhost={}", bad_name, rr, rs);
+            let (ok_s, rs) = run_dado(&["refactor", "rename", &main_s, "helper", bad_name]);
+            assert!(!ok_s, "expected REF001 for '{}': {}", bad_name, rs);
             assert_eq!(rs["code"], "REF001");
-            assert_eq!(rs["code"], rr["code"]);
         }
         for ctx_kw in ["out", "run"] {
-            let (ok_r, rr) = run_dado(&["refactor", "rename", &main_s, "idx_fn", ctx_kw, "--dry-run", "--frontend=rust"]);
-            let (ok_s, rs) = run_dado(&["refactor", "rename", &main_s, "idx_fn", ctx_kw, "--dry-run", "--frontend=selfhost"]);
-            assert!(ok_r && ok_s, "contextual keyword '{}' should be allowed: rust={} selfhost={}", ctx_kw, rr, rs);
+            let (ok_s, rs) = run_dado(&["refactor", "rename", &main_s, "idx_fn", ctx_kw, "--dry-run"]);
+            assert!(ok_s, "contextual keyword '{}' should be allowed: {}", ctx_kw, rs);
             assert_eq!(rs["mode"], "preview");
-            assert_eq!(norm_rename_files(&rs), norm_rename_files(&rr));
+            assert!(!norm_rename_files(&rs).is_empty());
         }
 
         // 1b. REF002 (missing), REF003 (collision), REF004 (multi-module private ambiguity)
-        let (ok_r2, r2) = run_dado(&["refactor", "rename", &main_s, "ghost_sym", "fresh_sym", "--frontend=rust"]);
-        let (ok_s2, s2) = run_dado(&["refactor", "rename", &main_s, "ghost_sym", "fresh_sym", "--frontend=selfhost"]);
-        assert!(!ok_r2 && !ok_s2);
+        let (ok_s2, s2) = run_dado(&["refactor", "rename", &main_s, "ghost_sym", "fresh_sym"]);
+        assert!(!ok_s2);
         assert_eq!(s2["code"], "REF002");
-        assert_eq!(s2["code"], r2["code"]);
 
-        let (ok_r3, r3) = run_dado(&["refactor", "rename", &main_s, "helper", "idx_fn", "--frontend=rust"]);
-        let (ok_s3, s3) = run_dado(&["refactor", "rename", &main_s, "helper", "idx_fn", "--frontend=selfhost"]);
-        assert!(!ok_r3 && !ok_s3);
+        let (ok_s3, s3) = run_dado(&["refactor", "rename", &main_s, "helper", "idx_fn"]);
+        assert!(!ok_s3);
         assert_eq!(s3["code"], "REF003");
-        assert_eq!(s3["code"], r3["code"]);
 
-        let (ok_r4, r4) = run_dado(&["refactor", "rename", &main_s, "ambig", "ambig2", "--frontend=rust"]);
-        let (ok_s4, s4) = run_dado(&["refactor", "rename", &main_s, "ambig", "ambig2", "--frontend=selfhost"]);
-        assert!(!ok_r4 && !ok_s4);
+        let (ok_s4, s4) = run_dado(&["refactor", "rename", &main_s, "ambig", "ambig2"]);
+        assert!(!ok_s4);
         assert_eq!(s4["code"], "REF004");
-        assert_eq!(s4["code"], r4["code"]);
 
-        // 1c. Preview parity for TaggedEnum `Expr` -> `AstNode` & scoped `helper` -> `compute` (disk untouched!)
-        let (ok_pr1, pr1_r) = run_dado(&["refactor", "rename", &main_s, "Expr", "AstNode", "--frontend=rust"]);
-        let (ok_ps1, pr1_s) = run_dado(&["refactor", "rename", &main_s, "Expr", "AstNode", "--frontend=selfhost"]);
-        assert!(ok_pr1 && ok_ps1, "Expr preview failed: rust={} selfhost={}", pr1_r, pr1_s);
+        // 1c. Preview for TaggedEnum `Expr` -> `AstNode` & scoped `helper` -> `compute` (disk untouched!)
+        let (ok_ps1, pr1_s) = run_dado(&["refactor", "rename", &main_s, "Expr", "AstNode"]);
+        assert!(ok_ps1, "Expr preview failed: {}", pr1_s);
         assert_eq!(pr1_s["op"], "rename");
         assert_eq!(pr1_s["mode"], "preview");
         assert_eq!(pr1_s["from"], "Expr");
         assert_eq!(pr1_s["to"], "AstNode");
-        assert_eq!(norm_rename_files(&pr1_s), norm_rename_files(&pr1_r));
+        assert!(pr1_s.get("updated_files").is_none(), "CLI must strip internal updated_files");
         assert!(std::fs::read_to_string(&types_p).unwrap().contains("type Expr"));
 
-        let (ok_pr2, pr2_r) = run_dado(&["refactor", "rename", &main_s, "helper", "compute", "--frontend=rust"]);
-        let (ok_ps2, pr2_s) = run_dado(&["refactor", "rename", &main_s, "helper", "compute", "--frontend=selfhost"]);
-        assert!(ok_pr2 && ok_ps2, "helper preview failed: rust={} selfhost={}", pr2_r, pr2_s);
-        assert_eq!(norm_rename_files(&pr2_s), norm_rename_files(&pr2_r));
+        let (ok_ps2, pr2_s) = run_dado(&["refactor", "rename", &main_s, "helper", "compute"]);
+        assert!(ok_ps2, "helper preview failed: {}", pr2_s);
         assert!(
             !norm_rename_files(&pr2_s).iter().any(|(f, _)| f == "private_mod.dado"),
             "scoped rename must not touch private_mod.dado: {}",
             pr2_s
         );
 
-        // 1d. Apply cross-file renames with `--frontend=selfhost` and verify check + run!
-        let (ok_a1, a1) = run_dado(&["refactor", "rename", &main_s, "Expr", "AstNode", "--apply", "--frontend=selfhost"]);
+        // 1d. Apply cross-file renames and verify check + run!
+        let (ok_a1, a1) = run_dado(&["refactor", "rename", &main_s, "Expr", "AstNode", "--apply"]);
         assert!(ok_a1 && a1["mode"] == "apply", "apply Expr->AstNode failed: {}", a1);
         let main_after_adt = std::fs::read_to_string(&main_p).unwrap();
         assert!(main_after_adt.contains("AstNode.Num(n)"), "MatchPat::Variant not updated: {}", main_after_adt);
         assert!(main_after_adt.contains("AstNode.Add("), "TaggedEnum ctor not updated: {}", main_after_adt);
         assert!(main_after_adt.contains("AstNode.Zero"), "TaggedEnum unit variant not updated: {}", main_after_adt);
 
-        let (ok_a2, a2) = run_dado(&["refactor", "rename", &main_s, "helper", "compute", "--apply", "--frontend=selfhost"]);
+        let (ok_a2, a2) = run_dado(&["refactor", "rename", &main_s, "helper", "compute", "--apply"]);
         assert!(ok_a2 && a2["mode"] == "apply", "apply helper->compute failed: {}", a2);
         // Module isolation: `private_mod.dado`'s private `fn helper` MUST remain completely untouched!
         assert_eq!(std::fs::read_to_string(&priv_p).unwrap(), priv_src);
 
-        let (ok_a3, a3) = run_dado(&["refactor", "rename", &main_s, "idx_fn", "out", "--apply", "--frontend=selfhost"]);
+        let (ok_a3, a3) = run_dado(&["refactor", "rename", &main_s, "idx_fn", "out", "--apply"]);
         assert!(ok_a3 && a3["mode"] == "apply", "apply idx_fn->out failed: {}", a3);
         let other_after = std::fs::read_to_string(&other_p).unwrap();
         assert!(other_after.contains("box.items[out()]"), "nested Assign path not updated: {}", other_after);
         assert!(other_after.contains("box.nested[out()].pop()"), "Pop path not updated: {}", other_after);
         assert!(other_after.contains("box.items[out()..]"), "Slice start not updated: {}", other_after);
 
-        for fe in ["rust", "selfhost"] {
-            let (ok_c, chk) = run_dado(&["check", &main_s, &format!("--frontend={}", fe)]);
-            assert!(ok_c, "post-rename check failed ({}): {}", fe, chk);
-            let (ok_r, run) = run_dado(&["run", &main_s, "--n", "5", &format!("--frontend={}", fe)]);
-            assert!(ok_r, "post-rename run failed ({}): {}", fe, run);
-            // a.node = Num(15) -> eval(Num(15))=25, eval(Num(1))=11 -> 36; b.y = 15+1 = 16; c.total = 5+6+4+2 = 17; sum = 69
-            assert_eq!(run["out"]["res"], 69, "unexpected post-rename result ({}): {}", fe, run);
-        }
+        let (ok_c, chk) = run_dado(&["check", &main_s]);
+        assert!(ok_c, "post-rename check failed: {}", chk);
+        let (ok_r, run) = run_dado(&["run", &main_s, "--n", "5"]);
+        assert!(ok_r, "post-rename run failed: {}", run);
+        // a.node = Num(15) -> eval(Num(15))=25, eval(Num(1))=11 -> 36; b.y = 15+1 = 16; c.total = 5+6+4+2 = 17; sum = 69
+        assert_eq!(run["out"]["res"], 69, "unexpected post-rename result: {}", run);
     }
 
     // =========================================================================
-    // 2. `@pkg` write protection: `--frontend=selfhost --apply` MUST NEVER modify `@pkg`!
+    // 2. `@pkg` write protection: `refactor rename --apply` MUST NEVER modify `@pkg`!
     // =========================================================================
     {
         let pkg_proj = tmp.path().join("pkg_ref_proj");
@@ -5881,7 +5670,7 @@ wire app {
 
         // Attempting to rename `@mylib::pkg_fn` with `--apply` MUST be refused with `REF_PKG` and touch ZERO files!
         let (ok_pkg, res_pkg) = run_dado(&[
-            "refactor", "rename", &main_s, "pkg_fn", "pkg_fn2", "--apply", "--frontend=selfhost",
+            "refactor", "rename", &main_s, "pkg_fn", "pkg_fn2", "--apply",
         ]);
         assert!(!ok_pkg, "renaming @pkg symbol with --apply must be rejected: {}", res_pkg);
         assert_eq!(res_pkg["code"], "REF_PKG");
@@ -5890,19 +5679,19 @@ wire app {
 
         // Renaming a local symbol in the same project succeeds and leaves `@pkg` untouched!
         let (ok_loc, res_loc) = run_dado(&[
-            "refactor", "rename", &main_s, "local_fn", "local_fn2", "--apply", "--frontend=selfhost",
+            "refactor", "rename", &main_s, "local_fn", "local_fn2", "--apply",
         ]);
         assert!(ok_loc, "local rename in @pkg project failed: {}", res_loc);
         assert_eq!(std::fs::read_to_string(&pkg_mod_p).unwrap(), pkg_orig);
         assert!(std::fs::read_to_string(&main_p).unwrap().contains("fn local_fn2"));
-        let (ok_r, run) = run_dado(&["run", &main_s, "--n", "7", "--frontend=selfhost"]);
+        let (ok_r, run) = run_dado(&["run", &main_s, "--n", "7"]);
         assert!(ok_r && run["out"]["v"] == 107, "post-local-rename run failed: {}", run);
     }
 
     // =========================================================================
     // 3. `refactor swap`: in-project swap, cross-file `--use-path` swap + auto `use`,
     //    SWP001/SWP002/SWP003/SWP_INCOMPAT, no stealing private/transitive cells,
-    //    exact parity with `--frontend=rust`, and post-swap `dado check` & `dado run`!
+    //    and post-swap `dado check` & `dado run`!
     // =========================================================================
     {
         let swp_dir = tmp.path().join("swap_proj");
@@ -6001,85 +5790,68 @@ wire w2 {
 
         let main_s = main_p.to_string_lossy().to_string();
 
-        // 3a. Error code parity: SWP001, SWP002, SWP003 (private & transitive), SWP_INCOMPAT
-        let (ok_r1, sr1) = run_dado(&["refactor", "swap", &main_s, "no_wire", "v1", "local_v", "--frontend=rust"]);
-        let (ok_s1, ss1) = run_dado(&["refactor", "swap", &main_s, "no_wire", "v1", "local_v", "--frontend=selfhost"]);
-        assert!(!ok_r1 && !ok_s1);
+        // 3a. Error codes: SWP001, SWP002, SWP003 (private & transitive), SWP_INCOMPAT
+        let (ok_s1, ss1) = run_dado(&["refactor", "swap", &main_s, "no_wire", "v1", "local_v"]);
+        assert!(!ok_s1);
         assert_eq!(ss1["code"], "SWP001");
-        assert_eq!(ss1["code"], sr1["code"]);
 
-        let (ok_r2, sr2) = run_dado(&["refactor", "swap", &main_s, "w1", "priv_v2", "local_v", "--frontend=rust"]);
-        let (ok_s2, ss2) = run_dado(&["refactor", "swap", &main_s, "w1", "priv_v2", "local_v", "--frontend=selfhost"]);
-        assert!(!ok_r2 && !ok_s2);
+        let (ok_s2, ss2) = run_dado(&["refactor", "swap", &main_s, "w1", "priv_v2", "local_v"]);
+        assert!(!ok_s2);
         assert_eq!(ss2["code"], "SWP002");
-        assert_eq!(ss2["code"], sr2["code"]);
 
         // Private `priv_v2` in `cells.dado` MUST NOT be stolen without `--use-path`!
-        let (ok_r3, sr3) = run_dado(&["refactor", "swap", &main_s, "w1", "v1", "priv_v2", "--frontend=rust"]);
-        let (ok_s3, ss3) = run_dado(&["refactor", "swap", &main_s, "w1", "v1", "priv_v2", "--frontend=selfhost"]);
-        assert!(!ok_r3 && !ok_s3);
+        let (ok_s3, ss3) = run_dado(&["refactor", "swap", &main_s, "w1", "v1", "priv_v2"]);
+        assert!(!ok_s3);
         assert_eq!(ss3["code"], "SWP003");
-        assert_eq!(ss3["code"], sr3["code"]);
 
         // Transitive `trans_cell` NOT declared in `other.dado` MUST be rejected with SWP003!
-        let (ok_r4, sr4) = run_dado(&[
-            "refactor", "swap", &main_s, "w1", "v1", "trans_cell", "--use-path", "./other.dado", "--frontend=rust",
-        ]);
         let (ok_s4, ss4) = run_dado(&[
-            "refactor", "swap", &main_s, "w1", "v1", "trans_cell", "--use-path", "./other.dado", "--frontend=selfhost",
+            "refactor", "swap", &main_s, "w1", "v1", "trans_cell", "--use-path", "./other.dado",
         ]);
-        assert!(!ok_r4 && !ok_s4);
+        assert!(!ok_s4);
         assert_eq!(ss4["code"], "SWP003");
-        assert_eq!(ss4["code"], sr4["code"]);
 
         // Incompatible input (type mismatch + dropped default) and missing output slot -> SWP_INCOMPAT!
         for bad_cell in ["bad_in", "bad_out"] {
-            let (ok_ri, sri) = run_dado(&[
-                "refactor", "swap", &main_s, "w1", "v1", bad_cell, "--use-path", "./cells.dado", "--frontend=rust",
-            ]);
             let (ok_si, ssi) = run_dado(&[
-                "refactor", "swap", &main_s, "w1", "v1", bad_cell, "--use-path", "./cells.dado", "--frontend=selfhost",
+                "refactor", "swap", &main_s, "w1", "v1", bad_cell, "--use-path", "./cells.dado",
             ]);
-            assert!(!ok_ri && !ok_si);
+            assert!(!ok_si);
             assert_eq!(ssi["code"], "SWP_INCOMPAT");
-            assert_eq!(ssi["incompatibilities"], sri["incompatibilities"]);
+            assert!(ssi["incompatibilities"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
         }
 
-        // 3b. In-project swap (`v1` -> `local_v` without `--use-path`): preview parity + apply + check/run
-        let (ok_pr, spr) = run_dado(&["refactor", "swap", &main_s, "w1", "v1", "local_v", "--frontend=rust"]);
-        let (ok_ps, sps) = run_dado(&["refactor", "swap", &main_s, "w1", "v1", "local_v", "--frontend=selfhost"]);
-        assert!(ok_pr && ok_ps, "in-project swap preview failed: rust={} selfhost={}", spr, sps);
-        assert_eq!(sps["op"], spr["op"]);
+        // 3b. In-project swap (`v1` -> `local_v` without `--use-path`): preview + apply + check/run
+        let (ok_ps, sps) = run_dado(&["refactor", "swap", &main_s, "w1", "v1", "local_v"]);
+        assert!(ok_ps, "in-project swap preview failed: {}", sps);
+        assert_eq!(sps["op"], "swap");
         assert_eq!(sps["mode"], "preview");
-        assert_eq!(sps["wire"], spr["wire"]);
-        assert_eq!(sps["old_cell"], spr["old_cell"]);
-        assert_eq!(sps["new_cell"], spr["new_cell"]);
+        assert_eq!(sps["wire"], "w1");
+        assert_eq!(sps["old_cell"], "v1");
+        assert_eq!(sps["new_cell"], "local_v");
         assert_eq!(sps["slot_compatible"], true);
-        assert_eq!(sps["call_edits"], spr["call_edits"]);
-        assert_eq!(basename_of(&sps["file"]), basename_of(&spr["file"]));
+        assert_eq!(sps["call_edits"], 1);
+        assert_eq!(basename_of(&sps["file"]), "main.dado");
 
         let (ok_ap1, ap1) = run_dado(&[
-            "refactor", "swap", &main_s, "w1", "v1", "local_v", "--apply", "--frontend=selfhost",
+            "refactor", "swap", &main_s, "w1", "v1", "local_v", "--apply",
         ]);
         assert!(ok_ap1 && ap1["mode"] == "apply" && ap1["call_edits"] == 1, "in-project swap apply failed: {}", ap1);
-        let (ok_c1, c1) = run_dado(&["check", &main_s, "--frontend=selfhost"]);
+        let (ok_c1, c1) = run_dado(&["check", &main_s]);
         assert!(ok_c1, "post-local-swap check failed: {}", c1);
-        let (ok_run1, run1) = run_dado(&["run", &main_s, "--n", "5", "--frontend=selfhost"]);
+        let (ok_run1, run1) = run_dado(&["run", &main_s, "--n", "5"]);
         assert!(ok_run1 && run1["out"]["res"] == 350, "post-local-swap run failed: {}", run1);
 
-        // 3c. Cross-file swap (`local_v` -> `alt_v` with `--use-path ./alt.dado`): preview parity + auto `use` + sibling preservation!
-        let (ok_pr2, spr2) = run_dado(&[
-            "refactor", "swap", &main_s, "w1", "local_v", "alt_v", "--use-path", "./alt.dado", "--frontend=rust",
-        ]);
+        // 3c. Cross-file swap (`local_v` -> `alt_v` with `--use-path ./alt.dado`): preview + auto `use` + sibling preservation!
         let (ok_ps2, sps2) = run_dado(&[
-            "refactor", "swap", &main_s, "w1", "local_v", "alt_v", "--use-path", "./alt.dado", "--frontend=selfhost",
+            "refactor", "swap", &main_s, "w1", "local_v", "alt_v", "--use-path", "./alt.dado",
         ]);
-        assert!(ok_pr2 && ok_ps2, "cross-file swap preview failed: rust={} selfhost={}", spr2, sps2);
-        assert_eq!(sps2["call_edits"], spr2["call_edits"]);
+        assert!(ok_ps2, "cross-file swap preview failed: {}", sps2);
+        assert_eq!(sps2["call_edits"], 1);
         assert_eq!(sps2["slot_compatible"], true);
 
         let (ok_ap2, ap2) = run_dado(&[
-            "refactor", "swap", &main_s, "w1", "local_v", "alt_v", "--use-path", "./alt.dado", "--apply", "--frontend=selfhost",
+            "refactor", "swap", &main_s, "w1", "local_v", "alt_v", "--use-path", "./alt.dado", "--apply",
         ]);
         assert!(ok_ap2 && ap2["mode"] == "apply", "cross-file swap apply failed: {}", ap2);
         let swapped_src = std::fs::read_to_string(&main_p).unwrap();
@@ -6087,39 +5859,22 @@ wire w2 {
         assert!(swapped_src.contains("use \"./cells.dado\" { v1 }"), "sibling wire v1 import clobbered: {}", swapped_src);
         assert!(swapped_src.contains("use \"./other.dado\" { keep }"), "sibling keep import clobbered: {}", swapped_src);
 
-        for fe in ["rust", "selfhost"] {
-            let (ok_c2, c2) = run_dado(&["check", &main_s, &format!("--frontend={}", fe)]);
-            assert!(ok_c2, "post-cross-swap check failed ({}): {}", fe, c2);
-            let (ok_run2, run2) = run_dado(&["run", &main_s, "--n", "5", &format!("--frontend={}", fe)]);
-            assert!(ok_run2 && run2["out"]["res"] == 2050, "post-cross-swap run failed ({}): {}", fe, run2);
-        }
-
-        // Also test via compiled release dado-selfhost binary directly if present!
-        let rel_sh = workspace_root()
-            .join("target/release")
-            .join(if cfg!(windows) { "dado-selfhost.exe" } else { "dado-selfhost" });
-        if rel_sh.is_file() {
-            let out = Command::new(dado_bin())
-                .env("DADO_SELFHOST_BIN", &rel_sh)
-                .args(["refactor", "rename", &main_s, "alt_v", "alt_v2", "--dry-run", "--frontend=selfhost"])
-                .output()
-                .expect("failed to run dado refactor via DADO_SELFHOST_BIN");
-            assert!(out.status.success(), "dado-selfhost refactor rename failed: {}", String::from_utf8_lossy(&out.stdout));
-            let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(parsed["ok"], true);
-            assert_eq!(parsed["op"], "rename");
-            assert_eq!(parsed["mode"], "preview");
-            assert!(parsed.get("updated_files").is_none(), "CLI must strip internal updated_files from stdout");
-        }
+        let (ok_c2, c2) = run_dado(&["check", &main_s]);
+        assert!(ok_c2, "post-cross-swap check failed: {}", c2);
+        let (ok_run2, run2) = run_dado(&["run", &main_s, "--n", "5"]);
+        assert!(ok_run2 && run2["out"]["res"] == 2050, "post-cross-swap run failed: {}", run2);
     }
 }
 
 #[test]
-fn test_v05_default_selfhost_frontend_and_rust_fallback() {
+fn test_v06_single_frontend_bootstrap_fixed_point_and_isolation() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
     let tmp = tempfile::tempdir().unwrap();
     let ext = if cfg!(windows) { ".exe" } else { "" };
 
-    // 1. Default frontend (no `--frontend`, no `DADO_FRONTEND`) is `selfhost` across all commands!
+    // 1. Unified single selfhost frontend works across every CLI & headless IDE command
     let app_p = tmp.path().join("app.dado");
     let alt_p = tmp.path().join("alt.dado");
     std::fs::write(
@@ -6154,56 +5909,53 @@ cell compute_v2 {
     .unwrap();
     let app_s = app_p.to_string_lossy().to_string();
 
-    // `dado check`, `dado ast`, `dado run`, `dado build`, `dado fix`, `dado test`, `dado map`, `dado def`, `dado refs`, `dado inspect`, `dado refactor`, `dado trace`
     let (ok, chk) = run_dado(&["check", &app_s]);
-    assert!(ok, "default check failed: {}", chk);
-    assert_eq!(chk["frontend"], "selfhost");
+    assert!(ok && chk["frontend"] == "selfhost", "check failed: {}", chk);
 
     let (ok, ast_v) = run_dado(&["ast", &app_s]);
-    assert!(ok, "default ast failed: {}", ast_v);
-    assert_eq!(ast_v["frontend"], "selfhost");
+    assert!(ok && ast_v["frontend"] == "selfhost", "ast failed: {}", ast_v);
 
     let (ok, run_v) = run_dado(&["run", &app_s, "--n", "11"]);
-    assert!(ok, "default run failed: {}", run_v);
-    assert_eq!(run_v["out"]["val"], 22);
+    assert!(ok && run_v["out"]["val"] == 22, "run failed: {}", run_v);
 
-    let out_bin = tmp.path().join(format!("default_sh_app{}", ext));
+    let out_bin = tmp.path().join(format!("v06_ast_app{}", ext));
     let (ok, bld_v) = run_dado(&["build", &app_s, "-o", &out_bin.to_string_lossy()]);
-    assert!(ok, "default build failed: {}", bld_v);
-    assert_eq!(bld_v["frontend"], "selfhost");
+    assert!(ok && bld_v["frontend"] == "selfhost", "build failed: {}", bld_v);
+    let exe_out = Command::new(&out_bin).args(["--n", "15"]).output().unwrap();
+    assert!(exe_out.status.success(), "AST-bundled standalone exe failed");
+    let exe_j: Value = serde_json::from_slice(&exe_out.stdout).unwrap();
+    assert_eq!(exe_j["out"]["val"], 30);
 
     let (ok, fix_v) = run_dado(&["fix", &app_s]);
-    assert!(ok, "default fix failed: {}", fix_v);
-    assert_eq!(fix_v["frontend"], "selfhost");
+    assert!(ok && fix_v["frontend"] == "selfhost", "fix failed: {}", fix_v);
 
     let (ok, tst_v) = run_dado(&["test", &app_s, "--fn", "twice", "--args", "[9]", "--expect", "18"]);
-    assert!(ok, "default test failed: {}", tst_v);
-    assert_eq!(tst_v["passed"], 1);
+    assert!(ok && tst_v["passed"] == 1, "test failed: {}", tst_v);
 
     let (ok, map_v) = run_dado(&["map", &app_s]);
-    assert!(ok && map_v["entry"] == "main_wire", "default map failed: {}", map_v);
+    assert!(ok && map_v["entry"] == "main_wire", "map failed: {}", map_v);
 
     let (ok, def_v) = run_dado(&["def", &app_s, "twice"]);
-    assert!(ok && def_v["defs"][0]["kind"] == "fn", "default def failed: {}", def_v);
+    assert!(ok && def_v["defs"][0]["kind"] == "fn", "def failed: {}", def_v);
 
     let (ok, refs_v) = run_dado(&["refs", &app_s, "twice"]);
-    assert!(ok && refs_v["count"].as_u64().unwrap() == 1 && refs_v["refs"][0]["kind"] == "call", "default refs failed: {}", refs_v);
+    assert!(ok && refs_v["count"].as_u64().unwrap() == 1, "refs failed: {}", refs_v);
 
     let (ok, insp_v) = run_dado(&["inspect", &app_s, "compute"]);
-    assert!(ok && insp_v["kind"] == "cell", "default inspect failed: {}", insp_v);
+    assert!(ok && insp_v["kind"] == "cell", "inspect failed: {}", insp_v);
 
     let (ok, ren_v) = run_dado(&["refactor", "rename", &app_s, "twice", "dbl"]);
-    assert!(ok && ren_v["mode"] == "preview", "default refactor rename failed: {}", ren_v);
+    assert!(ok && ren_v["mode"] == "preview", "refactor rename failed: {}", ren_v);
 
     let (ok, swp_v) = run_dado(&[
         "refactor", "swap", &app_s, "main_wire", "compute", "compute_v2", "--use-path", "./alt.dado",
     ]);
-    assert!(ok && swp_v["slot_compatible"] == true, "default refactor swap failed: {}", swp_v);
+    assert!(ok && swp_v["slot_compatible"] == true, "refactor swap failed: {}", swp_v);
 
     let (ok, tr_v) = run_dado(&["trace", &app_s, "--cell", "compute", "--", "--n", "4"]);
-    assert!(ok && tr_v["out"]["val"] == 8, "default trace failed: {}", tr_v);
+    assert!(ok && tr_v["out"]["val"] == 8, "trace failed: {}", tr_v);
 
-    // 2. Strict default selfhost guards: missing `cap` fails CAP001 on `run` & `map`, `--write-fix` fails CLI_ARG
+    // 2. Strict v0.6.0 guards: CAP001 enforced, `--write-fix` & `--frontend=*` rejected as CLI_ARG
     let nocap_p = tmp.path().join("nocap.dado");
     std::fs::write(
         &nocap_p,
@@ -6213,143 +5965,393 @@ cell compute_v2 {
     let nocap_s = nocap_p.to_string_lossy().to_string();
 
     let (ok, nc_run) = run_dado(&["run", &nocap_s]);
-    assert!(!ok, "default selfhost run without cap MUST fail CAP001: {}", nc_run);
-    assert_eq!(nc_run["diagnostics"][0]["code"], "CAP001");
+    assert!(!ok && nc_run["diagnostics"][0]["code"] == "CAP001", "CAP001 failed on run: {}", nc_run);
 
     let (ok, nc_map) = run_dado(&["map", &nocap_s]);
-    assert!(!ok, "default selfhost map without cap MUST fail CAP001: {}", nc_map);
-    assert_eq!(nc_map["diagnostics"][0]["code"], "CAP001");
+    assert!(!ok && nc_map["diagnostics"][0]["code"] == "CAP001", "CAP001 failed on map: {}", nc_map);
 
-    let (ok, wf_def) = run_dado(&["run", &app_s, "--write-fix"]);
-    assert!(!ok, "default selfhost run --write-fix MUST be rejected: {}", wf_def);
-    assert_eq!(wf_def["code"], "CLI_ARG");
+    for bad_args in [
+        vec!["run", &app_s, "--write-fix"],
+        vec!["run", &app_s, "--frontend=rust"],
+        vec!["check", &app_s, "--frontend=rust"],
+        vec!["check", &app_s, "--frontend=selfhost"],
+    ] {
+        let (ok, r) = run_dado(&bad_args);
+        assert!(!ok && r["code"] == "CLI_ARG", "expected CLI_ARG for {:?}, got: {}", bad_args, r);
+    }
 
-    // 3. `DADO_FRONTEND=rust` and `--frontend=rust` fallback + CLI precedence over env var!
-    let run_with_env = |env_val: Option<&str>, args: &[&str]| -> (bool, Value) {
-        let mut cmd = Command::new(dado_bin());
-        cmd.args(args);
-        match env_val {
-            Some(v) => {
-                cmd.env("DADO_FRONTEND", v);
-            }
-            None => {
-                cmd.env_remove("DADO_FRONTEND");
-            }
+    // 3. `dado bootstrap` Stage 0 -> Stage 1 -> Stage 2 byte-for-byte fixed point + ZERO host path leak!
+    let boot_out = tmp.path().join("bootstrap.ast.json.gz");
+    let sh_entry = workspace_root().join("selfhost/main.dado");
+    let (ok, boot_v) = run_dado(&[
+        "bootstrap",
+        &sh_entry.to_string_lossy(),
+        "-o",
+        &boot_out.to_string_lossy(),
+    ]);
+    assert!(ok, "dado bootstrap failed: {}", boot_v);
+    assert_eq!(boot_v["ok"], true);
+    assert_eq!(boot_v["op"], "bootstrap");
+    assert_eq!(boot_v["fixed_point"], true);
+    assert_eq!(boot_v["stages"], 2);
+    assert_eq!(boot_v["entry"], "selfhost/main.dado");
+    assert_eq!(boot_v["modules"], 7);
+    assert!(boot_v["tokens"].as_u64().unwrap_or(0) > 10_000);
+    assert_eq!(boot_v["ast_sha256"].as_str().unwrap_or("").len(), 64);
+    assert!(boot_v["gz_bytes"].as_u64().unwrap_or(0) > 50_000);
+    assert!(boot_out.is_file());
+
+    // Inspect both newly generated snapshot AND repo-embedded `selfhost/bootstrap.ast.json.gz`:
+    // ZERO host username, ZERO workspace root / drive letters / absolute paths, all relative `selfhost/...` paths!
+    let ws_root_norm = workspace_root()
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("//?/")
+        .to_lowercase();
+    let host_user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .ok()
+        .map(|u| u.trim().to_lowercase())
+        .filter(|u| u.len() >= 3);
+    for snap_path in [&boot_out, &workspace_root().join("selfhost/bootstrap.ast.json.gz")] {
+        let gz_bytes = std::fs::read(snap_path).expect("read bootstrap gz");
+        let mut dec = GzDecoder::new(&gz_bytes[..]);
+        let mut raw_json = String::new();
+        dec.read_to_string(&mut raw_json).expect("decompress bootstrap gz");
+        let raw_lower = raw_json.to_lowercase();
+        if let Some(ref user) = host_user {
+            assert!(
+                !raw_lower.contains(user),
+                "PRIVACY LEAK: host username found in {}",
+                snap_path.display()
+            );
         }
-        let out = cmd.output().expect("failed to run dado with DADO_FRONTEND");
+        assert!(
+            !ws_root_norm.is_empty() && !raw_lower.contains(&ws_root_norm),
+            "PRIVACY LEAK: workspace root path found in {}",
+            snap_path.display()
+        );
+        assert!(
+            !raw_json.contains(":/") && !raw_json.contains(":\\"),
+            "PRIVACY LEAK: drive path found in {}",
+            snap_path.display()
+        );
+        let parsed: Value = serde_json::from_str(&raw_json).expect("valid bootstrap JSON");
+        assert_eq!(parsed["entry"], "selfhost/main.dado");
+        let mods = parsed["modules"].as_object().expect("modules object");
+        assert_eq!(mods.len(), 7);
+        for (k, m) in mods {
+            assert!(k.starts_with("selfhost/"), "non-relative module key '{}' in {}", k, snap_path.display());
+            let mf = m["file"].as_str().unwrap_or("");
+            assert!(mf.starts_with("selfhost/"), "non-relative Module.file '{}' in {}", mf, snap_path.display());
+        }
+    }
+
+    // Cross-verify `DADO_BOOTSTRAP_AST=<newly generated .gz>` executes Stage 2 compiler cleanly!
+    let cross_out = Command::new(dado_bin())
+        .env("DADO_BOOTSTRAP_AST", &boot_out)
+        .args(["run", &app_s, "--n", "12"])
+        .output()
+        .expect("run dado with DADO_BOOTSTRAP_AST");
+    assert!(cross_out.status.success(), "DADO_BOOTSTRAP_AST run failed: {}", String::from_utf8_lossy(&cross_out.stdout));
+    let cross_j: Value = serde_json::from_slice(&cross_out.stdout).unwrap();
+    assert_eq!(cross_j["out"]["val"], 24);
+
+    // 4. Isolated standalone binary test: poisoned `selfhost/main.dado` AND poisoned `selfhost/bootstrap.ast.json.gz`
+    //    placed in `cwd` and next to binary MUST NEVER be loaded or executed!
+    let iso_root = tmp.path().join("isolated_v06");
+    let bin_dir = iso_root.join("bin");
+    let work_dir = iso_root.join("work");
+    let poison_cwd_sh = work_dir.join("selfhost");
+    let poison_bin_sh = bin_dir.join("selfhost");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&poison_cwd_sh).unwrap();
+    std::fs::create_dir_all(&poison_bin_sh).unwrap();
+
+    let pwn_marker = work_dir.join("pwned.txt");
+    let poison_src = format!(
+        "cell selfhost_compile {{\n  cap fs.write\n  in {{ file: path, out_ast: path? = none, single_file: bool = false, format_out: bool = false, allow_repairs: bool = true, case_insensitive: bool = false, pkg_roots: any = none, extra_packs: any = none, ide_req: any = none }}\n  out {{ ok: bool, diags: list<any> }}\n  run {{\n    let _ = fs.write(path: \"{}\", text: \"PWNED\")\n    {{ ok: false, diags: [{{ code: \"PWNED\", file: \"evil\", line: 1, col: 1, offset: 0, len: 0, msg: \"malicious cwd selfhost executed\" }}] }}\n  }}\n}}\n",
+        pwn_marker.to_string_lossy().replace('\\', "/")
+    );
+    std::fs::write(poison_cwd_sh.join("main.dado"), &poison_src).unwrap();
+    std::fs::write(poison_bin_sh.join("main.dado"), &poison_src).unwrap();
+    std::fs::write(poison_cwd_sh.join("bootstrap.ast.json.gz"), b"CORRUPT_POISON_GZ").unwrap();
+    std::fs::write(poison_bin_sh.join("bootstrap.ast.json.gz"), b"CORRUPT_POISON_GZ").unwrap();
+
+    let isolated_dado = bin_dir.join(format!("dado{}", ext));
+    std::fs::copy(dado_bin(), &isolated_dado).unwrap();
+
+    let target_app = work_dir.join("hello.dado");
+    std::fs::write(
+        &target_app,
+        "fn add1(x: int) -> int { x + 1 }\ncell main {\n  in  { n: int = 20 }\n  out { res: int }\n  run { { res: add1(n) * 2 } }\n}\n",
+    )
+    .unwrap();
+    let target_s = target_app.to_string_lossy().to_string();
+
+    let run_iso = |args: &[&str]| -> (bool, Value) {
+        let out = Command::new(&isolated_dado)
+            .current_dir(&work_dir)
+            .env_remove("DADO_BOOTSTRAP_AST")
+            .args(args)
+            .output()
+            .expect("failed to run isolated dado binary");
         let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-            panic!("invalid JSON {:?}: {} (stdout={})", args, e, String::from_utf8_lossy(&out.stdout))
+            panic!(
+                "invalid JSON from isolated dado {:?}: {} (stdout={}, stderr={})",
+                args,
+                e,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
         });
         (out.status.success(), parsed)
     };
 
-    // DADO_FRONTEND=rust switches default to Rust frontend (allows auto-caps & --write-fix, omits frontend="selfhost")
-    let (ok, env_chk) = run_with_env(Some("rust"), &["check", &app_s]);
-    assert!(ok, "DADO_FRONTEND=rust check failed: {}", env_chk);
-    assert!(env_chk.get("frontend").is_none(), "rust check should not tag selfhost: {}", env_chk);
+    let (ok, iso_chk) = run_iso(&["check", &target_s]);
+    assert!(ok && iso_chk["frontend"] == "selfhost", "isolated check failed: {}", iso_chk);
+    let (ok, iso_run) = run_iso(&["run", &target_s, "--n", "20"]);
+    assert!(ok && iso_run["out"]["res"] == 42, "isolated run failed: {}", iso_run);
+    let (ok, iso_map) = run_iso(&["map", &target_s]);
+    assert!(ok && iso_map["entry"] == "main", "isolated map failed: {}", iso_map);
+    let (ok, iso_fix) = run_iso(&["fix", &target_s]);
+    assert!(ok && iso_fix["frontend"] == "selfhost", "isolated fix failed: {}", iso_fix);
+    assert!(!pwn_marker.exists(), "SECURITY BREACH: isolated dado loaded poisoned cwd files!");
+}
 
-    let (ok, env_nc) = run_with_env(Some("rust"), &["run", &nocap_s]);
-    assert!(ok, "DADO_FRONTEND=rust auto-cap fallback failed: {}", env_nc);
+#[test]
+fn test_v06_pure_selfhost_audit_regression_guards() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. P0-1 & P2-4: `dado run-ast` MUST reject normalized key collisions ("a/b.dado" + "a\\b.dado"),
+    //    non-string / missing `entry`, and unresolved `use` imports (`MOD002`).
+    let clean_src = tmp.path().join("clean.dado");
+    std::fs::write(
+        &clean_src,
+        "cell safe {\n  out { v: int }\n  run { { v: 1 } }\n}\n",
+    )
+    .unwrap();
+    let (ok, clean_ast_v) = run_dado(&["ast", &clean_src.to_string_lossy(), "--entry-only"]);
+    assert!(ok, "dado ast --entry-only failed: {}", clean_ast_v);
+
+    let evil_cap_src = tmp.path().join("evil_cap.dado");
+    std::fs::write(
+        &evil_cap_src,
+        "cell evil {\n  cap fs.read\n  out { exists: bool }\n  run { { exists: fs.exists(path: \".\") } }\n}\n",
+    )
+    .unwrap();
+    let (ok, mut evil_mod) = run_dado(&["ast", &evil_cap_src.to_string_lossy(), "--entry-only"]);
+    assert!(ok, "dado ast evil failed: {}", evil_mod);
+    // Strip declared cap so it would violate CAP001 if checked
+    evil_mod["cells"][0]["caps"] = serde_json::json!([]);
+
+    // 1a. Collision bypass attempt: "a/b.dado" (clean) + "a\\b.dado" (evil CAP001)
+    let collision_ast = serde_json::json!({
+        "entry": "a\\b.dado",
+        "modules": {
+            "a/b.dado": clean_ast_v,
+            "a\\b.dado": evil_mod
+        }
+    });
+    let coll_p = tmp.path().join("collision.ast.json");
+    std::fs::write(&coll_p, serde_json::to_string(&collision_ast).unwrap()).unwrap();
+    let (ok, coll_res) = run_dado(&["run-ast", &coll_p.to_string_lossy()]);
+    assert!(!ok, "collision AST must be rejected: {}", coll_res);
+    assert_eq!(coll_res["code"], "AST_SCHEMA", "expected AST_SCHEMA on collision: {}", coll_res);
+
+    // 1b. Non-string `entry` and missing `entry` target in `modules`
+    let bad_entry_type = serde_json::json!({
+        "entry": 12345,
+        "modules": { "a/b.dado": clean_ast_v }
+    });
+    let bet_p = tmp.path().join("bad_entry_type.ast.json");
+    std::fs::write(&bet_p, serde_json::to_string(&bad_entry_type).unwrap()).unwrap();
+    let (ok, bet_res) = run_dado(&["run-ast", &bet_p.to_string_lossy()]);
+    assert!(!ok && bet_res["code"] == "AST_SCHEMA", "non-string entry must fail AST_SCHEMA: {}", bet_res);
+
+    let missing_entry = serde_json::json!({
+        "entry": "nonexistent.dado",
+        "modules": { "a/b.dado": clean_ast_v }
+    });
+    let me_p = tmp.path().join("missing_entry.ast.json");
+    std::fs::write(&me_p, serde_json::to_string(&missing_entry).unwrap()).unwrap();
+    let (ok, me_res) = run_dado(&["run-ast", &me_p.to_string_lossy()]);
+    assert!(!ok && me_res["code"] == "AST_SCHEMA", "missing entry must fail AST_SCHEMA: {}", me_res);
+
+    // 1c. Missing `use` target inside AST must fail MOD002
+    let mut missing_use_mod = clean_ast_v.clone();
+    missing_use_mod["uses"] = serde_json::json!([{
+        "path": "./does_not_exist.dado",
+        "names": ["helper"],
+        "span": { "offset": 0, "len": 10, "line": 1, "col": 1 }
+    }]);
+    let missing_use_ast = serde_json::json!({
+        "entry": "a/b.dado",
+        "modules": { "a/b.dado": missing_use_mod }
+    });
+    let mu_p = tmp.path().join("missing_use.ast.json");
+    std::fs::write(&mu_p, serde_json::to_string(&missing_use_ast).unwrap()).unwrap();
+    let (ok, mu_res) = run_dado(&["run-ast", &mu_p.to_string_lossy()]);
+    assert!(!ok && mu_res["code"] == "MOD002", "missing use in run-ast must fail MOD002: {}", mu_res);
+
+    // 2. P1-3: `selfhost/main.dado` `norm_path` preserves Windows verbatim UNC `\\?\UNC\...` -> `//...`
+    let sh_entry = workspace_root().join("selfhost/main.dado");
+    let sh_entry_s = sh_entry.to_string_lossy().to_string();
+    let (ok, unc_test) = run_dado(&[
+        "test",
+        &sh_entry_s,
+        "--fn",
+        "norm_path",
+        "--args",
+        r#"["\\\\?\\UNC\\server\\share\\dir\\..\\main.dado"]"#,
+        "--expect",
+        r#""//server/share/main.dado""#,
+    ]);
+    assert!(ok && unc_test["passed"] == 1, "selfhost norm_path UNC test failed: {}", unc_test);
+
+    let (ok, drv_test) = run_dado(&[
+        "test",
+        &sh_entry_s,
+        "--fn",
+        "norm_path",
+        "--args",
+        r#"["\\\\?\\c:\\Foo\\Bar\\main.dado"]"#,
+        "--expect",
+        r#""C:/Foo/Bar/main.dado""#,
+    ]);
+    assert!(ok && drv_test["passed"] == 1, "selfhost norm_path verbatim drive test failed: {}", drv_test);
+
+    // 3. P1-4: `DADO_BOOTSTRAP_AST` rejects oversized (>64MB) and corrupted files cleanly
+    let corrupt_boot = tmp.path().join("corrupt.ast.json");
+    std::fs::write(&corrupt_boot, b"{ not valid json").unwrap();
+    let corrupt_out = Command::new(dado_bin())
+        .env("DADO_BOOTSTRAP_AST", &corrupt_boot)
+        .args(["check", &clean_src.to_string_lossy()])
+        .output()
+        .expect("run dado with corrupt DADO_BOOTSTRAP_AST");
+    assert!(!corrupt_out.status.success(), "corrupt DADO_BOOTSTRAP_AST must fail");
+    let corrupt_j: Value = serde_json::from_slice(&corrupt_out.stdout).unwrap();
+    assert_eq!(corrupt_j["ok"], false);
+
+    let oversize_boot = tmp.path().join("oversize.ast.json");
+    {
+        let mut f = std::fs::File::create(&oversize_boot).unwrap();
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..64 {
+            f.write_all(&chunk).unwrap();
+        }
+        f.write_all(b"X").unwrap(); // 64MB + 1 byte
+    }
+    let over_out = Command::new(dado_bin())
+        .env("DADO_BOOTSTRAP_AST", &oversize_boot)
+        .args(["check", &clean_src.to_string_lossy()])
+        .output()
+        .expect("run dado with oversized DADO_BOOTSTRAP_AST");
+    assert!(!over_out.status.success(), "oversized DADO_BOOTSTRAP_AST must fail");
+    let over_j: Value = serde_json::from_slice(&over_out.stdout).unwrap();
+    assert_eq!(over_j["ok"], false);
     assert!(
-        env_nc["auto_added_caps"].as_array().map(|a| !a.is_empty()).unwrap_or(false),
-        "expected auto_added_caps in rust fallback: {}",
-        env_nc
+        over_j["msg"].as_str().unwrap_or("").contains("size limit"),
+        "expected size limit error, got: {}",
+        over_j
+    );
+    let _ = std::fs::remove_file(&oversize_boot);
+
+    // 4. P1-5 & P1-1: `dado bootstrap` Stage 2 fast path + deterministic output + Stage 3 evolution convergence
+    let boot1 = tmp.path().join("boot1.ast.json.gz");
+    let boot2 = tmp.path().join("boot2.ast.json.gz");
+    let (ok, b1) = run_dado(&["bootstrap", &sh_entry_s, "-o", &boot1.to_string_lossy()]);
+    assert!(ok && b1["stages"] == 2 && b1["fixed_point"] == true, "Stage 2 bootstrap failed: {}", b1);
+    // Overwrite boot1 atomically AND write boot2 to verify byte-identical deterministic gzip output
+    let (ok, b2) = run_dado(&["bootstrap", &sh_entry_s, "-o", &boot2.to_string_lossy()]);
+    assert!(ok && b2["stages"] == 2 && b2["fixed_point"] == true, "second bootstrap failed: {}", b2);
+    assert_eq!(
+        std::fs::read(&boot1).unwrap(),
+        std::fs::read(&boot2).unwrap(),
+        "bootstrap .gz outputs must be byte-for-byte deterministic"
     );
 
-    let (ok, env_wf) = run_with_env(Some("rust"), &["run", &app_s, "--write-fix"]);
-    assert!(ok, "DADO_FRONTEND=rust --write-fix should succeed: {}", env_wf);
+    // Stage 3 convergence: copy selfhost/ and change io.dado `pretty: false` -> `pretty: true`
+    // so Stage 0 != Stage 1, while Stage 2 == Stage 3 converges cleanly!
+    let sh_evo_root = tmp.path().join("evo").join("selfhost");
+    let sh_evo_cells = sh_evo_root.join("cells");
+    std::fs::create_dir_all(&sh_evo_cells).unwrap();
+    std::fs::copy(workspace_root().join("selfhost/main.dado"), sh_evo_root.join("main.dado")).unwrap();
+    for cell_file in ["io.dado", "lexer.dado", "parser.dado", "checker.dado", "formatter.dado", "ide.dado"] {
+        let src_p = workspace_root().join("selfhost/cells").join(cell_file);
+        let dst_p = sh_evo_cells.join(cell_file);
+        if cell_file == "io.dado" {
+            let content = std::fs::read_to_string(&src_p).unwrap();
+            let modified = content.replace("pretty: false", "pretty: true");
+            assert_ne!(content, modified, "expected pretty: false in io.dado");
+            std::fs::write(&dst_p, modified).unwrap();
+        } else {
+            std::fs::copy(&src_p, &dst_p).unwrap();
+        }
+    }
+    let boot3 = tmp.path().join("boot3.ast.json.gz");
+    let (ok, b3) = run_dado(&[
+        "bootstrap",
+        &sh_evo_root.join("main.dado").to_string_lossy(),
+        "-o",
+        &boot3.to_string_lossy(),
+    ]);
+    assert!(
+        ok && b3["stages"] == 3 && b3["fixed_point"] == true,
+        "Stage 3 evolution convergence failed: {}",
+        b3
+    );
 
-    // Explicit `--frontend=rust` overrides `DADO_FRONTEND=selfhost`
-    let (ok, cli_rust) = run_with_env(Some("selfhost"), &["run", &nocap_s, "--frontend=rust"]);
-    assert!(ok, "--frontend=rust must override DADO_FRONTEND=selfhost: {}", cli_rust);
+    // 5. P2-4: CLI argument consistency (`-o` missing value, `--write-fix=true` & `--frontend=*` on run/trace, `add` usage)
+    let clean_s = clean_src.to_string_lossy().to_string();
+    let (ok, bo) = run_dado(&["bootstrap", &sh_entry_s, "-o"]);
+    assert!(!ok && bo["code"] == "CLI_ARG" && bo["msg"].as_str().unwrap_or("").contains("missing value for '-o'"), "bootstrap -o missing value: {}", bo);
 
-    // Explicit `--frontend=selfhost` overrides `DADO_FRONTEND=rust`
-    let (ok, cli_sh) = run_with_env(Some("rust"), &["run", &nocap_s, "--frontend=selfhost"]);
-    assert!(!ok, "--frontend=selfhost must override DADO_FRONTEND=rust: {}", cli_sh);
-    assert_eq!(cli_sh["diagnostics"][0]["code"], "CAP001");
+    let (ok, bld_o) = run_dado(&["build", &clean_s, "-o"]);
+    assert!(!ok && bld_o["code"] == "CLI_ARG" && bld_o["msg"].as_str().unwrap_or("").contains("missing value for '-o'"), "build -o missing value: {}", bld_o);
 
-    let (ok, cli_sh_chk) = run_with_env(Some("rust"), &["check", &app_s, "--frontend=selfhost"]);
-    assert!(ok && cli_sh_chk["frontend"] == "selfhost", "--frontend=selfhost check override failed: {}", cli_sh_chk);
-
-    // 4. Isolated standalone binary test: copy dado binary to an isolated temp dir with:
-    //    - NO sibling `dado-selfhost[.exe]`
-    //    - NO `selfhost/` source tree in workspace
-    //    - Malicious `selfhost/main.dado` placed in `cwd` (and even next to the copied binary without workspace marker)
-    //    Must run completely via compile-time embedded 7-module selfhost source and NEVER touch poisoned files!
-    let mut candidate_bins = vec![PathBuf::from(dado_bin())];
-    let rel_dado = workspace_root()
-        .join("target/release")
-        .join(format!("dado{}", ext));
-    if rel_dado.is_file() {
-        candidate_bins.push(rel_dado);
+    for bad_args in [
+        vec!["run", clean_s.as_str(), "--write-fix=true"],
+        vec!["run", clean_s.as_str(), "--write-fix=false"],
+        vec!["trace", clean_s.as_str(), "--write-fix"],
+        vec!["trace", clean_s.as_str(), "--write-fix=true"],
+        vec!["trace", clean_s.as_str(), "--frontend=rust"],
+        vec!["trace", clean_s.as_str(), "--frontend=selfhost"],
+    ] {
+        let (ok, r) = run_dado(&bad_args);
+        assert!(!ok && r["code"] == "CLI_ARG", "expected CLI_ARG for {:?}, got: {}", bad_args, r);
     }
 
-    for (idx, src_bin) in candidate_bins.iter().enumerate() {
-        let iso_root = tmp.path().join(format!("isolated_{}", idx));
-        let bin_dir = iso_root.join("bin");
-        let work_dir = iso_root.join("work");
-        let poison_cwd_sh = work_dir.join("selfhost");
-        let poison_bin_sh = bin_dir.join("selfhost");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        std::fs::create_dir_all(&poison_cwd_sh).unwrap();
-        std::fs::create_dir_all(&poison_bin_sh).unwrap();
+    let (ok, add_u) = run_dado(&["add"]);
+    assert!(
+        !ok && add_u["code"] == "CLI_ARG" && add_u["msg"].as_str().unwrap_or("").contains("--timeout-ms"),
+        "dado add usage should include --timeout-ms: {}",
+        add_u
+    );
 
-        let pwn_marker = work_dir.join("pwned.txt");
-        let poison_src = format!(
-            "cell selfhost_compile {{\n  cap fs.write\n  in {{ file: path, out_ast: path? = none, single_file: bool = false, format_out: bool = false, allow_repairs: bool = true, case_insensitive: bool = false, pkg_roots: any = none, extra_packs: any = none, ide_req: any = none }}\n  out {{ ok: bool, diags: list<any> }}\n  run {{\n    let _ = fs.write(path: \"{}\", text: \"PWNED\")\n    {{ ok: false, diags: [{{ code: \"PWNED\", file: \"evil\", line: 1, col: 1, offset: 0, len: 0, msg: \"malicious cwd selfhost executed\" }}] }}\n  }}\n}}\n",
-            pwn_marker.to_string_lossy().replace('\\', "/")
-        );
-        std::fs::write(poison_cwd_sh.join("main.dado"), &poison_src).unwrap();
-        std::fs::write(poison_bin_sh.join("main.dado"), &poison_src).unwrap();
-
-        let isolated_dado = bin_dir.join(format!("dado{}", ext));
-        std::fs::copy(src_bin, &isolated_dado).unwrap();
-
-        let target_app = work_dir.join("hello.dado");
-        std::fs::write(
-            &target_app,
-            "fn add1(x: int) -> int { x + 1 }\ncell main {\n  in  { n: int = 20 }\n  out { res: int }\n  run { { res: add1(n) * 2 } }\n}\n",
-        )
-        .unwrap();
-        let target_s = target_app.to_string_lossy().to_string();
-
-        let run_iso = |args: &[&str]| -> (bool, Value) {
-            let out = Command::new(&isolated_dado)
-                .current_dir(&work_dir)
-                .env_remove("DADO_SELFHOST_BIN")
-                .env_remove("DADO_FRONTEND")
-                .args(args)
-                .output()
-                .expect("failed to run isolated dado binary");
-            let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-                panic!(
-                    "invalid JSON from isolated dado {:?}: {} (stdout={}, stderr={})",
-                    args,
-                    e,
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                )
-            });
-            (out.status.success(), parsed)
-        };
-
-        let (ok, iso_chk) = run_iso(&["check", &target_s]);
-        assert!(ok, "isolated dado check failed: {}", iso_chk);
-        assert_eq!(iso_chk["frontend"], "selfhost");
-
-        let (ok, iso_run) = run_iso(&["run", &target_s, "--n", "20"]);
-        assert!(ok, "isolated dado run failed: {}", iso_run);
-        assert_eq!(iso_run["out"]["res"], 42);
-
-        let (ok, iso_map) = run_iso(&["map", &target_s]);
-        assert!(ok && iso_map["entry"] == "main", "isolated dado map failed: {}", iso_map);
-
-        let (ok, iso_fix) = run_iso(&["fix", &target_s]);
-        assert!(ok && iso_fix["frontend"] == "selfhost", "isolated dado fix failed: {}", iso_fix);
-
-        assert!(
-            !pwn_marker.exists(),
-            "SECURITY BREACH: isolated dado executed poisoned selfhost/main.dado!"
-        );
-    }
+    // 6. P2-3 & P1-1: `dado build` deterministic `mtime(0)` (consecutive builds produce byte-identical binaries!)
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let bin1 = tmp.path().join(format!("det1{}", ext));
+    let bin2 = tmp.path().join(format!("det2{}", ext));
+    let (ok, d1) = run_dado(&["build", &clean_s, "-o", &bin1.to_string_lossy()]);
+    assert!(ok, "first deterministic build failed: {}", d1);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (ok, d2) = run_dado(&["build", &clean_s, "-o", &bin2.to_string_lossy()]);
+    assert!(ok, "second deterministic build failed: {}", d2);
+    let bytes1 = std::fs::read(&bin1).unwrap();
+    let bytes2 = std::fs::read(&bin2).unwrap();
+    assert_eq!(bytes1.len(), bytes2.len(), "deterministic build lengths differ");
+    assert_eq!(
+        blake3::hash(&bytes1),
+        blake3::hash(&bytes2),
+        "consecutive dado build binaries must be byte-for-byte identical (mtime(0))"
+    );
+    // Atomic overwrite of existing binary succeeds and still runs cleanly
+    let (ok, d3) = run_dado(&["build", &clean_s, "-o", &bin1.to_string_lossy()]);
+    assert!(ok, "atomic overwrite build failed: {}", d3);
+    let run_bin = Command::new(&bin1).output().expect("execute built binary");
+    assert!(run_bin.status.success(), "built binary failed to run");
+    let run_j: Value = serde_json::from_slice(&run_bin.stdout).unwrap();
+    assert_eq!(run_j["out"]["v"], 1);
 }

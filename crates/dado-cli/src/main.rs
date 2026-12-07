@@ -1,32 +1,45 @@
 mod bundle;
 mod project;
 
-use bundle::{detect_embedded_bundle, load_bundled_program, pack_program, write_standalone_binary};
+use bundle::{
+    atomic_write_file, detect_embedded_bundle, load_bundled_program, pack_program,
+    write_standalone_binary,
+};
 use dado_cli::runtime::cli_synth::{entry_signature, parse_tool_args, synthesize_schema};
 use dado_cli::runtime::{
-    MAX_INVOKE_TIMEOUT_MS, MIN_INVOKE_TIMEOUT_MS, MockStore, RunMode, RuntimeHost, builtin_packs,
-    probe_sidecar_manifest,
-};
-use dado_ide::{
-    TraceFilter, TraceRecorder, extract_map, find_defs, find_refs, inspect_symbol, rename_symbol,
-    swap_cell_with,
+    MAX_INVOKE_TIMEOUT_MS, MIN_INVOKE_TIMEOUT_MS, MockStore, RunMode, RuntimeHost, TraceFilter,
+    TraceRecorder, builtin_packs, probe_sidecar_manifest,
 };
 use dado_lang::abi::{CapabilityHost, CapabilityRegistry};
 use dado_lang::ast::Module;
-use dado_lang::checker::check_program;
 use dado_lang::diag::{Diagnostic, RepairReceipt, Span, truncate_chars};
-use dado_lang::loader::{Program, SourceLoader, load_program, load_program_with};
-use dado_lang::parser::format_module;
+use dado_lang::loader::{Program, SourceLoader};
 use dado_lang::value::Value;
 use dado_lang::vm::Vm;
+use flate2::read::GzDecoder;
+use flate2::{Compression, GzBuilder};
 use project::{
     CapabilityEntry, DadoManifest, PackageEntry, ProjectContext, ProjectMeta,
     find_used_external_packs, is_valid_pkg_alias, resolve_path, save_manifest_file,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::OnceLock;
+
+const EMBEDDED_BOOTSTRAP_AST_GZ: &[u8] = include_bytes!("../../../selfhost/bootstrap.ast.json.gz");
+const MAX_BOOTSTRAP_AST_BYTES: u64 = 64 * 1024 * 1024;
+
+static SELFHOST_PROGRAM: OnceLock<Result<Program, String>> = OnceLock::new();
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BootstrapAst {
+    entry: String,
+    modules: BTreeMap<String, Module>,
+}
 
 fn main() -> ExitCode {
     std::thread::Builder::new()
@@ -61,6 +74,7 @@ fn run_main() -> ExitCode {
         "ast" => cmd_ast(rest),
         "run-ast" => cmd_run_ast(rest),
         "build" => cmd_build(rest),
+        "bootstrap" => cmd_bootstrap(rest),
         "check" => cmd_check(rest),
         "fix" => cmd_fix(rest),
         "init" => cmd_init(rest),
@@ -83,39 +97,13 @@ fn run_main() -> ExitCode {
                     "code": "CLI_CMD",
                     "msg": format!("unknown subcommand '{}'", cmd),
                     "commands": [
-                        "run","ast","run-ast","build","check","fix","init","add","remove","list",
+                        "run","ast","run-ast","build","bootstrap","check","fix","init","add","remove","list",
                         "map","def","refs","inspect","trace","refactor","test","doc"
                     ]
                 })
             );
             ExitCode::from(2)
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum FrontendKind {
-    Rust,
-    #[default]
-    Selfhost,
-}
-
-fn default_frontend() -> FrontendKind {
-    match std::env::var("DADO_FRONTEND") {
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "rust" => FrontendKind::Rust,
-            "selfhost" | "" => FrontendKind::Selfhost,
-            _ => FrontendKind::Selfhost,
-        },
-        Err(_) => FrontendKind::Selfhost,
-    }
-}
-
-fn parse_frontend_val(v: &str) -> Result<FrontendKind, String> {
-    match v {
-        "rust" => Ok(FrontendKind::Rust),
-        "selfhost" => Ok(FrontendKind::Selfhost),
-        other => Err(format!("invalid '--frontend' value '{}' (use 'selfhost' or 'rust')", other)),
     }
 }
 
@@ -137,76 +125,136 @@ fn emit_profile_stderr(report: &dado_lang::profile::VmProfileReport) {
     eprintln!("{}", serde_json::json!({ "profile": report }));
 }
 
-struct TempFileGuard(PathBuf);
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn find_selfhost_bin() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("DADO_SELFHOST_BIN") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let ext = if cfg!(windows) { ".exe" } else { "" };
-            let cand = dir.join(format!("dado-selfhost{}", ext));
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-const EMBEDDED_SELFHOST_MAIN: &str = include_str!("../../../selfhost/main.dado");
-const EMBEDDED_SELFHOST_IO: &str = include_str!("../../../selfhost/cells/io.dado");
-const EMBEDDED_SELFHOST_LEXER: &str = include_str!("../../../selfhost/cells/lexer.dado");
-const EMBEDDED_SELFHOST_PARSER: &str = include_str!("../../../selfhost/cells/parser.dado");
-const EMBEDDED_SELFHOST_CHECKER: &str = include_str!("../../../selfhost/cells/checker.dado");
-const EMBEDDED_SELFHOST_FORMATTER: &str = include_str!("../../../selfhost/cells/formatter.dado");
-const EMBEDDED_SELFHOST_IDE: &str = include_str!("../../../selfhost/cells/ide.dado");
-
-fn find_selfhost_source() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            let cand = anc.join("selfhost").join("main.dado");
-            let ws_marker = anc.join("crates").join("dado-cli").join("Cargo.toml");
-            if cand.is_file() && ws_marker.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-fn load_embedded_selfhost_program() -> Program {
-    let mut files = BTreeMap::new();
-    files.insert("/main.dado".to_string(), EMBEDDED_SELFHOST_MAIN.to_string());
-    files.insert("/cells/io.dado".to_string(), EMBEDDED_SELFHOST_IO.to_string());
-    files.insert("/cells/lexer.dado".to_string(), EMBEDDED_SELFHOST_LEXER.to_string());
-    files.insert("/cells/parser.dado".to_string(), EMBEDDED_SELFHOST_PARSER.to_string());
-    files.insert("/cells/checker.dado".to_string(), EMBEDDED_SELFHOST_CHECKER.to_string());
-    files.insert("/cells/formatter.dado".to_string(), EMBEDDED_SELFHOST_FORMATTER.to_string());
-    files.insert("/cells/ide.dado".to_string(), EMBEDDED_SELFHOST_IDE.to_string());
-    let loader = bundle::InMemorySourceLoader { files };
-    load_program_with(&loader, Path::new("/main.dado"))
-}
-
-fn load_selfhost_program() -> Result<Program, String> {
-    let sh_prog = if let Some(sh_src) = find_selfhost_source() {
-        load_program(&sh_src)
+fn strip_win_verbatim_prefix(raw: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    if norm.len() >= 8 && norm.as_bytes()[..8].eq_ignore_ascii_case(b"//?/unc/") {
+        format!("//{}", &norm[8..])
+    } else if let Some(rest) = norm.strip_prefix("//?/") {
+        rest.to_string()
     } else {
-        load_embedded_selfhost_program()
-    };
-    if !sh_prog.diags.is_empty() {
-        return Err(format!("selfhost compiler source has diagnostics: {:?}", sh_prog.diags));
+        norm
     }
-    Ok(sh_prog)
+}
+
+fn strip_prefix_case_insensitive<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut s_chars = s.char_indices().peekable();
+    for p_ch in prefix.chars() {
+        let (_, s_ch) = s_chars.next()?;
+        if !s_ch.to_lowercase().eq(p_ch.to_lowercase()) {
+            return None;
+        }
+    }
+    let next_byte = s_chars.peek().map(|(idx, _)| *idx).unwrap_or(s.len());
+    Some(&s[next_byte..])
+}
+
+fn norm_ast_key_for_dedup(raw: &str) -> (String, String) {
+    let slash = strip_win_verbatim_prefix(raw);
+    let (prefix, body) = if slash.len() >= 2 && slash.as_bytes()[1] == b':' {
+        let drive = &slash[..2];
+        let rest = &slash[2..];
+        if let Some(after_slash) = rest.strip_prefix('/') {
+            (format!("{}/", drive), after_slash)
+        } else {
+            (drive.to_string(), rest)
+        }
+    } else if let Some(rest) = slash.strip_prefix("//") {
+        ("//".to_string(), rest)
+    } else if let Some(rest) = slash.strip_prefix('/') {
+        ("/".to_string(), rest)
+    } else {
+        (String::new(), slash.as_str())
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in body.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.last().is_some_and(|s| *s != "..") {
+                    stack.pop();
+                } else if prefix.is_empty() {
+                    stack.push("..");
+                }
+            }
+            s => stack.push(s),
+        }
+    }
+    let collapsed = format!("{}{}", prefix, stack.join("/"));
+    let cmp = if cfg!(windows) {
+        collapsed.to_lowercase()
+    } else {
+        collapsed
+    };
+    (slash, cmp)
+}
+
+fn decode_bootstrap_ast_bytes(raw: &[u8]) -> Result<BootstrapAst, String> {
+    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let mut dec = GzDecoder::new(raw).take(MAX_BOOTSTRAP_AST_BYTES + 1);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)
+            .map_err(|e| format!("failed to decompress bootstrap AST: {}", e))?;
+        if out.len() as u64 > MAX_BOOTSTRAP_AST_BYTES {
+            return Err("bootstrap AST exceeds uncompressed size limit".into());
+        }
+        serde_json::from_slice(&out).map_err(|e| format!("invalid bootstrap AST JSON: {}", e))
+    } else {
+        if raw.len() as u64 > MAX_BOOTSTRAP_AST_BYTES {
+            return Err("bootstrap AST exceeds size limit".into());
+        }
+        serde_json::from_slice(raw).map_err(|e| format!("invalid bootstrap AST JSON: {}", e))
+    }
+}
+
+fn read_bounded_bootstrap_ast_file(path: &str) -> Result<Vec<u8>, String> {
+    let f = std::fs::File::open(path)
+        .map_err(|e| format!("cannot read DADO_BOOTSTRAP_AST '{}': {}", path, e))?;
+    let mut limited = f.take(MAX_BOOTSTRAP_AST_BYTES + 1);
+    let mut raw = Vec::new();
+    limited
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("cannot read DADO_BOOTSTRAP_AST '{}': {}", path, e))?;
+    if raw.len() as u64 > MAX_BOOTSTRAP_AST_BYTES {
+        return Err(format!(
+            "DADO_BOOTSTRAP_AST '{}' exceeds maximum size limit ({} bytes)",
+            path, MAX_BOOTSTRAP_AST_BYTES
+        ));
+    }
+    Ok(raw)
+}
+
+fn bootstrap_ast_to_program(ast: BootstrapAst) -> Result<Program, String> {
+    let path_map: BTreeMap<PathBuf, Module> = ast
+        .modules
+        .into_iter()
+        .map(|(k, m)| (PathBuf::from(k), m))
+        .collect();
+    let prog = Program::from_modules(PathBuf::from(ast.entry), path_map);
+    if !prog.diags.is_empty() {
+        return Err(format!("bootstrap AST has diagnostics: {:?}", prog.diags));
+    }
+    Ok(prog)
+}
+
+/// Load and cache the precompiled self-hosted compiler AST in-process.
+/// Uses `DADO_BOOTSTRAP_AST=<path>` ONLY when explicitly set in the environment
+/// (for Stage 2 bootstrap cross-verification); never searches `cwd`.
+fn load_selfhost_program() -> Result<&'static Program, String> {
+    let res = SELFHOST_PROGRAM.get_or_init(|| {
+        let ast = if let Some(override_path) =
+            std::env::var("DADO_BOOTSTRAP_AST").ok().filter(|s| !s.trim().is_empty())
+        {
+            let raw = read_bounded_bootstrap_ast_file(&override_path)?;
+            decode_bootstrap_ast_bytes(&raw)?
+        } else {
+            decode_bootstrap_ast_bytes(EMBEDDED_BOOTSTRAP_AST_GZ)?
+        };
+        bootstrap_ast_to_program(ast)
+    });
+    match res {
+        Ok(p) => Ok(p),
+        Err(e) => Err(e.clone()),
+    }
 }
 
 /// Strictly sandboxed capability host for running the in-process selfhost frontend:
@@ -221,39 +269,32 @@ struct SelfhostSandboxHost {
 }
 
 impl SelfhostSandboxHost {
-    fn new_in_memory(in_memory_ast_path: String, canon_pkg_roots: &BTreeMap<String, PathBuf>) -> Self {
-        let pkg_prefixes = canon_pkg_roots
+    fn make_pkg_prefixes(canon_pkg_roots: &BTreeMap<String, PathBuf>) -> Vec<(String, PathBuf)> {
+        canon_pkg_roots
             .values()
             .map(|r| {
-                let s = r.to_string_lossy().replace('\\', "/");
-                let clean = s.strip_prefix("//?/").unwrap_or(&s).to_string();
+                let clean = strip_win_verbatim_prefix(&r.to_string_lossy());
                 let norm = if cfg!(windows) { clean.to_lowercase() } else { clean };
                 (norm, r.clone())
             })
-            .collect();
+            .collect()
+    }
+
+    fn new_in_memory(in_memory_ast_path: String, canon_pkg_roots: &BTreeMap<String, PathBuf>) -> Self {
         Self {
             inner: RuntimeHost::new(RunMode::Run, MockStore::default()),
             in_memory_ast_path: Some(in_memory_ast_path),
             captured_ast_json: None,
-            pkg_prefixes,
+            pkg_prefixes: Self::make_pkg_prefixes(canon_pkg_roots),
         }
     }
 
     fn new_pkg_checker(canon_pkg_roots: &BTreeMap<String, PathBuf>) -> Self {
-        let pkg_prefixes = canon_pkg_roots
-            .values()
-            .map(|r| {
-                let s = r.to_string_lossy().replace('\\', "/");
-                let clean = s.strip_prefix("//?/").unwrap_or(&s).to_string();
-                let norm = if cfg!(windows) { clean.to_lowercase() } else { clean };
-                (norm, r.clone())
-            })
-            .collect();
         Self {
             inner: RuntimeHost::new(RunMode::Run, MockStore::default()),
             in_memory_ast_path: None,
             captured_ast_json: None,
-            pkg_prefixes,
+            pkg_prefixes: Self::make_pkg_prefixes(canon_pkg_roots),
         }
     }
 
@@ -261,12 +302,11 @@ impl SelfhostSandboxHost {
         if self.pkg_prefixes.is_empty() {
             return Ok(());
         }
-        let norm_in = raw_path.replace('\\', "/");
-        let clean_in = norm_in.strip_prefix("//?/").unwrap_or(&norm_in);
+        let clean_in = strip_win_verbatim_prefix(raw_path);
         let cmp_in = if cfg!(windows) {
             clean_in.to_lowercase()
         } else {
-            clean_in.to_string()
+            clean_in
         };
         for (prefix, canon_root) in &self.pkg_prefixes {
             let matches_pkg = cmp_in == *prefix
@@ -378,37 +418,17 @@ impl CapabilityHost for SelfhostSandboxHost {
     }
 }
 
-fn create_secure_temp_ast_file(seed: &str) -> Result<PathBuf, String> {
-    use std::fs::OpenOptions;
-    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let pid = std::process::id();
-    for _ in 0..8 {
-        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let hash = blake3::hash(format!("{}:{}:{}:{}", pid, seq, nanos, seed).as_bytes());
-        let hex = &hash.to_hex()[..24];
-        let path = std::env::temp_dir().join(format!("dado_sh_{}_{}.ast.json", pid, hex));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => return Ok(path),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("cannot create temp AST file: {}", e)),
-        }
-    }
-    Err("failed to allocate unique temp AST file".into())
-}
-
-fn build_selfhost_context_inputs(ctx: &ProjectContext) -> Result<(JsonValue, JsonValue, BTreeMap<String, PathBuf>), String> {
+fn build_selfhost_context_inputs(
+    ctx: &ProjectContext,
+) -> Result<(JsonValue, JsonValue, BTreeMap<String, PathBuf>), String> {
     let mut pkg_map = serde_json::Map::new();
     let mut canon_pkg_roots = BTreeMap::new();
     for (alias, pkg) in &ctx.manifest.packages {
         let raw_root = resolve_path(&ctx.manifest_dir, &pkg.path);
-        let canon = std::fs::canonicalize(&raw_root)
-            .map_err(|e| format!("package '@{}' root '{}' not found: {}", alias, raw_root.display(), e))?;
-        let root_s = canon.to_string_lossy().replace('\\', "/");
-        let clean_root = root_s.strip_prefix("//?/").unwrap_or(&root_s).to_string();
+        let canon = std::fs::canonicalize(&raw_root).map_err(|e| {
+            format!("package '@{}' root '{}' not found: {}", alias, raw_root.display(), e)
+        })?;
+        let clean_root = strip_win_verbatim_prefix(&canon.to_string_lossy());
         let mut obj = serde_json::Map::new();
         obj.insert("root".into(), JsonValue::String(clean_root));
         obj.insert("is_file".into(), JsonValue::Bool(canon.is_file()));
@@ -425,10 +445,17 @@ fn build_selfhost_context_inputs(ctx: &ProjectContext) -> Result<(JsonValue, Jso
         for op in &ls.op_specs {
             let mut o = serde_json::Map::new();
             match &op.cap {
-                Some(c) => { o.insert("cap".into(), JsonValue::String(c.clone())); }
-                None => { o.insert("cap".into(), JsonValue::Null); }
+                Some(c) => {
+                    o.insert("cap".into(), JsonValue::String(c.clone()));
+                }
+                None => {
+                    o.insert("cap".into(), JsonValue::Null);
+                }
             }
-            o.insert("pure".into(), JsonValue::Bool(op.effect == dado_lang::abi::EffectTag::Pure));
+            o.insert(
+                "pure".into(),
+                JsonValue::Bool(op.effect == dado_lang::abi::EffectTag::Pure),
+            );
             if let Ok(eff_v) = serde_json::to_value(op.effect) {
                 o.insert("effect".into(), eff_v);
             }
@@ -439,11 +466,17 @@ fn build_selfhost_context_inputs(ctx: &ProjectContext) -> Result<(JsonValue, Jso
             );
             o.insert(
                 "optional_params".into(),
-                JsonValue::Array(op.optional_params.iter().cloned().map(JsonValue::String).collect()),
+                JsonValue::Array(
+                    op.optional_params.iter().cloned().map(JsonValue::String).collect(),
+                ),
             );
             match &op.pipe_param {
-                Some(pp) => { o.insert("pipe_param".into(), JsonValue::String(pp.clone())); }
-                None => { o.insert("pipe_param".into(), JsonValue::Null); }
+                Some(pp) => {
+                    o.insert("pipe_param".into(), JsonValue::String(pp.clone()));
+                }
+                None => {
+                    o.insert("pipe_param".into(), JsonValue::Null);
+                }
             }
             o.insert("fallible".into(), JsonValue::Bool(op.fallible));
             ops_map.insert(op.op.clone(), JsonValue::Object(o));
@@ -454,26 +487,90 @@ fn build_selfhost_context_inputs(ctx: &ProjectContext) -> Result<(JsonValue, Jso
     Ok((JsonValue::Object(pkg_map), JsonValue::Object(packs_map), canon_pkg_roots))
 }
 
-fn load_ctx_and_prog_with_frontend(
-    file: &Path,
-    frontend: FrontendKind,
-) -> Result<(ProjectContext, dado_lang::loader::Program), String> {
-    let (ctx, prog, _) = load_ctx_and_prog_with_selfhost_opts(file, frontend, false)?;
-    Ok((ctx, prog))
+fn clean_abs_path_str(file: &Path) -> String {
+    let abs_file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    strip_win_verbatim_prefix(&abs_file.to_string_lossy())
 }
 
-fn load_ctx_and_prog_with_selfhost_opts(
-    file: &Path,
-    frontend: FrontendKind,
-    want_formatted: bool,
-) -> Result<(ProjectContext, dado_lang::loader::Program, Option<BTreeMap<PathBuf, String>>), String> {
-    let ctx = ProjectContext::discover_for_file(file)?;
-    if frontend == FrontendKind::Rust {
-        let loader = ctx.source_loader();
-        let prog = load_program_with(&loader, file);
-        return Ok((ctx, prog, None));
-    }
+enum SelfhostInvokeOutcome {
+    Done {
+        out_json: JsonValue,
+        raw_ast: Option<String>,
+    },
+    PkgContainmentDenied(String),
+}
 
+fn invoke_selfhost_compiler(
+    sh_prog: &Program,
+    clean_file: &str,
+    pkg_roots_json: &JsonValue,
+    extra_packs_json: &JsonValue,
+    canon_pkg_roots: &BTreeMap<String, PathBuf>,
+    want_formatted: bool,
+    allow_repairs: bool,
+) -> Result<SelfhostInvokeOutcome, String> {
+    const VIRTUAL_AST_PATH: &str = "__dado_inproc_ast__.json";
+    let mut host =
+        SelfhostSandboxHost::new_in_memory(VIRTUAL_AST_PATH.to_string(), canon_pkg_roots);
+    let mut inputs = BTreeMap::new();
+    inputs.insert("file".into(), Value::path(clean_file));
+    inputs.insert("out_ast".into(), Value::path(VIRTUAL_AST_PATH));
+    inputs.insert("single_file".into(), Value::Bool(false));
+    inputs.insert("format_out".into(), Value::Bool(want_formatted));
+    inputs.insert("allow_repairs".into(), Value::Bool(allow_repairs));
+    inputs.insert("case_insensitive".into(), Value::Bool(cfg!(windows)));
+    if pkg_roots_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+        inputs.insert("pkg_roots".into(), Value::from_json(pkg_roots_json));
+    }
+    if extra_packs_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+        inputs.insert("extra_packs".into(), Value::from_json(extra_packs_json));
+    }
+    let prof_frontend = env_profile_frontend_enabled();
+    let (res, prof_opt) = Vm::run_entry_profiled(sh_prog, &mut host, inputs, prof_frontend);
+    if prof_frontend {
+        if let Some(ref prof) = prof_opt {
+            emit_profile_stderr(prof);
+        }
+    }
+    match res {
+        Ok(v) => Ok(SelfhostInvokeOutcome::Done {
+            out_json: v.to_json(),
+            raw_ast: host.captured_ast_json,
+        }),
+        Err(f) if f.code == "SELFHOST_MOD004" => Ok(SelfhostInvokeOutcome::PkgContainmentDenied(f.msg)),
+        Err(f) => Err(format!("selfhost VM fault [{}]: {}", f.code, f.msg)),
+    }
+}
+
+struct LoadedProgram {
+    ctx: ProjectContext,
+    prog: Program,
+    effective_caps: Vec<String>,
+    formatted_modules: Option<BTreeMap<PathBuf, String>>,
+}
+
+fn extract_summary_caps(sh_out_json: &JsonValue) -> Vec<String> {
+    let mut caps: BTreeSet<String> = BTreeSet::new();
+    if let Some(arr) = sh_out_json
+        .get("summary")
+        .and_then(|s| s.get("caps"))
+        .and_then(|v| v.as_array())
+    {
+        for c in arr {
+            if let Some(s) = c.as_str() {
+                caps.insert(s.to_string());
+            }
+        }
+    }
+    caps.into_iter().collect()
+}
+
+fn load_ctx_and_prog(file: &Path) -> Result<LoadedProgram, String> {
+    load_ctx_and_prog_with_opts(file, false)
+}
+
+fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<LoadedProgram, String> {
+    let ctx = ProjectContext::discover_for_file(file)?;
     if !file.is_file() {
         let mut prog = Program::from_modules(file.to_path_buf(), BTreeMap::new());
         prog.diags.push(Diagnostic::error(
@@ -482,102 +579,38 @@ fn load_ctx_and_prog_with_selfhost_opts(
             Span::default(),
             format!("cannot read module '{}': file does not exist", file.display()),
         ));
-        return Ok((ctx, prog, None));
+        return Ok(LoadedProgram {
+            ctx,
+            prog,
+            effective_caps: Vec::new(),
+            formatted_modules: None,
+        });
     }
 
-    let abs_file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let file_s = abs_file.to_string_lossy().replace('\\', "/");
-    let clean_file = file_s.strip_prefix("//?/").unwrap_or(&file_s).to_string();
-
+    let clean_file = clean_abs_path_str(file);
     let (pkg_roots_json, extra_packs_json, canon_pkg_roots) = build_selfhost_context_inputs(&ctx)?;
-    let prefer_inproc_sandbox = !canon_pkg_roots.is_empty();
+    let sh_prog = load_selfhost_program()?;
 
-    let (sh_out_json, raw_ast_opt): (JsonValue, Option<String>) = if !prefer_inproc_sandbox && find_selfhost_bin().is_some() {
-        let sh_bin = find_selfhost_bin().unwrap();
-        let tmp_ast = create_secure_temp_ast_file(&clean_file)?;
-        let _guard = TempFileGuard(tmp_ast.clone());
-        let tmp_ast_s = tmp_ast.to_string_lossy().replace('\\', "/");
-        let mut cmd = std::process::Command::new(&sh_bin);
-        cmd.arg("--");
-        cmd.arg(format!("--file={}", clean_file));
-        cmd.arg(format!("--out_ast={}", tmp_ast_s));
-        cmd.arg(format!("--format_out={}", if want_formatted { "true" } else { "false" }));
-        cmd.arg("--allow_repairs=true");
-        cmd.arg(format!("--case_insensitive={}", if cfg!(windows) { "true" } else { "false" }));
-        if pkg_roots_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-            cmd.arg(format!("--pkg_roots={}", pkg_roots_json));
+    let (sh_out_json, raw_ast_opt) = match invoke_selfhost_compiler(
+        sh_prog,
+        &clean_file,
+        &pkg_roots_json,
+        &extra_packs_json,
+        &canon_pkg_roots,
+        want_formatted,
+        true,
+    )? {
+        SelfhostInvokeOutcome::Done { out_json, raw_ast } => (out_json, raw_ast),
+        SelfhostInvokeOutcome::PkgContainmentDenied(msg) => {
+            let mut prog = Program::from_modules(PathBuf::from(&clean_file), BTreeMap::new());
+            prog.diags.push(Diagnostic::error("MOD004", &clean_file, Span::default(), msg));
+            return Ok(LoadedProgram {
+                ctx,
+                prog,
+                effective_caps: Vec::new(),
+                formatted_modules: None,
+            });
         }
-        if extra_packs_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-            cmd.arg(format!("--extra_packs={}", extra_packs_json));
-        }
-        let prof_frontend = env_profile_frontend_enabled();
-        if prof_frontend {
-            cmd.env("DADO_PROFILE", "1");
-        } else {
-            cmd.env_remove("DADO_PROFILE");
-        }
-        let output = cmd
-            .output()
-            .map_err(|e| format!("failed to run selfhost frontend '{}': {}", sh_bin.display(), e))?;
-        if prof_frontend && !output.stderr.is_empty() {
-            use std::io::Write;
-            let _ = std::io::stderr().write_all(&output.stderr);
-        }
-        let parsed: JsonValue = serde_json::from_slice(&output.stdout).map_err(|e| {
-            format!(
-                "invalid JSON from selfhost frontend '{}': {} (stderr: {})",
-                sh_bin.display(),
-                e,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )
-        })?;
-        if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Err(format!("selfhost frontend execution error: {}", parsed));
-        }
-        let out_j = parsed["out"].clone();
-        let ast_raw = if out_j.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-            Some(
-                std::fs::read_to_string(&tmp_ast)
-                    .map_err(|e| format!("cannot read selfhost AST output '{}': {}", tmp_ast.display(), e))?,
-            )
-        } else {
-            None
-        };
-        (out_j, ast_raw)
-    } else {
-        let sh_prog = load_selfhost_program()?;
-        const VIRTUAL_AST_PATH: &str = "__dado_inproc_ast__.json";
-        let mut host = SelfhostSandboxHost::new_in_memory(VIRTUAL_AST_PATH.to_string(), &canon_pkg_roots);
-        let mut inputs = BTreeMap::new();
-        inputs.insert("file".into(), Value::path(&clean_file));
-        inputs.insert("out_ast".into(), Value::path(VIRTUAL_AST_PATH));
-        inputs.insert("single_file".into(), Value::Bool(false));
-        inputs.insert("format_out".into(), Value::Bool(want_formatted));
-        inputs.insert("allow_repairs".into(), Value::Bool(true));
-        inputs.insert("case_insensitive".into(), Value::Bool(cfg!(windows)));
-        if pkg_roots_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-            inputs.insert("pkg_roots".into(), Value::from_json(&pkg_roots_json));
-        }
-        if extra_packs_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-            inputs.insert("extra_packs".into(), Value::from_json(&extra_packs_json));
-        }
-        let prof_frontend = env_profile_frontend_enabled();
-        let (res, prof_opt) = Vm::run_entry_profiled(&sh_prog, &mut host, inputs, prof_frontend);
-        if prof_frontend {
-            if let Some(ref prof) = prof_opt {
-                emit_profile_stderr(prof);
-            }
-        }
-        let val = match res {
-            Ok(v) => v,
-            Err(f) if f.code == "SELFHOST_MOD004" => {
-                let mut prog = Program::from_modules(PathBuf::from(&clean_file), BTreeMap::new());
-                prog.diags.push(Diagnostic::error("MOD004", &clean_file, Span::default(), f.msg));
-                return Ok((ctx, prog, None));
-            }
-            Err(f) => return Err(format!("selfhost VM fault [{}]: {}", f.code, f.msg)),
-        };
-        (val.to_json(), host.captured_ast_json)
     };
 
     let pkg_checker = SelfhostSandboxHost::new_pkg_checker(&canon_pkg_roots);
@@ -586,19 +619,31 @@ fn load_ctx_and_prog_with_selfhost_opts(
     if let Err((code, msg)) = check_loaded_files_pkg_containment(&sh_out_json, &pkg_checker) {
         let mut prog = Program::from_modules(PathBuf::from(&clean_file), BTreeMap::new());
         prog.diags.push(Diagnostic::error(code, &clean_file, Span::default(), msg));
-        return Ok((ctx, prog, None));
+        return Ok(LoadedProgram {
+            ctx,
+            prog,
+            effective_caps: Vec::new(),
+            formatted_modules: None,
+        });
     }
+
+    let effective_caps = extract_summary_caps(&sh_out_json);
+
     if sh_out_json.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         let mut prog = Program::from_modules(PathBuf::from(&clean_file), BTreeMap::new());
-        // Defense-in-depth against symlink read-oracle: if any diagnostic refers to a file under a @pkg
-        // prefix whose canonical path escapes the package root, scrub all diagnostics to MOD004.
+        // Defense-in-depth against symlink read-oracle: scrub diagnostics to MOD004 if any file escapes @pkg.
         if let Some(arr) = sh_out_json.get("diags").and_then(|v| v.as_array()) {
             for d in arr {
                 let df = d.get("file").and_then(|v| v.as_str()).unwrap_or(&clean_file);
                 if let Err((code, msg)) = pkg_checker.check_pkg_containment(df) {
                     prog.diags.clear();
                     prog.diags.push(Diagnostic::error(code, &clean_file, Span::default(), msg));
-                    return Ok((ctx, prog, None));
+                    return Ok(LoadedProgram {
+                        ctx,
+                        prog,
+                        effective_caps: Vec::new(),
+                        formatted_modules: None,
+                    });
                 }
                 let code = d.get("code").and_then(|v| v.as_str()).unwrap_or("SELFHOST");
                 let msg = d.get("msg").and_then(|v| v.as_str()).unwrap_or("selfhost compile error");
@@ -620,7 +665,12 @@ fn load_ctx_and_prog_with_selfhost_opts(
                 prog.diags.clear();
                 prog.repairs.clear();
                 prog.diags.push(Diagnostic::error(code, &clean_file, Span::default(), msg));
-                return Ok((ctx, prog, None));
+                return Ok(LoadedProgram {
+                    ctx,
+                    prog,
+                    effective_caps: Vec::new(),
+                    formatted_modules: None,
+                });
             }
         }
         if prog.diags.is_empty() {
@@ -631,11 +681,16 @@ fn load_ctx_and_prog_with_selfhost_opts(
                 "selfhost frontend reported compilation failure",
             ));
         }
-        return Ok((ctx, prog, None));
+        return Ok(LoadedProgram {
+            ctx,
+            prog,
+            effective_caps,
+            formatted_modules: None,
+        });
     }
 
     let raw = raw_ast_opt.ok_or_else(|| "selfhost frontend did not emit AST JSON".to_string())?;
-    #[derive(serde::Deserialize)]
+    #[derive(Deserialize)]
     struct SelfhostAstFile {
         #[serde(default)]
         entry: Option<String>,
@@ -654,12 +709,16 @@ fn load_ctx_and_prog_with_selfhost_opts(
                 if let Some(rest) = u.path.strip_prefix('@') {
                     let pkg_name = rest.split('/').next().unwrap_or(rest);
                     if let Some(root) = canon_pkg_roots.get(pkg_name) {
-                        let resolved = loader.resolve_use(Path::new(&m.file), &u.path)
+                        let resolved = loader
+                            .resolve_use(Path::new(&m.file), &u.path)
                             .map_err(|e| format!("MOD004: {}", e))?;
                         let canon = std::fs::canonicalize(&resolved)
                             .map_err(|e| format!("MOD004: cannot resolve '{}': {}", u.path, e))?;
                         if !canon.starts_with(root) {
-                            return Err(format!("MOD004: package import '{}' escapes package root", u.path));
+                            return Err(format!(
+                                "MOD004: package import '{}' escapes package root",
+                                u.path
+                            ));
                         }
                     }
                 }
@@ -676,11 +735,16 @@ fn load_ctx_and_prog_with_selfhost_opts(
         Ok(rs) => prog.repairs = rs,
         Err((code, msg)) => {
             prog.diags.push(Diagnostic::error(code, &clean_file, Span::default(), msg));
-            return Ok((ctx, prog, None));
+            return Ok(LoadedProgram {
+                ctx,
+                prog,
+                effective_caps,
+                formatted_modules: None,
+            });
         }
     }
 
-    let formatted_map = if want_formatted {
+    let formatted_modules = if want_formatted {
         let mut fm = BTreeMap::new();
         if let Some(obj) = sh_out_json.get("formatted_modules").and_then(|v| v.as_object()) {
             for (k, v) in obj {
@@ -696,7 +760,95 @@ fn load_ctx_and_prog_with_selfhost_opts(
         None
     };
 
-    Ok((ctx, prog, formatted_map))
+    Ok(LoadedProgram {
+        ctx,
+        prog,
+        effective_caps,
+        formatted_modules,
+    })
+}
+
+/// Statically verify an externally provided AST `Program` (used by `dado run-ast`)
+/// by invoking the embedded self-hosted `check_program` cell in-process (enforces strict CAP001/ISO*/TYP*).
+fn check_ast_program_via_selfhost(
+    ctx: &ProjectContext,
+    prog: &Program,
+) -> Result<Vec<Diagnostic>, String> {
+    let sh_prog = load_selfhost_program()?;
+    let Some(ck_key) = sh_prog.resolve_entry_or_unique_cell("check_program") else {
+        return Err("embedded selfhost compiler missing 'check_program' cell".into());
+    };
+    let (_, extra_packs_json, canon_pkg_roots) = build_selfhost_context_inputs(ctx)?;
+
+    let mut mods_obj = serde_json::Map::new();
+    let mut deps_obj = serde_json::Map::new();
+    let mut seen_cmp: BTreeSet<String> = BTreeSet::new();
+    let mut missing_use_diags: Vec<Diagnostic> = Vec::new();
+    for (path, module) in &prog.modules {
+        let (mk, cmp_mk) = norm_ast_key_for_dedup(&path.to_string_lossy());
+        if mods_obj.contains_key(&mk) || !seen_cmp.insert(cmp_mk) {
+            return Err(format!("duplicate normalized module key '{}'", mk));
+        }
+        let mut cloned = module.clone();
+        if cloned.file.is_empty() {
+            cloned.file = mk.clone();
+        }
+        let file_s = cloned.file.clone();
+        mods_obj.insert(
+            mk.clone(),
+            serde_json::to_value(&cloned).map_err(|e| format!("AST serialize error: {}", e))?,
+        );
+        let mut dep_list = Vec::new();
+        let scope_opt = prog.scopes.get(path);
+        for (idx, u) in module.uses.iter().enumerate() {
+            if let Some(target) = scope_opt
+                .and_then(|sc| sc.use_targets.get(idx))
+                .and_then(|t| t.as_ref())
+            {
+                dep_list.push(serde_json::json!({
+                    "target": strip_win_verbatim_prefix(&target.to_string_lossy()),
+                    "names": u.names,
+                    "line": u.span.line,
+                    "col": u.span.col,
+                    "offset": u.span.offset,
+                    "len": u.span.len,
+                }));
+            } else {
+                missing_use_diags.push(Diagnostic::error(
+                    "MOD002",
+                    &file_s,
+                    u.span,
+                    format!("cannot resolve module import '{}' in AST", u.path),
+                ));
+            }
+        }
+        deps_obj.insert(mk, JsonValue::Array(dep_list));
+    }
+    if !missing_use_diags.is_empty() {
+        return Ok(missing_use_diags);
+    }
+
+    let mut inputs = BTreeMap::new();
+    inputs.insert("modules".into(), Value::from_json(&JsonValue::Object(mods_obj)));
+    inputs.insert("module_deps".into(), Value::from_json(&JsonValue::Object(deps_obj)));
+    if extra_packs_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+        inputs.insert("extra_packs".into(), Value::from_json(&extra_packs_json));
+    }
+    inputs.insert("allow_repairs".into(), Value::Bool(false));
+
+    let mut host = SelfhostSandboxHost::new_pkg_checker(&canon_pkg_roots);
+    let mut noop = dado_lang::abi::NoopTraceHook;
+    let mut vm = Vm::new_with_profile(sh_prog, &mut host, &mut noop, false);
+    let val = vm
+        .run_cell(&ck_key, inputs)
+        .map_err(|f| format!("selfhost check_program VM fault [{}]: {}", f.code, f.msg))?;
+    let out_json = val.to_json();
+    if out_json.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(Vec::new());
+    }
+    let fallback_file = prog.entry_file.to_string_lossy().replace('\\', "/");
+    let pkg_checker = SelfhostSandboxHost::new_pkg_checker(&canon_pkg_roots);
+    Ok(parse_selfhost_diags(&out_json, &fallback_file, &pkg_checker))
 }
 
 enum SelfhostIdeOutcome {
@@ -716,12 +868,11 @@ enum SelfhostIdeRequestOutcome {
 }
 
 fn norm_path_cmp_key(raw: &str) -> String {
-    let s = raw.replace('\\', "/");
-    let clean = s.strip_prefix("//?/").unwrap_or(&s);
+    let clean = strip_win_verbatim_prefix(raw);
     if cfg!(windows) {
         clean.to_lowercase()
     } else {
-        clean.to_string()
+        clean
     }
 }
 
@@ -839,86 +990,40 @@ fn run_selfhost_ide_request(
         )]));
     }
 
-    let abs_file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let file_s = abs_file.to_string_lossy().replace('\\', "/");
-    let clean_file = file_s.strip_prefix("//?/").unwrap_or(&file_s).to_string();
-
+    let clean_file = clean_abs_path_str(file);
     let (pkg_roots_json, extra_packs_json, canon_pkg_roots) = build_selfhost_context_inputs(&ctx)?;
-    let prefer_inproc_sandbox = !canon_pkg_roots.is_empty();
-
-    let sh_out_json: JsonValue = if !prefer_inproc_sandbox && find_selfhost_bin().is_some() {
-        let sh_bin = find_selfhost_bin().unwrap();
-        let mut cmd = std::process::Command::new(&sh_bin);
-        cmd.arg("--");
-        cmd.arg(format!("--file={}", clean_file));
-        cmd.arg(format!("--ide_req={}", ide_req_json));
-        cmd.arg(format!("--case_insensitive={}", if cfg!(windows) { "true" } else { "false" }));
-        if pkg_roots_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-            cmd.arg(format!("--pkg_roots={}", pkg_roots_json));
+    let sh_prog = load_selfhost_program()?;
+    let mut host = SelfhostSandboxHost::new_pkg_checker(&canon_pkg_roots);
+    let mut inputs = BTreeMap::new();
+    inputs.insert("file".into(), Value::path(&clean_file));
+    inputs.insert("single_file".into(), Value::Bool(false));
+    inputs.insert("format_out".into(), Value::Bool(false));
+    inputs.insert("case_insensitive".into(), Value::Bool(cfg!(windows)));
+    inputs.insert("ide_req".into(), Value::from_json(ide_req_json));
+    if pkg_roots_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+        inputs.insert("pkg_roots".into(), Value::from_json(&pkg_roots_json));
+    }
+    if extra_packs_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+        inputs.insert("extra_packs".into(), Value::from_json(&extra_packs_json));
+    }
+    let prof_frontend = env_profile_frontend_enabled();
+    let (res, prof_opt) = Vm::run_entry_profiled(sh_prog, &mut host, inputs, prof_frontend);
+    if prof_frontend {
+        if let Some(ref prof) = prof_opt {
+            emit_profile_stderr(prof);
         }
-        if extra_packs_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-            cmd.arg(format!("--extra_packs={}", extra_packs_json));
+    }
+    let sh_out_json = match res {
+        Ok(v) => v.to_json(),
+        Err(f) if f.code == "SELFHOST_MOD004" => {
+            return Ok(SelfhostIdeRequestOutcome::Diagnostics(vec![Diagnostic::error(
+                "MOD004",
+                &clean_file,
+                Span::default(),
+                f.msg,
+            )]));
         }
-        let prof_frontend = env_profile_frontend_enabled();
-        if prof_frontend {
-            cmd.env("DADO_PROFILE", "1");
-        } else {
-            cmd.env_remove("DADO_PROFILE");
-        }
-        let output = cmd
-            .output()
-            .map_err(|e| format!("failed to run selfhost frontend '{}': {}", sh_bin.display(), e))?;
-        if prof_frontend && !output.stderr.is_empty() {
-            use std::io::Write;
-            let _ = std::io::stderr().write_all(&output.stderr);
-        }
-        let parsed: JsonValue = serde_json::from_slice(&output.stdout).map_err(|e| {
-            format!(
-                "invalid JSON from selfhost frontend '{}': {} (stderr: {})",
-                sh_bin.display(),
-                e,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )
-        })?;
-        if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Err(format!("selfhost frontend execution error: {}", parsed));
-        }
-        parsed["out"].clone()
-    } else {
-        let sh_prog = load_selfhost_program()?;
-        let mut host = SelfhostSandboxHost::new_pkg_checker(&canon_pkg_roots);
-        let mut inputs = BTreeMap::new();
-        inputs.insert("file".into(), Value::path(&clean_file));
-        inputs.insert("single_file".into(), Value::Bool(false));
-        inputs.insert("format_out".into(), Value::Bool(false));
-        inputs.insert("case_insensitive".into(), Value::Bool(cfg!(windows)));
-        inputs.insert("ide_req".into(), Value::from_json(ide_req_json));
-        if pkg_roots_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-            inputs.insert("pkg_roots".into(), Value::from_json(&pkg_roots_json));
-        }
-        if extra_packs_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-            inputs.insert("extra_packs".into(), Value::from_json(&extra_packs_json));
-        }
-        let prof_frontend = env_profile_frontend_enabled();
-        let (res, prof_opt) = Vm::run_entry_profiled(&sh_prog, &mut host, inputs, prof_frontend);
-        if prof_frontend {
-            if let Some(ref prof) = prof_opt {
-                emit_profile_stderr(prof);
-            }
-        }
-        let val = match res {
-            Ok(v) => v,
-            Err(f) if f.code == "SELFHOST_MOD004" => {
-                return Ok(SelfhostIdeRequestOutcome::Diagnostics(vec![Diagnostic::error(
-                    "MOD004",
-                    &clean_file,
-                    Span::default(),
-                    f.msg,
-                )]));
-            }
-            Err(f) => return Err(format!("selfhost VM fault [{}]: {}", f.code, f.msg)),
-        };
-        val.to_json()
+        Err(f) => return Err(format!("selfhost VM fault [{}]: {}", f.code, f.msg)),
     };
 
     let pkg_checker = SelfhostSandboxHost::new_pkg_checker(&canon_pkg_roots);
@@ -940,10 +1045,7 @@ fn run_selfhost_ide_request(
 
     let ide_res = sh_out_json.get("ide_result").cloned().unwrap_or(JsonValue::Null);
     if ide_res.is_null() {
-        return Err(
-            "selfhost frontend did not return 'ide_result' (rebuild dado-selfhost binary with selfhost/cells/ide.dado)"
-                .into(),
-        );
+        return Err("selfhost frontend did not return 'ide_result'".into());
     }
     if let Err((code, msg)) = check_ide_result_pkg_containment(&ide_res, &pkg_checker) {
         return Ok(SelfhostIdeRequestOutcome::Diagnostics(vec![Diagnostic::error(
@@ -986,43 +1088,24 @@ fn run_selfhost_ide_query(
     }
 }
 
-fn parse_ide_args(rest: &[String]) -> Result<(Vec<String>, FrontendKind), String> {
+fn parse_ide_args(rest: &[String]) -> Result<Vec<String>, String> {
     let mut positional = Vec::new();
-    let mut frontend = default_frontend();
     let mut passthrough = false;
-    let mut i = 0usize;
-    while i < rest.len() {
-        let a = &rest[i];
+    for a in rest {
         if passthrough {
             positional.push(a.clone());
-            i += 1;
             continue;
         }
         if a == "--" {
             passthrough = true;
-            i += 1;
             continue;
         }
-        if let Some(fe) = a.strip_prefix("--frontend=") {
-            frontend = parse_frontend_val(fe)?;
-        } else if a == "--frontend" {
-            if i + 1 >= rest.len() {
-                return Err("missing value for '--frontend'".into());
-            }
-            i += 1;
-            frontend = parse_frontend_val(&rest[i])?;
-        } else if a.starts_with("--") {
+        if a.starts_with("--") {
             return Err(format!("unknown flag '{}'", a));
-        } else {
-            positional.push(a.clone());
         }
-        i += 1;
+        positional.push(a.clone());
     }
-    Ok((positional, frontend))
-}
-
-fn load_ctx_and_prog_rust(file: &Path) -> Result<(ProjectContext, dado_lang::loader::Program), String> {
-    load_ctx_and_prog_with_frontend(file, FrontendKind::Rust)
+    Ok(positional)
 }
 
 fn run_standalone_bundle(payload: bundle::BundlePayload) -> ExitCode {
@@ -1072,7 +1155,11 @@ fn run_standalone_bundle(payload: bundle::BundlePayload) -> ExitCode {
             }
         } else {
             tool_args.push(a.clone());
-            if a.starts_with("--") && !a.contains('=') && i + 1 < raw_args.len() && !raw_args[i + 1].starts_with("--") {
+            if a.starts_with("--")
+                && !a.contains('=')
+                && i + 1 < raw_args.len()
+                && !raw_args[i + 1].starts_with("--")
+            {
                 i += 1;
                 tool_args.push(raw_args[i].clone());
             }
@@ -1080,41 +1167,40 @@ fn run_standalone_bundle(payload: bundle::BundlePayload) -> ExitCode {
         i += 1;
     }
 
-    let mut prog = load_bundled_program(&payload);
+    let prog = load_bundled_program(&payload);
     let ctx = ProjectContext::empty(PathBuf::from("."));
-    execute_loaded_program(&ctx, &mut prog, flags, &tool_args, false)
+    execute_loaded_program(&ctx, &prog, flags, &tool_args)
 }
 
 fn print_usage() {
     let help = serde_json::json!({
         "sdk": "dado",
-        "version": "0.5.0",
-        "default_frontend": "selfhost",
-        "frontend_env": "DADO_FRONTEND=selfhost|rust (overridden by --frontend=selfhost|rust)",
+        "version": "0.6.0",
+        "frontend": "selfhost",
         "architecture": {
-            "lang": "dado-lang (pure core, dynamic ABI, Arc COW VM)",
-            "ide": "dado-ide (map, def, refs, inspect, trace, refactor)",
-            "cli": "dado-cli (minimal built-in runtime, sidecar protocol, @pkg manager, bundler)",
-            "selfhost": "selfhost/ (default 7-module self-hosted compiler, formatter & headless IDE written in Dado, embedded in dado binary)"
+            "lang": "dado-lang (pure 8-module microkernel: AST, bytecode compiler, Arc COW VM, dynamic ABI)",
+            "cli": "dado-cli (minimal built-in runtime, trace hook, sidecar protocol, @pkg manager, AST bundler)",
+            "selfhost": "selfhost/ (7-module self-hosted compiler, formatter & headless IDE embedded as precompiled bootstrap.ast.json.gz)"
         },
         "commands": {
-            "run": "dado run <file.dado> [--frontend=selfhost|rust] [--schema] [--profile] [--max-chars=N] [--write-fix (rust only)] [--arg val...]",
-            "ast": "dado ast <file.dado> [--entry-only] [--frontend=selfhost|rust]",
-            "run-ast": "dado run-ast <ast.json> [--schema] [--arg val...]",
-            "build": "dado build <file.dado> [--frontend=selfhost|rust] [-o <output_bin>]",
-            "check": "dado check <file.dado> [--frontend=selfhost|rust]",
-            "fix": "dado fix <file.dado> [--frontend=selfhost|rust]",
+            "run": "dado run <file.dado> [--schema] [--profile] [--max-chars=N] [--arg val...]",
+            "ast": "dado ast <file.dado> [--entry-only]",
+            "run-ast": "dado run-ast <ast.json> [--schema] [--profile] [--max-chars=N] [--arg val...]",
+            "build": "dado build <file.dado> [-o <output_bin>]",
+            "bootstrap": "dado bootstrap [entry_file] [-o <out.ast.json.gz>]",
+            "check": "dado check <file.dado>",
+            "fix": "dado fix <file.dado>",
             "init": "dado init [project_name]",
             "add": "dado add <path> [--name <alias>] [--sidecar] [--timeout-ms <ms>] [--entry <file>] [--arg <val>...]",
             "remove": "dado remove <alias>",
             "list": "dado list [dir]",
-            "map": "dado map <file.dado> [--frontend=selfhost|rust]",
-            "def": "dado def <file.dado> <symbol> [--frontend=selfhost|rust]",
-            "refs": "dado refs <file.dado> <symbol> [--frontend=selfhost|rust]",
-            "inspect": "dado inspect <file.dado> <symbol> [--frontend=selfhost|rust]",
-            "trace": "dado trace <file.dado> [--frontend=selfhost|rust] [--cell <name>] [--line <N>] [--watch a,b] [--max-steps <K>] [-- --arg val...]",
-            "refactor": "dado refactor rename <file.dado> <old> <new> [--apply] [--frontend=selfhost|rust] | swap <file.dado> <wire> <old_cell> <new_cell> [--use-path <p>] [--apply] [--frontend=selfhost|rust]",
-            "test": "dado test <file.dado> <cell>|--cell <cell> --in '<json>|@-|@file.json' [--mock-cap <file.json>] [--frontend=selfhost|rust] | dado test <file.dado> --fn <fn> [--args|--in '<json>'] [--expect '<json>'] [--cases <file.json>] [--frontend=selfhost|rust]",
+            "map": "dado map <file.dado>",
+            "def": "dado def <file.dado> <symbol>",
+            "refs": "dado refs <file.dado> <symbol>",
+            "inspect": "dado inspect <file.dado> <symbol>",
+            "trace": "dado trace <file.dado> [--cell <name>] [--line <N>] [--watch a,b] [--max-steps <K>] [-- --arg val...]",
+            "refactor": "dado refactor rename <file.dado> <old> <new> [--apply] | swap <file.dado> <wire> <old_cell> <new_cell> [--use-path <p>] [--apply]",
+            "test": "dado test <file.dado> <cell>|--cell <cell> --in '<json>|@-|@file.json' [--mock-cap <file.json>] | dado test <file.dado> --fn <fn> [--args|--in '<json>'] [--expect '<json>'] [--cases <file.json>]",
             "doc": "dado doc [pack]"
         }
     });
@@ -1125,10 +1211,8 @@ fn print_usage() {
 struct RunFlags {
     schema: bool,
     help: bool,
-    write_fix: bool,
     profile: bool,
     max_chars: Option<usize>,
-    frontend: FrontendKind,
 }
 
 fn split_dado_and_tool_flags(rest: &[String]) -> Result<(PathBuf, RunFlags, Vec<String>), String> {
@@ -1136,10 +1220,7 @@ fn split_dado_and_tool_flags(rest: &[String]) -> Result<(PathBuf, RunFlags, Vec<
         return Err("missing <file.dado> argument".into());
     }
     let file = PathBuf::from(&rest[0]);
-    let mut flags = RunFlags {
-        frontend: default_frontend(),
-        ..RunFlags::default()
-    };
+    let mut flags = RunFlags::default();
     let mut tool_args = Vec::new();
     let mut passthrough = false;
 
@@ -1160,18 +1241,18 @@ fn split_dado_and_tool_flags(rest: &[String]) -> Result<(PathBuf, RunFlags, Vec<
             flags.schema = true;
         } else if a == "--help" {
             flags.help = true;
-        } else if a == "--write-fix" {
-            flags.write_fix = true;
+        } else if a == "--write-fix" || a.starts_with("--write-fix=") {
+            return Err(
+                "'--write-fix' has been removed; use 'dado fix' to write formatted files to disk"
+                    .into(),
+            );
+        } else if a == "--frontend" || a.starts_with("--frontend=") {
+            return Err(
+                "'--frontend' has been removed in v0.6.0 (Dado uses the unified self-hosted frontend)"
+                    .into(),
+            );
         } else if a == "--profile" {
             flags.profile = true;
-        } else if let Some(fe) = a.strip_prefix("--frontend=") {
-            flags.frontend = parse_frontend_val(fe)?;
-        } else if a == "--frontend" {
-            if i + 1 >= rest.len() {
-                return Err("missing value for '--frontend'".into());
-            }
-            i += 1;
-            flags.frontend = parse_frontend_val(&rest[i])?;
         } else if let Some(n) = a.strip_prefix("--max-chars=") {
             match n.parse::<usize>() {
                 Ok(v) if v > 0 => flags.max_chars = Some(v),
@@ -1212,62 +1293,29 @@ fn compact_repairs(rs: &[RepairReceipt]) -> Vec<String> {
 
 fn cmd_ast(rest: &[String]) -> ExitCode {
     if rest.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado ast <file.dado> [--entry-only] [--frontend=selfhost|rust]"}));
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado ast <file.dado> [--entry-only]"}));
         return ExitCode::from(2);
     }
     let file = Path::new(&rest[0]);
     let mut entry_only = false;
-    let mut frontend = default_frontend();
-    let mut i = 1usize;
-    while i < rest.len() {
-        if rest[i] == "--entry-only" {
+    for flag in &rest[1..] {
+        if flag == "--entry-only" {
             entry_only = true;
-        } else if let Some(fe) = rest[i].strip_prefix("--frontend=") {
-            match parse_frontend_val(fe) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if rest[i] == "--frontend" {
-            if i + 1 >= rest.len() {
-                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--frontend'"}));
-                return ExitCode::from(2);
-            }
-            i += 1;
-            match parse_frontend_val(&rest[i]) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
-            }
         } else {
-            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown flag '{}' for dado ast", rest[i])}));
+            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown flag '{}' for dado ast", flag)}));
             return ExitCode::from(2);
         }
-        i += 1;
     }
-    let (ctx, mut prog) = match load_ctx_and_prog_with_frontend(file, frontend) {
+    let loaded = match load_ctx_and_prog(file) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
             return ExitCode::from(1);
         }
     };
-    let registry = match ctx.build_registry() {
-        Ok(r) => r,
-        Err(e) => {
-            println!("{}", serde_json::json!({"ok": false, "code": "CAP_REG", "msg": e}));
-            return ExitCode::from(1);
-        }
-    };
-    let report = check_program(&mut prog, &registry, false);
-    let mut diags = prog.diags.clone();
-    diags.extend(report.diags);
-    if !diags.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
+    let prog = loaded.prog;
+    if !prog.diags.is_empty() {
+        println!("{}", serde_json::json!({"ok": false, "diagnostics": prog.diags}));
         return ExitCode::from(1);
     }
     if entry_only {
@@ -1281,14 +1329,12 @@ fn cmd_ast(rest: &[String]) -> ExitCode {
         .iter()
         .map(|(p, m)| (p.to_string_lossy().replace('\\', "/"), m))
         .collect();
-    let mut resp = serde_json::json!({
+    let resp = serde_json::json!({
         "ok": true,
+        "frontend": "selfhost",
         "entry": prog.entry_file.to_string_lossy().replace('\\', "/"),
         "modules": modules
     });
-    if frontend == FrontendKind::Selfhost {
-        resp["frontend"] = serde_json::json!("selfhost");
-    }
     println!("{}", resp);
     ExitCode::SUCCESS
 }
@@ -1301,10 +1347,6 @@ fn cmd_run_ast(rest: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if flags.write_fix {
-        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "'--write-fix' is forbidden on 'dado run-ast'"}));
-        return ExitCode::from(2);
-    }
     let raw = match std::fs::read_to_string(&file) {
         Ok(s) => s,
         Err(e) => {
@@ -1329,9 +1371,19 @@ fn cmd_run_ast(rest: &[String]) -> ExitCode {
     };
     let loader = ctx.source_loader();
 
-    let mut prog = if val.get("modules").is_some() && val.get("entry").is_some() {
-        let entry_s = val["entry"].as_str().unwrap_or("main.dado");
-        let mods_val = val["modules"].clone();
+    let mut prog = if val.get("modules").is_some() || val.get("entry").is_some() {
+        let Some(entry_s) = val
+            .get("entry")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            println!("{}", serde_json::json!({"ok": false, "code": "AST_SCHEMA", "msg": "'entry' must be a non-empty string"}));
+            return ExitCode::from(1);
+        };
+        let Some(mods_val) = val.get("modules").cloned() else {
+            println!("{}", serde_json::json!({"ok": false, "code": "AST_SCHEMA", "msg": "missing 'modules' object in AST"}));
+            return ExitCode::from(1);
+        };
         let mods_map: BTreeMap<String, Module> = match serde_json::from_value(mods_val) {
             Ok(m) => m,
             Err(e) => {
@@ -1339,11 +1391,24 @@ fn cmd_run_ast(rest: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let path_map: BTreeMap<PathBuf, Module> = mods_map
-            .into_iter()
-            .map(|(k, v)| (PathBuf::from(k), v))
-            .collect();
-        Program::from_modules_with(PathBuf::from(entry_s), path_map, &loader)
+        let mut seen_slash: BTreeSet<String> = BTreeSet::new();
+        let mut seen_cmp: BTreeMap<String, String> = BTreeMap::new();
+        let mut path_map: BTreeMap<PathBuf, Module> = BTreeMap::new();
+        for (k, v) in mods_map {
+            let (slash_k, cmp_k) = norm_ast_key_for_dedup(&k);
+            if !seen_slash.insert(slash_k.clone()) || seen_cmp.contains_key(&cmp_k) {
+                println!("{}", serde_json::json!({"ok": false, "code": "AST_SCHEMA", "msg": format!("duplicate normalized module key '{}'", k)}));
+                return ExitCode::from(1);
+            }
+            seen_cmp.insert(cmp_k, slash_k.clone());
+            path_map.insert(PathBuf::from(slash_k), v);
+        }
+        let (_, entry_cmp) = norm_ast_key_for_dedup(entry_s);
+        let Some(matched_entry) = seen_cmp.get(&entry_cmp) else {
+            println!("{}", serde_json::json!({"ok": false, "code": "AST_SCHEMA", "msg": format!("entry module '{}' not found in 'modules'", entry_s)}));
+            return ExitCode::from(1);
+        };
+        Program::from_modules_with(PathBuf::from(matched_entry), path_map, &loader)
     } else {
         let m: Module = match serde_json::from_value(val) {
             Ok(m) => m,
@@ -1362,7 +1427,17 @@ fn cmd_run_ast(rest: &[String]) -> ExitCode {
         Program::from_modules_with(entry_p, map, &loader)
     };
 
-    execute_loaded_program(&ctx, &mut prog, flags, &tool_args, true)
+    if prog.diags.is_empty() {
+        match check_ast_program_via_selfhost(&ctx, &prog) {
+            Ok(diags) => prog.diags.extend(diags),
+            Err(e) => {
+                println!("{}", serde_json::json!({"ok": false, "code": "AST_CHECK", "msg": e}));
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    execute_loaded_program(&ctx, &prog, flags, &tool_args)
 }
 
 fn cmd_run(rest: &[String]) -> ExitCode {
@@ -1373,61 +1448,33 @@ fn cmd_run(rest: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if flags.frontend == FrontendKind::Selfhost && flags.write_fix {
-        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "'--write-fix' is forbidden with the selfhost frontend (use 'dado fix' or '--frontend=rust')"}));
-        return ExitCode::from(2);
-    }
-
-    let strict_caps = flags.frontend == FrontendKind::Selfhost;
-    let (ctx, mut prog) = match load_ctx_and_prog_with_frontend(&file, flags.frontend) {
+    let loaded = match load_ctx_and_prog(&file) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
             return ExitCode::from(1);
         }
     };
-    execute_loaded_program(&ctx, &mut prog, flags, &tool_args, strict_caps)
+    execute_loaded_program(&loaded.ctx, &loaded.prog, flags, &tool_args)
 }
 
 fn execute_loaded_program(
     ctx: &ProjectContext,
-    prog: &mut dado_lang::loader::Program,
+    prog: &Program,
     flags: RunFlags,
     tool_args: &[String],
-    strict_caps: bool,
 ) -> ExitCode {
-    let registry = match ctx.build_registry() {
-        Ok(r) => r,
-        Err(e) => {
-            println!("{}", serde_json::json!({"ok": false, "code": "CAP_REG", "msg": e}));
-            return ExitCode::from(1);
-        }
-    };
-    let report = check_program(prog, &registry, !strict_caps);
-
-    let mut all_diags = prog.diags.clone();
-    all_diags.extend(report.diags.clone());
-    let mut all_repairs = prog.repairs.clone();
-    all_repairs.extend(report.repairs.clone());
-
-    if !all_diags.is_empty() {
+    if !prog.diags.is_empty() {
         println!(
             "{}",
             serde_json::json!({
                 "ok": false,
-                "code": all_diags[0].code,
-                "repairs": compact_repairs(&all_repairs),
-                "diagnostics": all_diags
+                "code": prog.diags[0].code,
+                "repairs": compact_repairs(&prog.repairs),
+                "diagnostics": prog.diags
             })
         );
         return ExitCode::from(1);
-    }
-
-    if flags.write_fix && !all_repairs.is_empty() {
-        if let Some(entry_mod) = prog.modules.get(&prog.entry_file) {
-            let formatted = format_module(entry_mod);
-            let _ = std::fs::write(&prog.entry_file, formatted);
-        }
     }
 
     let Some(sig) = entry_signature(prog) else {
@@ -1466,11 +1513,8 @@ fn execute_loaded_program(
     match res {
         Ok(val) => {
             let mut out = serde_json::json!({ "ok": true, "mode": "run", "out": val.to_json() });
-            if !all_repairs.is_empty() {
-                out["repairs"] = serde_json::json!(compact_repairs(&all_repairs));
-            }
-            if !report.auto_added_caps.is_empty() {
-                out["auto_added_caps"] = serde_json::json!(report.auto_added_caps);
+            if !prog.repairs.is_empty() {
+                out["repairs"] = serde_json::json!(compact_repairs(&prog.repairs));
             }
             if !host.rt_host.ops_counts.is_empty() {
                 out["ops"] = serde_json::json!(host.rt_host.ops_counts);
@@ -1498,41 +1542,27 @@ fn execute_loaded_program(
 
 fn cmd_build(rest: &[String]) -> ExitCode {
     if rest.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado build <file.dado> [--frontend=selfhost|rust] [-o <output_bin>]"}));
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado build <file.dado> [-o <output_bin>]"}));
         return ExitCode::from(2);
     }
     let started = std::time::Instant::now();
     let entry_path = PathBuf::from(&rest[0]);
     let mut out_path: Option<PathBuf> = None;
-    let mut frontend = default_frontend();
     let mut i = 1usize;
     while i < rest.len() {
-        if (rest[i] == "-o" || rest[i] == "--out") && i + 1 < rest.len() {
-            i += 1;
-            out_path = Some(PathBuf::from(&rest[i]));
-        } else if let Some(v) = rest[i].strip_prefix("--out=") {
-            out_path = Some(PathBuf::from(v));
-        } else if let Some(fe) = rest[i].strip_prefix("--frontend=") {
-            match parse_frontend_val(fe) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if rest[i] == "--frontend" {
+        if rest[i] == "-o" || rest[i] == "--out" {
             if i + 1 >= rest.len() {
-                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--frontend'"}));
+                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("missing value for '{}'", rest[i])}));
                 return ExitCode::from(2);
             }
             i += 1;
-            match parse_frontend_val(&rest[i]) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
+            out_path = Some(PathBuf::from(&rest[i]));
+        } else if let Some(v) = rest[i].strip_prefix("--out=") {
+            if v.is_empty() {
+                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--out'"}));
+                return ExitCode::from(2);
             }
+            out_path = Some(PathBuf::from(v));
         } else {
             println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown build flag '{}'", rest[i])}));
             return ExitCode::from(2);
@@ -1540,13 +1570,20 @@ fn cmd_build(rest: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let (ctx, mut prog) = match load_ctx_and_prog_with_frontend(&entry_path, frontend) {
+    let loaded = match load_ctx_and_prog(&entry_path) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
             return ExitCode::from(1);
         }
     };
+    let ctx = loaded.ctx;
+    let prog = loaded.prog;
+    if !prog.diags.is_empty() {
+        println!("{}", serde_json::json!({"ok": false, "code": "BLD001", "diagnostics": prog.diags}));
+        return ExitCode::from(1);
+    }
+
     let registry = match ctx.build_registry() {
         Ok(r) => r,
         Err(e) => {
@@ -1554,16 +1591,9 @@ fn cmd_build(rest: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let report = check_program(&mut prog, &registry, false);
-    let mut all_diags = prog.diags.clone();
-    all_diags.extend(report.diags.clone());
-    if !all_diags.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "code": "BLD001", "diagnostics": all_diags}));
-        return ExitCode::from(1);
-    }
-
     let sidecar_packs = ctx.sidecar_pack_names();
-    let used_ext = find_used_external_packs(&prog, &report.effective_caps, &registry, &sidecar_packs);
+    let used_ext =
+        find_used_external_packs(&prog, &loaded.effective_caps, &registry, &sidecar_packs);
     if !used_ext.is_empty() {
         println!(
             "{}",
@@ -1590,9 +1620,6 @@ fn cmd_build(rest: &[String]) -> ExitCode {
         PathBuf::from(format!("{}{}", sig.name, ext))
     });
 
-    let mut all_repairs = prog.repairs.clone();
-    all_repairs.extend(report.repairs.clone());
-
     let loader = ctx.source_loader();
     let payload = match pack_program(&prog, &loader) {
         Ok(p) => p,
@@ -1606,19 +1633,17 @@ fn cmd_build(rest: &[String]) -> ExitCode {
             let mut resp = serde_json::json!({
                 "ok": true,
                 "op": "build",
+                "frontend": "selfhost",
                 "tool": sig.name,
                 "kind": sig.kind,
                 "output": target_path.display().to_string(),
-                "modules": payload.files.len(),
+                "modules": payload.modules.len(),
                 "size_bytes": size_bytes,
-                "caps": report.effective_caps,
+                "caps": loaded.effective_caps,
                 "build_ms": started.elapsed().as_millis()
             });
-            if frontend == FrontendKind::Selfhost {
-                resp["frontend"] = serde_json::json!("selfhost");
-            }
-            if !all_repairs.is_empty() {
-                resp["repairs"] = serde_json::json!(compact_repairs(&all_repairs));
+            if !prog.repairs.is_empty() {
+                resp["repairs"] = serde_json::json!(compact_repairs(&prog.repairs));
             }
             println!("{}", resp);
             ExitCode::SUCCESS
@@ -1630,6 +1655,468 @@ fn cmd_build(rest: &[String]) -> ExitCode {
     }
 }
 
+/// Pure-Rust RFC 6234 SHA-256 (zero external crate dependencies) for bootstrap fixed-point receipts.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        hex.push_str(&format!("{:08x}", word));
+    }
+    hex
+}
+
+fn determine_bootstrap_base_prefix(entry_path: &Path, clean_entry: &str) -> String {
+    if !entry_path.is_absolute() {
+        if let Ok(cwd) = std::env::current_dir() {
+            let cwd_s = clean_abs_path_str(&cwd);
+            let cwd_pref = if cwd_s.ends_with('/') {
+                cwd_s
+            } else {
+                format!("{}/", cwd_s)
+            };
+            let matches = if cfg!(windows) {
+                strip_prefix_case_insensitive(clean_entry, &cwd_pref).is_some()
+            } else {
+                clean_entry.starts_with(&cwd_pref)
+            };
+            if matches {
+                return cwd_pref;
+            }
+        }
+    }
+    if let Some((dir, _)) = clean_entry.rsplit_once('/') {
+        if dir.ends_with("/selfhost") {
+            if let Some((parent, _)) = dir.rsplit_once('/') {
+                return format!("{}/", parent);
+            }
+        }
+        return format!("{}/", dir);
+    }
+    String::new()
+}
+
+fn strip_base_prefix(raw: &str, base_prefix: &str) -> Result<String, String> {
+    let clean = strip_win_verbatim_prefix(raw);
+    let clean_base = strip_win_verbatim_prefix(base_prefix);
+    let rel: &str = if !clean_base.is_empty() {
+        if cfg!(windows) {
+            strip_prefix_case_insensitive(&clean, &clean_base).unwrap_or(clean.as_str())
+        } else {
+            clean.strip_prefix(clean_base.as_str()).unwrap_or(clean.as_str())
+        }
+    } else {
+        clean.as_str()
+    };
+    let mut trimmed = rel;
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+        || trimmed.split('/').any(|seg| seg == "..")
+    {
+        return Err(format!(
+            "cannot relativize bootstrap path '{}' against base '{}' (host absolute or '..' paths are forbidden in bootstrap snapshots)",
+            raw, base_prefix
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_bootstrap_use_path(module_rel: &str, use_path: &str) -> Result<(), String> {
+    let clean = strip_win_verbatim_prefix(use_path);
+    if clean.is_empty()
+        || clean.starts_with('@')
+        || clean.starts_with('/')
+        || (clean.len() >= 2 && clean.as_bytes()[1] == b':')
+    {
+        return Err(format!(
+            "bootstrap snapshot forbids absolute or @pkg use path '{}' in '{}'",
+            use_path, module_rel
+        ));
+    }
+    let mut depth: i32 = module_rel
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty() && *s != ".").count() as i32)
+        .unwrap_or(0);
+    for seg in clean.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!(
+                        "bootstrap snapshot forbids escaping '..' use path '{}' in '{}'",
+                        use_path, module_rel
+                    ));
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_bootstrap_ast(
+    raw_ast_json: &str,
+    base_prefix: &str,
+) -> Result<(BootstrapAst, String), String> {
+    let parsed: BootstrapAst = serde_json::from_str(raw_ast_json)
+        .map_err(|e| format!("invalid AST JSON emitted during bootstrap: {}", e))?;
+    let entry = strip_base_prefix(&parsed.entry, base_prefix)?;
+    let mut modules = BTreeMap::new();
+    for (k, mut m) in parsed.modules {
+        let rk = strip_base_prefix(&k, base_prefix)?;
+        m.file = strip_base_prefix(&m.file, base_prefix)?;
+        for u in &m.uses {
+            validate_bootstrap_use_path(&rk, &u.path)?;
+        }
+        if modules.contains_key(&rk) {
+            return Err(format!("duplicate canonical bootstrap module key '{}'", rk));
+        }
+        modules.insert(rk, m);
+    }
+    if !modules.contains_key(&entry) {
+        return Err(format!(
+            "canonical bootstrap entry '{}' not found in modules",
+            entry
+        ));
+    }
+    let clean_ast = BootstrapAst { entry, modules };
+    let canonical_json = serde_json::to_string(&clean_ast)
+        .map_err(|e| format!("failed to serialize canonical bootstrap AST: {}", e))?;
+    Ok((clean_ast, canonical_json))
+}
+
+fn cmd_bootstrap(rest: &[String]) -> ExitCode {
+    let mut entry_path = PathBuf::from("selfhost/main.dado");
+    let mut out_path = PathBuf::from("selfhost/bootstrap.ast.json.gz");
+    let mut seen_entry = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let a = &rest[i];
+        if a == "-o" || a == "--out" {
+            if i + 1 >= rest.len() {
+                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("missing value for '{}'", a)}));
+                return ExitCode::from(2);
+            }
+            i += 1;
+            out_path = PathBuf::from(&rest[i]);
+        } else if let Some(v) = a.strip_prefix("--out=") {
+            if v.is_empty() {
+                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--out'"}));
+                return ExitCode::from(2);
+            }
+            out_path = PathBuf::from(v);
+        } else if a.starts_with('-') {
+            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown flag '{}' for dado bootstrap (usage: dado bootstrap [entry_file] [-o <out.gz>])", a)}));
+            return ExitCode::from(2);
+        } else if !seen_entry {
+            entry_path = PathBuf::from(a);
+            seen_entry = true;
+        } else {
+            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unexpected argument '{}' for dado bootstrap", a)}));
+            return ExitCode::from(2);
+        }
+        i += 1;
+    }
+
+    if !entry_path.is_file() {
+        println!("{}", serde_json::json!({"ok": false, "code": "MOD002", "msg": format!("cannot read entry file '{}'", entry_path.display())}));
+        return ExitCode::from(1);
+    }
+
+    let ctx = match ProjectContext::discover_for_file(&entry_path) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
+            return ExitCode::from(1);
+        }
+    };
+    let clean_entry = clean_abs_path_str(&entry_path);
+    let base_prefix = determine_bootstrap_base_prefix(&entry_path, &clean_entry);
+    let (pkg_roots_json, extra_packs_json, canon_pkg_roots) = match build_selfhost_context_inputs(&ctx) {
+        Ok(x) => x,
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
+            return ExitCode::from(1);
+        }
+    };
+    let pkg_checker = SelfhostSandboxHost::new_pkg_checker(&canon_pkg_roots);
+
+    // Stage 1: compile entry_file with current embedded (or DADO_BOOTSTRAP_AST) Stage 0 compiler
+    let stage0_prog = match load_selfhost_program() {
+        Ok(p) => p,
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE0", "msg": e}));
+            return ExitCode::from(1);
+        }
+    };
+    let (s1_out, s1_raw_opt) = match invoke_selfhost_compiler(
+        stage0_prog,
+        &clean_entry,
+        &pkg_roots_json,
+        &extra_packs_json,
+        &canon_pkg_roots,
+        false,
+        false,
+    ) {
+        Ok(SelfhostInvokeOutcome::Done { out_json, raw_ast }) => (out_json, raw_ast),
+        Ok(SelfhostInvokeOutcome::PkgContainmentDenied(msg)) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "MOD004", "msg": msg}));
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE1", "msg": e}));
+            return ExitCode::from(1);
+        }
+    };
+    if let Err((code, msg)) = check_loaded_files_pkg_containment(&s1_out, &pkg_checker) {
+        println!("{}", serde_json::json!({"ok": false, "code": code, "msg": msg}));
+        return ExitCode::from(1);
+    }
+    if s1_out.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let diags = parse_selfhost_diags(&s1_out, &clean_entry, &pkg_checker);
+        println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE1", "diagnostics": diags}));
+        return ExitCode::from(1);
+    }
+    let Some(s1_raw) = s1_raw_opt else {
+        println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE1", "msg": "Stage 1 compiler did not emit AST JSON"}));
+        return ExitCode::from(1);
+    };
+    let mut tokens = s1_out.get("token_count").and_then(|v| v.as_u64()).unwrap_or(0);
+    let (s1_ast, s1_canon_json) = match canonicalize_bootstrap_ast(&s1_raw, &base_prefix) {
+        Ok(x) => x,
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_PATH", "msg": e}));
+            return ExitCode::from(1);
+        }
+    };
+    let stage1_prog = match bootstrap_ast_to_program(s1_ast) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE1", "msg": e}));
+            return ExitCode::from(1);
+        }
+    };
+
+    // Stage 2: compile entry_file with Stage 1 AST compiler
+    let (s2_out, s2_raw_opt) = match invoke_selfhost_compiler(
+        &stage1_prog,
+        &clean_entry,
+        &pkg_roots_json,
+        &extra_packs_json,
+        &canon_pkg_roots,
+        false,
+        false,
+    ) {
+        Ok(SelfhostInvokeOutcome::Done { out_json, raw_ast }) => (out_json, raw_ast),
+        Ok(SelfhostInvokeOutcome::PkgContainmentDenied(msg)) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "MOD004", "msg": msg}));
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE2", "msg": e}));
+            return ExitCode::from(1);
+        }
+    };
+    if let Err((code, msg)) = check_loaded_files_pkg_containment(&s2_out, &pkg_checker) {
+        println!("{}", serde_json::json!({"ok": false, "code": code, "msg": msg}));
+        return ExitCode::from(1);
+    }
+    if s2_out.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let diags = parse_selfhost_diags(&s2_out, &clean_entry, &pkg_checker);
+        println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE2", "diagnostics": diags}));
+        return ExitCode::from(1);
+    }
+    let Some(s2_raw) = s2_raw_opt else {
+        println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE2", "msg": "Stage 2 compiler did not emit AST JSON"}));
+        return ExitCode::from(1);
+    };
+    tokens = s2_out.get("token_count").and_then(|v| v.as_u64()).unwrap_or(tokens);
+    let (s2_ast, s2_canon_json) = match canonicalize_bootstrap_ast(&s2_raw, &base_prefix) {
+        Ok(x) => x,
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_PATH", "msg": e}));
+            return ExitCode::from(1);
+        }
+    };
+
+    // Fast path: Stage 1 == Stage 2 (2-stage fixed point).
+    // Evolution path: if Stage 1 != Stage 2 (compiler AST emission changed), automatically
+    // run Stage 3 with Stage 2 compiler and verify Stage 2 == Stage 3 fixed point.
+    let (final_ast, final_canon_json, stages) = if s1_raw == s2_raw && s1_canon_json == s2_canon_json {
+        (s2_ast, s2_canon_json, 2usize)
+    } else {
+        let stage2_prog = match bootstrap_ast_to_program(s2_ast) {
+            Ok(p) => p,
+            Err(e) => {
+                println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE2", "msg": e}));
+                return ExitCode::from(1);
+            }
+        };
+        let (s3_out, s3_raw_opt) = match invoke_selfhost_compiler(
+            &stage2_prog,
+            &clean_entry,
+            &pkg_roots_json,
+            &extra_packs_json,
+            &canon_pkg_roots,
+            false,
+            false,
+        ) {
+            Ok(SelfhostInvokeOutcome::Done { out_json, raw_ast }) => (out_json, raw_ast),
+            Ok(SelfhostInvokeOutcome::PkgContainmentDenied(msg)) => {
+                println!("{}", serde_json::json!({"ok": false, "code": "MOD004", "msg": msg}));
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE3", "msg": e}));
+                return ExitCode::from(1);
+            }
+        };
+        if let Err((code, msg)) = check_loaded_files_pkg_containment(&s3_out, &pkg_checker) {
+            println!("{}", serde_json::json!({"ok": false, "code": code, "msg": msg}));
+            return ExitCode::from(1);
+        }
+        if s3_out.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let diags = parse_selfhost_diags(&s3_out, &clean_entry, &pkg_checker);
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE3", "diagnostics": diags}));
+            return ExitCode::from(1);
+        }
+        let Some(s3_raw) = s3_raw_opt else {
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE3", "msg": "Stage 3 compiler did not emit AST JSON"}));
+            return ExitCode::from(1);
+        };
+        tokens = s3_out.get("token_count").and_then(|v| v.as_u64()).unwrap_or(tokens);
+        let (s3_ast, s3_canon_json) = match canonicalize_bootstrap_ast(&s3_raw, &base_prefix) {
+            Ok(x) => x,
+            Err(e) => {
+                println!("{}", serde_json::json!({"ok": false, "code": "BOOT_PATH", "msg": e}));
+                return ExitCode::from(1);
+            }
+        };
+        if s2_raw != s3_raw || s2_canon_json != s3_canon_json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "code": "BOOT_FIXED_POINT",
+                    "fixed_point": false,
+                    "stages": 3,
+                    "stage1_sha256": sha256_hex(s1_canon_json.as_bytes()),
+                    "stage2_sha256": sha256_hex(s2_canon_json.as_bytes()),
+                    "stage3_sha256": sha256_hex(s3_canon_json.as_bytes()),
+                    "msg": "Stage 2 and Stage 3 bootstrap AST outputs diverged (fixed point failed)"
+                })
+            );
+            return ExitCode::from(1);
+        }
+        (s3_ast, s3_canon_json, 3usize)
+    };
+
+    let ast_sha256 = sha256_hex(final_canon_json.as_bytes());
+    let mut gz = GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), Compression::default());
+    if let Err(e) = gz.write_all(final_canon_json.as_bytes()) {
+        println!("{}", serde_json::json!({"ok": false, "code": "BOOT_IO", "msg": format!("gzip compression failed: {}", e)}));
+        return ExitCode::from(1);
+    }
+    let gz_bytes = match gz.finish() {
+        Ok(b) => b,
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_IO", "msg": format!("gzip finalize failed: {}", e)}));
+            return ExitCode::from(1);
+        }
+    };
+
+    if let Err(e) = atomic_write_file(&out_path, &gz_bytes, "dado_boot", false) {
+        println!("{}", serde_json::json!({"ok": false, "code": "BOOT_IO", "msg": e}));
+        return ExitCode::from(1);
+    }
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "ok": true,
+            "op": "bootstrap",
+            "stages": stages,
+            "fixed_point": true,
+            "entry": final_ast.entry,
+            "modules": final_ast.modules.len(),
+            "tokens": tokens,
+            "ast_bytes": final_canon_json.len(),
+            "ast_sha256": ast_sha256,
+            "gz_bytes": gz_bytes.len(),
+            "output": out_path.display().to_string()
+        })
+    );
+    ExitCode::SUCCESS
+}
+
 fn cmd_init(rest: &[String]) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let manifest_path = cwd.join("dado.toml");
@@ -1637,14 +2124,11 @@ fn cmd_init(rest: &[String]) -> ExitCode {
         println!("{}", serde_json::json!({"ok": false, "code": "PRJ_EXISTS", "msg": "dado.toml already exists in current directory"}));
         return ExitCode::from(1);
     }
-    let name = rest
-        .first()
-        .cloned()
-        .unwrap_or_else(|| {
-            cwd.file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "dado-app".into())
-        });
+    let name = rest.first().cloned().unwrap_or_else(|| {
+        cwd.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "dado-app".into())
+    });
     let manifest = DadoManifest {
         project: ProjectMeta {
             name: name.clone(),
@@ -1697,7 +2181,7 @@ fn cmd_init(rest: &[String]) -> ExitCode {
 
 fn cmd_add(rest: &[String]) -> ExitCode {
     if rest.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado add <path> [--name <alias>] [--sidecar] [--entry <file>] [--arg <val>...]"}));
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado add <path> [--name <alias>] [--sidecar] [--timeout-ms <ms>] [--entry <file>] [--arg <val>...]"}));
         return ExitCode::from(2);
     }
     let target_raw = &rest[0];
@@ -1989,10 +2473,7 @@ fn find_or_prepare_manifest(cwd: &Path) -> Result<(PathBuf, PathBuf, DadoManifes
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "dado-app".into());
     let m = DadoManifest {
-        project: ProjectMeta {
-            name,
-            entry: None,
-        },
+        project: ProjectMeta { name, entry: None },
         packages: BTreeMap::new(),
         capabilities: BTreeMap::new(),
     };
@@ -2014,172 +2495,92 @@ fn cmd_check(rest: &[String]) -> ExitCode {
         println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing <file.dado>"}));
         return ExitCode::from(2);
     }
-    let mut frontend = default_frontend();
-    let mut i = 1usize;
-    while i < rest.len() {
-        if let Some(fe) = rest[i].strip_prefix("--frontend=") {
-            match parse_frontend_val(fe) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if rest[i] == "--frontend" {
-            if i + 1 >= rest.len() {
-                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--frontend'"}));
-                return ExitCode::from(2);
-            }
-            i += 1;
-            match parse_frontend_val(&rest[i]) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
-            }
-        } else {
-            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown flag '{}' for dado check", rest[i])}));
-            return ExitCode::from(2);
-        }
-        i += 1;
+    if rest.len() > 1 {
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown flag '{}' for dado check", rest[1])}));
+        return ExitCode::from(2);
     }
-    let (ctx, mut prog) = match load_ctx_and_prog_with_frontend(Path::new(&rest[0]), frontend) {
+    let loaded = match load_ctx_and_prog(Path::new(&rest[0])) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
             return ExitCode::from(1);
         }
     };
-    let registry = match ctx.build_registry() {
-        Ok(r) => r,
-        Err(e) => {
-            println!("{}", serde_json::json!({"ok": false, "code": "CAP_REG", "msg": e}));
-            return ExitCode::from(1);
-        }
-    };
-    let report = check_program(&mut prog, &registry, false);
-    let mut diags = prog.diags;
-    diags.extend(report.diags);
-    let mut repairs = prog.repairs;
-    repairs.extend(report.repairs);
-    let ok = diags.is_empty();
-    let mut resp = serde_json::json!({
+    let ok = loaded.prog.diags.is_empty();
+    let resp = serde_json::json!({
         "ok": ok,
-        "caps": report.effective_caps,
-        "repairs": compact_repairs(&repairs),
-        "diagnostics": diags
+        "frontend": "selfhost",
+        "caps": loaded.effective_caps,
+        "repairs": compact_repairs(&loaded.prog.repairs),
+        "diagnostics": loaded.prog.diags
     });
-    if frontend == FrontendKind::Selfhost {
-        resp["frontend"] = serde_json::json!("selfhost");
-    }
     println!("{}", resp);
     if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
 fn cmd_fix(rest: &[String]) -> ExitCode {
     if rest.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado fix <file.dado> [--frontend=selfhost|rust]"}));
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado fix <file.dado>"}));
         return ExitCode::from(2);
     }
-    let mut frontend = default_frontend();
-    let mut i = 1usize;
-    while i < rest.len() {
-        if let Some(fe) = rest[i].strip_prefix("--frontend=") {
-            match parse_frontend_val(fe) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if rest[i] == "--frontend" {
-            if i + 1 >= rest.len() {
-                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--frontend'"}));
-                return ExitCode::from(2);
-            }
-            i += 1;
-            match parse_frontend_val(&rest[i]) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
-            }
-        } else {
-            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown flag '{}' for dado fix", rest[i])}));
-            return ExitCode::from(2);
-        }
-        i += 1;
+    if rest.len() > 1 {
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown flag '{}' for dado fix", rest[1])}));
+        return ExitCode::from(2);
     }
 
-    let (ctx, mut prog, sh_formatted) = match load_ctx_and_prog_with_selfhost_opts(
-        Path::new(&rest[0]),
-        frontend,
-        frontend == FrontendKind::Selfhost,
-    ) {
+    let loaded = match load_ctx_and_prog_with_opts(Path::new(&rest[0]), true) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
             return ExitCode::from(1);
         }
     };
-    let registry = match ctx.build_registry() {
-        Ok(r) => r,
-        Err(e) => {
-            println!("{}", serde_json::json!({"ok": false, "code": "CAP_REG", "msg": e}));
-            return ExitCode::from(1);
-        }
-    };
-    let allow_auto_caps = frontend == FrontendKind::Rust;
-    let report = check_program(&mut prog, &registry, allow_auto_caps);
-    let mut diags = prog.diags.clone();
-    diags.extend(report.diags.clone());
-    let mut repairs = prog.repairs.clone();
-    repairs.extend(report.repairs.clone());
-
-    if !diags.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
+    let ctx = loaded.ctx;
+    let prog = loaded.prog;
+    if !prog.diags.is_empty() {
+        println!("{}", serde_json::json!({"ok": false, "diagnostics": prog.diags}));
         return ExitCode::from(1);
     }
 
+    let fmt_map = loaded.formatted_modules.unwrap_or_default();
+    let fmt_norm: BTreeMap<String, &String> = fmt_map
+        .iter()
+        .map(|(p, s)| (norm_path_cmp_key(&p.to_string_lossy()), s))
+        .collect();
+
     let mut written = Vec::new();
     let mut skipped_pkg_files = Vec::new();
-    for (path, module) in &prog.modules {
+    for path in prog.modules.keys() {
         if ctx.is_package_module(path) {
             skipped_pkg_files.push(path.display().to_string());
             continue;
         }
-        let formatted = if frontend == FrontendKind::Selfhost {
-            match sh_formatted.as_ref().and_then(|m| m.get(path)) {
-                Some(s) => s.clone(),
-                None => format_module(module),
-            }
-        } else {
-            format_module(module)
+        let formatted = fmt_map
+            .get(path)
+            .or_else(|| fmt_norm.get(&norm_path_cmp_key(&path.to_string_lossy())).copied());
+        let Some(src) = formatted else {
+            println!("{}", serde_json::json!({"ok": false, "code": "FIX_FMT", "msg": format!("selfhost formatter did not emit source for '{}'", path.display())}));
+            return ExitCode::from(1);
         };
-        if let Err(e) = std::fs::write(path, formatted) {
+        if let Err(e) = std::fs::write(path, src) {
             println!("{}", serde_json::json!({"ok": false, "code": "FIX_IO", "msg": e.to_string()}));
             return ExitCode::from(1);
         }
         written.push(path.display().to_string());
     }
-    let mut resp = serde_json::json!({
+    let resp = serde_json::json!({
         "ok": true,
+        "frontend": "selfhost",
         "fixed_files": written,
         "skipped_package_files": skipped_pkg_files,
-        "repairs": compact_repairs(&repairs),
-        "auto_added_caps": report.auto_added_caps
+        "repairs": compact_repairs(&prog.repairs)
     });
-    if frontend == FrontendKind::Selfhost {
-        resp["frontend"] = serde_json::json!("selfhost");
-    }
     println!("{}", resp);
     ExitCode::SUCCESS
 }
 
 fn cmd_map(rest: &[String]) -> ExitCode {
-    let (pos, frontend) = match parse_ide_args(rest) {
+    let pos = match parse_ide_args(rest) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
@@ -2190,49 +2591,24 @@ fn cmd_map(rest: &[String]) -> ExitCode {
         println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing <file.dado>"}));
         return ExitCode::from(2);
     }
-    if frontend == FrontendKind::Selfhost {
-        return match run_selfhost_ide_query(Path::new(&pos[0]), "map", None) {
-            Ok(SelfhostIdeOutcome::Result(out)) => {
-                println!("{}", out);
-                ExitCode::SUCCESS
-            }
-            Ok(SelfhostIdeOutcome::Diagnostics(diags)) => {
-                println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
-                ExitCode::from(1)
-            }
-            Err(e) => {
-                println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-                ExitCode::from(1)
-            }
-        };
-    }
-    let (ctx, mut prog) = match load_ctx_and_prog_rust(Path::new(&pos[0])) {
-        Ok(x) => x,
+    match run_selfhost_ide_query(Path::new(&pos[0]), "map", None) {
+        Ok(SelfhostIdeOutcome::Result(out)) => {
+            println!("{}", out);
+            ExitCode::SUCCESS
+        }
+        Ok(SelfhostIdeOutcome::Diagnostics(diags)) => {
+            println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
+            ExitCode::from(1)
+        }
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
-    let registry = match ctx.build_registry() {
-        Ok(r) => r,
-        Err(e) => {
-            println!("{}", serde_json::json!({"ok": false, "code": "CAP_REG", "msg": e}));
-            return ExitCode::from(1);
-        }
-    };
-    let report = check_program(&mut prog, &registry, true);
-    let mut diags = prog.diags.clone();
-    diags.extend(report.diags);
-    if !diags.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
-        return ExitCode::from(1);
     }
-    println!("{}", serde_json::to_string(&extract_map(&prog)).unwrap());
-    ExitCode::SUCCESS
 }
 
 fn cmd_def(rest: &[String]) -> ExitCode {
-    let (pos, frontend) = match parse_ide_args(rest) {
+    let pos = match parse_ide_args(rest) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
@@ -2240,45 +2616,28 @@ fn cmd_def(rest: &[String]) -> ExitCode {
         }
     };
     if pos.len() < 2 {
-        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado def <file.dado> <symbol> [--frontend=selfhost|rust]"}));
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado def <file.dado> <symbol>"}));
         return ExitCode::from(2);
     }
-    if frontend == FrontendKind::Selfhost {
-        return match run_selfhost_ide_query(Path::new(&pos[0]), "def", Some(&pos[1])) {
-            Ok(SelfhostIdeOutcome::Result(out)) => {
-                let ok = out["ok"].as_bool().unwrap_or(false);
-                println!("{}", out);
-                if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
-            }
-            Ok(SelfhostIdeOutcome::Diagnostics(diags)) => {
-                println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
-                ExitCode::from(1)
-            }
-            Err(e) => {
-                println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-                ExitCode::from(1)
-            }
-        };
-    }
-    let (_, prog) = match load_ctx_and_prog_rust(Path::new(&pos[0])) {
-        Ok(x) => x,
+    match run_selfhost_ide_query(Path::new(&pos[0]), "def", Some(&pos[1])) {
+        Ok(SelfhostIdeOutcome::Result(out)) => {
+            let ok = out["ok"].as_bool().unwrap_or(false);
+            println!("{}", out);
+            if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        }
+        Ok(SelfhostIdeOutcome::Diagnostics(diags)) => {
+            println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
+            ExitCode::from(1)
+        }
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
-    if !prog.diags.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "diagnostics": prog.diags}));
-        return ExitCode::from(1);
     }
-    let out = find_defs(&prog, &pos[1]);
-    let ok = out["ok"].as_bool().unwrap_or(false);
-    println!("{}", out);
-    if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
 fn cmd_refs(rest: &[String]) -> ExitCode {
-    let (pos, frontend) = match parse_ide_args(rest) {
+    let pos = match parse_ide_args(rest) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
@@ -2286,43 +2645,27 @@ fn cmd_refs(rest: &[String]) -> ExitCode {
         }
     };
     if pos.len() < 2 {
-        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado refs <file.dado> <symbol> [--frontend=selfhost|rust]"}));
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado refs <file.dado> <symbol>"}));
         return ExitCode::from(2);
     }
-    if frontend == FrontendKind::Selfhost {
-        return match run_selfhost_ide_query(Path::new(&pos[0]), "refs", Some(&pos[1])) {
-            Ok(SelfhostIdeOutcome::Result(out)) => {
-                println!("{}", out);
-                ExitCode::SUCCESS
-            }
-            Ok(SelfhostIdeOutcome::Diagnostics(diags)) => {
-                println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
-                ExitCode::from(1)
-            }
-            Err(e) => {
-                println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-                ExitCode::from(1)
-            }
-        };
-    }
-    let (_, prog) = match load_ctx_and_prog_rust(Path::new(&pos[0])) {
-        Ok(x) => x,
+    match run_selfhost_ide_query(Path::new(&pos[0]), "refs", Some(&pos[1])) {
+        Ok(SelfhostIdeOutcome::Result(out)) => {
+            println!("{}", out);
+            ExitCode::SUCCESS
+        }
+        Ok(SelfhostIdeOutcome::Diagnostics(diags)) => {
+            println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
+            ExitCode::from(1)
+        }
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
-    if !prog.diags.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "diagnostics": prog.diags}));
-        return ExitCode::from(1);
     }
-    let out = find_refs(&prog, &pos[1]);
-    println!("{}", out);
-    ExitCode::SUCCESS
 }
 
 fn cmd_inspect(rest: &[String]) -> ExitCode {
-    let (pos, frontend) = match parse_ide_args(rest) {
+    let pos = match parse_ide_args(rest) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
@@ -2330,58 +2673,33 @@ fn cmd_inspect(rest: &[String]) -> ExitCode {
         }
     };
     if pos.len() < 2 {
-        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado inspect <file.dado> <symbol> [--frontend=selfhost|rust]"}));
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado inspect <file.dado> <symbol>"}));
         return ExitCode::from(2);
     }
-    if frontend == FrontendKind::Selfhost {
-        return match run_selfhost_ide_query(Path::new(&pos[0]), "inspect", Some(&pos[1])) {
-            Ok(SelfhostIdeOutcome::Result(out)) => {
-                let ok = out["ok"].as_bool().unwrap_or(false);
-                println!("{}", out);
-                if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
-            }
-            Ok(SelfhostIdeOutcome::Diagnostics(diags)) => {
-                println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
-                ExitCode::from(1)
-            }
-            Err(e) => {
-                println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-                ExitCode::from(1)
-            }
-        };
-    }
-    let (ctx, prog) = match load_ctx_and_prog_rust(Path::new(&pos[0])) {
-        Ok(x) => x,
+    match run_selfhost_ide_query(Path::new(&pos[0]), "inspect", Some(&pos[1])) {
+        Ok(SelfhostIdeOutcome::Result(out)) => {
+            let ok = out["ok"].as_bool().unwrap_or(false);
+            println!("{}", out);
+            if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        }
+        Ok(SelfhostIdeOutcome::Diagnostics(diags)) => {
+            println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
+            ExitCode::from(1)
+        }
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
-    if !prog.diags.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "diagnostics": prog.diags}));
-        return ExitCode::from(1);
     }
-    let registry = match ctx.build_registry() {
-        Ok(r) => r,
-        Err(e) => {
-            println!("{}", serde_json::json!({"ok": false, "code": "CAP_REG", "msg": e}));
-            return ExitCode::from(1);
-        }
-    };
-    let out = inspect_symbol(&prog, &registry, &pos[1]);
-    let ok = out["ok"].as_bool().unwrap_or(false);
-    println!("{}", out);
-    if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
 fn cmd_trace(rest: &[String]) -> ExitCode {
     if rest.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado trace <file.dado> [--frontend=selfhost|rust] [--cell <name>] [--line <N>] [--watch a,b] [--max-steps <K>] [-- --arg val...]"}));
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado trace <file.dado> [--cell <name>] [--line <N>] [--watch a,b] [--max-steps <K>] [-- --arg val...]"}));
         return ExitCode::from(2);
     }
     let file = PathBuf::from(&rest[0]);
     let mut filter = TraceFilter::default();
-    let mut frontend = default_frontend();
     let mut tool_args = Vec::new();
     let mut passthrough = false;
     let mut i = 1usize;
@@ -2397,28 +2715,7 @@ fn cmd_trace(rest: &[String]) -> ExitCode {
             i += 1;
             continue;
         }
-        if let Some(fe) = a.strip_prefix("--frontend=") {
-            match parse_frontend_val(fe) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if a == "--frontend" {
-            if i + 1 >= rest.len() {
-                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--frontend'"}));
-                return ExitCode::from(2);
-            }
-            i += 1;
-            match parse_frontend_val(&rest[i]) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if a == "--cell" {
+        if a == "--cell" {
             if i + 1 >= rest.len() {
                 println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--cell'"}));
                 return ExitCode::from(2);
@@ -2478,31 +2775,29 @@ fn cmd_trace(rest: &[String]) -> ExitCode {
             filter.watch = rest[i].split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
         } else if let Some(v) = a.strip_prefix("--watch=") {
             filter.watch = v.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        } else if a == "--write-fix" || a.starts_with("--write-fix=") {
+            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "'--write-fix' has been removed; use 'dado fix' to write formatted files to disk"}));
+            return ExitCode::from(2);
+        } else if a == "--frontend" || a.starts_with("--frontend=") {
+            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "'--frontend' has been removed in v0.6.0 (Dado uses the unified self-hosted frontend)"}));
+            return ExitCode::from(2);
         } else {
             tool_args.push(a.clone());
         }
         i += 1;
     }
 
-    let (ctx, mut prog) = match load_ctx_and_prog_with_frontend(&file, frontend) {
+    let loaded = match load_ctx_and_prog(&file) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
             return ExitCode::from(1);
         }
     };
-    let registry = match ctx.build_registry() {
-        Ok(r) => r,
-        Err(e) => {
-            println!("{}", serde_json::json!({"ok": false, "code": "CAP_REG", "msg": e}));
-            return ExitCode::from(1);
-        }
-    };
-    let report = check_program(&mut prog, &registry, frontend == FrontendKind::Rust);
-    let mut all_diags = prog.diags.clone();
-    all_diags.extend(report.diags);
-    if !all_diags.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "diagnostics": all_diags}));
+    let ctx = loaded.ctx;
+    let prog = loaded.prog;
+    if !prog.diags.is_empty() {
+        println!("{}", serde_json::json!({"ok": false, "diagnostics": prog.diags}));
         return ExitCode::from(1);
     }
 
@@ -2637,11 +2932,8 @@ fn cmd_refactor(rest: &[String]) -> ExitCode {
         "rename" => {
             let mut pos = Vec::new();
             let mut apply = false;
-            let mut frontend = default_frontend();
             let mut passthrough = false;
-            let mut i = 1usize;
-            while i < rest.len() {
-                let a = &rest[i];
+            for a in &rest[1..] {
                 if passthrough {
                     pos.push(a.clone());
                 } else if a == "--" {
@@ -2650,98 +2942,58 @@ fn cmd_refactor(rest: &[String]) -> ExitCode {
                     apply = true;
                 } else if a == "--dry-run" {
                     apply = false;
-                } else if let Some(fe) = a.strip_prefix("--frontend=") {
-                    match parse_frontend_val(fe) {
-                        Ok(k) => frontend = k,
-                        Err(e) => {
-                            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                            return ExitCode::from(2);
-                        }
-                    }
-                } else if a == "--frontend" {
-                    if i + 1 >= rest.len() {
-                        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--frontend'"}));
-                        return ExitCode::from(2);
-                    }
-                    i += 1;
-                    match parse_frontend_val(&rest[i]) {
-                        Ok(k) => frontend = k,
-                        Err(e) => {
-                            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                            return ExitCode::from(2);
-                        }
-                    }
                 } else if a.starts_with("--") {
                     println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown flag '{}' for dado refactor rename", a)}));
                     return ExitCode::from(2);
                 } else {
                     pos.push(a.clone());
                 }
-                i += 1;
             }
             if pos.len() != 3 {
-                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado refactor rename <file.dado> <old> <new> [--apply] [--frontend=selfhost|rust]"}));
+                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado refactor rename <file.dado> <old> <new> [--apply]"}));
                 return ExitCode::from(2);
             }
-            if frontend == FrontendKind::Selfhost {
-                let ide_req = serde_json::json!({
-                    "action": "rename",
-                    "from": pos[1],
-                    "to": pos[2],
-                    "apply": apply
-                });
-                return match run_selfhost_ide_request(Path::new(&pos[0]), &ide_req) {
-                    Ok(SelfhostIdeRequestOutcome::Result(mut run)) => {
-                        let updated_files = run
-                            .result
-                            .as_object_mut()
-                            .and_then(|o| o.remove("updated_files"));
-                        let ok = run.result["ok"].as_bool().unwrap_or(false);
-                        if ok && apply {
-                            if let Err((code, msg)) = apply_selfhost_refactor_writes(
-                                &run.ctx,
-                                &run.loaded_files,
-                                updated_files.as_ref(),
-                                "REF",
-                            ) {
-                                println!("{}", serde_json::json!({"ok": false, "code": code, "msg": msg}));
-                                return ExitCode::from(1);
-                            }
+            let ide_req = serde_json::json!({
+                "action": "rename",
+                "from": pos[1],
+                "to": pos[2],
+                "apply": apply
+            });
+            match run_selfhost_ide_request(Path::new(&pos[0]), &ide_req) {
+                Ok(SelfhostIdeRequestOutcome::Result(mut run)) => {
+                    let updated_files = run
+                        .result
+                        .as_object_mut()
+                        .and_then(|o| o.remove("updated_files"));
+                    let ok = run.result["ok"].as_bool().unwrap_or(false);
+                    if ok && apply {
+                        if let Err((code, msg)) = apply_selfhost_refactor_writes(
+                            &run.ctx,
+                            &run.loaded_files,
+                            updated_files.as_ref(),
+                            "REF",
+                        ) {
+                            println!("{}", serde_json::json!({"ok": false, "code": code, "msg": msg}));
+                            return ExitCode::from(1);
                         }
-                        println!("{}", run.result);
-                        if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
                     }
-                    Ok(SelfhostIdeRequestOutcome::Diagnostics(diags)) => {
-                        println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
-                        ExitCode::from(1)
-                    }
-                    Err(e) => {
-                        println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-                        ExitCode::from(1)
-                    }
-                };
-            }
-            let (_, mut prog) = match load_ctx_and_prog_rust(Path::new(&pos[0])) {
-                Ok(x) => x,
+                    println!("{}", run.result);
+                    if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+                }
+                Ok(SelfhostIdeRequestOutcome::Diagnostics(diags)) => {
+                    println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
+                    ExitCode::from(1)
+                }
                 Err(e) => {
                     println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-                    return ExitCode::from(1);
+                    ExitCode::from(1)
                 }
-            };
-            if !prog.diags.is_empty() {
-                println!("{}", serde_json::json!({"ok": false, "diagnostics": prog.diags}));
-                return ExitCode::from(1);
             }
-            let out = rename_symbol(&mut prog, &pos[1], &pos[2], apply);
-            let ok = out["ok"].as_bool().unwrap_or(false);
-            println!("{}", out);
-            if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
         }
         "swap" => {
             let mut pos = Vec::new();
             let mut apply = false;
             let mut use_path: Option<String> = None;
-            let mut frontend = default_frontend();
             let mut passthrough = false;
             let mut i = 1usize;
             while i < rest.len() {
@@ -2763,27 +3015,6 @@ fn cmd_refactor(rest: &[String]) -> ExitCode {
                     use_path = Some(rest[i].clone());
                 } else if let Some(v) = a.strip_prefix("--use-path=") {
                     use_path = Some(v.to_string());
-                } else if let Some(fe) = a.strip_prefix("--frontend=") {
-                    match parse_frontend_val(fe) {
-                        Ok(k) => frontend = k,
-                        Err(e) => {
-                            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                            return ExitCode::from(2);
-                        }
-                    }
-                } else if a == "--frontend" {
-                    if i + 1 >= rest.len() {
-                        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--frontend'"}));
-                        return ExitCode::from(2);
-                    }
-                    i += 1;
-                    match parse_frontend_val(&rest[i]) {
-                        Ok(k) => frontend = k,
-                        Err(e) => {
-                            println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                            return ExitCode::from(2);
-                        }
-                    }
                 } else if a.starts_with("--") {
                     println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown flag '{}' for dado refactor swap", a)}));
                     return ExitCode::from(2);
@@ -2793,67 +3024,49 @@ fn cmd_refactor(rest: &[String]) -> ExitCode {
                 i += 1;
             }
             if pos.len() != 4 {
-                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado refactor swap <file.dado> <wire> <old_cell> <new_cell> [--use-path <p>] [--apply] [--frontend=selfhost|rust]"}));
+                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado refactor swap <file.dado> <wire> <old_cell> <new_cell> [--use-path <p>] [--apply]"}));
                 return ExitCode::from(2);
             }
-            if frontend == FrontendKind::Selfhost {
-                let mut ide_req_obj = serde_json::Map::new();
-                ide_req_obj.insert("action".into(), JsonValue::String("swap".into()));
-                ide_req_obj.insert("wire".into(), JsonValue::String(pos[1].clone()));
-                ide_req_obj.insert("old_cell".into(), JsonValue::String(pos[2].clone()));
-                ide_req_obj.insert("new_cell".into(), JsonValue::String(pos[3].clone()));
-                ide_req_obj.insert("apply".into(), JsonValue::Bool(apply));
-                if let Some(ref up) = use_path {
-                    ide_req_obj.insert("use_path".into(), JsonValue::String(up.clone()));
-                }
-                let ide_req = JsonValue::Object(ide_req_obj);
-                return match run_selfhost_ide_request(Path::new(&pos[0]), &ide_req) {
-                    Ok(SelfhostIdeRequestOutcome::Result(mut run)) => {
-                        let updated_files = run
-                            .result
-                            .as_object_mut()
-                            .and_then(|o| o.remove("updated_files"));
-                        let ok = run.result["ok"].as_bool().unwrap_or(false);
-                        if ok && apply {
-                            if let Err((code, msg)) = apply_selfhost_refactor_writes(
-                                &run.ctx,
-                                &run.loaded_files,
-                                updated_files.as_ref(),
-                                "SWP",
-                            ) {
-                                println!("{}", serde_json::json!({"ok": false, "code": code, "msg": msg}));
-                                return ExitCode::from(1);
-                            }
-                        }
-                        println!("{}", run.result);
-                        if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
-                    }
-                    Ok(SelfhostIdeRequestOutcome::Diagnostics(diags)) => {
-                        println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
-                        ExitCode::from(1)
-                    }
-                    Err(e) => {
-                        println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-                        ExitCode::from(1)
-                    }
-                };
+            let mut ide_req_obj = serde_json::Map::new();
+            ide_req_obj.insert("action".into(), JsonValue::String("swap".into()));
+            ide_req_obj.insert("wire".into(), JsonValue::String(pos[1].clone()));
+            ide_req_obj.insert("old_cell".into(), JsonValue::String(pos[2].clone()));
+            ide_req_obj.insert("new_cell".into(), JsonValue::String(pos[3].clone()));
+            ide_req_obj.insert("apply".into(), JsonValue::Bool(apply));
+            if let Some(ref up) = use_path {
+                ide_req_obj.insert("use_path".into(), JsonValue::String(up.clone()));
             }
-            let (ctx, mut prog) = match load_ctx_and_prog_rust(Path::new(&pos[0])) {
-                Ok(x) => x,
+            let ide_req = JsonValue::Object(ide_req_obj);
+            match run_selfhost_ide_request(Path::new(&pos[0]), &ide_req) {
+                Ok(SelfhostIdeRequestOutcome::Result(mut run)) => {
+                    let updated_files = run
+                        .result
+                        .as_object_mut()
+                        .and_then(|o| o.remove("updated_files"));
+                    let ok = run.result["ok"].as_bool().unwrap_or(false);
+                    if ok && apply {
+                        if let Err((code, msg)) = apply_selfhost_refactor_writes(
+                            &run.ctx,
+                            &run.loaded_files,
+                            updated_files.as_ref(),
+                            "SWP",
+                        ) {
+                            println!("{}", serde_json::json!({"ok": false, "code": code, "msg": msg}));
+                            return ExitCode::from(1);
+                        }
+                    }
+                    println!("{}", run.result);
+                    if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+                }
+                Ok(SelfhostIdeRequestOutcome::Diagnostics(diags)) => {
+                    println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
+                    ExitCode::from(1)
+                }
                 Err(e) => {
                     println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
-                    return ExitCode::from(1);
+                    ExitCode::from(1)
                 }
-            };
-            if !prog.diags.is_empty() {
-                println!("{}", serde_json::json!({"ok": false, "diagnostics": prog.diags}));
-                return ExitCode::from(1);
             }
-            let loader = ctx.source_loader();
-            let out = swap_cell_with(&mut prog, &loader, &pos[1], &pos[2], &pos[3], use_path.as_deref(), apply);
-            let ok = out["ok"].as_bool().unwrap_or(false);
-            println!("{}", out);
-            if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
         }
         other => {
             println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown refactor op '{}'; expected 'rename' or 'swap'", other)}));
@@ -2864,7 +3077,6 @@ fn cmd_refactor(rest: &[String]) -> ExitCode {
 
 fn resolve_json_arg(raw: &str) -> Result<String, String> {
     if raw == "@-" {
-        use std::io::Read;
         let mut buf = String::new();
         std::io::stdin()
             .read_to_string(&mut buf)
@@ -2889,7 +3101,6 @@ fn cmd_test(rest: &[String]) -> ExitCode {
     let mut expect_json_opt: Option<String> = None;
     let mut cases_arg_opt: Option<String> = None;
     let mut mock_file: Option<PathBuf> = None;
-    let mut frontend = default_frontend();
 
     let mut i = 1usize;
     if !rest[1].starts_with('-') {
@@ -2928,27 +3139,6 @@ fn cmd_test(rest: &[String]) -> ExitCode {
             mock_file = Some(PathBuf::from(&rest[i]));
         } else if let Some(v) = a.strip_prefix("--mock-cap=") {
             mock_file = Some(PathBuf::from(v));
-        } else if let Some(fe) = a.strip_prefix("--frontend=") {
-            match parse_frontend_val(fe) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if a == "--frontend" {
-            if i + 1 >= rest.len() {
-                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--frontend'"}));
-                return ExitCode::from(2);
-            }
-            i += 1;
-            match parse_frontend_val(&rest[i]) {
-                Ok(k) => frontend = k,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": e}));
-                    return ExitCode::from(2);
-                }
-            }
         } else {
             println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown or incomplete flag '{}' for dado test", a)}));
             return ExitCode::from(2);
@@ -2961,25 +3151,17 @@ fn cmd_test(rest: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let (ctx, mut prog) = match load_ctx_and_prog_with_frontend(file, frontend) {
+    let loaded = match load_ctx_and_prog(file) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
             return ExitCode::from(1);
         }
     };
-    let registry = match ctx.build_registry() {
-        Ok(r) => r,
-        Err(e) => {
-            println!("{}", serde_json::json!({"ok": false, "code": "CAP_REG", "msg": e}));
-            return ExitCode::from(1);
-        }
-    };
-    let report = check_program(&mut prog, &registry, false);
-    let mut diags = prog.diags.clone();
-    diags.extend(report.diags);
-    if !diags.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "diagnostics": diags}));
+    let ctx = loaded.ctx;
+    let prog = loaded.prog;
+    if !prog.diags.is_empty() {
+        println!("{}", serde_json::json!({"ok": false, "diagnostics": prog.diags}));
         return ExitCode::from(1);
     }
 
@@ -3308,7 +3490,8 @@ fn cmd_test(rest: &[String]) -> ExitCode {
 fn cmd_doc(rest: &[String]) -> ExitCode {
     let filter = rest.first().map(|s| s.as_str());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let ctx = ProjectContext::discover_from_dir(&cwd).unwrap_or_else(|_| ProjectContext::empty(cwd));
+    let ctx =
+        ProjectContext::discover_from_dir(&cwd).unwrap_or_else(|_| ProjectContext::empty(cwd));
     let registry = match ctx.build_registry() {
         Ok(r) => r,
         Err(e) => {
@@ -3339,4 +3522,86 @@ fn cmd_doc(rest: &[String]) -> ExitCode {
         })
     );
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_win_verbatim_prefix_preserves_unc() {
+        assert_eq!(
+            strip_win_verbatim_prefix(r"\\?\UNC\server\share\proj\main.dado"),
+            "//server/share/proj/main.dado"
+        );
+        assert_eq!(
+            strip_win_verbatim_prefix("//?/unc/Srv/Share/a.dado"),
+            "//Srv/Share/a.dado"
+        );
+        assert_eq!(
+            strip_win_verbatim_prefix(r"\\?\C:\proj\main.dado"),
+            "C:/proj/main.dado"
+        );
+        assert_eq!(
+            strip_win_verbatim_prefix(r"C:\foo\bar.dado"),
+            "C:/foo/bar.dado"
+        );
+    }
+
+    #[test]
+    fn test_strip_base_prefix_non_ascii_and_unc_and_dotdot() {
+        // Non-ASCII character 'İ' (U+0130, 2 UTF-8 bytes) expands to 3 bytes under to_lowercase();
+        // char-wise matching must never panic on UTF-8 slice boundaries.
+        assert_eq!(
+            strip_base_prefix("C:/\u{0130}stanbul/selfhost/main.dado", "C:/\u{0130}stanbul/").unwrap(),
+            "selfhost/main.dado"
+        );
+        assert_eq!(
+            strip_base_prefix("C:/\u{4e2d}\u{6587}/selfhost/main.dado", "C:/\u{4e2d}\u{6587}/").unwrap(),
+            "selfhost/main.dado"
+        );
+        // UNC verbatim path relativized against UNC base prefix
+        assert_eq!(
+            strip_base_prefix(
+                r"\\?\UNC\server\share\repo\selfhost\main.dado",
+                "//server/share/repo/"
+            )
+            .unwrap(),
+            "selfhost/main.dado"
+        );
+        // Unstripped UNC path must be rejected (starts with '//')
+        assert!(strip_base_prefix(r"\\?\UNC\other\share\main.dado", "//server/share/").is_err());
+        // Path traversal '..' segment must be rejected
+        assert!(strip_base_prefix("selfhost/../escape.dado", "").is_err());
+        assert!(strip_base_prefix("C:/repo/../secret.dado", "C:/repo/").is_err());
+    }
+
+    #[test]
+    fn test_canonicalize_bootstrap_ast_rejects_bad_uses() {
+        let base_mod = |use_path: &str| {
+            serde_json::json!({
+                "entry": "C:/repo/selfhost/main.dado",
+                "modules": {
+                    "C:/repo/selfhost/main.dado": {
+                        "file": "C:/repo/selfhost/main.dado",
+                        "uses": [{
+                            "path": use_path,
+                            "names": ["x"],
+                            "span": { "offset": 0, "len": 1, "line": 1, "col": 1 }
+                        }],
+                        "types": [],
+                        "fns": [],
+                        "cells": [],
+                        "wires": []
+                    }
+                }
+            })
+            .to_string()
+        };
+        assert!(canonicalize_bootstrap_ast(&base_mod("./cells/io.dado"), "C:/repo/").is_ok());
+        assert!(canonicalize_bootstrap_ast(&base_mod("@pkg/lib.dado"), "C:/repo/").is_err());
+        assert!(canonicalize_bootstrap_ast(&base_mod("/etc/passwd"), "C:/repo/").is_err());
+        assert!(canonicalize_bootstrap_ast(&base_mod("C:/abs/a.dado"), "C:/repo/").is_err());
+        assert!(canonicalize_bootstrap_ast(&base_mod("../../escape.dado"), "C:/repo/").is_err());
+    }
 }

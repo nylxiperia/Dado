@@ -1,11 +1,8 @@
 pub mod abi;
 pub mod ast;
 pub mod bytecode;
-pub mod checker;
 pub mod diag;
-pub mod lexer;
 pub mod loader;
-pub mod parser;
 pub mod profile;
 pub mod value;
 pub mod vm;

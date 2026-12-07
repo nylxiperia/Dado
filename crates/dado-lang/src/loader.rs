@@ -1,7 +1,6 @@
 use crate::ast::{CellDecl, EnumVariant, FnDecl, Module, TypeDecl, TypeExpr, WireDecl};
-use crate::diag::{Diagnostic, RepairReceipt, Span};
-use crate::parser::parse_source;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::diag::{Diagnostic, RepairReceipt};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Pure source-loading abstraction so `dado-lang` can run in-memory / WASM without requiring OS FS.
@@ -85,7 +84,13 @@ pub struct Program {
 
 fn norm_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
-    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let stripped_owned;
+    let stripped = if raw.len() >= 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(b"//?/unc/") {
+        stripped_owned = format!("//{}", &raw[8..]);
+        stripped_owned.as_str()
+    } else {
+        raw.strip_prefix("//?/").unwrap_or(&raw)
+    };
     let (prefix, body) = if stripped.len() >= 2 && stripped.as_bytes()[1] == b':' {
         let drive = &stripped[..2];
         let rest = &stripped[2..];
@@ -532,80 +537,4 @@ impl Program {
 
         self.rebuild_flat_compat();
     }
-}
-
-pub fn load_program(entry: &Path) -> Program {
-    load_program_with(&OsSourceLoader, entry)
-}
-
-pub fn load_program_with(loader: &dyn SourceLoader, entry: &Path) -> Program {
-    let abs_entry = loader.canonicalize(entry);
-    let mut prog = Program::empty(abs_entry.clone());
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
-    load_rec(loader, &abs_entry, &mut visiting, &mut visited, &mut prog);
-    prog.finalize_scopes(Some(loader));
-    prog
-}
-
-fn load_rec(
-    loader: &dyn SourceLoader,
-    path: &Path,
-    visiting: &mut HashSet<PathBuf>,
-    visited: &mut HashSet<PathBuf>,
-    prog: &mut Program,
-) {
-    let canon = loader.canonicalize(path);
-    if visited.contains(&canon) {
-        return;
-    }
-    if visiting.contains(&canon) {
-        prog.diags.push(Diagnostic::error(
-            "MOD001",
-            canon.display().to_string(),
-            Span::default(),
-            "cyclic module import detected",
-        ));
-        return;
-    }
-    visiting.insert(canon.clone());
-
-    let src = match loader.read_to_string(&canon) {
-        Ok(s) => s,
-        Err(e) => {
-            prog.diags.push(Diagnostic::error(
-                "MOD002",
-                canon.display().to_string(),
-                Span::default(),
-                format!("cannot read module: {}", e),
-            ));
-            visiting.remove(&canon);
-            return;
-        }
-    };
-
-    let parsed = parse_source(&canon.display().to_string(), &src);
-    prog.repairs.extend(parsed.repairs);
-    prog.diags.extend(parsed.diags);
-    let module = parsed.module;
-
-    for u in &module.uses {
-        let target = match loader.resolve_use(&canon, &u.path) {
-            Ok(p) => p,
-            Err(e) => {
-                prog.diags.push(Diagnostic::error(
-                    "MOD004",
-                    canon.display().to_string(),
-                    u.span,
-                    e,
-                ));
-                continue;
-            }
-        };
-        load_rec(loader, &target, visiting, visited, prog);
-    }
-
-    prog.modules.insert(canon.clone(), module);
-    visiting.remove(&canon);
-    visited.insert(canon);
 }

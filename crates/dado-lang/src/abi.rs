@@ -207,7 +207,7 @@ pub trait CapabilityHost {
     }
 }
 
-/// Zero-overhead optional runtime tracing hook consumed by `dado-ide` (`dado trace` time-travel debugger).
+/// Zero-overhead optional runtime tracing hook consumed by `dado trace` (time-travel debugger).
 pub trait TraceHook {
     fn is_active(&self) -> bool {
         false

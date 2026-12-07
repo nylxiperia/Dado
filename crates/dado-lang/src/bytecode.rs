@@ -2,7 +2,6 @@ use crate::abi::CapabilityRegistry;
 use crate::ast::*;
 use crate::loader::{ModuleScope, Program};
 use std::path::Path;
-use crate::parser::fmt_expr;
 use crate::value::{Value, intern_str};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1895,7 +1894,7 @@ impl<'a> Compiler<'a> {
             }
         }
         if self.trace_active {
-            let label = fmt_expr(right);
+            let label = short_expr_label(right);
             let sid = self.intern_string(&label);
             self.emit(
                 Op::TracePipe {
@@ -2732,5 +2731,48 @@ fn expr_contains_try(e: &Expr) -> bool {
             expr_contains_try(subject) || arms.iter().any(|a| expr_contains_try(&a.body))
         }
         _ => false,
+    }
+}
+
+/// Compact expression label used only by `Op::TracePipe` events (max ~48 chars downstream).
+fn short_expr_label(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Int(n) => n.to_string(),
+        ExprKind::Float(f) => f.to_string(),
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::None => "none".into(),
+        ExprKind::Str(s) => format!("\"{}\"", s),
+        ExprKind::FStr(_) => "f\"...\"".into(),
+        ExprKind::Ident(s) => s.clone(),
+        ExprKind::Field { target, field } => format!("{}.{}", short_expr_label(target), field),
+        ExprKind::Index { target, index } => {
+            format!("{}[{}]", short_expr_label(target), short_expr_label(index))
+        }
+        ExprKind::Call { callee, args, .. } => {
+            let a = args
+                .iter()
+                .map(|arg| match &arg.name {
+                    Some(n) => format!("{}: {}", n, short_expr_label(&arg.value)),
+                    None => short_expr_label(&arg.value),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}({})", short_expr_label(callee), a)
+        }
+        ExprKind::Try(inner) => format!("{}?", short_expr_label(inner)),
+        ExprKind::Lambda { params, .. } => format!("({}) => ...", params.join(", ")),
+        ExprKind::List(_) => "[...]".into(),
+        ExprKind::Record(_) => "{...}".into(),
+        ExprKind::Unary { op, expr } => {
+            let sym = match op {
+                UnaryOp::Neg => "-",
+                UnaryOp::Not => "!",
+            };
+            format!("{}{}", sym, short_expr_label(expr))
+        }
+        ExprKind::Binary { op, left, right } => {
+            format!("{} {} {}", short_expr_label(left), op.as_str(), short_expr_label(right))
+        }
+        _ => "<expr>".into(),
     }
 }
