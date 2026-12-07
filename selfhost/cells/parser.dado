@@ -1,0 +1,1784 @@
+// Self-hosted Dado Parser (written 100% in canonical Dado!)
+// Emits the exact serde JSON AST schema consumed directly by `dado run-ast` / `dado-lang` VM!
+use "./lexer.dado" { lex_tokens }
+
+type Token = { kind: str, val: any, line: int, end_line: int?, col: int, offset: int, len: int }
+type Diag = { code: str, file: str, line: int, col: int?, offset: int?, len: int?, msg: str }
+type RepairReceipt = { kind: str, file: str, line: int, from: str, to: str }
+type Span = { offset: int, len: int, line: int, col: int }
+type InfixInfo = { lbp: int, rbp: int, op: str }
+type ExpectRes = { pos: int, diags: list<Diag>, ok: bool }
+type MutPath = { root: str, path: list<any> }
+
+fn mk_span(tok: Token) -> Span {
+  { line: tok.line, col: tok.col, offset: tok.offset, len: tok.len }
+}
+
+fn span_merge(a: Span, b: Span) -> Span {
+  let end = b.offset + b.len
+  let mlen = if end >= a.offset { end - a.offset } else { a.len }
+  { line: a.line, col: a.col, offset: a.offset, len: mlen }
+}
+
+fn shift_span(sp: Span, delta_line: int, ecol: int, eoff: int) -> Span {
+  let new_col = if sp.line == 1 { ecol + sp.col - 1 } else { sp.col }
+  { line: sp.line + delta_line, col: new_col, offset: sp.offset + eoff, len: sp.len }
+}
+
+fn mk_diag(code: str, file: str, t: Token, msg: str) -> Diag {
+  { code:, file:, line: t.line, col: t.col, offset: t.offset, len: t.len, msg: }
+}
+
+fn mk_span_diag(code: str, file: str, sp: Span, msg: str) -> Diag {
+  { code:, file:, line: sp.line, col: sp.col, offset: sp.offset, len: sp.len, msg: }
+}
+
+fn shift_path_spans(path: list<any>, delta_line: int, ecol: int, eoff: int) -> list<any> {
+  if (delta_line == 0 && ecol <= 1 && eoff == 0) || path.len == 0 { ret path }
+  let mut res = []
+  for seg in path {
+    let tag = keys(seg)[0]
+    if tag == "Index" {
+      res.push({ Index: shift_expr_spans(seg["Index"], delta_line, ecol, eoff) })
+    } else {
+      res.push(seg)
+    }
+  }
+  res
+}
+
+fn shift_block_spans(b: any, delta_line: int, ecol: int, eoff: int) -> any {
+  if delta_line == 0 && ecol <= 1 && eoff == 0 { ret b }
+  let mut stmts = []
+  for s in b.stmts {
+    let tag = keys(s)[0]
+    if tag == "Let" {
+      let v = s["Let"]
+      stmts.push({ Let: { name: v.name, mutable: v.mutable, ty: v.ty, value: shift_expr_spans(v.value, delta_line, ecol, eoff), span: shift_span(v.span, delta_line, ecol, eoff) } })
+    } else if tag == "Assign" {
+      let v = s["Assign"]
+      stmts.push({ Assign: { name: v.name, path: shift_path_spans(v.path, delta_line, ecol, eoff), value: shift_expr_spans(v.value, delta_line, ecol, eoff), span: shift_span(v.span, delta_line, ecol, eoff) } })
+    } else if tag == "Push" {
+      let v = s["Push"]
+      stmts.push({ Push: { target: v.target, path: shift_path_spans(v.path, delta_line, ecol, eoff), value: shift_expr_spans(v.value, delta_line, ecol, eoff), span: shift_span(v.span, delta_line, ecol, eoff) } })
+    } else if tag == "IndexAssign" {
+      let v = s["IndexAssign"]
+      stmts.push({ IndexAssign: { target: v.target, index: shift_expr_spans(v.index, delta_line, ecol, eoff), value: shift_expr_spans(v.value, delta_line, ecol, eoff), span: shift_span(v.span, delta_line, ecol, eoff) } })
+    } else if tag == "Ret" {
+      let v = s["Ret"]
+      stmts.push({ Ret: { value: shift_expr_spans(v.value, delta_line, ecol, eoff), span: shift_span(v.span, delta_line, ecol, eoff) } })
+    } else if tag == "For" {
+      let v = s["For"]
+      stmts.push({ For: { var: v.var, iter: shift_expr_spans(v.iter, delta_line, ecol, eoff), body: shift_block_spans(v.body, delta_line, ecol, eoff), span: shift_span(v.span, delta_line, ecol, eoff) } })
+    } else if tag == "While" {
+      let v = s["While"]
+      stmts.push({ While: { cond: shift_expr_spans(v.cond, delta_line, ecol, eoff), body: shift_block_spans(v.body, delta_line, ecol, eoff), span: shift_span(v.span, delta_line, ecol, eoff) } })
+    } else if tag == "Break" {
+      let v = s["Break"]
+      stmts.push({ Break: { span: shift_span(v.span, delta_line, ecol, eoff) } })
+    } else if tag == "Continue" {
+      let v = s["Continue"]
+      stmts.push({ Continue: { span: shift_span(v.span, delta_line, ecol, eoff) } })
+    } else if tag == "Expr" {
+      stmts.push({ Expr: shift_expr_spans(s["Expr"], delta_line, ecol, eoff) })
+    } else {
+      stmts.push(s)
+    }
+  }
+  let tail = if b.tail != none { shift_expr_spans(b.tail, delta_line, ecol, eoff) } else { none }
+  { stmts:, tail:, span: shift_span(b.span, delta_line, ecol, eoff) }
+}
+
+fn shift_expr_spans(e: any, delta_line: int, ecol: int, eoff: int) -> any {
+  if delta_line == 0 && ecol <= 1 && eoff == 0 { ret e }
+  let sp = shift_span(e.span, delta_line, ecol, eoff)
+  if e.kind == "None" { ret { kind: "None", span: sp } }
+  let tag = keys(e.kind)[0]
+  if tag == "FStr" {
+    let mut parts = []
+    for p in e.kind["FStr"] {
+      if keys(p)[0] == "Expr" {
+        parts.push({ Expr: shift_expr_spans(p["Expr"], delta_line, ecol, eoff) })
+      } else {
+        parts.push(p)
+      }
+    }
+    ret { kind: { FStr: parts }, span: sp }
+  }
+  if tag == "List" {
+    let mut xs = []
+    for x in e.kind["List"] { xs.push(shift_expr_spans(x, delta_line, ecol, eoff)) }
+    ret { kind: { List: xs }, span: sp }
+  }
+  if tag == "Record" {
+    let mut es = []
+    for en in e.kind["Record"] {
+      let ek = keys(en)[0]
+      if ek == "Field" {
+        let fv = en["Field"]
+        es.push({ Field: [fv[0], shift_expr_spans(fv[1], delta_line, ecol, eoff)] })
+      } else if ek == "Spread" {
+        es.push({ Spread: shift_expr_spans(en["Spread"], delta_line, ecol, eoff) })
+      } else {
+        es.push(en)
+      }
+    }
+    ret { kind: { Record: es }, span: sp }
+  }
+  if tag == "Unary" {
+    let u = e.kind["Unary"]
+    ret { kind: { Unary: { op: u.op, expr: shift_expr_spans(u.expr, delta_line, ecol, eoff) } }, span: sp }
+  }
+  if tag == "Try" {
+    ret { kind: { Try: shift_expr_spans(e.kind["Try"], delta_line, ecol, eoff) }, span: sp }
+  }
+  if tag == "Field" {
+    let f = e.kind["Field"]
+    ret { kind: { Field: { target: shift_expr_spans(f.target, delta_line, ecol, eoff), field: f.field } }, span: sp }
+  }
+  if tag == "Binary" {
+    let b = e.kind["Binary"]
+    ret { kind: { Binary: { op: b.op, left: shift_expr_spans(b.left, delta_line, ecol, eoff), right: shift_expr_spans(b.right, delta_line, ecol, eoff) } }, span: sp }
+  }
+  if tag == "Index" {
+    let ix = e.kind["Index"]
+    ret { kind: { Index: { target: shift_expr_spans(ix.target, delta_line, ecol, eoff), index: shift_expr_spans(ix.index, delta_line, ecol, eoff) } }, span: sp }
+  }
+  if tag == "Slice" {
+    let sl = e.kind["Slice"]
+    let st = if sl.start != none { shift_expr_spans(sl.start, delta_line, ecol, eoff) } else { none }
+    let en = if sl.end != none { shift_expr_spans(sl.end, delta_line, ecol, eoff) } else { none }
+    ret { kind: { Slice: { target: shift_expr_spans(sl.target, delta_line, ecol, eoff), start: st, end: en } }, span: sp }
+  }
+  if tag == "Pop" {
+    let p = e.kind["Pop"]
+    ret { kind: { Pop: { target: p.target, path: shift_path_spans(p.path, delta_line, ecol, eoff) } }, span: sp }
+  }
+  if tag == "Remove" {
+    let r = e.kind["Remove"]
+    ret { kind: { Remove: { target: r.target, path: shift_path_spans(r.path, delta_line, ecol, eoff), key: shift_expr_spans(r.key, delta_line, ecol, eoff) } }, span: sp }
+  }
+  if tag == "Call" {
+    let c = e.kind["Call"]
+    let mut args = []
+    for a in c.args {
+      args.push({ name: a.name, value: shift_expr_spans(a.value, delta_line, ecol, eoff), span: shift_span(a.span, delta_line, ecol, eoff) })
+    }
+    ret { kind: { Call: { callee: shift_expr_spans(c.callee, delta_line, ecol, eoff), type_arg: c.type_arg, args: } }, span: sp }
+  }
+  if tag == "ErrVal" {
+    let ev = e.kind["ErrVal"]
+    let det = if ev.detail != none { shift_expr_spans(ev.detail, delta_line, ecol, eoff) } else { none }
+    ret { kind: { ErrVal: { code: shift_expr_spans(ev.code, delta_line, ecol, eoff), detail: det } }, span: sp }
+  }
+  if tag == "Lambda" {
+    let l = e.kind["Lambda"]
+    ret { kind: { Lambda: { params: l.params, body: shift_expr_spans(l.body, delta_line, ecol, eoff) } }, span: sp }
+  }
+  if tag == "If" {
+    let iv = e.kind["If"]
+    let eb = if iv.else_block != none { shift_block_spans(iv.else_block, delta_line, ecol, eoff) } else { none }
+    ret { kind: { If: { cond: shift_expr_spans(iv.cond, delta_line, ecol, eoff), then_block: shift_block_spans(iv.then_block, delta_line, ecol, eoff), else_block: eb } }, span: sp }
+  }
+  if tag == "Match" {
+    let mv = e.kind["Match"]
+    let mut arms = []
+    for a in mv.arms {
+      arms.push({ pat: a.pat, body: shift_expr_spans(a.body, delta_line, ecol, eoff), span: shift_span(a.span, delta_line, ecol, eoff) })
+    }
+    ret { kind: { Match: { subject: shift_expr_spans(mv.subject, delta_line, ecol, eoff), arms: } }, span: sp }
+  }
+  if tag == "Block" {
+    ret { kind: { Block: shift_block_spans(e.kind["Block"], delta_line, ecol, eoff) }, span: sp }
+  }
+  { kind: e.kind, span: sp }
+}
+
+fn tok_at(tokens: list<any>, pos: int) -> Token {
+  if pos < tokens.len {
+    ret tokens[pos]
+  }
+  tokens[tokens.len - 1]
+}
+
+fn scope_has(scopes: list<any>, name: str) -> bool {
+  let mut idx = scopes.len - 1
+  while idx >= 0 {
+    let sc = scopes[idx]
+    if sc[name] ?? false { ret true }
+    idx = idx - 1
+  }
+  false
+}
+
+fn scope_add(scopes: list<any>, name: str) -> list<any> {
+  if scopes.len == 0 { ret scopes }
+  let mut res = scopes
+  let last_idx = res.len - 1
+  res[last_idx][name] = true
+  res
+}
+
+fn scope_pop(scopes: list<any>) -> list<any> {
+  if scopes.len == 0 { ret scopes }
+  let mut res = scopes
+  res.pop()
+  res
+}
+
+fn is_ident_or_ctx(kind: str) -> bool {
+  match kind {
+    "Ident" => true,
+    "In" => true,
+    "Type" => true,
+    "Err" => true,
+    _ => false
+  }
+}
+
+fn edit_dist(a: str, b: str) -> int {
+  let ac = txt.chars(text: a)
+  let bc = txt.chars(text: b)
+  let al = ac.len
+  let bl = bc.len
+  let mut prev = []
+  let mut j = 0
+  while j <= bl {
+    prev.push(j)
+    j = j + 1
+  }
+  let mut i = 0
+  while i < al {
+    let mut curr = [i + 1]
+    j = 0
+    while j < bl {
+      let cost = if ac[i] == bc[j] { 0 } else { 1 }
+      let del_c = prev[j + 1] + 1
+      let ins_c = curr[j] + 1
+      let sub_c = prev[j] + cost
+      let mut best = del_c
+      if ins_c < best { best = ins_c }
+      if sub_c < best { best = sub_c }
+      curr.push(best)
+      j = j + 1
+    }
+    prev = curr
+    i = i + 1
+  }
+  prev[bl]
+}
+
+fn fmt_mut_path_str(root: str, path: list<any>) -> str {
+  let mut s = root
+  for seg in path {
+    let sk = keys(seg)[0]
+    if sk == "Field" {
+      s = s + "." + str(seg["Field"])
+    } else {
+      let idx = seg["Index"]
+      let ik = if idx.kind == "None" { "" } else { keys(idx.kind)[0] }
+      if ik == "Int" || ik == "Ident" {
+        s = s + "[" + str(idx.kind[ik]) + "]"
+      } else if ik == "Str" {
+        s = s + "[\"" + str(idx.kind[ik]) + "\"]"
+      } else {
+        s = s + "[...]"
+      }
+    }
+  }
+  s
+}
+
+fn infix_info(kind: str) -> InfixInfo? {
+  match kind {
+    "BangQ" => { lbp: 3, rbp: 4, op: "ErrFallback" },
+    "QuestionQ" => { lbp: 3, rbp: 4, op: "Coalesce" },
+    "OrOr" => { lbp: 5, rbp: 6, op: "Or" },
+    "AndAnd" => { lbp: 7, rbp: 8, op: "And" },
+    "EqEq" => { lbp: 9, rbp: 10, op: "Eq" },
+    "BangEq" => { lbp: 9, rbp: 10, op: "Ne" },
+    "Lt" => { lbp: 11, rbp: 12, op: "Lt" },
+    "Le" => { lbp: 11, rbp: 12, op: "Le" },
+    "Gt" => { lbp: 11, rbp: 12, op: "Gt" },
+    "Ge" => { lbp: 11, rbp: 12, op: "Ge" },
+    "Plus" => { lbp: 13, rbp: 14, op: "Add" },
+    "Minus" => { lbp: 13, rbp: 14, op: "Sub" },
+    "Star" => { lbp: 15, rbp: 16, op: "Mul" },
+    "Slash" => { lbp: 15, rbp: 16, op: "Div" },
+    "Percent" => { lbp: 15, rbp: 16, op: "Mod" },
+    "Pipe" => { lbp: 17, rbp: 18, op: "Pipe" },
+    _ => none
+  }
+}
+
+fn expect_tok(tokens: list<any>, pos: int, want: str, diags0: list<Diag>, file: str, msg: str) -> ExpectRes {
+  let t = tok_at(tokens, pos)
+  if t.kind == want {
+    ret { pos: pos + 1, diags: diags0, ok: true }
+  }
+  let mut diags = diags0
+  diags.push(mk_diag("SYN001", file, t, f"expected {msg}"))
+  { pos:, diags:, ok: false }
+}
+
+fn looks_like_generic_call(tokens: list<any>, pos: int) -> bool {
+  if tok_at(tokens, pos).kind != "Lt" { ret false }
+  let mut angle_depth = 0
+  let mut paren_depth = 0
+  let mut bracket_depth = 0
+  let mut brace_depth = 0
+  let mut k = 0
+  while pos + k < tokens.len && k <= 40 {
+    let tk = tok_at(tokens, pos + k).kind
+    let nested = paren_depth > 0 || bracket_depth > 0 || brace_depth > 0
+    if tk == "LParen" {
+      paren_depth = paren_depth + 1
+    } else if tk == "RParen" {
+      if paren_depth == 0 { ret false }
+      paren_depth = paren_depth - 1
+    } else if tk == "LBracket" {
+      bracket_depth = bracket_depth + 1
+    } else if tk == "RBracket" {
+      if bracket_depth == 0 { ret false }
+      bracket_depth = bracket_depth - 1
+    } else if tk == "LBrace" {
+      brace_depth = brace_depth + 1
+    } else if tk == "RBrace" {
+      if brace_depth == 0 { ret false }
+      brace_depth = brace_depth - 1
+    } else if tk == "Lt" && !nested {
+      angle_depth = angle_depth + 1
+    } else if tk == "Gt" && !nested {
+      angle_depth = angle_depth - 1
+      if angle_depth == 0 {
+        ret tok_at(tokens, pos + k + 1).kind == "LParen"
+      }
+    } else if tk == "AndAnd" || tk == "OrOr" || tk == "EqEq" || tk == "BangEq" || tk == "Le" || tk == "Ge" || tk == "Plus" || tk == "Minus" || tk == "Star" || tk == "Slash" || tk == "Percent" || tk == "Pipe" || tk == "FatArrow" || tk == "QuestionQ" || tk == "BangQ" || tk == "Eq" || tk == "Eof" {
+      ret false
+    }
+    k = k + 1
+  }
+  false
+}
+
+fn looks_like_record_lit(tokens: list<any>, pos: int) -> bool {
+  let k1 = tok_at(tokens, pos + 1).kind
+  if k1 == "RBrace" || k1 == "DotDotDot" { ret true }
+  let first_key = is_ident_or_ctx(k1) || k1 == "Str"
+  first_key && tok_at(tokens, pos + 2).kind == "Colon"
+}
+
+fn looks_like_paren_lambda(tokens: list<any>, pos: int) -> bool {
+  let mut k = 1
+  if tok_at(tokens, pos + k).kind == "RParen" {
+    ret tok_at(tokens, pos + k + 1).kind == "FatArrow"
+  }
+  while pos + k < tokens.len {
+    if tok_at(tokens, pos + k).kind != "Ident" { ret false }
+    k = k + 1
+    if tok_at(tokens, pos + k).kind == "Comma" {
+      k = k + 1
+      continue
+    }
+    ret tok_at(tokens, pos + k).kind == "RParen" && tok_at(tokens, pos + k + 1).kind == "FatArrow"
+  }
+  false
+}
+
+fn extract_path_raw(expr: any) -> MutPath? {
+  let mut rev_segs = []
+  let mut cur = expr
+  while true {
+    if cur == none || cur.kind == "None" { ret none }
+    let ks = keys(cur.kind)
+    if ks.len == 0 { ret none }
+    let tag = ks[0]
+    if tag == "Ident" {
+      ret { root: cur.kind["Ident"], path: rev_segs |> reverse() }
+    }
+    if tag == "Field" {
+      let fv = cur.kind["Field"]
+      rev_segs.push({ Field: fv.field })
+      cur = fv.target
+      continue
+    }
+    if tag == "Index" {
+      let iv = cur.kind["Index"]
+      rev_segs.push({ Index: iv.index })
+      cur = iv.target
+      continue
+    }
+    ret none
+  }
+  none
+}
+
+fn p_type_expr(tokens: list<any>, pos0: int, diags0: list<Diag>, file: str) -> any {
+  let mut pos = pos0
+  let mut diags = diags0
+  let tok = tok_at(tokens, pos)
+  let mut base = none
+
+  if tok.kind == "LBrace" {
+    pos = pos + 1
+    let mut fields = []
+    while tok_at(tokens, pos).kind != "RBrace" && tok_at(tokens, pos).kind != "Eof" {
+      let fn_tok = tok_at(tokens, pos)
+      pos = pos + 1
+      if tok_at(tokens, pos).kind == "Colon" { pos = pos + 1 }
+      let tr = p_type_expr(tokens, pos, diags, file)
+      pos = tr.pos
+      diags = tr.diags
+      fields.push([fn_tok.val, tr.node])
+      if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+    }
+    if tok_at(tokens, pos).kind == "RBrace" { pos = pos + 1 }
+    base = { Record: fields }
+  } else if tok.kind == "Ident" {
+    let name = tok.val
+    pos = pos + 1
+    if name == "int" {
+      let mut rng = none
+      if tok_at(tokens, pos).kind == "LParen" {
+        pos = pos + 1
+        let mut neg1 = false
+        if tok_at(tokens, pos).kind == "Minus" {
+          neg1 = true
+          pos = pos + 1
+        }
+        let t_lo = tok_at(tokens, pos)
+        if t_lo.kind != "Int" {
+          diags.push(mk_diag("SYN006", file, t_lo, "expected integer lower bound"))
+        } else {
+          pos = pos + 1
+          let lo = if neg1 { -t_lo.val } else { t_lo.val }
+          let dd = expect_tok(tokens, pos, "DotDot", diags, file, "'..' in int range")
+          pos = dd.pos
+          diags = dd.diags
+          let mut neg2 = false
+          if tok_at(tokens, pos).kind == "Minus" {
+            neg2 = true
+            pos = pos + 1
+          }
+          let t_hi = tok_at(tokens, pos)
+          if t_hi.kind != "Int" {
+            diags.push(mk_diag("SYN006", file, t_hi, "expected integer upper bound"))
+          } else {
+            pos = pos + 1
+            let hi = if neg2 { -t_hi.val } else { t_hi.val }
+            rng = [lo, hi]
+          }
+        }
+        let rp = expect_tok(tokens, pos, "RParen", diags, file, "')' closing int range")
+        pos = rp.pos
+        diags = rp.diags
+      }
+      base = { Int: rng }
+    } else if name == "float" {
+      base = "Float"
+    } else if name == "bool" {
+      base = "Bool"
+    } else if name == "str" {
+      let mut ne = false
+      if tok_at(tokens, pos).kind == "LParen" {
+        pos = pos + 1
+        if tok_at(tokens, pos).kind == "Ident" && tok_at(tokens, pos).val == "non_empty" {
+          ne = true
+          pos = pos + 1
+        }
+        if tok_at(tokens, pos).kind == "RParen" { pos = pos + 1 }
+      }
+      base = { Str: ne }
+    } else if name == "path" {
+      base = "Path"
+    } else if name == "any" {
+      base = "Any"
+    } else if name == "enum" {
+      let lp = expect_tok(tokens, pos, "LParen", diags, file, "'(' after enum")
+      pos = lp.pos
+      diags = lp.diags
+      if tok_at(tokens, pos).kind == "Bar" { pos = pos + 1 }
+      let first_k = tok_at(tokens, pos).kind
+      if first_k == "RParen" || first_k == "Eof" {
+        let rp = expect_tok(tokens, pos, "RParen", diags, file, "')' closing enum")
+        pos = rp.pos
+        diags = rp.diags
+        base = { Enum: [] }
+      } else if first_k == "Str" {
+        let mut vals = []
+        while tok_at(tokens, pos).kind != "RParen" && tok_at(tokens, pos).kind != "Eof" {
+          let et = tok_at(tokens, pos)
+          pos = pos + 1
+          if et.kind == "Str" {
+            vals.push(et.val)
+          } else if is_ident_or_ctx(et.kind) {
+            diags.push(mk_diag("SYN005", file, et, "cannot mix string literals and variant identifiers in enum"))
+          } else {
+            diags.push(mk_diag("SYN005", file, et, "expected string literal in enum"))
+          }
+          if tok_at(tokens, pos).kind == "Bar" { pos = pos + 1 }
+          if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+        }
+        let rp = expect_tok(tokens, pos, "RParen", diags, file, "')' closing enum")
+        pos = rp.pos
+        diags = rp.diags
+        base = { Enum: vals }
+      } else {
+        let mut variants = []
+        let mut seen_names = {}
+        while tok_at(tokens, pos).kind != "RParen" && tok_at(tokens, pos).kind != "Eof" {
+          let vt = tok_at(tokens, pos)
+          if vt.kind == "Str" {
+            pos = pos + 1
+            diags.push(mk_diag("SYN005", file, vt, "cannot mix string literals and variant identifiers in enum"))
+            if tok_at(tokens, pos).kind == "Bar" { pos = pos + 1 }
+            if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+            continue
+          }
+          if !is_ident_or_ctx(vt.kind) {
+            diags.push(mk_diag("SYN002", file, vt, "expected enum variant name"))
+            pos = pos + 1
+            if tok_at(tokens, pos).kind == "Bar" { pos = pos + 1 }
+            if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+            continue
+          }
+          let vname = str(vt.val)
+          pos = pos + 1
+          if seen_names[vname] ?? false {
+            diags.push(mk_diag("SYN005", file, vt, f"duplicate enum variant '{vname}'"))
+          }
+          seen_names[vname] = true
+          let mut payload = none
+          if tok_at(tokens, pos).kind == "LParen" {
+            pos = pos + 1
+            let pr = p_type_expr(tokens, pos, diags, file)
+            pos = pr.pos
+            diags = pr.diags
+            payload = pr.node
+            let rp = expect_tok(tokens, pos, "RParen", diags, file, "')' closing variant payload")
+            pos = rp.pos
+            diags = rp.diags
+          }
+          variants.push({ name: vname, payload: })
+          if tok_at(tokens, pos).kind == "Bar" { pos = pos + 1 }
+          if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+        }
+        let rp = expect_tok(tokens, pos, "RParen", diags, file, "')' closing enum")
+        pos = rp.pos
+        diags = rp.diags
+        base = { TaggedEnum: variants }
+      }
+    } else if name == "list" {
+      if tok_at(tokens, pos).kind == "Lt" { pos = pos + 1 }
+      let tr = p_type_expr(tokens, pos, diags, file)
+      pos = tr.pos
+      diags = tr.diags
+      if tok_at(tokens, pos).kind == "Gt" { pos = pos + 1 }
+      base = { List: tr.node }
+    } else if name == "map" {
+      if tok_at(tokens, pos).kind == "Lt" { pos = pos + 1 }
+      let kr = p_type_expr(tokens, pos, diags, file)
+      pos = kr.pos
+      diags = kr.diags
+      if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+      let vr = p_type_expr(tokens, pos, diags, file)
+      pos = vr.pos
+      diags = vr.diags
+      if tok_at(tokens, pos).kind == "Gt" { pos = pos + 1 }
+      base = { Map: [kr.node, vr.node] }
+    } else {
+      base = { Named: name }
+    }
+  } else {
+    diags.push(mk_diag("SYN005", file, tok, "expected type expression"))
+    base = "Any"
+  }
+
+  while true {
+    let nk = tok_at(tokens, pos).kind
+    if nk == "Question" {
+      pos = pos + 1
+      base = { Optional: base }
+    } else if nk == "Bang" {
+      pos = pos + 1
+      base = { Fallible: base }
+    } else {
+      break
+    }
+  }
+  { pos:, diags:, node: base }
+}
+
+fn p_field_specs(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>, repairs0: list<RepairReceipt>, file: str, allow_repairs: bool) -> any {
+  let mut pos = pos0
+  let mut scopes = scopes0
+  let mut diags = diags0
+  let mut repairs = repairs0
+  let mut specs = []
+  if tok_at(tokens, pos).kind == "LBrace" { pos = pos + 1 }
+  while tok_at(tokens, pos).kind != "RBrace" && tok_at(tokens, pos).kind != "Eof" {
+    let nt = tok_at(tokens, pos)
+    if !is_ident_or_ctx(nt.kind) {
+      diags.push(mk_diag("SYN002", file, nt, "expected field name"))
+      pos = pos + 1
+      continue
+    }
+    let fname = str(nt.val)
+    pos = pos + 1
+    if tok_at(tokens, pos).kind == "Colon" { pos = pos + 1 }
+    let tr = p_type_expr(tokens, pos, diags, file)
+    pos = tr.pos
+    diags = tr.diags
+    let mut def_e = none
+    if tok_at(tokens, pos).kind == "Eq" {
+      pos = pos + 1
+      let er = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      pos = er.pos
+      scopes = er.scopes
+      diags = er.diags
+      repairs = er.repairs
+      def_e = er.node
+    }
+    specs.push({ name: fname, ty: tr.node, default: def_e, span: mk_span(nt) })
+    if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+  }
+  if tok_at(tokens, pos).kind == "RBrace" { pos = pos + 1 }
+  { pos:, scopes:, diags:, repairs:, specs: }
+}
+
+fn p_block(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>, repairs0: list<RepairReceipt>, file: str, allow_repairs: bool) -> any {
+  let mut pos = pos0
+  let mut diags = diags0
+  let mut repairs = repairs0
+  let start_tok = tok_at(tokens, pos)
+  if start_tok.kind == "LBrace" { pos = pos + 1 }
+  let mut scopes = scopes0
+  scopes.push({})
+  let mut stmts = []
+  let mut tail = none
+  while tok_at(tokens, pos).kind != "RBrace" && tok_at(tokens, pos).kind != "Eof" {
+    let before = pos
+    let sr = p_stmt(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+    pos = sr.pos
+    diags = sr.diags
+    repairs = sr.repairs
+    if sr.node != none {
+      let sk = keys(sr.node)[0]
+      if sk == "Let" {
+        let ln = str(sr.node["Let"].name)
+        if ln != "" {
+          scopes[scopes.len - 1][ln] = true
+        }
+      }
+      if tok_at(tokens, pos).kind == "RBrace" && sk == "Expr" {
+        tail = sr.node["Expr"]
+        break
+      }
+      stmts.push(sr.node)
+    } else if pos == before {
+      pos = pos + 1
+    }
+  }
+  scopes.pop()
+  let rb = expect_tok(tokens, pos, "RBrace", diags, file, "'}' closing block")
+  { pos: rb.pos, scopes:, diags: rb.diags, repairs:, node: { stmts:, tail:, span: mk_span(start_tok) } }
+}
+
+fn p_stmt(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>, repairs0: list<RepairReceipt>, file: str, allow_repairs: bool) -> any {
+  let mut pos = pos0
+  let mut scopes = scopes0
+  let mut diags = diags0
+  let mut repairs = repairs0
+  let tok = tok_at(tokens, pos)
+  let mut eff_kind = tok.kind
+
+  // Contextual Tier 1 reflexes in statement position ONLY
+  if allow_repairs && tok.kind == "Ident" {
+    let w = str(tok.val)
+    let k1 = tok_at(tokens, pos + 1).kind
+    let k2 = tok_at(tokens, pos + 2).kind
+    if (w == "const" || w == "var" || w == "val") && k1 == "Ident" && (k2 == "Eq" || k2 == "Colon") {
+      repairs.push({ kind: "let_reflex", file:, line: tok.line, from: w, to: "let" })
+      eff_kind = "Let"
+    } else if w == "return" && k1 != "Eq" && k1 != "Dot" && k1 != "LParen" && k1 != "Comma" && k1 != "RBrace" {
+      repairs.push({ kind: "ret_reflex", file:, line: tok.line, from: "return", to: "ret" })
+      eff_kind = "Ret"
+    }
+  }
+
+  if eff_kind == "Let" {
+    pos = pos + 1
+    let mut is_mut = false
+    if tok_at(tokens, pos).kind == "Mut" {
+      is_mut = true
+      pos = pos + 1
+    }
+    let nt = tok_at(tokens, pos)
+    let mut lname = ""
+    if !is_ident_or_ctx(nt.kind) {
+      diags.push(mk_diag("SYN002", file, nt, "expected variable name"))
+      if nt.kind != "Colon" && nt.kind != "Eq" && nt.kind != "RBrace" && nt.kind != "Eof" {
+        pos = pos + 1
+      }
+    } else {
+      lname = str(nt.val)
+      pos = pos + 1
+    }
+    let mut ty = none
+    if tok_at(tokens, pos).kind == "Colon" {
+      pos = pos + 1
+      let tr = p_type_expr(tokens, pos, diags, file)
+      pos = tr.pos
+      diags = tr.diags
+      ty = tr.node
+    }
+    if tok_at(tokens, pos).kind == "Eq" { pos = pos + 1 }
+    let er = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+    pos = er.pos
+    diags = er.diags
+    repairs = er.repairs
+    ret { pos:, diags:, repairs:, node: { Let: { name: lname, mutable: is_mut, ty:, value: er.node, span: mk_span(tok) } } }
+  }
+
+  if eff_kind == "Ret" {
+    pos = pos + 1
+    let er = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+    ret { pos: er.pos, diags: er.diags, repairs: er.repairs, node: { Ret: { value: er.node, span: mk_span(tok) } } }
+  }
+
+  if eff_kind == "For" {
+    pos = pos + 1
+    let vt = tok_at(tokens, pos)
+    let mut vname = ""
+    if !is_ident_or_ctx(vt.kind) {
+      diags.push(mk_diag("SYN002", file, vt, "expected loop variable"))
+      if vt.kind != "In" && vt.kind != "LBrace" && vt.kind != "RBrace" && vt.kind != "Eof" {
+        pos = pos + 1
+      }
+    } else {
+      vname = str(vt.val)
+      pos = pos + 1
+    }
+    if tok_at(tokens, pos).kind == "In" { pos = pos + 1 }
+    let ir = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+    pos = ir.pos
+    diags = ir.diags
+    repairs = ir.repairs
+    let mut fscopes = scopes
+    fscopes.push({})
+    if vname != "" {
+      fscopes[fscopes.len - 1][vname] = true
+    }
+    let br = p_block(tokens, pos, fscopes, diags, repairs, file, allow_repairs)
+    ret { pos: br.pos, diags: br.diags, repairs: br.repairs, node: { For: { var: vname, iter: ir.node, body: br.node, span: mk_span(tok) } } }
+  }
+
+  if eff_kind == "While" {
+    pos = pos + 1
+    let cr = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+    let br = p_block(tokens, cr.pos, scopes, cr.diags, cr.repairs, file, allow_repairs)
+    ret { pos: br.pos, diags: br.diags, repairs: br.repairs, node: { While: { cond: cr.node, body: br.node, span: mk_span(tok) } } }
+  }
+
+  if eff_kind == "Break" {
+    ret { pos: pos + 1, diags:, repairs:, node: { Break: { span: mk_span(tok) } } }
+  }
+
+  if eff_kind == "Continue" {
+    ret { pos: pos + 1, diags:, repairs:, node: { Continue: { span: mk_span(tok) } } }
+  }
+
+  // Reassignment `x = expr` if declared, else Tier 1 `implicit_let` reflex
+  if tok.kind == "Ident" && tok_at(tokens, pos + 1).kind == "Eq" {
+    let name = str(tok.val)
+    pos = pos + 2
+    let vr = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+    if scope_has(scopes, name) {
+      ret { pos: vr.pos, diags: vr.diags, repairs: vr.repairs, node: { Assign: { name:, path: [], value: vr.node, span: mk_span(tok) } } }
+    }
+    if allow_repairs {
+      let mut out_repairs = vr.repairs
+      out_repairs.push({ kind: "implicit_let", file:, line: tok.line, from: f"{name}=", to: f"let {name}=" })
+      ret { pos: vr.pos, diags: vr.diags, repairs: out_repairs, node: { Let: { name:, mutable: false, ty: none, value: vr.node, span: mk_span(tok) } } }
+    }
+    ret { pos: vr.pos, diags: vr.diags, repairs: vr.repairs, node: { Assign: { name:, path: [], value: vr.node, span: mk_span(tok) } } }
+  }
+
+  let er = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+
+  // Path / index assignment: `ident ( .field | [expr] )+ = rhs`
+  if tok_at(tokens, er.pos).kind == "Eq" {
+    match extract_path_raw(er.node) {
+      some(mp) => {
+        if mp.path.len > 0 {
+          let vr = p_expr(tokens, er.pos + 1, scopes, er.diags, er.repairs, file, allow_repairs)
+          if mp.path.len == 1 && keys(mp.path[0])[0] == "Index" {
+            ret { pos: vr.pos, diags: vr.diags, repairs: vr.repairs, node: { IndexAssign: { target: mp.root, index: mp.path[0]["Index"], value: vr.node, span: er.node.span } } }
+          }
+          ret { pos: vr.pos, diags: vr.diags, repairs: vr.repairs, node: { Assign: { name: mp.root, path: mp.path, value: vr.node, span: er.node.span } } }
+        }
+      },
+      none => {}
+    }
+  }
+
+  // Mutable list push `path.push(v)` (Tier 1 synonym: `path.append(v)` on declared non-`fs` var with 1 positional arg)
+  if er.node.kind != "None" && keys(er.node.kind)[0] == "Call" {
+    let cv = er.node.kind["Call"]
+    if cv.type_arg == none && cv.callee.kind != "None" && keys(cv.callee.kind)[0] == "Field" {
+      let fv = cv.callee.kind["Field"]
+      match extract_path_raw(fv.target) {
+        some(mp) => {
+          if scope_has(scopes, mp.root) {
+            let is_push = fv.field == "push"
+            let is_append_syn = allow_repairs && fv.field == "append" && mp.root != "fs" && cv.args.len == 1 && cv.args[0].name == none
+            if is_push || is_append_syn {
+              let mut out_diags: list<Diag> = er.diags
+              let mut out_repairs: list<RepairReceipt> = er.repairs
+              if is_append_syn {
+                let pstr = fmt_mut_path_str(mp.root, mp.path)
+                out_repairs.push({ kind: "std_synonym", file:, line: er.node.span.line, from: f"{pstr}.append(...)", to: f"{pstr}.push(...)" })
+              }
+              let mut val_e = { kind: "None", span: er.node.span }
+              if cv.args.len == 1 && cv.args[0].name == none {
+                val_e = cv.args[0].value
+              } else {
+                let pstr = fmt_mut_path_str(mp.root, mp.path)
+                out_diags.push(mk_span_diag("SYN011", file, er.node.span, f"'{pstr}.push(value)' expects 1 positional argument"))
+                if cv.args.len > 0 {
+                  val_e = cv.args[0].value
+                }
+              }
+              ret { pos: er.pos, diags: out_diags, repairs: out_repairs, node: { Push: { target: mp.root, path: mp.path, value: val_e, span: er.node.span } } }
+            }
+          }
+        },
+        none => {}
+      }
+    }
+  }
+
+  { pos: er.pos, diags: er.diags, repairs: er.repairs, node: { Expr: er.node } }
+}
+
+fn p_expr(tokens: list<any>, pos: int, scopes: list<any>, diags: list<Diag>, repairs: list<RepairReceipt>, file: str, allow_repairs: bool) -> any {
+  p_bp(tokens, pos, 1, scopes, diags, repairs, file, allow_repairs)
+}
+
+fn p_call_args(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>, repairs0: list<RepairReceipt>, file: str, allow_repairs: bool) -> any {
+  let mut pos = pos0
+  let mut scopes = scopes0
+  let mut diags = diags0
+  let mut repairs = repairs0
+  let mut args = []
+  if tok_at(tokens, pos).kind == "LParen" { pos = pos + 1 }
+  while tok_at(tokens, pos).kind != "RParen" && tok_at(tokens, pos).kind != "Eof" {
+    let t0 = tok_at(tokens, pos)
+    let is_named = is_ident_or_ctx(t0.kind) && tok_at(tokens, pos + 1).kind == "Colon"
+    if is_named {
+      let aname = t0.val
+      pos = pos + 2
+      let nk = tok_at(tokens, pos).kind
+      let mut aval = none
+      if nk == "Comma" || nk == "RParen" {
+        aval = { kind: { Ident: aname }, span: mk_span(t0) }
+      } else {
+        let er = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+        pos = er.pos
+        scopes = er.scopes
+        diags = er.diags
+        repairs = er.repairs
+        aval = er.node
+      }
+      args.push({ name: aname, value: aval, span: mk_span(t0) })
+    } else {
+      let er = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      pos = er.pos
+      scopes = er.scopes
+      diags = er.diags
+      repairs = er.repairs
+      args.push({ name: none, value: er.node, span: er.node.span })
+    }
+    if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+  }
+  if tok_at(tokens, pos).kind == "RParen" { pos = pos + 1 }
+  { pos:, scopes:, diags:, repairs:, args: }
+}
+
+fn p_bp(tokens: list<any>, pos0: int, min_bp: int, scopes0: list<any>, diags0: list<Diag>, repairs0: list<RepairReceipt>, file: str, allow_repairs: bool) -> any {
+  let pr = p_prefix(tokens, pos0, scopes0, diags0, repairs0, file, allow_repairs)
+  let mut pos = pr.pos
+  let mut scopes = pr.scopes
+  let mut diags = pr.diags
+  let mut repairs = pr.repairs
+  let mut lhs = pr.node
+
+  while true {
+    let cur_tok = tok_at(tokens, pos)
+    let tk = cur_tok.kind
+    let prev_end_line = if pos > 0 {
+      let pt = tok_at(tokens, pos - 1)
+      pt["end_line"] ?? pt.line
+    } else {
+      0
+    }
+    let same_line = pos > 0 && cur_tok.line == prev_end_line
+    if tk == "Dot" {
+      pos = pos + 1
+      let ft = tok_at(tokens, pos)
+      if !is_ident_or_ctx(ft.kind) {
+        diags.push(mk_diag("SYN002", file, ft, "expected field name after '.'"))
+        break
+      }
+      pos = pos + 1
+      let next_same_line = tok_at(tokens, pos).line == ft.line
+      if (ft.val == "pop" || ft.val == "remove") && tok_at(tokens, pos).kind == "LParen" && next_same_line {
+        match extract_path_raw(lhs) {
+          some(mp) => {
+            if scope_has(scopes, mp.root) {
+              if ft.val == "pop" {
+                let ar = p_call_args(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+                pos = ar.pos
+                scopes = ar.scopes
+                diags = ar.diags
+                repairs = ar.repairs
+                if ar.args.len > 0 {
+                  diags.push(mk_diag("SYN011", file, ft, f"'{mp.root}.pop()' takes no arguments"))
+                }
+                lhs = { kind: { Pop: { target: mp.root, path: mp.path } }, span: lhs.span }
+                continue
+              }
+              if ft.val == "remove" {
+                let ar = p_call_args(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+                pos = ar.pos
+                scopes = ar.scopes
+                diags = ar.diags
+                repairs = ar.repairs
+                let mut key_e = { kind: "None", span: mk_span(ft) }
+                if ar.args.len == 1 && ar.args[0].name == none {
+                  key_e = ar.args[0].value
+                } else {
+                  diags.push(mk_diag("SYN011", file, ft, f"'{mp.root}.remove(key)' expects 1 positional key argument"))
+                  if ar.args.len > 0 {
+                    key_e = ar.args[0].value
+                  }
+                }
+                lhs = { kind: { Remove: { target: mp.root, path: mp.path, key: key_e } }, span: lhs.span }
+                continue
+              }
+            }
+          },
+          none => {}
+        }
+      }
+      lhs = { kind: { Field: { target: lhs, field: ft.val } }, span: span_merge(lhs.span, mk_span(ft)) }
+      continue
+    }
+    if tk == "LBracket" && same_line {
+      pos = pos + 1
+      if tok_at(tokens, pos).kind == "DotDot" {
+        pos = pos + 1
+        let mut end_e = none
+        if tok_at(tokens, pos).kind != "RBracket" {
+          let er = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+          pos = er.pos
+          scopes = er.scopes
+          diags = er.diags
+          repairs = er.repairs
+          end_e = er.node
+        }
+        let rb = expect_tok(tokens, pos, "RBracket", diags, file, "']' closing slice")
+        pos = rb.pos
+        diags = rb.diags
+        lhs = { kind: { Slice: { target: lhs, start: none, end: end_e } }, span: lhs.span }
+        continue
+      }
+      let ir = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      pos = ir.pos
+      scopes = ir.scopes
+      diags = ir.diags
+      repairs = ir.repairs
+      if tok_at(tokens, pos).kind == "DotDot" {
+        pos = pos + 1
+        let mut end_e = none
+        if tok_at(tokens, pos).kind != "RBracket" {
+          let er = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+          pos = er.pos
+          scopes = er.scopes
+          diags = er.diags
+          repairs = er.repairs
+          end_e = er.node
+        }
+        let rb = expect_tok(tokens, pos, "RBracket", diags, file, "']' closing slice")
+        pos = rb.pos
+        diags = rb.diags
+        lhs = { kind: { Slice: { target: lhs, start: ir.node, end: end_e } }, span: lhs.span }
+        continue
+      }
+      let rb = expect_tok(tokens, pos, "RBracket", diags, file, "']' closing index")
+      pos = rb.pos
+      diags = rb.diags
+      lhs = { kind: { Index: { target: lhs, index: ir.node } }, span: lhs.span }
+      continue
+    }
+    if tk == "Question" {
+      pos = pos + 1
+      lhs = { kind: { Try: lhs }, span: lhs.span }
+      continue
+    }
+    if tk == "Lt" && same_line && looks_like_generic_call(tokens, pos) {
+      pos = pos + 1
+      let tr = p_type_expr(tokens, pos, diags, file)
+      pos = tr.pos
+      diags = tr.diags
+      if tok_at(tokens, pos).kind == "Gt" { pos = pos + 1 }
+      let ar = p_call_args(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      pos = ar.pos
+      scopes = ar.scopes
+      diags = ar.diags
+      repairs = ar.repairs
+      lhs = { kind: { Call: { callee: lhs, type_arg: tr.node, args: ar.args } }, span: lhs.span }
+      continue
+    }
+    if tk == "LParen" && same_line {
+      let ar = p_call_args(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      pos = ar.pos
+      scopes = ar.scopes
+      diags = ar.diags
+      repairs = ar.repairs
+      if allow_repairs && lhs.kind != "None" && keys(lhs.kind)[0] == "Ident" && lhs.kind["Ident"] == "len" && !scope_has(scopes, "len") && ar.args.len == 1 && ar.args[0].name == none {
+        repairs.push({ kind: "std_synonym", file:, line: lhs.span.line, from: "len(x)", to: "x.len" })
+        lhs = { kind: { Field: { target: ar.args[0].value, field: "len" } }, span: lhs.span }
+        continue
+      }
+      lhs = { kind: { Call: { callee: lhs, type_arg: none, args: ar.args } }, span: lhs.span }
+      continue
+    }
+
+    // Contextual Tier 1 infix reflexes: `and` -> `&&`, `or` -> `||` (emit repair ONLY when consumed!)
+    let mut logic_reflex_to = ""
+    let mut eff_info = infix_info(tk)
+    if eff_info == none && allow_repairs && tk == "Ident" {
+      let w = str(cur_tok.val)
+      let nk = tok_at(tokens, pos + 1).kind
+      let next_ok = nk != "Eq" && nk != "RBrace" && nk != "RParen" && nk != "RBracket" && nk != "Comma" && nk != "Eof"
+      if (w == "and" || w == "or") && !scope_has(scopes, w) && next_ok {
+        if w == "and" {
+          eff_info = { lbp: 7, rbp: 8, op: "And" }
+          logic_reflex_to = "&&"
+        } else {
+          eff_info = { lbp: 5, rbp: 6, op: "Or" }
+          logic_reflex_to = "||"
+        }
+      }
+    }
+    let info = match eff_info {
+      some(v) => v,
+      none => { break }
+    }
+    if info.lbp < min_bp { break }
+    if logic_reflex_to != "" {
+      repairs.push({ kind: "logic_reflex", file:, line: cur_tok.line, from: str(cur_tok.val), to: logic_reflex_to })
+    }
+    pos = pos + 1
+    let rr = p_bp(tokens, pos, info.rbp, scopes, diags, repairs, file, allow_repairs)
+    pos = rr.pos
+    scopes = rr.scopes
+    diags = rr.diags
+    repairs = rr.repairs
+    lhs = { kind: { Binary: { op: info.op, left: lhs, right: rr.node } }, span: lhs.span }
+  }
+
+  { pos:, scopes:, diags:, repairs:, node: lhs }
+}
+
+fn p_match_pat(tokens: list<any>, pos0: int, diags0: list<Diag>, file: str) -> any {
+  let tok = tok_at(tokens, pos0)
+  let mut pos = pos0 + 1
+  let mut diags = diags0
+  if tok.kind == "None" { ret { pos:, diags:, pat: "None" } }
+  if tok.kind == "True" { ret { pos:, diags:, pat: { Bool: true } } }
+  if tok.kind == "False" { ret { pos:, diags:, pat: { Bool: false } } }
+  if tok.kind == "Int" { ret { pos:, diags:, pat: { Int: tok.val } } }
+  if tok.kind == "Minus" {
+    let nt = tok_at(tokens, pos)
+    if nt.kind != "Int" {
+      diags.push(mk_diag("SYN009", file, nt, "expected integer after '-' in match pattern"))
+      ret { pos:, diags:, pat: "Wild" }
+    }
+    pos = pos + 1
+    ret { pos:, diags:, pat: { Int: -nt.val } }
+  }
+  if tok.kind == "Str" { ret { pos:, diags:, pat: { Str: tok.val } } }
+  if tok.kind == "Err" {
+    if tok_at(tokens, pos).kind == "LParen" { pos = pos + 1 }
+    let bt = tok_at(tokens, pos)
+    let mut bname = "_"
+    if !is_ident_or_ctx(bt.kind) {
+      diags.push(mk_diag("SYN002", file, bt, "expected error binding"))
+      if bt.kind != "RParen" && bt.kind != "FatArrow" && bt.kind != "RBrace" && bt.kind != "Eof" {
+        pos = pos + 1
+      }
+    } else {
+      bname = str(bt.val)
+      pos = pos + 1
+    }
+    if tok_at(tokens, pos).kind == "RParen" { pos = pos + 1 }
+    ret { pos:, diags:, pat: { Err: bname } }
+  }
+  if tok.kind == "Ident" {
+    if tok.val != "_" && tok_at(tokens, pos).kind == "Dot" {
+      pos = pos + 1
+      let vt = tok_at(tokens, pos)
+      if !is_ident_or_ctx(vt.kind) {
+        diags.push(mk_diag("SYN002", file, vt, "expected variant name"))
+        ret { pos:, diags:, pat: "Wild" }
+      }
+      let vname = str(vt.val)
+      pos = pos + 1
+      let mut bind = none
+      if tok_at(tokens, pos).kind == "LParen" {
+        pos = pos + 1
+        let bt = tok_at(tokens, pos)
+        if !is_ident_or_ctx(bt.kind) {
+          diags.push(mk_diag("SYN002", file, bt, "expected variant binding"))
+        } else {
+          bind = str(bt.val)
+          pos = pos + 1
+        }
+        let rp = expect_tok(tokens, pos, "RParen", diags, file, "')' closing variant pattern")
+        pos = rp.pos
+        diags = rp.diags
+      }
+      ret { pos:, diags:, pat: { Variant: { enum_name: str(tok.val), variant: vname, bind: } } }
+    }
+    if tok.val == "_" { ret { pos:, diags:, pat: "Wild" } }
+    if tok.val == "ok" {
+      if tok_at(tokens, pos).kind == "LParen" { pos = pos + 1 }
+      let bt = tok_at(tokens, pos)
+      let mut bname = "_"
+      if !is_ident_or_ctx(bt.kind) {
+        diags.push(mk_diag("SYN002", file, bt, "expected ok binding"))
+        if bt.kind != "RParen" && bt.kind != "FatArrow" && bt.kind != "RBrace" && bt.kind != "Eof" {
+          pos = pos + 1
+        }
+      } else {
+        bname = str(bt.val)
+        pos = pos + 1
+      }
+      if tok_at(tokens, pos).kind == "RParen" { pos = pos + 1 }
+      ret { pos:, diags:, pat: { Ok: bname } }
+    }
+    if tok.val == "some" {
+      if tok_at(tokens, pos).kind == "LParen" { pos = pos + 1 }
+      let bt = tok_at(tokens, pos)
+      let mut bname = "_"
+      if !is_ident_or_ctx(bt.kind) {
+        diags.push(mk_diag("SYN002", file, bt, "expected some binding"))
+        if bt.kind != "RParen" && bt.kind != "FatArrow" && bt.kind != "RBrace" && bt.kind != "Eof" {
+          pos = pos + 1
+        }
+      } else {
+        bname = str(bt.val)
+        pos = pos + 1
+      }
+      if tok_at(tokens, pos).kind == "RParen" { pos = pos + 1 }
+      ret { pos:, diags:, pat: { Some: bname } }
+    }
+  }
+  diags.push(mk_diag("SYN009", file, tok, f"invalid match pattern '{tok.val}'"))
+  { pos:, diags:, pat: "Wild" }
+}
+
+fn p_if_after_kw(tokens: list<any>, pos0: int, sp: Span, scopes0: list<any>, diags0: list<Diag>, repairs0: list<RepairReceipt>, file: str, allow_repairs: bool) -> any {
+  let cr = p_expr(tokens, pos0, scopes0, diags0, repairs0, file, allow_repairs)
+  let tr = p_block(tokens, cr.pos, cr.scopes, cr.diags, cr.repairs, file, allow_repairs)
+  let mut pos = tr.pos
+  let mut scopes = tr.scopes
+  let mut diags = tr.diags
+  let mut repairs = tr.repairs
+  let mut else_block = none
+  if tok_at(tokens, pos).kind == "Else" {
+    pos = pos + 1
+    if tok_at(tokens, pos).kind == "If" {
+      let nr = p_prefix(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      pos = nr.pos
+      scopes = nr.scopes
+      diags = nr.diags
+      repairs = nr.repairs
+      else_block = { stmts: [], tail: nr.node, span: nr.node.span }
+    } else {
+      let er = p_block(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      pos = er.pos
+      scopes = er.scopes
+      diags = er.diags
+      repairs = er.repairs
+      else_block = er.node
+    }
+  } else if allow_repairs && tok_at(tokens, pos).kind == "Ident" && tok_at(tokens, pos).val == "elif" {
+    let et = tok_at(tokens, pos)
+    let esp = mk_span(et)
+    pos = pos + 1
+    repairs.push({ kind: "elif_reflex", file:, line: et.line, from: "elif", to: "else if" })
+    let nr = p_if_after_kw(tokens, pos, esp, scopes, diags, repairs, file, allow_repairs)
+    pos = nr.pos
+    scopes = nr.scopes
+    diags = nr.diags
+    repairs = nr.repairs
+    else_block = { stmts: [], tail: nr.node, span: esp }
+  }
+  { pos:, scopes:, diags:, repairs:, node: { kind: { If: { cond: cr.node, then_block: tr.node, else_block: } }, span: sp } }
+}
+
+fn p_prefix(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>, repairs0: list<RepairReceipt>, file: str, allow_repairs: bool) -> any {
+  let tok = tok_at(tokens, pos0)
+  let mut pos = pos0
+  let mut scopes = scopes0
+  let mut diags = diags0
+  let mut repairs = repairs0
+  let sp = mk_span(tok)
+
+  if tok.kind == "Int" { ret { pos: pos + 1, scopes:, diags:, repairs:, node: { kind: { Int: tok.val }, span: sp } } }
+  if tok.kind == "Float" { ret { pos: pos + 1, scopes:, diags:, repairs:, node: { kind: { Float: tok.val }, span: sp } } }
+  if tok.kind == "True" { ret { pos: pos + 1, scopes:, diags:, repairs:, node: { kind: { Bool: true }, span: sp } } }
+  if tok.kind == "False" { ret { pos: pos + 1, scopes:, diags:, repairs:, node: { kind: { Bool: false }, span: sp } } }
+  if tok.kind == "None" { ret { pos: pos + 1, scopes:, diags:, repairs:, node: { kind: "None", span: sp } } }
+  if tok.kind == "Str" { ret { pos: pos + 1, scopes:, diags:, repairs:, node: { kind: { Str: tok.val }, span: sp } } }
+
+  if tok.kind == "FStr" {
+    pos = pos + 1
+    let mut parts = []
+    for seg in tok.val {
+      if seg.kind == "Lit" {
+        parts.push({ Lit: seg.val })
+      } else {
+        let eline = seg.line ?? tok.line
+        let ecol = seg.col ?? 1
+        let eoff = seg.offset ?? 0
+        let delta = if eline > 1 { eline - 1 } else { 0 }
+        let sub_lex = lex_tokens(file, seg.val, allow_repairs)
+        for r in sub_lex.repairs {
+          repairs.push({ kind: r.kind, file: r.file, line: eline + r.line - 1, from: r.from, to: r.to })
+        }
+        for d in sub_lex.diags {
+          let ncol = if d.line == 1 && d.col != none { ecol + (d.col ?? 1) - 1 } else { d.col }
+          let noff = if d.offset != none { (d.offset ?? 0) + eoff } else { none }
+          diags.push({ code: d.code, file: d.file, line: eline + d.line - 1, col: ncol, offset: noff, len: d.len, msg: d.msg })
+        }
+        let sub_r = p_expr(sub_lex.tokens, 0, scopes, [], [], file, allow_repairs)
+        for r in sub_r.repairs {
+          repairs.push({ kind: r.kind, file: r.file, line: eline + r.line - 1, from: r.from, to: r.to })
+        }
+        for d in sub_r.diags {
+          let ncol = if d.line == 1 && d.col != none { ecol + (d.col ?? 1) - 1 } else { d.col }
+          let noff = if d.offset != none { (d.offset ?? 0) + eoff } else { none }
+          diags.push({ code: d.code, file: d.file, line: eline + d.line - 1, col: ncol, offset: noff, len: d.len, msg: d.msg })
+        }
+        if tok_at(sub_lex.tokens, sub_r.pos).kind != "Eof" {
+          diags.push(mk_diag("SYN010", file, tok, "unexpected trailing tokens in f-string interpolation"))
+        }
+        let shifted = shift_expr_spans(sub_r.node, delta, ecol, eoff)
+        parts.push({ Expr: shifted })
+      }
+    }
+    ret { pos:, scopes:, diags:, repairs:, node: { kind: { FStr: parts }, span: sp } }
+  }
+
+  if tok.kind == "Bang" {
+    let er = p_bp(tokens, pos + 1, 19, scopes, diags, repairs, file, allow_repairs)
+    ret { pos: er.pos, scopes: er.scopes, diags: er.diags, repairs: er.repairs, node: { kind: { Unary: { op: "Not", expr: er.node } }, span: sp } }
+  }
+
+  if tok.kind == "Minus" {
+    let er = p_bp(tokens, pos + 1, 19, scopes, diags, repairs, file, allow_repairs)
+    ret { pos: er.pos, scopes: er.scopes, diags: er.diags, repairs: er.repairs, node: { kind: { Unary: { op: "Neg", expr: er.node } }, span: sp } }
+  }
+
+  if tok.kind == "Err" {
+    pos = pos + 1
+    if tok_at(tokens, pos).kind == "LParen" { pos = pos + 1 }
+    let cr = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+    pos = cr.pos
+    scopes = cr.scopes
+    diags = cr.diags
+    repairs = cr.repairs
+    let mut detail = none
+    if tok_at(tokens, pos).kind == "Comma" {
+      pos = pos + 1
+      let dr = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      pos = dr.pos
+      scopes = dr.scopes
+      diags = dr.diags
+      repairs = dr.repairs
+      detail = dr.node
+    }
+    if tok_at(tokens, pos).kind == "RParen" { pos = pos + 1 }
+    ret { pos:, scopes:, diags:, repairs:, node: { kind: { ErrVal: { code: cr.node, detail: } }, span: sp } }
+  }
+
+  if tok.kind == "If" {
+    ret p_if_after_kw(tokens, pos + 1, sp, scopes, diags, repairs, file, allow_repairs)
+  }
+
+  if tok.kind == "Match" {
+    pos = pos + 1
+    let sr = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+    pos = sr.pos
+    scopes = sr.scopes
+    diags = sr.diags
+    repairs = sr.repairs
+    if tok_at(tokens, pos).kind == "LBrace" { pos = pos + 1 }
+    let mut arms = []
+    while tok_at(tokens, pos).kind != "RBrace" && tok_at(tokens, pos).kind != "Eof" {
+      let arm_tok = tok_at(tokens, pos)
+      let pr = p_match_pat(tokens, pos, diags, file)
+      pos = pr.pos
+      diags = pr.diags
+      let fa = expect_tok(tokens, pos, "FatArrow", diags, file, "'=>' in match arm")
+      pos = fa.pos
+      diags = fa.diags
+      scopes.push({})
+      if pr.pat != "None" && pr.pat != "Wild" {
+        let pk = keys(pr.pat)[0]
+        if pk == "Ok" || pk == "Err" || pk == "Some" {
+          let bn = str(pr.pat[pk])
+          if bn != "" && bn != "_" {
+            scopes[scopes.len - 1][bn] = true
+          }
+        } else if pk == "Variant" {
+          let vb = pr.pat["Variant"].bind
+          if vb != none && vb != "_" {
+            scopes[scopes.len - 1][str(vb)] = true
+          }
+        }
+      }
+      let br = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      pos = br.pos
+      scopes = scope_pop(br.scopes)
+      diags = br.diags
+      repairs = br.repairs
+      arms.push({ pat: pr.pat, body: br.node, span: mk_span(arm_tok) })
+      if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+    }
+    let rb = expect_tok(tokens, pos, "RBrace", diags, file, "'}' closing match")
+    ret { pos: rb.pos, scopes:, diags: rb.diags, repairs:, node: { kind: { Match: { subject: sr.node, arms: } }, span: sp } }
+  }
+
+  if tok.kind == "LBracket" {
+    pos = pos + 1
+    let mut items = []
+    while tok_at(tokens, pos).kind != "RBracket" && tok_at(tokens, pos).kind != "Eof" {
+      let ir = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      pos = ir.pos
+      scopes = ir.scopes
+      diags = ir.diags
+      repairs = ir.repairs
+      items.push(ir.node)
+      if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+    }
+    if tok_at(tokens, pos).kind == "RBracket" { pos = pos + 1 }
+    ret { pos:, scopes:, diags:, repairs:, node: { kind: { List: items }, span: sp } }
+  }
+
+  if tok.kind == "LBrace" {
+    if looks_like_record_lit(tokens, pos) {
+      pos = pos + 1
+      let mut entries = []
+      while tok_at(tokens, pos).kind != "RBrace" && tok_at(tokens, pos).kind != "Eof" {
+        if tok_at(tokens, pos).kind == "DotDotDot" {
+          pos = pos + 1
+          let sr = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+          pos = sr.pos
+          scopes = sr.scopes
+          diags = sr.diags
+          repairs = sr.repairs
+          entries.push({ Spread: sr.node })
+          if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+          continue
+        }
+        let kt = tok_at(tokens, pos)
+        let was_str = kt.kind == "Str"
+        let kname = kt.val
+        pos = pos + 1
+        if tok_at(tokens, pos).kind == "Colon" { pos = pos + 1 }
+        let nk = tok_at(tokens, pos).kind
+        let mut val_e = none
+        if !was_str && (nk == "Comma" || nk == "RBrace") {
+          val_e = { kind: { Ident: kname }, span: mk_span(kt) }
+        } else {
+          let vr = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+          pos = vr.pos
+          scopes = vr.scopes
+          diags = vr.diags
+          repairs = vr.repairs
+          val_e = vr.node
+        }
+        entries.push({ Field: [kname, val_e] })
+        if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+      }
+      if tok_at(tokens, pos).kind == "RBrace" { pos = pos + 1 }
+      ret { pos:, scopes:, diags:, repairs:, node: { kind: { Record: entries }, span: sp } }
+    }
+    let br = p_block(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+    ret { pos: br.pos, scopes: br.scopes, diags: br.diags, repairs: br.repairs, node: { kind: { Block: br.node }, span: sp } }
+  }
+
+  if tok.kind == "LParen" {
+    if looks_like_paren_lambda(tokens, pos) {
+      pos = pos + 1
+      let mut params = []
+      while tok_at(tokens, pos).kind != "RParen" && tok_at(tokens, pos).kind != "Eof" {
+        params.push(tok_at(tokens, pos).val)
+        pos = pos + 1
+        if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+      }
+      if tok_at(tokens, pos).kind == "RParen" { pos = pos + 1 }
+      if tok_at(tokens, pos).kind == "FatArrow" { pos = pos + 1 }
+      scopes.push({})
+      for p in params { scopes[scopes.len - 1][p] = true }
+      let br = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      let out_scopes = scope_pop(br.scopes)
+      ret { pos: br.pos, scopes: out_scopes, diags: br.diags, repairs: br.repairs, node: { kind: { Lambda: { params:, body: br.node } }, span: sp } }
+    }
+    pos = pos + 1
+    let ir = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+    pos = ir.pos
+    if tok_at(tokens, pos).kind == "RParen" { pos = pos + 1 }
+    ret { pos:, scopes: ir.scopes, diags: ir.diags, repairs: ir.repairs, node: ir.node }
+  }
+
+  if tok.kind == "Ident" {
+    let s = str(tok.val)
+    if allow_repairs {
+      if s == "True" || s == "False" {
+        let bv = s == "True"
+        repairs.push({ kind: "bool_reflex", file:, line: tok.line, from: s, to: if bv { "true" } else { "false" } })
+        ret { pos: pos + 1, scopes:, diags:, repairs:, node: { kind: { Bool: bv }, span: sp } }
+      }
+      if s == "None" || s == "null" || s == "nil" {
+        repairs.push({ kind: "none_reflex", file:, line: tok.line, from: s, to: "none" })
+        ret { pos: pos + 1, scopes:, diags:, repairs:, node: { kind: "None", span: sp } }
+      }
+      if s == "not" {
+        let nk = tok_at(tokens, pos + 1).kind
+        if nk == "Ident" || nk == "True" || nk == "False" || nk == "LParen" || nk == "Bang" {
+          repairs.push({ kind: "logic_reflex", file:, line: tok.line, from: "not", to: "!" })
+          let er = p_bp(tokens, pos + 1, 19, scopes, diags, repairs, file, allow_repairs)
+          ret { pos: er.pos, scopes: er.scopes, diags: er.diags, repairs: er.repairs, node: { kind: { Unary: { op: "Not", expr: er.node } }, span: sp } }
+        }
+      }
+    }
+    if tok_at(tokens, pos + 1).kind == "FatArrow" {
+      pos = pos + 2
+      scopes.push({})
+      scopes[scopes.len - 1][s] = true
+      let br = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      let out_scopes = scope_pop(br.scopes)
+      ret { pos: br.pos, scopes: out_scopes, diags: br.diags, repairs: br.repairs, node: { kind: { Lambda: { params: [s], body: br.node } }, span: sp } }
+    }
+    ret { pos: pos + 1, scopes:, diags:, repairs:, node: { kind: { Ident: s }, span: sp } }
+  }
+
+  diags.push(mk_diag("SYN008", file, tok, f"unexpected token '{tok.kind}' in expression"))
+  let next_pos = if tok.kind == "RBrace" || tok.kind == "RParen" || tok.kind == "RBracket" || tok.kind == "Eof" { pos } else { pos + 1 }
+  { pos: next_pos, scopes:, diags:, repairs:, node: { kind: "None", span: sp } }
+}
+
+cell parse_tokens {
+  in  { file: str = "input.dado", tokens: list<Token>, allow_repairs: bool = true }
+  out { module_ast: any, diags: list<Diag>, repairs: list<RepairReceipt> }
+  run {
+    let mut pos = 0
+    let mut diags: list<Diag> = []
+    let mut repairs: list<RepairReceipt> = []
+    let mut uses = []
+    let mut types = []
+    let mut fns = []
+    let mut cells = []
+    let mut wires = []
+
+    while tok_at(tokens, pos).kind != "Eof" {
+      let tok = tok_at(tokens, pos)
+      let mut eff_kind = tok.kind
+      let mut eff_val = str(tok.val)
+
+      // Contextual Tier 1 top-level reflexes & 1-edit keyword typo repair
+      if allow_repairs && tok.kind == "Ident" {
+        if eff_val == "def" || eff_val == "func" || eff_val == "function" {
+          repairs.push({ kind: "fn_reflex", file:, line: tok.line, from: eff_val, to: "fn" })
+          eff_kind = "Fn"
+          eff_val = "fn"
+        } else if eff_val != "cell" && eff_val != "wire" {
+          let mut matched = []
+          for kw in ["use", "type", "fn", "cell", "wire"] {
+            if edit_dist(eff_val, kw) == 1 {
+              matched.push(kw)
+            }
+          }
+          if matched.len == 1 {
+            let fixed = matched[0]
+            repairs.push({ kind: "kw_typo", file:, line: tok.line, from: eff_val, to: fixed })
+            eff_val = fixed
+            if fixed == "use" { eff_kind = "Use" }
+            else if fixed == "type" { eff_kind = "Type" }
+            else if fixed == "fn" { eff_kind = "Fn" }
+          }
+        }
+      }
+
+      if eff_kind == "Use" {
+        pos = pos + 1
+        let pt = tok_at(tokens, pos)
+        pos = pos + 1
+        let mut names = []
+        if tok_at(tokens, pos).kind == "LBrace" { pos = pos + 1 }
+        while tok_at(tokens, pos).kind != "RBrace" && tok_at(tokens, pos).kind != "Eof" {
+          names.push(tok_at(tokens, pos).val)
+          pos = pos + 1
+          if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+        }
+        if tok_at(tokens, pos).kind == "RBrace" { pos = pos + 1 }
+        uses.push({ path: pt.val, names:, span: mk_span(tok) })
+        continue
+      }
+
+      if eff_kind == "Type" {
+        pos = pos + 1
+        let nt = tok_at(tokens, pos)
+        pos = pos + 1
+        if tok_at(tokens, pos).kind == "Eq" { pos = pos + 1 }
+        let tr = p_type_expr(tokens, pos, diags, file)
+        pos = tr.pos
+        diags = tr.diags
+        types.push({ name: nt.val, ty: tr.node, span: mk_span(tok) })
+        continue
+      }
+
+      if eff_kind == "Fn" {
+        pos = pos + 1
+        let nt = tok_at(tokens, pos)
+        pos = pos + 1
+        if tok_at(tokens, pos).kind == "LParen" { pos = pos + 1 }
+        let mut params = []
+        let mut scopes = [{}]
+        while tok_at(tokens, pos).kind != "RParen" && tok_at(tokens, pos).kind != "Eof" {
+          let pt = tok_at(tokens, pos)
+          if !is_ident_or_ctx(pt.kind) {
+            diags.push(mk_diag("SYN002", file, pt, "expected param name"))
+            break
+          }
+          let pn = pt.val
+          pos = pos + 1
+          let mut pty = "Any"
+          if tok_at(tokens, pos).kind == "Colon" {
+            pos = pos + 1
+            let tr = p_type_expr(tokens, pos, diags, file)
+            pos = tr.pos
+            diags = tr.diags
+            pty = tr.node
+          }
+          params.push([pn, pty])
+          scopes[0][pn] = true
+          if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+        }
+        let rp = expect_tok(tokens, pos, "RParen", diags, file, "')' closing fn params")
+        pos = rp.pos
+        diags = rp.diags
+        let mut ret_ty = none
+        if tok_at(tokens, pos).kind == "Arrow" {
+          pos = pos + 1
+          let tr = p_type_expr(tokens, pos, diags, file)
+          pos = tr.pos
+          diags = tr.diags
+          ret_ty = tr.node
+        }
+        let br = p_block(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+        pos = br.pos
+        diags = br.diags
+        repairs = br.repairs
+        fns.push({ name: nt.val, params:, ret_ty:, body: br.node, span: mk_span(tok) })
+        continue
+      }
+
+      if eff_kind == "Ident" && eff_val == "cell" {
+        pos = pos + 1
+        let nt = tok_at(tokens, pos)
+        if !is_ident_or_ctx(nt.kind) {
+          diags.push(mk_diag("SYN002", file, nt, "expected cell name"))
+          continue
+        }
+        let cname_decl = str(nt.val)
+        pos = pos + 1
+        if tok_at(tokens, pos).kind == "LBrace" { pos = pos + 1 }
+        let mut caps = []
+        let mut inputs = []
+        let mut outputs = []
+        let mut run_blk = { stmts: [], tail: none, span: mk_span(tok) }
+        while tok_at(tokens, pos).kind != "RBrace" && tok_at(tokens, pos).kind != "Eof" {
+          let ct0 = tok_at(tokens, pos)
+          let ck = ct0.kind
+          let next_k = tok_at(tokens, pos + 1).kind
+          if ck == "Ident" && ct0.val == "cap" {
+            pos = pos + 1
+            let nxt = tok_at(tokens, pos)
+            let nxt2_k = tok_at(tokens, pos + 1).kind
+            let next_is_header = nxt.kind == "In" || (nxt.kind == "Ident" && (nxt.val == "out" || nxt.val == "run") && nxt2_k == "LBrace")
+            if nxt.line != ct0.line || next_is_header || !is_ident_or_ctx(nxt.kind) {
+              diags.push(mk_diag("SYN002", file, nxt, "expected capability name after 'cap'"))
+            } else {
+              while true {
+                let ct = tok_at(tokens, pos)
+                if !is_ident_or_ctx(ct.kind) {
+                  diags.push(mk_diag("SYN002", file, ct, "expected capability name"))
+                  break
+                }
+                let mut cname = str(ct.val)
+                pos = pos + 1
+                while tok_at(tokens, pos).kind == "Dot" {
+                  pos = pos + 1
+                  let st = tok_at(tokens, pos)
+                  if !is_ident_or_ctx(st.kind) {
+                    diags.push(mk_diag("SYN002", file, st, "expected capability sub-name"))
+                    break
+                  }
+                  cname = cname + "." + str(st.val)
+                  pos = pos + 1
+                }
+                caps.push([cname, mk_span(ct)])
+                if tok_at(tokens, pos).kind == "Comma" {
+                  pos = pos + 1
+                } else {
+                  break
+                }
+              }
+            }
+          } else if ck == "In" {
+            pos = pos + 1
+            let fr = p_field_specs(tokens, pos, [{}], diags, repairs, file, allow_repairs)
+            pos = fr.pos
+            diags = fr.diags
+            repairs = fr.repairs
+            inputs = fr.specs
+          } else if ck == "Ident" && ct0.val == "out" && next_k == "LBrace" {
+            pos = pos + 1
+            let fr = p_field_specs(tokens, pos, [{}], diags, repairs, file, allow_repairs)
+            pos = fr.pos
+            diags = fr.diags
+            repairs = fr.repairs
+            outputs = fr.specs
+          } else if ck == "Ident" && ct0.val == "run" && next_k == "LBrace" {
+            pos = pos + 1
+            let mut scopes = [{}]
+            for inp in inputs { scopes[0][str(inp.name)] = true }
+            let br = p_block(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+            pos = br.pos
+            diags = br.diags
+            repairs = br.repairs
+            run_blk = br.node
+          } else {
+            diags.push(mk_diag("SYN007", file, ct0, "expected 'cap', 'in', 'out', or 'run' inside cell"))
+            pos = pos + 1
+          }
+        }
+        let rb = expect_tok(tokens, pos, "RBrace", diags, file, "'}' closing cell")
+        pos = rb.pos
+        diags = rb.diags
+        cells.push({ name: cname_decl, caps:, inputs:, outputs:, run: run_blk, span: mk_span(tok) })
+        continue
+      }
+
+      if eff_kind == "Ident" && eff_val == "wire" {
+        pos = pos + 1
+        let nt = tok_at(tokens, pos)
+        if !is_ident_or_ctx(nt.kind) {
+          diags.push(mk_diag("SYN002", file, nt, "expected wire name"))
+          continue
+        }
+        let wname_decl = str(nt.val)
+        pos = pos + 1
+        if tok_at(tokens, pos).kind == "LBrace" { pos = pos + 1 }
+        let mut inputs = []
+        let mut outputs = []
+        let mut has_in = false
+        let mut has_out = false
+        let mut has_run = false
+        let mut stmts = []
+        let mut tail = none
+        let mut scopes = [{}]
+        while tok_at(tokens, pos).kind != "RBrace" && tok_at(tokens, pos).kind != "Eof" {
+          let wt0 = tok_at(tokens, pos)
+          let wk = wt0.kind
+          let wnext = tok_at(tokens, pos + 1)
+          let wnext_k = wnext.kind
+          let same_hdr_line = wt0.line == wnext.line
+          if stmts.len == 0 && !has_in && wk == "In" && wnext_k == "LBrace" && same_hdr_line {
+            has_in = true
+            pos = pos + 1
+            let fr = p_field_specs(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+            pos = fr.pos
+            diags = fr.diags
+            repairs = fr.repairs
+            inputs = fr.specs
+            for inp in inputs { scopes[0][str(inp.name)] = true }
+            continue
+          }
+          if stmts.len == 0 && !has_out && wk == "Ident" && wt0.val == "out" && wnext_k == "LBrace" && same_hdr_line {
+            has_out = true
+            pos = pos + 1
+            let fr = p_field_specs(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+            pos = fr.pos
+            diags = fr.diags
+            repairs = fr.repairs
+            outputs = fr.specs
+            continue
+          }
+          if allow_repairs && stmts.len == 0 && !has_run && wk == "Ident" && wt0.val == "run" && wnext_k == "LBrace" && same_hdr_line {
+            has_run = true
+            pos = pos + 1
+            repairs.push({ kind: "wire_unwrap_run", file:, line: wt0.line, from: "run{...}", to: "..." })
+            let br = p_block(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+            pos = br.pos
+            diags = br.diags
+            repairs = br.repairs
+            for bs in br.node.stmts { stmts.push(bs) }
+            tail = br.node.tail
+            continue
+          }
+          let before = pos
+          let sr = p_stmt(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+          pos = sr.pos
+          diags = sr.diags
+          repairs = sr.repairs
+          if sr.node != none {
+            let sk = keys(sr.node)[0]
+            if sk == "Let" {
+              let ln = str(sr.node["Let"].name)
+              if ln != "" {
+                scopes[scopes.len - 1][ln] = true
+              }
+            }
+            if tok_at(tokens, pos).kind == "RBrace" && sk == "Expr" {
+              tail = sr.node["Expr"]
+              break
+            }
+            stmts.push(sr.node)
+          } else if pos == before {
+            pos = pos + 1
+          }
+        }
+        let rb = expect_tok(tokens, pos, "RBrace", diags, file, "'}' closing wire")
+        pos = rb.pos
+        diags = rb.diags
+        let wsp = mk_span(tok)
+        wires.push({ name: wname_decl, inputs:, outputs:, body: { stmts:, tail:, span: wsp }, span: wsp })
+        continue
+      }
+
+      diags.push(mk_diag("SYN003", file, tok, f"unexpected top-level token '{tok.kind}'"))
+      pos = pos + 1
+    }
+
+    let module_ast = { file:, uses:, types:, fns:, cells:, wires: }
+    { module_ast:, diags:, repairs: }
+  }
+}

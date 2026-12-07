@@ -1,0 +1,11 @@
+use "../types.dado" { Item }
+
+cell source_local {
+  cap fs.read
+  in  { path: path }
+  out { items: list<Item> }
+  run {
+    let raw = fs.read(path:)?
+    { items: data.from_json<list<Item>>(text: raw)? }
+  }
+}

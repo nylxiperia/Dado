@@ -1,0 +1,13 @@
+use "./types.dado" { Item }
+use "./cells/source_local.dado" { source_local }
+use "./cells/ranker.dado" { ranker }
+
+wire digest {
+  in  { path: path, top: int(1..100) = 2 }
+  out { picked: list<Item> }
+
+  let s = source_local(path:)?
+  if s.items.len == 0 { ret { picked: [] } }
+  let r = ranker(items: s.items, top:)?
+  { picked: r.picked }
+}

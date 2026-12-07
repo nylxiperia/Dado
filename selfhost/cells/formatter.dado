@@ -1,0 +1,525 @@
+// Self-hosted Canonical Dado Source Formatter (written 100% in Dado!)
+
+fn make_indent(n: int) -> str {
+  let mut res = ""
+  let mut i = 0
+  while i < n {
+    res = res + "  "
+    i = i + 1
+  }
+  res
+}
+
+fn escape_str(s: str) -> str {
+  let mut res = txt.replace(text: s, from: "\\", to: "\\\\")
+  res = txt.replace(text: res, from: "\"", to: "\\\"")
+  res = txt.replace(text: res, from: "\n", to: "\\n")
+  res = txt.replace(text: res, from: "\r", to: "\\r")
+  res = txt.replace(text: res, from: "\t", to: "\\t")
+  res = txt.replace(text: res, from: "\b", to: "\\b")
+  res = txt.replace(text: res, from: "\f", to: "\\f")
+  res
+}
+
+fn escape_fstr_lit(s: str) -> str {
+  let mut res = escape_str(s)
+  res = txt.replace(text: res, from: "{", to: "{{")
+  res = txt.replace(text: res, from: "}", to: "}}")
+  res
+}
+
+fn is_reserved_kw(s: str) -> bool {
+  match s {
+    "use" => true, "type" => true, "fn" => true,
+    "in" => true,
+    "let" => true, "mut" => true, "if" => true, "else" => true, "match" => true,
+    "for" => true, "while" => true, "break" => true, "continue" => true,
+    "ret" => true, "err" => true, "true" => true, "false" => true, "none" => true,
+    _ => false
+  }
+}
+
+fn is_ident_key(s: str) -> bool {
+  if s.len == 0 || is_reserved_kw(s) { ret false }
+  let chs = txt.chars(s)
+  let mut idx = 0
+  while idx < chs.len {
+    let code = txt.char_code(chs[idx])
+    let is_alpha = (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95
+    let is_digit = code >= 48 && code <= 57
+    if idx == 0 {
+      if !is_alpha { ret false }
+    } else {
+      if !is_alpha && !is_digit { ret false }
+    }
+    idx = idx + 1
+  }
+  true
+}
+
+fn fmt_type(ty: any) -> str {
+  if ty == none { ret "any" }
+  if ty == "Float" { ret "float" }
+  if ty == "Bool" { ret "bool" }
+  if ty == "Path" { ret "path" }
+  if ty == "Any" { ret "any" }
+  let ks = keys(ty)
+  if ks.len == 0 { ret "any" }
+  let tag = ks[0]
+  let v = ty[tag]
+  if tag == "Int" {
+    if v == none { ret "int" }
+    ret f"int({v[0]}..{v[1]})"
+  }
+  if tag == "Str" {
+    if v == true { ret "str(non_empty)" }
+    ret "str"
+  }
+  if tag == "Enum" {
+    let quoted = v |> map(item => "\"" + escape_str(item) + "\"")
+    let joined = txt.join(items: quoted, sep: "|")
+    ret f"enum({joined})"
+  }
+  if tag == "TaggedEnum" {
+    let mut parts = []
+    for vr in v {
+      if vr.payload != none {
+        parts.push(f"{vr.name}({fmt_type(vr.payload)})")
+      } else {
+        parts.push(str(vr.name))
+      }
+    }
+    let joined = txt.join(items: parts, sep: " | ")
+    ret f"enum({joined})"
+  }
+  if tag == "List" { ret f"list<{fmt_type(v)}>" }
+  if tag == "Map" { ret f"map<{fmt_type(v[0])}, {fmt_type(v[1])}>" }
+  if tag == "Record" {
+    let parts = v |> map(pair => f"{pair[0]}: {fmt_type(pair[1])}")
+    let joined = txt.join(items: parts, sep: ", ")
+    ret "{ " + joined + " }"
+  }
+  if tag == "Named" { ret str(v) }
+  if tag == "Optional" { ret f"{fmt_type(v)}?" }
+  if tag == "Fallible" { ret f"{fmt_type(v)}!" }
+  "any"
+}
+
+fn fmt_binop(op: str) -> str {
+  match op {
+    "Or" => "||",
+    "And" => "&&",
+    "Eq" => "==",
+    "Ne" => "!=",
+    "Lt" => "<",
+    "Le" => "<=",
+    "Gt" => ">",
+    "Ge" => ">=",
+    "Add" => "+",
+    "Sub" => "-",
+    "Mul" => "*",
+    "Div" => "/",
+    "Mod" => "%",
+    "Coalesce" => "??",
+    "ErrFallback" => "!?",
+    "Pipe" => "|>",
+    _ => "+"
+  }
+}
+
+fn fmt_pat(p: any) -> str {
+  if p == "None" { ret "none" }
+  if p == "Wild" { ret "_" }
+  let ks = keys(p)
+  if ks.len == 0 { ret "_" }
+  let tag = ks[0]
+  let v = p[tag]
+  if tag == "Ok" { ret f"ok({v})" }
+  if tag == "Err" { ret f"err({v})" }
+  if tag == "Some" { ret f"some({v})" }
+  if tag == "Str" { ret "\"" + escape_str(v) + "\"" }
+  if tag == "Int" { ret str(v) }
+  if tag == "Bool" { ret str(v) }
+  if tag == "Variant" {
+    if v.bind != none { ret f"{v.enum_name}.{v.variant}({v.bind})" }
+    ret f"{v.enum_name}.{v.variant}"
+  }
+  "_"
+}
+
+fn expr_tag(e: any) -> str {
+  if e == none { ret "None" }
+  let k = e.kind
+  if k == "None" { ret "None" }
+  let ks = keys(k)
+  if ks.len == 0 { ret "None" }
+  ks[0]
+}
+
+fn needs_paren_in_binary(e: any) -> bool {
+  let tag = expr_tag(e)
+  tag == "Binary" || tag == "Lambda"
+}
+
+fn needs_paren_in_postfix(e: any) -> bool {
+  let tag = expr_tag(e)
+  tag == "Binary" || tag == "Lambda" || tag == "Unary"
+}
+
+fn is_pipe_expr(e: any) -> bool {
+  if expr_tag(e) != "Binary" { ret false }
+  e.kind["Binary"].op == "Pipe"
+}
+
+fn fmt_mut_path(root: str, path: any, indent: int) -> str {
+  let mut res = root
+  let segs = path ?? []
+  for seg in segs {
+    let sk = keys(seg)[0]
+    if sk == "Field" {
+      res = res + "." + str(seg["Field"])
+    } else {
+      res = res + "[" + fmt_expr(seg["Index"], indent) + "]"
+    }
+  }
+  res
+}
+
+fn fmt_expr(e: any, indent: int) -> str {
+  if e == none { ret "none" }
+  let k = e.kind
+  if k == "None" { ret "none" }
+  let ks = keys(k)
+  if ks.len == 0 { ret "none" }
+  let tag = ks[0]
+  let v = k[tag]
+
+  if tag == "Int" { ret str(v) }
+  if tag == "Float" {
+    let s = str(v)
+    if !txt.contains(text: s, sub: ".") && !txt.contains(text: s, sub: "e") && !txt.contains(text: s, sub: "E") {
+      ret s + ".0"
+    }
+    ret s
+  }
+  if tag == "Bool" { ret str(v) }
+  if tag == "Str" { ret "\"" + escape_str(v) + "\"" }
+  if tag == "Ident" { ret str(v) }
+
+  if tag == "FStr" {
+    let mut parts = []
+    for p in v {
+      let pk = keys(p)[0]
+      if pk == "Lit" {
+        parts.push(escape_fstr_lit(p["Lit"]))
+      } else {
+        let sub_s = fmt_expr(p["Expr"], indent)
+        if txt.starts_with(text: sub_s, prefix: "{") || txt.ends_with(text: sub_s, suffix: "}") {
+          parts.push("{ " + sub_s + " }")
+        } else {
+          parts.push("{" + sub_s + "}")
+        }
+      }
+    }
+    let body = txt.join(items: parts, sep: "")
+    ret "f\"" + body + "\""
+  }
+
+  if tag == "List" {
+    let items = v |> map(x => fmt_expr(x, indent))
+    let joined = txt.join(items:, sep: ", ")
+    ret "[" + joined + "]"
+  }
+
+  if tag == "Record" {
+    if v.len == 0 { ret "{}" }
+    let mut parts = []
+    for ent in v {
+      let ek = keys(ent)[0]
+      if ek == "Spread" {
+        let sp_s = fmt_expr(ent["Spread"], indent)
+        parts.push("..." + sp_s)
+      } else {
+        let pair = ent["Field"]
+        let fk = pair[0]
+        let fv = pair[1]
+        let key_s = if is_ident_key(fk) { fk } else { "\"" + escape_str(fk) + "\"" }
+        parts.push(f"{key_s}: {fmt_expr(fv, indent)}")
+      }
+    }
+    let joined = txt.join(items: parts, sep: ", ")
+    ret "{ " + joined + " }"
+  }
+
+  if tag == "Unary" {
+    let op_s = if v.op == "Not" { "!" } else { "-" }
+    let sub = fmt_expr(v.expr, indent)
+    if needs_paren_in_binary(v.expr) {
+      ret f"{op_s}({sub})"
+    }
+    ret f"{op_s}{sub}"
+  }
+
+  if tag == "Binary" {
+    let ls = fmt_expr(v.left, indent)
+    let rs = fmt_expr(v.right, indent)
+    let l_paren = if v.op == "Pipe" {
+      needs_paren_in_postfix(v.left) && !is_pipe_expr(v.left)
+    } else {
+      needs_paren_in_binary(v.left)
+    }
+    let lout = if l_paren { f"({ls})" } else { ls }
+    let rout = if needs_paren_in_binary(v.right) { f"({rs})" } else { rs }
+    ret f"{lout} {fmt_binop(v.op)} {rout}"
+  }
+
+  if tag == "Field" {
+    let ts = fmt_expr(v.target, indent)
+    if needs_paren_in_postfix(v.target) {
+      ret f"({ts}).{v.field}"
+    }
+    ret f"{ts}.{v.field}"
+  }
+
+  if tag == "Index" {
+    let ts = fmt_expr(v.target, indent)
+    let idx_s = fmt_expr(v.index, indent)
+    if needs_paren_in_postfix(v.target) {
+      ret f"({ts})[{idx_s}]"
+    }
+    ret f"{ts}[{idx_s}]"
+  }
+
+  if tag == "Slice" {
+    let ts = fmt_expr(v.target, indent)
+    let ss = if v.start != none { fmt_expr(v.start, indent) } else { "" }
+    let es = if v.end != none { fmt_expr(v.end, indent) } else { "" }
+    if needs_paren_in_postfix(v.target) {
+      ret f"({ts})[{ss}..{es}]"
+    }
+    ret f"{ts}[{ss}..{es}]"
+  }
+
+  if tag == "Pop" {
+    ret f"{fmt_mut_path(str(v.target), v["path"], indent)}.pop()"
+  }
+
+  if tag == "Remove" {
+    ret f"{fmt_mut_path(str(v.target), v["path"], indent)}.remove({fmt_expr(v.key, indent)})"
+  }
+
+  if tag == "Call" {
+    let raw_cs = fmt_expr(v.callee, indent)
+    let cs = if needs_paren_in_postfix(v.callee) { f"({raw_cs})" } else { raw_cs }
+    let ta = if v.type_arg != none { f"<{fmt_type(v.type_arg)}>" } else { "" }
+    let mut arg_strs = []
+    for a in v.args {
+      let vs = fmt_expr(a.value, indent)
+      if a.name != none {
+        let nm = a.name ?? ""
+        arg_strs.push(f"{nm}: {vs}")
+      } else {
+        arg_strs.push(vs)
+      }
+    }
+    let joined = txt.join(items: arg_strs, sep: ", ")
+    ret f"{cs}{ta}({joined})"
+  }
+
+  if tag == "Try" {
+    let sub = fmt_expr(v, indent)
+    if needs_paren_in_postfix(v) {
+      ret f"({sub})?"
+    }
+    ret f"{sub}?"
+  }
+
+  if tag == "ErrVal" {
+    let cs = fmt_expr(v.code, indent)
+    if v.detail != none {
+      ret f"err({cs}, {fmt_expr(v.detail, indent)})"
+    }
+    ret f"err({cs})"
+  }
+
+  if tag == "Lambda" {
+    let ps = v.params
+    let joined_ps = txt.join(items: ps, sep: ", ")
+    let head = if ps.len == 1 { ps[0] } else { f"({joined_ps})" }
+    ret f"{head} => {fmt_expr(v.body, indent)}"
+  }
+
+  if tag == "If" {
+    let pad = make_indent(indent)
+    let then_lines = fmt_block_lines(v.then_block, indent + 1)
+    let then_body = txt.join(items: then_lines, sep: "\n")
+    let cond_s = fmt_expr(v.cond, indent)
+    if v.else_block != none {
+      let else_lines = fmt_block_lines(v.else_block, indent + 1)
+      let else_body = txt.join(items: else_lines, sep: "\n")
+      ret "if " + cond_s + " {\n" + then_body + "\n" + pad + "} else {\n" + else_body + "\n" + pad + "}"
+    }
+    ret "if " + cond_s + " {\n" + then_body + "\n" + pad + "}"
+  }
+
+  if tag == "Match" {
+    let pad = make_indent(indent)
+    let inner = make_indent(indent + 1)
+    let mut arm_lines = []
+    for arm in v.arms {
+      arm_lines.push(f"{inner}{fmt_pat(arm.pat)} => {fmt_expr(arm.body, indent + 1)}")
+    }
+    let arms_s = txt.join(items: arm_lines, sep: ",\n")
+    let subj_s = fmt_expr(v.subject, indent)
+    ret "match " + subj_s + " {\n" + arms_s + "\n" + pad + "}"
+  }
+
+  if tag == "Block" {
+    let pad = make_indent(indent)
+    let lines = fmt_block_lines(v, indent + 1)
+    if lines.len == 0 { ret "{}" }
+    let body = txt.join(items: lines, sep: "\n")
+    ret "{\n" + body + "\n" + pad + "}"
+  }
+
+  "none"
+}
+
+fn fmt_stmt(st: any, indent: int) -> str {
+  let pad = make_indent(indent)
+  let sk = keys(st)[0]
+  let p = st[sk]
+  if sk == "Let" {
+    let kw = if p.mutable { "let mut" } else { "let" }
+    let ta = if p.ty != none { f": {fmt_type(p.ty)}" } else { "" }
+    ret f"{pad}{kw} {p.name}{ta} = {fmt_expr(p.value, indent)}"
+  }
+  if sk == "Assign" {
+    ret f"{pad}{fmt_mut_path(str(p.name), p["path"], indent)} = {fmt_expr(p.value, indent)}"
+  }
+  if sk == "IndexAssign" {
+    ret f"{pad}{p.target}[{fmt_expr(p.index, indent)}] = {fmt_expr(p.value, indent)}"
+  }
+  if sk == "Push" {
+    ret f"{pad}{fmt_mut_path(str(p.target), p["path"], indent)}.push({fmt_expr(p.value, indent)})"
+  }
+  if sk == "Ret" {
+    ret f"{pad}ret {fmt_expr(p.value, indent)}"
+  }
+  if sk == "Break" {
+    ret f"{pad}break"
+  }
+  if sk == "Continue" {
+    ret f"{pad}continue"
+  }
+  if sk == "For" {
+    let body_lines = fmt_block_lines(p.body, indent + 1)
+    let body_s = txt.join(items: body_lines, sep: "\n")
+    let iter_s = fmt_expr(p.iter, indent)
+    ret pad + "for " + p.var + " in " + iter_s + " {\n" + body_s + "\n" + pad + "}"
+  }
+  if sk == "While" {
+    let body_lines = fmt_block_lines(p.body, indent + 1)
+    let body_s = txt.join(items: body_lines, sep: "\n")
+    let cond_s = fmt_expr(p.cond, indent)
+    ret pad + "while " + cond_s + " {\n" + body_s + "\n" + pad + "}"
+  }
+  if sk == "Expr" {
+    ret f"{pad}{fmt_expr(p, indent)}"
+  }
+  f"{pad}none"
+}
+
+fn fmt_block_lines(blk: any, indent: int) -> list<str> {
+  let mut lines = []
+  for st in blk.stmts {
+    lines.push(fmt_stmt(st, indent))
+  }
+  if blk.tail != none {
+    let pad = make_indent(indent)
+    lines.push(f"{pad}{fmt_expr(blk.tail, indent)}")
+  }
+  lines
+}
+
+fn fmt_fields(fs: list<any>) -> str {
+  let mut parts = []
+  for f in fs {
+    let def_s = if f.default != none { f" = {fmt_expr(f.default, 1)}" } else { "" }
+    parts.push(f"{f.name}: {fmt_type(f.ty)}{def_s}")
+  }
+  txt.join(items: parts, sep: ", ")
+}
+
+cell format_module {
+  in  { module_ast: any }
+  out { source: str }
+  run {
+    let mut blocks = []
+
+    if module_ast.uses.len > 0 {
+      let mut u_lines = []
+      for u in module_ast.uses {
+        let names = txt.join(items: u.names, sep: ", ")
+        u_lines.push("use \"" + escape_str(u.path) + "\" { " + names + " }")
+      }
+      blocks.push(txt.join(items: u_lines, sep: "\n"))
+    }
+
+    if module_ast.types.len > 0 {
+      let mut t_lines = []
+      for t in module_ast.types {
+        t_lines.push(f"type {t.name} = {fmt_type(t.ty)}")
+      }
+      blocks.push(txt.join(items: t_lines, sep: "\n"))
+    }
+
+    for f in module_ast.fns {
+      let ps = f.params |> map(pair => f"{pair[0]}: {fmt_type(pair[1])}")
+      let p_str = txt.join(items: ps, sep: ", ")
+      let ret_s = if f.ret_ty != none { f" -> {fmt_type(f.ret_ty)}" } else { "" }
+      let b_lines = fmt_block_lines(f.body, 1)
+      let b_str = txt.join(items: b_lines, sep: "\n")
+      blocks.push("fn " + f.name + "(" + p_str + ")" + ret_s + " {\n" + b_str + "\n}")
+    }
+
+    for c in module_ast.cells {
+      let mut cl = []
+      cl.push("cell " + c.name + " {")
+      if c.caps.len > 0 {
+        let cnames = c.caps |> map(pair => pair[0])
+        let caps_s = txt.join(items: cnames, sep: ", ")
+        cl.push("  cap " + caps_s)
+      }
+      if c.inputs.len > 0 {
+        cl.push("  in  { " + fmt_fields(c.inputs) + " }")
+      }
+      if c.outputs.len > 0 {
+        cl.push("  out { " + fmt_fields(c.outputs) + " }")
+      }
+      let r_lines = fmt_block_lines(c.run, 2)
+      let r_str = txt.join(items: r_lines, sep: "\n")
+      cl.push("  run {\n" + r_str + "\n  }")
+      cl.push("}")
+      blocks.push(txt.join(items: cl, sep: "\n"))
+    }
+
+    for w in module_ast.wires {
+      let mut wl = []
+      wl.push("wire " + w.name + " {")
+      if w.inputs.len > 0 {
+        wl.push("  in  { " + fmt_fields(w.inputs) + " }")
+      }
+      if w.outputs.len > 0 {
+        wl.push("  out { " + fmt_fields(w.outputs) + " }")
+      }
+      let b_lines = fmt_block_lines(w.body, 1)
+      for bl in b_lines { wl.push(bl) }
+      wl.push("}")
+      blocks.push(txt.join(items: wl, sep: "\n"))
+    }
+
+    let source = if blocks.len == 0 { "" } else { txt.join(items: blocks, sep: "\n\n") + "\n" }
+    { source: }
+  }
+}

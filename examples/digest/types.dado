@@ -1,0 +1,1 @@
+type Item = { id: str, title: str, score: int }

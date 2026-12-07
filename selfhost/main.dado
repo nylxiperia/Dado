@@ -1,0 +1,532 @@
+// Self-hosted Dado Compiler Frontend & Headless IDE — Top-Level 7-Module Lego Wire (Stage 2)!
+// Orchestrates hard-isolated cells:
+//   read_source / file_exists -> lex_source -> parse_tokens -> check_program -> ide_query / format_module / write_ast_file
+
+use "./cells/io.dado" { read_source, file_exists, write_ast_file }
+use "./cells/lexer.dado" { lex_source }
+use "./cells/parser.dado" { parse_tokens }
+use "./cells/checker.dado" { check_module, check_program }
+use "./cells/formatter.dado" { format_module }
+use "./cells/ide.dado" { ide_query }
+
+type Diag = { code: str, file: str, line: int?, col: int?, offset: int?, len: int?, msg: str }
+type RepairReceipt = { kind: str, file: str, line: int, from: str, to: str }
+type PkgResolve = { ok: bool, candidates: list<str>, err: str }
+type DepRef = { target: str, spec: str, names: list<str>, line: int, col: int, offset: int, len: int }
+type DfsFrame = enum(Enter(str) | Exit({ path: str, deps: list<DepRef> }))
+
+fn norm_path(raw: str) -> str {
+  let mut s = txt.replace(text: raw, from: "\\", to: "/")
+  if txt.starts_with(text: s, prefix: "//?/") {
+    s = txt.slice(text: s, start: 4)
+  }
+  let mut prefix = ""
+  let mut body = s
+  let chs = txt.chars(s)
+  if chs.len >= 2 && chs[1] == ":" {
+    prefix = txt.upper(txt.slice(text: s, start: 0, end: 2))
+    body = txt.slice(text: s, start: 2)
+    if txt.starts_with(text: body, prefix: "/") {
+      prefix = prefix + "/"
+      body = txt.slice(text: body, start: 1)
+    }
+  } else if txt.starts_with(text: s, prefix: "//") {
+    prefix = "//"
+    body = txt.slice(text: s, start: 2)
+  } else if txt.starts_with(text: s, prefix: "/") {
+    prefix = "/"
+    body = txt.slice(text: s, start: 1)
+  }
+
+  let segs = txt.split(text: body, sep: "/")
+  let mut stack = []
+  for seg in segs {
+    if seg == "" || seg == "." {
+      continue
+    }
+    if seg == ".." {
+      if stack.len > 0 && stack[stack.len - 1] != ".." {
+        stack.pop()
+      } else if prefix == "" {
+        stack.push("..")
+      }
+      continue
+    }
+    stack.push(seg)
+  }
+  let joined = txt.join(items: stack, sep: "/")
+  if prefix != "" {
+    ret prefix + joined
+  }
+  if joined == "" { "." } else { joined }
+}
+
+fn is_win_style_path(p: str) -> bool {
+  let chs = txt.chars(p)
+  (chs.len >= 2 && chs[1] == ":") || txt.starts_with(text: p, prefix: "//")
+}
+
+fn path_dedup_key(p: str, case_insensitive: bool) -> str {
+  if case_insensitive { txt.lower(p) } else { p }
+}
+
+fn has_bad_pkg_sub(sub: str) -> bool {
+  let clean = txt.replace(text: sub, from: "\\", to: "/")
+  if txt.starts_with(text: clean, prefix: "/") { ret true }
+  let chs = txt.chars(clean)
+  if chs.len >= 2 && chs[1] == ":" { ret true }
+  let segs = txt.split(text: clean, sep: "/")
+  for seg in segs {
+    if seg == ".." { ret true }
+  }
+  false
+}
+
+fn resolve_pkg_candidates(spec: str, pkg_roots: any) -> PkgResolve {
+  let rest = txt.slice(text: spec, start: 1)
+  let slash = txt.index_of(text: rest, sub: "/")
+  let pkg_name = if slash >= 0 { txt.slice(text: rest, start: 0, end: slash) } else { rest }
+  let sub = if slash >= 0 { txt.slice(text: rest, start: slash + 1) } else { "" }
+
+  if pkg_roots == none || pkg_roots[pkg_name] == none {
+    ret { ok: false, candidates: [], err: f"unknown package '@{pkg_name}' (add it to dado.toml via 'dado add')" }
+  }
+  let info = pkg_roots[pkg_name]
+  let root = norm_path(str(info.root))
+  let is_file = info["is_file"] ?? false
+  if is_file {
+    if sub != "" {
+      ret { ok: false, candidates: [], err: f"package '@{pkg_name}' points to a single file; import it as '@{pkg_name}'" }
+    }
+    ret { ok: true, candidates: [root], err: "" }
+  }
+
+  if sub != "" {
+    if has_bad_pkg_sub(sub) {
+      ret { ok: false, candidates: [], err: f"package import '{spec}' cannot traverse outside package root" }
+    }
+    let joined = norm_path(path.join(base: root, child: sub))
+    let ext = path.ext(joined)
+    if ext == "" {
+      ret { ok: true, candidates: [joined, joined + ".dado"], err: "" }
+    }
+    ret { ok: true, candidates: [joined], err: "" }
+  }
+
+  if info["entry"] != none {
+    let entry_s = str(info["entry"])
+    if has_bad_pkg_sub(entry_s) {
+      ret { ok: false, candidates: [], err: f"package '@{pkg_name}' entry '{entry_s}' cannot escape package root" }
+    }
+    ret { ok: true, candidates: [norm_path(path.join(base: root, child: entry_s))], err: "" }
+  }
+
+  ret {
+    ok: true,
+    candidates: [
+      norm_path(path.join(base: root, child: "mod.dado")),
+      norm_path(path.join(base: root, child: "lib.dado")),
+      norm_path(path.join(base: root, child: "main.dado"))
+    ],
+    err: ""
+  }
+}
+
+fn module_has_symbol(m: any, sym: str) -> bool {
+  for t in m.types {
+    if t.name == sym { ret true }
+  }
+  for f in m.fns {
+    if f.name == sym { ret true }
+  }
+  for c in m.cells {
+    if c.name == sym { ret true }
+  }
+  for w in m.wires {
+    if w.name == sym { ret true }
+  }
+  false
+}
+
+fn is_lenient_ide_action(action: str?) -> bool {
+  action == "def" || action == "refs" || action == "inspect" || action == "rename" || action == "swap"
+}
+
+fn module_has_wire(m: any, wire_name: str) -> bool {
+  if m == none { ret false }
+  for w in m.wires {
+    if w.name == wire_name { ret true }
+  }
+  false
+}
+
+fn find_wire_file(entry: str, modules: any, module_deps: any, wire_name: str) -> str? {
+  if module_has_wire(modules[entry], wire_name) { ret entry }
+  if module_deps != none && module_deps[entry] != none {
+    for dep in module_deps[entry] {
+      for nm in dep.names {
+        if nm == wire_name && module_has_wire(modules[dep.target], wire_name) {
+          ret str(dep.target)
+        }
+      }
+    }
+  }
+  let mut hits: list<str> = []
+  for mk in keys(modules) {
+    if module_has_wire(modules[mk], wire_name) {
+      hits.push(mk)
+    }
+  }
+  if hits.len > 0 { ret hits[0] }
+  none
+}
+
+fn has_dup_diag(diags: list<Diag>) -> bool {
+  for d in diags {
+    if d.code == "DUP001" { ret true }
+  }
+  false
+}
+
+wire selfhost_compile {
+  in  {
+    file: path,
+    out_ast: path?,
+    single_file: bool = false,
+    format_out: bool = false,
+    allow_repairs: bool = true,
+    case_insensitive: bool?,
+    pkg_roots: any?,
+    extra_packs: any?,
+    ide_req: any?
+  }
+  out {
+    ok: bool,
+    token_count: int,
+    module_count: int,
+    diags: list<Diag>,
+    repairs: list<RepairReceipt>,
+    summary: any,
+    wrote_bytes: int,
+    formatted: str?,
+    formatted_modules: any?,
+    ide_result: any?,
+    loaded_files: list<str>
+  }
+
+  let ide_action: str? = match ide_req {
+    some(r) => if r["action"] != none { str(r["action"]) } else { none },
+    none => none
+  }
+  let ide_symbol: str? = match ide_req {
+    some(r) => if r["symbol"] != none { str(r["symbol"]) } else { none },
+    none => none
+  }
+  let entry_norm = norm_path(str(file))
+
+  if single_file {
+    let mut repairs: list<RepairReceipt> = []
+    let loaded_files: list<str> = [entry_norm]
+    let rd = read_source(file: entry_norm)?
+    let lx = lex_source(file: entry_norm, src: rd.src, allow_repairs:)?
+    for rp in lx.repairs { repairs.push(rp) }
+    if lx.diags.len > 0 {
+      ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: lx.diags, repairs:, summary: {}, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files: }
+    }
+    let pr = parse_tokens(file: entry_norm, tokens: lx.tokens, allow_repairs:)?
+    for rp in pr.repairs { repairs.push(rp) }
+    if pr.diags.len > 0 {
+      ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: pr.diags, repairs:, summary: {}, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files: }
+    }
+    let ck = check_module(module_ast: pr.module_ast, extra_packs:, allow_repairs:)?
+    for rp in ck.repairs { repairs.push(rp) }
+    let final_ast = ck.module_ast
+    if !ck.ok {
+      if is_lenient_ide_action(ide_action) && !has_dup_diag(ck.diags) {
+        let mut single_mods: map<str, any> = {}
+        single_mods[entry_norm] = final_ast
+        let iq = ide_query(action: ide_action ?? "", symbol: ide_symbol, entry: entry_norm, modules: single_mods, module_deps: none, extra_packs:, ide_req:, new_cell_mod: none)?
+        let mut res_out = iq.result
+        if iq.updated_modules != none {
+          let um: any = iq.updated_modules ?? {}
+          let mut upd_files: map<str, str> = {}
+          for mk in keys(um) {
+            let fm = format_module(module_ast: um[mk])?
+            upd_files[mk] = fm.source
+          }
+          res_out = { ...iq.result, updated_files: upd_files }
+        }
+        ret { ok: true, token_count: lx.tokens.len, module_count: 1, diags: [], repairs:, summary: ck.summary, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: res_out, loaded_files: }
+      }
+      ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: ck.diags, repairs:, summary: ck.summary, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files: }
+    }
+    let mut formatted = none
+    let mut formatted_modules = none
+    if format_out {
+      let fm = format_module(module_ast: final_ast)?
+      formatted = fm.source
+      let mut fms = {}
+      fms[entry_norm] = fm.source
+      formatted_modules = fms
+    }
+    let mut ide_result = none
+    if ide_action != none {
+      let mut single_mods: map<str, any> = {}
+      single_mods[entry_norm] = final_ast
+      let iq = ide_query(action: ide_action ?? "", symbol: ide_symbol, entry: entry_norm, modules: single_mods, module_deps: none, extra_packs:, ide_req:, new_cell_mod: none)?
+      if iq.updated_modules != none {
+        let um: any = iq.updated_modules ?? {}
+        let mut upd_files: map<str, str> = {}
+        for mk in keys(um) {
+          let fm = format_module(module_ast: um[mk])?
+          upd_files[mk] = fm.source
+        }
+        ide_result = { ...iq.result, updated_files: upd_files }
+      } else {
+        ide_result = iq.result
+      }
+    }
+    let mut wrote_bytes = 0
+    if out_ast != none {
+      let dst = out_ast ?? "out.ast.json"
+      let wr = write_ast_file(out_path: dst, module_ast: final_ast)?
+      wrote_bytes = wr.bytes
+    }
+    ret { ok: true, token_count: lx.tokens.len, module_count: 1, diags: [], repairs:, summary: ck.summary, wrote_bytes:, formatted:, formatted_modules:, ide_result:, loaded_files: }
+  }
+
+  // Multi-file recursive loader (iterative DFS with explicit Enter/Exit ADT frames for MOD001 cycle detection)
+  let ci_paths = case_insensitive ?? is_win_style_path(entry_norm)
+  let mut frames: list<DfsFrame> = [DfsFrame.Enter(entry_norm)]
+  let mut visiting: map<str, bool> = {}
+  let mut visited: map<str, bool> = {}
+  let mut key_to_path: map<str, str> = {}
+  let mut modules: map<str, any> = {}
+  let mut module_deps: map<str, list<DepRef>> = {}
+  let mut loaded_files: list<str> = []
+  let mut diags: list<Diag> = []
+  let mut repairs: list<RepairReceipt> = []
+  let mut total_tokens = 0
+
+  while frames.len > 0 {
+    let frame = frames.pop() ?? DfsFrame.Exit({ path: "", deps: [] })
+    match frame {
+      DfsFrame.Exit(ex) => {
+        let cur = ex.path
+        let cur_key = path_dedup_key(cur, ci_paths)
+        let mut resolved_deps: list<DepRef> = []
+        for dep in ex.deps {
+          let dep_key = path_dedup_key(dep.target, ci_paths)
+          let dep_canon = key_to_path[dep_key] ?? dep.target
+          resolved_deps.push({ target: dep_canon, spec: dep.spec, names: dep.names, line: dep.line, col: dep.col, offset: dep.offset, len: dep.len })
+          let dep_mod = modules[dep_canon]
+          if dep_mod != none {
+            for sym in dep.names {
+              if !module_has_symbol(dep_mod, sym) {
+                diags.push({ code: "MOD003", file: cur, line: dep.line, col: dep.col, offset: dep.offset, len: dep.len, msg: f"symbol '{sym}' not found in '{dep.spec}'" })
+              }
+            }
+          }
+        }
+        module_deps[cur] = resolved_deps
+        visiting.remove(cur_key)
+        visited[cur_key] = true
+      },
+      DfsFrame.Enter(cur) => {
+        let cur_key = path_dedup_key(cur, ci_paths)
+        if visited[cur_key] ?? false { continue }
+        if visiting[cur_key] ?? false {
+          diags.push({ code: "MOD001", file: cur, msg: "cyclic module import detected" })
+          continue
+        }
+        visiting[cur_key] = true
+        key_to_path[cur_key] = cur
+        loaded_files.push(cur)
+
+        let rd_res = match read_source(file: cur) {
+          ok(v) => { ok: true, src: v.src, err: "" },
+          err(e) => { ok: false, src: "", err: str(e) }
+        }
+        if !rd_res.ok {
+          diags.push({ code: "MOD002", file: cur, msg: f"cannot read module '{cur}': {rd_res.err}" })
+          visiting.remove(cur_key)
+          continue
+        }
+
+        let lx = lex_source(file: cur, src: rd_res.src, allow_repairs:)?
+        total_tokens = total_tokens + lx.tokens.len
+        for d in lx.diags { diags.push(d) }
+        for rp in lx.repairs { repairs.push(rp) }
+
+        let pr = parse_tokens(file: cur, tokens: lx.tokens, allow_repairs:)?
+        for d in pr.diags { diags.push(d) }
+        for rp in pr.repairs { repairs.push(rp) }
+        modules[cur] = pr.module_ast
+
+        let cur_dir = path.dir(cur)
+        let mut deps: list<DepRef> = []
+        for u in pr.module_ast.uses {
+          if txt.starts_with(text: u.path, prefix: "@") {
+            let rc = resolve_pkg_candidates(u.path, pkg_roots)
+            if !rc.ok {
+              diags.push({ code: "MOD004", file: cur, line: u.span.line, col: u.span.col, offset: u.span.offset, len: u.span.len, msg: rc.err })
+              continue
+            }
+            let mut chosen = ""
+            for cand in rc.candidates {
+              loaded_files.push(cand)
+              let ex = file_exists(file: cand)?
+              if ex.exists {
+                chosen = cand
+                break
+              }
+            }
+            if chosen == "" {
+              diags.push({ code: "MOD004", file: cur, line: u.span.line, col: u.span.col, offset: u.span.offset, len: u.span.len, msg: f"cannot resolve package module '{u.path}'" })
+              continue
+            }
+            deps.push({ target: chosen, spec: u.path, names: u.names, line: u.span.line, col: u.span.col, offset: u.span.offset, len: u.span.len })
+          } else {
+            let base_dir = if cur_dir == "" { "." } else { cur_dir }
+            let target = norm_path(path.join(base: base_dir, child: u.path))
+            deps.push({ target:, spec: u.path, names: u.names, line: u.span.line, col: u.span.col, offset: u.span.offset, len: u.span.len })
+          }
+        }
+
+        frames.push(DfsFrame.Exit({ path: cur, deps: }))
+        let mut di = deps.len - 1
+        while di >= 0 {
+          frames.push(DfsFrame.Enter(deps[di].target))
+          di = di - 1
+        }
+      }
+    }
+  }
+
+  let mod_count = keys(modules).len
+  if diags.len > 0 {
+    ret { ok: false, token_count: total_tokens, module_count: mod_count, diags:, repairs:, summary: {}, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files: }
+  }
+
+  let ck = check_program(modules:, module_deps:, extra_packs:, allow_repairs:)?
+  for rp in ck.repairs { repairs.push(rp) }
+  let final_modules = ck.modules
+  let lenient_ok = !ck.ok && is_lenient_ide_action(ide_action) && !has_dup_diag(ck.diags)
+  if !ck.ok && !lenient_ok {
+    ret { ok: false, token_count: total_tokens, module_count: mod_count, diags: ck.diags, repairs:, summary: ck.summary, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files: }
+  }
+
+  let mut formatted = none
+  let mut formatted_modules = none
+  if !lenient_ok && format_out {
+    let mut fms = {}
+    for mk in keys(final_modules) {
+      let fm = format_module(module_ast: final_modules[mk])?
+      fms[mk] = fm.source
+    }
+    formatted = fms[entry_norm]
+    formatted_modules = fms
+  }
+
+  let mut ide_result = none
+  if ide_action != none {
+    let mut new_cell_mod: any = none
+    let req_obj: any = ide_req ?? {}
+    if ide_action == "swap" && req_obj["use_path"] != none {
+      let rel = str(req_obj["use_path"])
+      let wire_nm = if req_obj["wire"] != none { str(req_obj["wire"]) } else { "" }
+      let wp_opt = find_wire_file(entry_norm, final_modules, module_deps, wire_nm)
+      if wp_opt != none {
+        let wp = str(wp_opt)
+        let mut target_path = ""
+        let mut resolve_err: str? = none
+        if txt.starts_with(text: rel, prefix: "@") {
+          let rc = resolve_pkg_candidates(rel, pkg_roots)
+          if !rc.ok {
+            resolve_err = rc.err
+          } else {
+            for cand in rc.candidates {
+              loaded_files.push(cand)
+              let ex = file_exists(file: cand)?
+              if ex.exists {
+                target_path = cand
+                break
+              }
+            }
+            if target_path == "" {
+              resolve_err = f"cannot resolve package module '{rel}'"
+            }
+          }
+        } else {
+          let wdir = path.dir(wp)
+          let base_dir = if wdir == "" { "." } else { wdir }
+          target_path = norm_path(path.join(base: base_dir, child: rel))
+          loaded_files.push(target_path)
+        }
+
+        if resolve_err != none {
+          new_cell_mod = { ok: false, msg: str(resolve_err), diagnostics: none }
+        } else {
+          let rd_sub = match read_source(file: target_path) {
+            ok(v) => { ok: true, src: v.src, err: "" },
+            err(e) => { ok: false, src: "", err: str(e) }
+          }
+          if !rd_sub.ok {
+            new_cell_mod = {
+              ok: false,
+              msg: f"replacement module '{rel}' has syntax/load errors",
+              diagnostics: [{ code: "MOD002", file: target_path, msg: f"cannot read module '{target_path}': {rd_sub.err}" }]
+            }
+          } else {
+            let mut sub_diags: list<Diag> = []
+            let lx_sub = lex_source(file: target_path, src: rd_sub.src, allow_repairs:)?
+            for d in lx_sub.diags { sub_diags.push(d) }
+            let pr_sub = parse_tokens(file: target_path, tokens: lx_sub.tokens, allow_repairs:)?
+            for d in pr_sub.diags { sub_diags.push(d) }
+            if sub_diags.len > 0 {
+              new_cell_mod = {
+                ok: false,
+                msg: f"replacement module '{rel}' has syntax/load errors",
+                diagnostics: sub_diags
+              }
+            } else {
+              new_cell_mod = { ok: true, module: pr_sub.module_ast }
+            }
+          }
+        }
+      }
+    }
+
+    let iq = ide_query(
+      action: ide_action ?? "",
+      symbol: ide_symbol,
+      entry: entry_norm,
+      modules: final_modules,
+      module_deps:,
+      extra_packs:,
+      ide_req:,
+      new_cell_mod:
+    )?
+    if iq.updated_modules != none {
+      let um: any = iq.updated_modules ?? {}
+      let mut upd_files: map<str, str> = {}
+      for mk in keys(um) {
+        let fm = format_module(module_ast: um[mk])?
+        upd_files[mk] = fm.source
+      }
+      ide_result = { ...iq.result, updated_files: upd_files }
+    } else {
+      ide_result = iq.result
+    }
+  }
+
+  let mut wrote_bytes = 0
+  if !lenient_ok && out_ast != none {
+    let dst = out_ast ?? "out.ast.json"
+    let prog_ast = { entry: entry_norm, modules: final_modules }
+    let wr = write_ast_file(out_path: dst, module_ast: prog_ast)?
+    wrote_bytes = wr.bytes
+  }
+
+  { ok: true, token_count: total_tokens, module_count: mod_count, diags: [], repairs:, summary: ck.summary, wrote_bytes:, formatted:, formatted_modules:, ide_result:, loaded_files: }
+}

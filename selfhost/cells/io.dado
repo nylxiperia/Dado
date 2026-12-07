@@ -1,0 +1,32 @@
+// Self-hosted I/O leaf cells (all fs capabilities strictly isolated here!)
+
+cell read_source {
+  cap fs.read
+  in  { file: path }
+  out { file: str, src: str }
+  run {
+    let src = fs.read(path: file)?
+    { file: str(file), src: }
+  }
+}
+
+cell file_exists {
+  cap fs.read
+  in  { file: path }
+  out { exists: bool }
+  run {
+    let st = fs.stat(path: file) !? { exists: false, is_dir: false, size: 0 }
+    { exists: st.exists && !st.is_dir }
+  }
+}
+
+cell write_ast_file {
+  cap fs.write
+  in  { out_path: path, module_ast: any }
+  out { path: path, bytes: int }
+  run {
+    let text = data.to_json(value: module_ast, pretty: false)?
+    let w = fs.write(path: out_path, text:)?
+    { path: out_path, bytes: w.bytes }
+  }
+}

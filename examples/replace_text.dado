@@ -1,0 +1,21 @@
+cell replace_text {
+  cap fs.read, fs.write
+  in  { dir: path = ".", glob: str = "**/*.md", from: str(non_empty), to: str, limit: int(1..500) = 50 }
+  out { matched: int, edits: int, files: list<{ p: path, n: int }> }
+
+  run {
+    let entries = fs.find(dir:, glob:)?
+      |> map(p => { p:, text: fs.read(path: p)? })?
+      |> filter(e => txt.contains(text: e.text, sub: from))
+      |> take(limit)
+
+    let files = entries |> map(e => {
+      let n = txt.count(text: e.text, sub: from)
+      let next = txt.replace(text: e.text, from:, to:)
+      fs.write(path: e.p, text: next)?
+      { p: e.p, n: }
+    })?
+
+    { matched: files.len, edits: files |> sum(by: x => x.n), files: }
+  }
+}

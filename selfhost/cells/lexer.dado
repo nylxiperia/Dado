@@ -1,0 +1,665 @@
+// Self-hosted Dado Lexer (written 100% in canonical Dado!)
+
+type Token = { kind: str, val: any, line: int, end_line: int?, col: int, offset: int, len: int }
+type Diag = { code: str, file: str, line: int, col: int?, offset: int?, len: int?, msg: str }
+type RepairReceipt = { kind: str, file: str, line: int, from: str, to: str }
+type FStrSeg = { kind: str, val: str, line: int?, col: int?, offset: int? }
+type LexResult = { tokens: list<Token>, diags: list<Diag>, repairs: list<RepairReceipt> }
+
+fn utf8_len(c: str) -> int {
+  let code = txt.char_code(ch: c)
+  if code < 128 { ret 1 }
+  if code < 2048 { ret 2 }
+  if code < 65536 { ret 3 }
+  4
+}
+
+fn is_digit(c: str) -> bool {
+  let code = txt.char_code(ch: c)
+  code >= 48 && code <= 57
+}
+
+fn is_alpha(c: str) -> bool {
+  let code = txt.char_code(ch: c)
+  (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95
+}
+
+fn is_alnum(c: str) -> bool {
+  is_alpha(c) || is_digit(c)
+}
+
+fn hex_digit(c: str) -> int {
+  let code = txt.char_code(ch: c)
+  if code >= 48 && code <= 57 { ret code - 48 }
+  if code >= 65 && code <= 70 { ret code - 55 }
+  if code >= 97 && code <= 102 { ret code - 87 }
+  ret -1
+}
+
+fn decode_simple_esc(nxt: str) -> str? {
+  match nxt {
+    "n" => "\n",
+    "r" => "\r",
+    "t" => "\t",
+    "b" => txt.from_char_code(code: 8) !? "",
+    "f" => txt.from_char_code(code: 12) !? "",
+    "\\" => "\\",
+    "\"" => "\"",
+    "'" => "'",
+    _ => none
+  }
+}
+
+fn keyword_kind(w: str) -> str {
+  match w {
+    "type" => "Type",
+    "fn" => "Fn",
+    "in" => "In",
+    "use" => "Use",
+    "let" => "Let",
+    "mut" => "Mut",
+    "if" => "If",
+    "else" => "Else",
+    "match" => "Match",
+    "for" => "For",
+    "while" => "While",
+    "break" => "Break",
+    "continue" => "Continue",
+    "ret" => "Ret",
+    "err" => "Err",
+    "true" => "True",
+    "false" => "False",
+    "none" => "None",
+    _ => "Ident"
+  }
+}
+
+fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
+  let cs = txt.chars(text: src)
+  let n = cs.len
+  let mut i = 0
+  let mut off = 0
+  let mut line = 1
+  let mut col = 1
+  let mut tokens: list<Token> = []
+  let mut diags: list<Diag> = []
+  let mut repairs: list<RepairReceipt> = []
+
+  while i < n {
+    let c = cs[i]
+    if c == " " || c == "\t" || c == "\r" {
+      i = i + 1
+      off = off + 1
+      col = col + 1
+      continue
+    }
+    if c == "\n" {
+      line = line + 1
+      col = 1
+      i = i + 1
+      off = off + 1
+      continue
+    }
+
+    if c == "/" && i + 1 < n && cs[i + 1] == "/" {
+      while i < n && cs[i] != "\n" {
+        off = off + utf8_len(cs[i])
+        col = col + 1
+        i = i + 1
+      }
+      continue
+    }
+
+    if c == "#" {
+      if allow_repairs {
+        repairs.push({ kind: "comment_reflex", file:, line:, from: "#", to: "//" })
+        while i < n && cs[i] != "\n" {
+          off = off + utf8_len(cs[i])
+          col = col + 1
+          i = i + 1
+        }
+      } else {
+        diags.push({ code: "LEX003", file:, line:, col:, offset: off, len: 1, msg: "unexpected character '#'" })
+        i = i + 1
+        off = off + 1
+        col = col + 1
+      }
+      continue
+    }
+
+    if c == ";" {
+      if allow_repairs {
+        repairs.push({ kind: "drop_semicolon", file:, line:, from: ";", to: "" })
+      } else {
+        diags.push({ code: "LEX003", file:, line:, col:, offset: off, len: 1, msg: "unexpected character ';'" })
+      }
+      i = i + 1
+      off = off + 1
+      col = col + 1
+      continue
+    }
+
+    let start_off = off
+    let start_line = line
+    let start_col = col
+
+    // Raw string r"..."
+    if c == "r" && i + 1 < n && cs[i + 1] == "\"" {
+      i = i + 2
+      off = off + 2
+      col = col + 2
+      let content_start = i
+      let mut s = ""
+      let mut closed = false
+      while i < n {
+        let ch = cs[i]
+        if ch == "\"" {
+          s = txt.slice(text: src, start: content_start, end: i)
+          i = i + 1
+          off = off + 1
+          col = col + 1
+          closed = true
+          break
+        }
+        if ch == "\n" {
+          line = line + 1
+          col = 1
+        } else {
+          col = col + 1
+        }
+        off = off + utf8_len(ch)
+        i = i + 1
+      }
+      if closed {
+        tokens.push({ kind: "Str", val: s, line: start_line, end_line: line, col: start_col, offset: start_off, len: off - start_off })
+      } else {
+        diags.push({ code: "LEX001", file:, line: start_line, col: start_col, offset: start_off, len: off - start_off, msg: "unterminated raw string" })
+      }
+      continue
+    }
+
+    // Interpolated f-string f"..."
+    if c == "f" && i + 1 < n && cs[i + 1] == "\"" {
+      i = i + 2
+      off = off + 2
+      col = col + 2
+      let mut segs: list<FStrSeg> = []
+      let mut cur = ""
+      let mut closed = false
+      while i < n {
+        let ch = cs[i]
+        if ch == "\"" {
+          if cur != "" {
+            segs.push({ kind: "Lit", val: cur })
+            cur = ""
+          }
+          i = i + 1
+          off = off + 1
+          col = col + 1
+          closed = true
+          break
+        }
+        if ch == "\\" && i + 1 < n {
+          let nxt = cs[i + 1]
+          let simple = decode_simple_esc(nxt)
+          if simple != none {
+            cur = cur + (simple ?? "")
+            i = i + 2
+            off = off + 2
+            col = col + 2
+            continue
+          }
+          if nxt == "u" && i + 5 < n {
+            let h0 = hex_digit(cs[i + 2])
+            let h1 = hex_digit(cs[i + 3])
+            let h2 = hex_digit(cs[i + 4])
+            let h3 = hex_digit(cs[i + 5])
+            if h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0 {
+              let cp = ((h0 * 16 + h1) * 16 + h2) * 16 + h3
+              let uc = txt.from_char_code(code: cp) !? ""
+              if uc != "" {
+                cur = cur + uc
+                i = i + 6
+                off = off + 6
+                col = col + 6
+                continue
+              }
+            }
+          }
+          if nxt == "\n" {
+            line = line + 1
+            col = 1
+          } else {
+            col = col + 2
+          }
+          off = off + 1 + utf8_len(nxt)
+          cur = cur + "\\" + nxt
+          i = i + 2
+          continue
+        }
+        if ch == "{" {
+          if i + 1 < n && cs[i + 1] == "{" {
+            cur = cur + "{"
+            i = i + 2
+            off = off + 2
+            col = col + 2
+            continue
+          }
+          if cur != "" {
+            segs.push({ kind: "Lit", val: cur })
+            cur = ""
+          }
+          let open_line = line
+          let open_col = col
+          let open_off = off
+          i = i + 1
+          off = off + 1
+          col = col + 1
+          let expr_char_start = i
+          let eline = line
+          let ecol = col
+          let eoff = off
+          let mut expr_char_end = i
+          let mut depth = 1
+          let mut fstr_stack = []
+          let mut in_q = ""
+          let mut in_raw = false
+          let mut ok_expr = false
+          while i < n {
+            let ec = cs[i]
+            if in_q != "" {
+              if !in_raw && ec == "\\" && i + 1 < n {
+                let nxt = cs[i + 1]
+                if nxt == "\n" {
+                  line = line + 1
+                  col = 1
+                } else {
+                  col = col + 2
+                }
+                off = off + 1 + utf8_len(nxt)
+                i = i + 2
+                continue
+              }
+              if ec == in_q {
+                in_q = ""
+                in_raw = false
+                i = i + 1
+                off = off + 1
+                col = col + 1
+                continue
+              }
+              if ec == "\n" {
+                line = line + 1
+                col = 1
+              } else {
+                col = col + 1
+              }
+              off = off + utf8_len(ec)
+              i = i + 1
+              continue
+            }
+            if fstr_stack.len > 0 && fstr_stack[fstr_stack.len - 1] == depth {
+              if ec == "\\" && i + 1 < n {
+                let nxt = cs[i + 1]
+                if nxt == "\n" {
+                  line = line + 1
+                  col = 1
+                } else {
+                  col = col + 2
+                }
+                off = off + 1 + utf8_len(nxt)
+                i = i + 2
+                continue
+              }
+              if ec == "\"" {
+                fstr_stack.pop()
+                i = i + 1
+                off = off + 1
+                col = col + 1
+                continue
+              }
+              if ec == "{" {
+                if i + 1 < n && cs[i + 1] == "{" {
+                  i = i + 2
+                  off = off + 2
+                  col = col + 2
+                  continue
+                }
+                depth = depth + 1
+                i = i + 1
+                off = off + 1
+                col = col + 1
+                continue
+              }
+              if ec == "}" && i + 1 < n && cs[i + 1] == "}" {
+                i = i + 2
+                off = off + 2
+                col = col + 2
+                continue
+              }
+              if ec == "\n" {
+                line = line + 1
+                col = 1
+              } else {
+                col = col + 1
+              }
+              off = off + utf8_len(ec)
+              i = i + 1
+              continue
+            }
+            if (ec == "/" && i + 1 < n && cs[i + 1] == "/") || ec == "#" {
+              while i < n && cs[i] != "\n" {
+                off = off + utf8_len(cs[i])
+                col = col + 1
+                i = i + 1
+              }
+              continue
+            }
+            if ec == "f" && i + 1 < n && cs[i + 1] == "\"" {
+              fstr_stack.push(depth)
+              i = i + 2
+              off = off + 2
+              col = col + 2
+              continue
+            }
+            if ec == "r" && i + 1 < n && cs[i + 1] == "\"" {
+              in_q = "\""
+              in_raw = true
+              i = i + 2
+              off = off + 2
+              col = col + 2
+              continue
+            }
+            if ec == "\"" || ec == "'" {
+              in_q = ec
+              in_raw = false
+              i = i + 1
+              off = off + 1
+              col = col + 1
+              continue
+            }
+            if ec == "{" {
+              depth = depth + 1
+              i = i + 1
+              off = off + 1
+              col = col + 1
+              continue
+            }
+            if ec == "}" {
+              depth = depth - 1
+              if depth == 0 {
+                expr_char_end = i
+                i = i + 1
+                off = off + 1
+                col = col + 1
+                ok_expr = true
+                break
+              }
+              i = i + 1
+              off = off + 1
+              col = col + 1
+              continue
+            }
+            if ec == "\n" {
+              line = line + 1
+              col = 1
+            } else {
+              col = col + 1
+            }
+            off = off + utf8_len(ec)
+            i = i + 1
+          }
+          if ok_expr {
+            let esrc = txt.slice(text: src, start: expr_char_start, end: expr_char_end)
+            if txt.trim(text: esrc) == "" {
+              diags.push({ code: "LEX004", file:, line: open_line, col: open_col, offset: open_off, len: off - open_off, msg: "empty interpolation '{}' in f-string" })
+            } else {
+              segs.push({ kind: "ExprSrc", val: esrc, line: eline, col: ecol, offset: eoff })
+            }
+          } else {
+            diags.push({ code: "LEX004", file:, line: open_line, col: open_col, offset: open_off, len: off - open_off, msg: "unterminated f-string interpolation" })
+            break
+          }
+          continue
+        }
+        if ch == "}" {
+          if i + 1 < n && cs[i + 1] == "}" {
+            cur = cur + "}"
+            i = i + 2
+            off = off + 2
+            col = col + 2
+            continue
+          }
+          diags.push({ code: "LEX004", file:, line:, col:, offset: off, len: 1, msg: "unmatched '}' in f-string" })
+          i = i + 1
+          off = off + 1
+          col = col + 1
+          continue
+        }
+        if ch == "\n" {
+          line = line + 1
+          col = 1
+        } else {
+          col = col + 1
+        }
+        off = off + utf8_len(ch)
+        cur = cur + ch
+        i = i + 1
+      }
+      if closed {
+        tokens.push({ kind: "FStr", val: segs, line: start_line, end_line: line, col: start_col, offset: start_off, len: off - start_off })
+      } else {
+        diags.push({ code: "LEX001", file:, line: start_line, col: start_col, offset: start_off, len: off - start_off, msg: "unterminated f-string" })
+      }
+      continue
+    }
+
+    // Standard string (or single-quoted string -> Tier 1 repair)
+    if c == "\"" || (c == "'" && allow_repairs) {
+      let quote = c
+      if quote == "'" {
+        repairs.push({ kind: "single_quote_str", file:, line:, from: "'...'", to: "\"...\"" })
+      }
+      i = i + 1
+      off = off + 1
+      col = col + 1
+      let mut s = ""
+      let mut closed = false
+      while i < n {
+        let ch = cs[i]
+        if ch == quote {
+          i = i + 1
+          off = off + 1
+          col = col + 1
+          closed = true
+          break
+        }
+        if ch == "\\" && i + 1 < n {
+          let nxt = cs[i + 1]
+          let simple = decode_simple_esc(nxt)
+          if simple != none {
+            s = s + (simple ?? "")
+            i = i + 2
+            off = off + 2
+            col = col + 2
+            continue
+          }
+          if nxt == "u" && i + 5 < n {
+            let h0 = hex_digit(cs[i + 2])
+            let h1 = hex_digit(cs[i + 3])
+            let h2 = hex_digit(cs[i + 4])
+            let h3 = hex_digit(cs[i + 5])
+            if h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0 {
+              let cp = ((h0 * 16 + h1) * 16 + h2) * 16 + h3
+              let uc = txt.from_char_code(code: cp) !? ""
+              if uc != "" {
+                s = s + uc
+                i = i + 6
+                off = off + 6
+                col = col + 6
+                continue
+              }
+            }
+          }
+          if nxt == "\n" {
+            line = line + 1
+            col = 1
+          } else {
+            col = col + 2
+          }
+          off = off + 1 + utf8_len(nxt)
+          s = s + "\\" + nxt
+          i = i + 2
+          continue
+        }
+        if ch == "\n" {
+          line = line + 1
+          col = 1
+        } else {
+          col = col + 1
+        }
+        off = off + utf8_len(ch)
+        s = s + ch
+        i = i + 1
+      }
+      if closed {
+        tokens.push({ kind: "Str", val: s, line: start_line, end_line: line, col: start_col, offset: start_off, len: off - start_off })
+      } else {
+        diags.push({ code: "LEX001", file:, line: start_line, col: start_col, offset: start_off, len: off - start_off, msg: "unterminated string literal" })
+      }
+      continue
+    }
+
+    // Numbers
+    if is_digit(c) {
+      let start = i
+      let mut is_flt = false
+      while i < n && is_digit(cs[i]) {
+        i = i + 1
+      }
+      if i + 1 < n && cs[i] == "." && is_digit(cs[i + 1]) {
+        is_flt = true
+        i = i + 1
+        while i < n && is_digit(cs[i]) {
+          i = i + 1
+        }
+      }
+      let nlen = i - start
+      off = off + nlen
+      col = col + nlen
+      let raw = txt.slice(text: src, start:, end: i)
+      if is_flt {
+        match float(raw) {
+          ok(fv) => { tokens.push({ kind: "Float", val: fv, line:, col: start_col, offset: start_off, len: nlen }) },
+          err(e) => { diags.push({ code: "LEX002", file:, line:, col: start_col, offset: start_off, len: nlen, msg: f"invalid float literal '{raw}'" }) }
+        }
+      } else {
+        match int(raw) {
+          ok(iv) => { tokens.push({ kind: "Int", val: iv, line:, col: start_col, offset: start_off, len: nlen }) },
+          err(e) => { diags.push({ code: "LEX002", file:, line:, col: start_col, offset: start_off, len: nlen, msg: f"invalid integer literal '{raw}'" }) }
+        }
+      }
+      continue
+    }
+
+    // Identifiers & Keywords
+    if is_alpha(c) {
+      let start = i
+      while i < n && is_alnum(cs[i]) {
+        i = i + 1
+      }
+      let wlen = i - start
+      off = off + wlen
+      col = col + wlen
+      let w = txt.slice(text: src, start:, end: i)
+      let k = keyword_kind(w)
+      tokens.push({ kind: k, val: w, line:, col: start_col, offset: start_off, len: wlen })
+      continue
+    }
+
+    // 3-char operator ...
+    if c == "." && i + 2 < n && cs[i + 1] == "." && cs[i + 2] == "." {
+      tokens.push({ kind: "DotDotDot", val: "...", line:, col: start_col, offset: start_off, len: 3 })
+      i = i + 3
+      off = off + 3
+      col = col + 3
+      continue
+    }
+
+    // 2-char operators
+    if i + 1 < n {
+      let two = c + cs[i + 1]
+      let tk = match two {
+        "|>" => "Pipe",
+        "->" => "Arrow",
+        "=>" => "FatArrow",
+        "==" => "EqEq",
+        "!=" => "BangEq",
+        "<=" => "Le",
+        ">=" => "Ge",
+        "&&" => "AndAnd",
+        "||" => "OrOr",
+        "??" => "QuestionQ",
+        "!?" => "BangQ",
+        ".." => "DotDot",
+        _ => ""
+      }
+      if tk != "" {
+        tokens.push({ kind: tk, val: two, line:, col: start_col, offset: start_off, len: 2 })
+        i = i + 2
+        off = off + 2
+        col = col + 2
+        continue
+      }
+    }
+
+    // 1-char punctuation & operators
+    let ok1 = match c {
+      "{" => "LBrace",
+      "}" => "RBrace",
+      "(" => "LParen",
+      ")" => "RParen",
+      "[" => "LBracket",
+      "]" => "RBracket",
+      "," => "Comma",
+      ":" => "Colon",
+      "." => "Dot",
+      "=" => "Eq",
+      "<" => "Lt",
+      ">" => "Gt",
+      "+" => "Plus",
+      "-" => "Minus",
+      "*" => "Star",
+      "/" => "Slash",
+      "%" => "Percent",
+      "!" => "Bang",
+      "?" => "Question",
+      "|" => "Bar",
+      _ => ""
+    }
+    if ok1 != "" {
+      tokens.push({ kind: ok1, val: c, line:, col: start_col, offset: start_off, len: 1 })
+      i = i + 1
+      off = off + 1
+      col = col + 1
+      continue
+    }
+
+    let clen = utf8_len(c)
+    diags.push({ code: "LEX003", file:, line:, col: start_col, offset: start_off, len: clen, msg: f"unexpected character '{c}'" })
+    i = i + 1
+    off = off + clen
+    col = col + 1
+  }
+
+  tokens.push({ kind: "Eof", val: "", line:, col:, offset: off, len: 0 })
+  { tokens:, diags:, repairs: }
+}
+
+cell lex_source {
+  in  { file: str = "input.dado", src: str, allow_repairs: bool = true }
+  out { tokens: list<Token>, diags: list<Diag>, repairs: list<RepairReceipt> }
+  run {
+    lex_tokens(file, src, allow_repairs)
+  }
+}

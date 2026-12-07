@@ -1,0 +1,16 @@
+# Deliberately written with Python/JS reflexes + std typos to test Tier 1 auto-repair!
+cel demo_repair {
+  in  { items: list<str> }
+  out { count: int, upper_first: str, ok_flag: bool }
+  run {
+    const n = len(items);
+    if n > 0 and True {
+      let head = txt.to_upper(text: items[0]);
+      return { count: n, upper_first: head, ok_flag: True };
+    } elif False {
+      return { count: 0, upper_first: 'never', ok_flag: False };
+    } else {
+      return { count: 0, upper_first: '', ok_flag: False };
+    }
+  }
+}
