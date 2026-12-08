@@ -1,0 +1,92 @@
+{
+  "default_wood": "hinoki",
+  "default_expression": "idle",
+  "pin_color": "#F5C223",
+  "joinery_gap": 2,
+  "woods": {
+    "hinoki": {
+      "name_zh": "桧木",
+      "name_en": "Hinoki",
+      "body": "#D8A46F",
+      "eye": "#241B15",
+      "note": "默认 · 柔和治愈原木"
+    },
+    "birch": {
+      "name_zh": "白桦",
+      "name_en": "Silver Birch",
+      "body": "#E6CCA3",
+      "eye": "#2A2118",
+      "note": "轻盈奶油浅木"
+    },
+    "maple": {
+      "name_zh": "糖枫",
+      "name_en": "Sugar Maple",
+      "body": "#DFB67E",
+      "eye": "#261D15",
+      "note": "明亮蜂蜜浅枫"
+    },
+    "oak": {
+      "name_zh": "白橡",
+      "name_en": "White Oak",
+      "body": "#CC985E",
+      "eye": "#241B14",
+      "note": "经典家具原木"
+    },
+    "cherry": {
+      "name_zh": "樱桃木",
+      "name_en": "Cherry",
+      "body": "#CA835E",
+      "eye": "#241914",
+      "note": "温润微红木韵"
+    },
+    "cedar": {
+      "name_zh": "红雪松",
+      "name_en": "Red Cedar",
+      "body": "#C46E4E",
+      "eye": "#231511",
+      "note": "暖陶红杉香木"
+    },
+    "padauk": {
+      "name_zh": "花梨木",
+      "name_en": "Padauk",
+      "body": "#C85A44",
+      "eye": "#22120E",
+      "note": "明艳朱砂红木"
+    },
+    "teak": {
+      "name_zh": "柚木",
+      "name_en": "Teak",
+      "body": "#B47B48",
+      "eye": "#201610",
+      "note": "沉稳焦糖油木"
+    },
+    "verawood": {
+      "name_zh": "绿檀木",
+      "name_en": "Verawood",
+      "body": "#8DA170",
+      "eye": "#1D2216",
+      "note": "清雅自然青檀"
+    },
+    "purpleheart": {
+      "name_zh": "紫心木",
+      "name_en": "Purpleheart",
+      "body": "#9E6A89",
+      "eye": "#23161E",
+      "note": "天然紫韵奇木"
+    },
+    "walnut": {
+      "name_zh": "黑胡桃",
+      "name_en": "Black Walnut",
+      "body": "#75513B",
+      "eye": "#F5E8D5",
+      "note": "深邃胡桃配暖白眼"
+    },
+    "ebony": {
+      "name_zh": "黑檀木",
+      "name_en": "Ebony",
+      "body": "#332B26",
+      "eye": "#E8C99B",
+      "note": "极夜黑檀配原木眼"
+    }
+  }
+}

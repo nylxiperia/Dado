@@ -3546,6 +3546,7 @@ fn emit_entry_main(entry: str, modules: any, idx: any, str_pool_count: int) -> a
 
   let mut parts: list<str> = []
   parts.push(f"static DadoVal d_entry_main(DadoVal p_in) {{\n  return {target_cfn}(p_in);\n}}\n\n")
+  parts.push("#ifndef DADO_EMBED_SELFHOST\n")
   parts.push("int main(int argc, char** argv) {\n")
   if str_pool_count > 0 {
     parts.push(f"  dado_rt_init_str_pool(d_str_pool, {str_pool_count}u);\n")
@@ -3562,6 +3563,22 @@ fn emit_entry_main(entry: str, modules: any, idx: any, str_pool_count: int) -> a
     parts.push(f"  static const DadoEntrySpec d_spec = {{\n    {c_str_lit(tool_name)}, {c_str_lit(kind)}, NULL, 0u,\n    {c_str_lit(schema_json)},\n    d_entry_main\n  }};\n")
   }
   parts.push("  return dado_cli_run(argc, argv, &d_spec);\n}\n")
+  parts.push("#else\n")
+  parts.push("char* dado_selfhost_invoke_json(const DadoHostSandbox* sandbox, const char* req_json, size_t req_len, size_t* out_len, int* out_is_err) {\n")
+  parts.push("  static bool d_embed_inited = false;\n")
+  parts.push("  if (!d_embed_inited) {\n")
+  if str_pool_count > 0 {
+    parts.push(f"    dado_rt_init_str_pool(d_str_pool, {str_pool_count}u);\n")
+  }
+  if idx.type_list.len > 0 {
+    parts.push(f"    dado_rt_set_types(d_types, {idx.type_list.len}u);\n")
+  }
+  parts.push("    d_embed_inited = true;\n")
+  parts.push("  }\n")
+  parts.push("  return dado_embed_invoke_json_impl(sandbox, req_json, req_len, d_entry_main, out_len, out_is_err);\n}\n\n")
+  parts.push("void dado_selfhost_free_str(char* p) {\n  free(p);\n}\n\n")
+  parts.push("void dado_selfhost_shutdown(void) {\n  dado_rt_shutdown_pools();\n}\n")
+  parts.push("#endif\n")
   { ok: true, code: txt.join(items: parts, sep: ""), msg: "" }
 }
 

@@ -1,4 +1,5 @@
 mod bundle;
+mod native_selfhost;
 mod project;
 
 use bundle::{
@@ -264,7 +265,7 @@ fn load_selfhost_program() -> Result<&'static Program, String> {
 /// allows ONLY pure packs (`txt`, `data`, `path`), read-only `fs.read`/`fs.exists`/`fs.stat`
 /// (with `@pkg` symlink containment enforced BEFORE reading), and `fs.write` exclusively
 /// to the single pre-allocated in-memory virtual AST path (zero host disk writes!).
-struct SelfhostSandboxHost {
+pub(crate) struct SelfhostSandboxHost {
     inner: RuntimeHost,
     in_memory_ast_path: Option<String>,
     captured_ast_json: Option<String>,
@@ -504,7 +505,7 @@ enum SelfhostInvokeOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn invoke_selfhost_compiler(
+fn invoke_selfhost_compiler_vm(
     sh_prog: &Program,
     clean_file: &str,
     pkg_roots_json: &JsonValue,
@@ -556,6 +557,67 @@ fn invoke_selfhost_compiler(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn invoke_selfhost_compiler_default(
+    clean_file: &str,
+    pkg_roots_json: &JsonValue,
+    extra_packs_json: &JsonValue,
+    canon_pkg_roots: &BTreeMap<String, PathBuf>,
+    want_ast: bool,
+    want_formatted: bool,
+    want_c: bool,
+    allow_repairs: bool,
+) -> Result<SelfhostInvokeOutcome, String> {
+    if native_selfhost::should_use_native_selfhost() {
+        const VIRTUAL_AST_PATH: &str = "__dado_inproc_ast__.json";
+        let mut host = if want_ast {
+            SelfhostSandboxHost::new_in_memory(VIRTUAL_AST_PATH.to_string(), canon_pkg_roots)
+        } else {
+            SelfhostSandboxHost::new_pkg_checker(canon_pkg_roots)
+        };
+        let mut req = serde_json::Map::new();
+        req.insert("file".into(), JsonValue::String(clean_file.to_string()));
+        if want_ast {
+            req.insert("out_ast".into(), JsonValue::String(VIRTUAL_AST_PATH.to_string()));
+        }
+        req.insert("single_file".into(), JsonValue::Bool(false));
+        req.insert("format_out".into(), JsonValue::Bool(want_formatted));
+        if want_c {
+            req.insert("emit_c".into(), JsonValue::Bool(true));
+        }
+        req.insert("allow_repairs".into(), JsonValue::Bool(allow_repairs));
+        req.insert("case_insensitive".into(), JsonValue::Bool(cfg!(windows)));
+        if pkg_roots_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+            req.insert("pkg_roots".into(), pkg_roots_json.clone());
+        }
+        if extra_packs_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+            req.insert("extra_packs".into(), extra_packs_json.clone());
+        }
+        return match native_selfhost::invoke_native(&mut host, &JsonValue::Object(req)) {
+            Ok(out_json) => Ok(SelfhostInvokeOutcome::Done {
+                out_json,
+                raw_ast: host.captured_ast_json,
+            }),
+            Err((code, msg)) if code == "SELFHOST_MOD004" => {
+                Ok(SelfhostInvokeOutcome::PkgContainmentDenied(msg))
+            }
+            Err((code, msg)) => Err(format!("selfhost native fault [{}]: {}", code, msg)),
+        };
+    }
+    let sh_prog = load_selfhost_program()?;
+    invoke_selfhost_compiler_vm(
+        sh_prog,
+        clean_file,
+        pkg_roots_json,
+        extra_packs_json,
+        canon_pkg_roots,
+        want_ast,
+        want_formatted,
+        want_c,
+        allow_repairs,
+    )
+}
+
 struct CheckOutcome {
     diags: Vec<Diagnostic>,
     repairs: Vec<RepairReceipt>,
@@ -582,10 +644,8 @@ fn check_via_selfhost(file: &Path) -> Result<CheckOutcome, String> {
 
     let clean_file = clean_abs_path_str(file);
     let (pkg_roots_json, extra_packs_json, canon_pkg_roots) = build_selfhost_context_inputs(&ctx)?;
-    let sh_prog = load_selfhost_program()?;
 
-    let sh_out_json = match invoke_selfhost_compiler(
-        sh_prog,
+    let sh_out_json = match invoke_selfhost_compiler_default(
         &clean_file,
         &pkg_roots_json,
         &extra_packs_json,
@@ -731,10 +791,8 @@ fn load_ctx_and_prog_ex(
 
     let clean_file = clean_abs_path_str(file);
     let (pkg_roots_json, extra_packs_json, canon_pkg_roots) = build_selfhost_context_inputs(&ctx)?;
-    let sh_prog = load_selfhost_program()?;
 
-    let (sh_out_json, raw_ast_opt) = match invoke_selfhost_compiler(
-        sh_prog,
+    let (sh_out_json, raw_ast_opt) = match invoke_selfhost_compiler_default(
         &clean_file,
         &pkg_roots_json,
         &extra_packs_json,
@@ -1152,38 +1210,65 @@ fn run_selfhost_ide_request(
 
     let clean_file = clean_abs_path_str(file);
     let (pkg_roots_json, extra_packs_json, canon_pkg_roots) = build_selfhost_context_inputs(&ctx)?;
-    let sh_prog = load_selfhost_program()?;
     let mut host = SelfhostSandboxHost::new_pkg_checker(&canon_pkg_roots);
-    let mut inputs = BTreeMap::new();
-    inputs.insert("file".into(), Value::path(&clean_file));
-    inputs.insert("single_file".into(), Value::Bool(false));
-    inputs.insert("format_out".into(), Value::Bool(false));
-    inputs.insert("case_insensitive".into(), Value::Bool(cfg!(windows)));
-    inputs.insert("ide_req".into(), Value::from_json(ide_req_json));
-    if pkg_roots_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-        inputs.insert("pkg_roots".into(), Value::from_json(&pkg_roots_json));
-    }
-    if extra_packs_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-        inputs.insert("extra_packs".into(), Value::from_json(&extra_packs_json));
-    }
-    let prof_frontend = env_profile_frontend_enabled();
-    let (res, prof_opt) = Vm::run_entry_profiled(sh_prog, &mut host, inputs, prof_frontend);
-    if prof_frontend {
-        if let Some(ref prof) = prof_opt {
-            emit_profile_stderr(prof);
+    let sh_out_json = if native_selfhost::should_use_native_selfhost() {
+        let mut req = serde_json::Map::new();
+        req.insert("file".into(), JsonValue::String(clean_file.clone()));
+        req.insert("single_file".into(), JsonValue::Bool(false));
+        req.insert("format_out".into(), JsonValue::Bool(false));
+        req.insert("case_insensitive".into(), JsonValue::Bool(cfg!(windows)));
+        req.insert("ide_req".into(), ide_req_json.clone());
+        if pkg_roots_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+            req.insert("pkg_roots".into(), pkg_roots_json.clone());
         }
-    }
-    let sh_out_json = match res {
-        Ok(v) => v.to_json(),
-        Err(f) if f.code == "SELFHOST_MOD004" => {
-            return Ok(SelfhostIdeRequestOutcome::Diagnostics(vec![Diagnostic::error(
-                "MOD004",
-                &clean_file,
-                Span::default(),
-                f.msg,
-            )]));
+        if extra_packs_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+            req.insert("extra_packs".into(), extra_packs_json.clone());
         }
-        Err(f) => return Err(format!("selfhost VM fault [{}]: {}", f.code, f.msg)),
+        match native_selfhost::invoke_native(&mut host, &JsonValue::Object(req)) {
+            Ok(v) => v,
+            Err((code, msg)) if code == "SELFHOST_MOD004" => {
+                return Ok(SelfhostIdeRequestOutcome::Diagnostics(vec![Diagnostic::error(
+                    "MOD004",
+                    &clean_file,
+                    Span::default(),
+                    msg,
+                )]));
+            }
+            Err((code, msg)) => return Err(format!("selfhost native fault [{}]: {}", code, msg)),
+        }
+    } else {
+        let sh_prog = load_selfhost_program()?;
+        let mut inputs = BTreeMap::new();
+        inputs.insert("file".into(), Value::path(&clean_file));
+        inputs.insert("single_file".into(), Value::Bool(false));
+        inputs.insert("format_out".into(), Value::Bool(false));
+        inputs.insert("case_insensitive".into(), Value::Bool(cfg!(windows)));
+        inputs.insert("ide_req".into(), Value::from_json(ide_req_json));
+        if pkg_roots_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+            inputs.insert("pkg_roots".into(), Value::from_json(&pkg_roots_json));
+        }
+        if extra_packs_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+            inputs.insert("extra_packs".into(), Value::from_json(&extra_packs_json));
+        }
+        let prof_frontend = env_profile_frontend_enabled();
+        let (res, prof_opt) = Vm::run_entry_profiled(sh_prog, &mut host, inputs, prof_frontend);
+        if prof_frontend {
+            if let Some(ref prof) = prof_opt {
+                emit_profile_stderr(prof);
+            }
+        }
+        match res {
+            Ok(v) => v.to_json(),
+            Err(f) if f.code == "SELFHOST_MOD004" => {
+                return Ok(SelfhostIdeRequestOutcome::Diagnostics(vec![Diagnostic::error(
+                    "MOD004",
+                    &clean_file,
+                    Span::default(),
+                    f.msg,
+                )]));
+            }
+            Err(f) => return Err(format!("selfhost VM fault [{}]: {}", f.code, f.msg)),
+        }
     };
 
     let pkg_checker = SelfhostSandboxHost::new_pkg_checker(&canon_pkg_roots);
@@ -1335,12 +1420,13 @@ fn run_standalone_bundle(payload: bundle::BundlePayload) -> ExitCode {
 fn print_usage() {
     let help = serde_json::json!({
         "sdk": "dado",
-        "version": "0.9.0",
+        "version": "0.10.0",
         "frontend": "selfhost",
+        "selfhost_engine": native_selfhost::engine_name(),
         "architecture": {
             "lang": "dado-lang (pure 8-module microkernel: AST, bytecode compiler, Perceus Rc COW VM, dynamic ABI)",
-            "cli": "dado-cli (minimal built-in runtime, trace hook, sidecar protocol, @pkg manager, AST bundler, native C99 AOT driver)",
-            "selfhost": "selfhost/ (10-module self-hosted compiler, C99 AOT backend, formatter & headless IDE embedded as precompiled bootstrap.ast.json.gz)"
+            "cli": "dado-cli (minimal built-in runtime, trace hook, sidecar protocol, @pkg manager, AST bundler, native C99 AOT driver, embedded native selfhost bridge)",
+            "selfhost": "selfhost/ (10-module self-hosted compiler, C99 AOT backend, formatter & headless IDE embedded as native C99 library from bootstrap.c.gz with bootstrap.ast.json.gz VM fallback)"
         },
         "commands": {
             "run": "dado run <file.dado> [--schema] [--profile] [--max-chars=N] [--arg val...]",
@@ -2287,6 +2373,17 @@ fn canonicalize_bootstrap_ast(
     Ok((clean_ast, canonical_json))
 }
 
+fn derive_bootstrap_c_gz_path(ast_gz_path: &Path) -> PathBuf {
+    let s = ast_gz_path.to_string_lossy();
+    if let Some(stem) = s.strip_suffix(".ast.json.gz") {
+        PathBuf::from(format!("{}.c.gz", stem))
+    } else if let Some(stem) = s.strip_suffix(".gz") {
+        PathBuf::from(format!("{}.c.gz", stem))
+    } else {
+        PathBuf::from(format!("{}.c.gz", s))
+    }
+}
+
 fn cmd_bootstrap(rest: &[String]) -> ExitCode {
     let mut entry_path = PathBuf::from("selfhost/main.dado");
     let mut out_path = PathBuf::from("selfhost/bootstrap.ast.json.gz");
@@ -2343,16 +2440,8 @@ fn cmd_bootstrap(rest: &[String]) -> ExitCode {
     };
     let pkg_checker = SelfhostSandboxHost::new_pkg_checker(&canon_pkg_roots);
 
-    // Stage 1: compile entry_file with current embedded (or DADO_BOOTSTRAP_AST) Stage 0 compiler
-    let stage0_prog = match load_selfhost_program() {
-        Ok(p) => p,
-        Err(e) => {
-            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE0", "msg": e}));
-            return ExitCode::from(1);
-        }
-    };
-    let (s1_out, s1_raw_opt) = match invoke_selfhost_compiler(
-        stage0_prog,
+    // Stage 1: compile entry_file with current embedded (native or VM) or DADO_BOOTSTRAP_AST Stage 0 compiler
+    let (s1_out, s1_raw_opt) = match invoke_selfhost_compiler_default(
         &clean_entry,
         &pkg_roots_json,
         &extra_packs_json,
@@ -2401,8 +2490,8 @@ fn cmd_bootstrap(rest: &[String]) -> ExitCode {
         }
     };
 
-    // Stage 2: compile entry_file with Stage 1 AST compiler
-    let (s2_out, s2_raw_opt) = match invoke_selfhost_compiler(
+    // Stage 2: compile entry_file with Stage 1 AST compiler (in Rust VM to execute freshly compiled Stage 1)
+    let (s2_out, s2_raw_opt) = match invoke_selfhost_compiler_vm(
         &stage1_prog,
         &clean_entry,
         &pkg_roots_json,
@@ -2448,76 +2537,143 @@ fn cmd_bootstrap(rest: &[String]) -> ExitCode {
     // Fast path: Stage 1 == Stage 2 (2-stage fixed point).
     // Evolution path: if Stage 1 != Stage 2 (compiler AST emission changed), automatically
     // run Stage 3 with Stage 2 compiler and verify Stage 2 == Stage 3 fixed point.
-    let (final_ast, final_canon_json, stages) = if s1_raw == s2_raw && s1_canon_json == s2_canon_json {
-        (s2_ast, s2_canon_json, 2usize)
-    } else {
-        let stage2_prog = match bootstrap_ast_to_program(s2_ast) {
-            Ok(p) => p,
-            Err(e) => {
-                println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE2", "msg": e}));
+    let (final_ast, final_canon_json, final_prog, stages) =
+        if s1_raw == s2_raw && s1_canon_json == s2_canon_json {
+            (s2_ast, s2_canon_json, stage1_prog, 2usize)
+        } else {
+            let stage2_prog = match bootstrap_ast_to_program(s2_ast) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE2", "msg": e}));
+                    return ExitCode::from(1);
+                }
+            };
+            let (s3_out, s3_raw_opt) = match invoke_selfhost_compiler_vm(
+                &stage2_prog,
+                &clean_entry,
+                &pkg_roots_json,
+                &extra_packs_json,
+                &canon_pkg_roots,
+                true,
+                false,
+                false,
+                false,
+            ) {
+                Ok(SelfhostInvokeOutcome::Done { out_json, raw_ast }) => (out_json, raw_ast),
+                Ok(SelfhostInvokeOutcome::PkgContainmentDenied(msg)) => {
+                    println!("{}", serde_json::json!({"ok": false, "code": "MOD004", "msg": msg}));
+                    return ExitCode::from(1);
+                }
+                Err(e) => {
+                    println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE3", "msg": e}));
+                    return ExitCode::from(1);
+                }
+            };
+            if let Err((code, msg)) = check_loaded_files_pkg_containment(&s3_out, &pkg_checker) {
+                println!("{}", serde_json::json!({"ok": false, "code": code, "msg": msg}));
                 return ExitCode::from(1);
             }
+            if s3_out.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let diags = parse_selfhost_diags(&s3_out, &clean_entry, &pkg_checker);
+                println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE3", "diagnostics": diags}));
+                return ExitCode::from(1);
+            }
+            let Some(s3_raw) = s3_raw_opt else {
+                println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE3", "msg": "Stage 3 compiler did not emit AST JSON"}));
+                return ExitCode::from(1);
+            };
+            tokens = s3_out.get("token_count").and_then(|v| v.as_u64()).unwrap_or(tokens);
+            let (s3_ast, s3_canon_json) = match canonicalize_bootstrap_ast(&s3_raw, &base_prefix) {
+                Ok(x) => x,
+                Err(e) => {
+                    println!("{}", serde_json::json!({"ok": false, "code": "BOOT_PATH", "msg": e}));
+                    return ExitCode::from(1);
+                }
+            };
+            if s2_raw != s3_raw || s2_canon_json != s3_canon_json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "code": "BOOT_FIXED_POINT",
+                        "fixed_point": false,
+                        "stages": 3,
+                        "stage1_sha256": sha256_hex(s1_canon_json.as_bytes()),
+                        "stage2_sha256": sha256_hex(s2_canon_json.as_bytes()),
+                        "stage3_sha256": sha256_hex(s3_canon_json.as_bytes()),
+                        "msg": "Stage 2 and Stage 3 bootstrap AST outputs diverged (fixed point failed)"
+                    })
+                );
+                return ExitCode::from(1);
+            }
+            (s3_ast, s3_canon_json, stage2_prog, 3usize)
         };
-        let (s3_out, s3_raw_opt) = match invoke_selfhost_compiler(
-            &stage2_prog,
-            &clean_entry,
-            &pkg_roots_json,
-            &extra_packs_json,
-            &canon_pkg_roots,
-            true,
-            false,
-            false,
-            false,
-        ) {
-            Ok(SelfhostInvokeOutcome::Done { out_json, raw_ast }) => (out_json, raw_ast),
-            Ok(SelfhostInvokeOutcome::PkgContainmentDenied(msg)) => {
-                println!("{}", serde_json::json!({"ok": false, "code": "MOD004", "msg": msg}));
-                return ExitCode::from(1);
-            }
-            Err(e) => {
-                println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE3", "msg": e}));
-                return ExitCode::from(1);
-            }
-        };
-        if let Err((code, msg)) = check_loaded_files_pkg_containment(&s3_out, &pkg_checker) {
-            println!("{}", serde_json::json!({"ok": false, "code": code, "msg": msg}));
+
+    // Emit deterministic pure C99 snapshot using the converged selfhost compiler
+    let c_out = match invoke_selfhost_compiler_vm(
+        &final_prog,
+        &clean_entry,
+        &pkg_roots_json,
+        &extra_packs_json,
+        &canon_pkg_roots,
+        false,
+        false,
+        true,
+        false,
+    ) {
+        Ok(SelfhostInvokeOutcome::Done { out_json, .. }) => out_json,
+        Ok(SelfhostInvokeOutcome::PkgContainmentDenied(msg)) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "MOD004", "msg": msg}));
             return ExitCode::from(1);
         }
-        if s3_out.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            let diags = parse_selfhost_diags(&s3_out, &clean_entry, &pkg_checker);
-            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE3", "diagnostics": diags}));
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_EMIT_C", "msg": e}));
             return ExitCode::from(1);
         }
-        let Some(s3_raw) = s3_raw_opt else {
-            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_STAGE3", "msg": "Stage 3 compiler did not emit AST JSON"}));
-            return ExitCode::from(1);
-        };
-        tokens = s3_out.get("token_count").and_then(|v| v.as_u64()).unwrap_or(tokens);
-        let (s3_ast, s3_canon_json) = match canonicalize_bootstrap_ast(&s3_raw, &base_prefix) {
-            Ok(x) => x,
-            Err(e) => {
-                println!("{}", serde_json::json!({"ok": false, "code": "BOOT_PATH", "msg": e}));
-                return ExitCode::from(1);
-            }
-        };
-        if s2_raw != s3_raw || s2_canon_json != s3_canon_json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "ok": false,
-                    "code": "BOOT_FIXED_POINT",
-                    "fixed_point": false,
-                    "stages": 3,
-                    "stage1_sha256": sha256_hex(s1_canon_json.as_bytes()),
-                    "stage2_sha256": sha256_hex(s2_canon_json.as_bytes()),
-                    "stage3_sha256": sha256_hex(s3_canon_json.as_bytes()),
-                    "msg": "Stage 2 and Stage 3 bootstrap AST outputs diverged (fixed point failed)"
-                })
-            );
-            return ExitCode::from(1);
-        }
-        (s3_ast, s3_canon_json, 3usize)
     };
+    if let Err((code, msg)) = check_loaded_files_pkg_containment(&c_out, &pkg_checker) {
+        println!("{}", serde_json::json!({"ok": false, "code": code, "msg": msg}));
+        return ExitCode::from(1);
+    }
+    if c_out.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let diags = parse_selfhost_diags(&c_out, &clean_entry, &pkg_checker);
+        println!("{}", serde_json::json!({"ok": false, "code": "BOOT_EMIT_C", "diagnostics": diags}));
+        return ExitCode::from(1);
+    }
+    let Some(c_source_raw) = c_out.get("c_source").and_then(|v| v.as_str()) else {
+        println!("{}", serde_json::json!({"ok": false, "code": "BOOT_EMIT_C", "msg": "converged selfhost compiler did not emit C99 source"}));
+        return ExitCode::from(1);
+    };
+    let canonical_c = c_source_raw.replace("\r\n", "\n");
+    if !base_prefix.is_empty() {
+        let norm_base = strip_win_verbatim_prefix(&base_prefix);
+        let norm_c = canonical_c.replace("\\\\", "/").replace('\\', "/");
+        let leaked = if cfg!(windows) {
+            norm_c.to_lowercase().contains(&norm_base.to_lowercase())
+        } else {
+            norm_c.contains(&norm_base)
+        };
+        if leaked {
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_PATH", "msg": "generated bootstrap C source unexpectedly contains host path prefix"}));
+            return ExitCode::from(1);
+        }
+    }
+    let c_sha256 = sha256_hex(canonical_c.as_bytes());
+    let mut c_gz = GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), Compression::default());
+    if let Err(e) = c_gz.write_all(canonical_c.as_bytes()) {
+        println!("{}", serde_json::json!({"ok": false, "code": "BOOT_IO", "msg": format!("gzip compression failed for bootstrap C: {}", e)}));
+        return ExitCode::from(1);
+    }
+    let c_gz_bytes = match c_gz.finish() {
+        Ok(b) => b,
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "code": "BOOT_IO", "msg": format!("gzip finalize failed for bootstrap C: {}", e)}));
+            return ExitCode::from(1);
+        }
+    };
+    let c_out_path = derive_bootstrap_c_gz_path(&out_path);
 
     let ast_sha256 = sha256_hex(final_canon_json.as_bytes());
     let mut gz = GzBuilder::new()
@@ -2539,6 +2695,10 @@ fn cmd_bootstrap(rest: &[String]) -> ExitCode {
         println!("{}", serde_json::json!({"ok": false, "code": "BOOT_IO", "msg": e}));
         return ExitCode::from(1);
     }
+    if let Err(e) = atomic_write_file(&c_out_path, &c_gz_bytes, "dado_boot_c", false) {
+        println!("{}", serde_json::json!({"ok": false, "code": "BOOT_IO", "msg": e}));
+        return ExitCode::from(1);
+    }
 
     println!(
         "{}",
@@ -2553,7 +2713,10 @@ fn cmd_bootstrap(rest: &[String]) -> ExitCode {
             "ast_bytes": final_canon_json.len(),
             "ast_sha256": ast_sha256,
             "gz_bytes": gz_bytes.len(),
-            "output": out_path.display().to_string()
+            "c_gz_bytes": c_gz_bytes.len(),
+            "c_sha256": c_sha256,
+            "output": out_path.display().to_string(),
+            "c_output": c_out_path.display().to_string()
         })
     );
     ExitCode::SUCCESS

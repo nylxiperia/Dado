@@ -95,4 +95,4 @@ jobs:
           OUT=$("$DADO_BIN" bootstrap)
           echo "$OUT"
           echo "$OUT" | grep -Eq '"fixed_point":[[:space:]]*true'
-          git diff --exit-code selfhost/bootstrap.ast.json.gz
+          git diff --exit-code selfhost/bootstrap.ast.json.gz selfhost/bootstrap.c.gz

@@ -99,6 +99,7 @@
 #include <string.h>
 #include <time.h>
 
+#ifndef DADO_EMBED_SELFHOST
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -122,6 +123,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#endif /* !DADO_EMBED_SELFHOST */
 
 /* ============================================================================
  * SECTION 0: Safe Allocators, Freelist Pool, Debug Leak Tracking & Byte Buffer
@@ -1323,6 +1325,7 @@ static uint32_t dado_rt_depth = 0u;
 static uint32_t dado_rt_max_depth = DADO_DEFAULT_MAX_DEPTH;
 static uint64_t dado_rt_steps = 0ULL;
 static uint64_t dado_rt_max_steps = DADO_DEFAULT_MAX_STEPS;
+#ifndef DADO_EMBED_SELFHOST
 static size_t dado_rt_committed_ops = 0;
 static struct {
     const char* name;
@@ -1341,18 +1344,28 @@ static void dado_rt_record_op(const char* op_name) {
         }
     }
 }
+#endif
 
 static void dado_rt_reset_guards(void) {
     dado_rt_depth = 0u;
     dado_rt_steps = 0ULL;
-    dado_rt_committed_ops = 0;
     dado_rt_live_closures = 0u;
+#ifdef DADO_EMBED_SELFHOST
+    dado_rt_max_steps = DADO_DEFAULT_MAX_STEPS;
+    dado_rt_max_depth = DADO_DEFAULT_MAX_DEPTH;
+#else
+    dado_rt_committed_ops = 0;
     for (size_t i = 0; i < 6; i++) dado_rt_ops_table[i].count = 0;
+#endif
 }
 
 static void dado_rt_init(void) {
     dado_str_init_ascii_table();
     dado_rt_reset_guards();
+#ifdef DADO_EMBED_SELFHOST
+    dado_rt_max_steps = DADO_DEFAULT_MAX_STEPS;
+    dado_rt_max_depth = DADO_DEFAULT_MAX_DEPTH;
+#else
     const char* env_steps = getenv("DADO_MAX_STEPS");
     if (env_steps && env_steps[0]) {
         char* endp = NULL;
@@ -1367,6 +1380,7 @@ static void dado_rt_init(void) {
             dado_rt_max_depth = (uint32_t)v;
         }
     }
+#endif
 }
 
 static inline bool dado_enter_frame(void) {
@@ -6590,7 +6604,7 @@ static DadoVal dado_txt_regex_replace(DadoVal text, DadoVal pattern, DadoVal to)
  * SECTION 7: path, fs, env, time, exec Packs (Win32 UTF-16 & POSIX)
  * ============================================================================ */
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(DADO_EMBED_SELFHOST)
 static wchar_t* dado_utf8_to_wide(const char* s) {
     if (!s) return NULL;
     int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
@@ -6818,6 +6832,243 @@ static DadoVal dado_path_normalize(DadoVal p) {
     dado_buf_free(&out);
     return res;
 }
+
+#ifdef DADO_EMBED_SELFHOST
+/* ============================================================================
+ * EMBEDDED SELFHOST SANDBOX BRIDGE (DADO_EMBED_SELFHOST)
+ * ============================================================================
+ * Physical compile-time air-gap: zero OS filesystem/process/env/time syscalls.
+ * Only fs.read / fs.exists / fs.stat / fs.write are routed to Rust host
+ * SelfhostSandboxHost callbacks; every other side-effecting op is hard-wired
+ * to return a non-swallowable SELFHOST_SANDBOX hard fault.
+ * ============================================================================ */
+typedef struct DadoHostSandbox {
+    void* ctx;
+    int (*fs_read)(
+        void* ctx,
+        const char* path, size_t path_len,
+        char** out_data, size_t* out_len,
+        char** err_code, size_t* err_code_len,
+        char** err_msg, size_t* err_msg_len
+    );
+    int (*fs_exists)(
+        void* ctx,
+        const char* path, size_t path_len,
+        int* out_exists,
+        char** err_code, size_t* err_code_len,
+        char** err_msg, size_t* err_msg_len
+    );
+    int (*fs_stat)(
+        void* ctx,
+        const char* path, size_t path_len,
+        int* out_exists, int* out_is_dir, int64_t* out_size,
+        char** err_code, size_t* err_code_len,
+        char** err_msg, size_t* err_msg_len
+    );
+    int (*fs_write)(
+        void* ctx,
+        const char* path, size_t path_len,
+        const char* data, size_t data_len,
+        char** err_code, size_t* err_code_len,
+        char** err_msg, size_t* err_msg_len
+    );
+    void (*free_host_buf)(char* ptr, size_t len);
+} DadoHostSandbox;
+
+char* dado_selfhost_invoke_json(
+    const DadoHostSandbox* sandbox,
+    const char* req_json,
+    size_t req_len,
+    size_t* out_len,
+    int* out_is_err
+);
+void dado_selfhost_free_str(char* p);
+void dado_selfhost_shutdown(void);
+
+static const DadoHostSandbox* dado_active_sandbox = NULL;
+
+static DadoVal dado_sandbox_make_err(
+    const DadoHostSandbox* sb,
+    int rc,
+    const char* fallback_code,
+    char* ec, size_t ecl,
+    char* em, size_t eml
+) {
+    DadoStr* code_s = (ec && ecl > 0) ? dado_str_new_len(ec, ecl) : dado_str_new(fallback_code ? fallback_code : "SELFHOST_SANDBOX");
+    DadoStr* msg_s = (em && eml > 0) ? dado_str_new_len(em, eml) : dado_str_empty();
+    if (ec && sb && sb->free_host_buf) sb->free_host_buf(ec, ecl);
+    if (em && sb && sb->free_host_buf) sb->free_host_buf(em, eml);
+    bool is_hard = (rc < 0) || dado_is_hard_fault_code(code_s->data);
+    DadoErr* e = (DadoErr*)dado_pool_alloc(sizeof(DadoErr));
+    e->rc = 1u;
+    e->code = code_s;
+    e->msg = msg_s;
+    e->detail = dado_val_from_str(dado_str_retain(msg_s));
+    e->is_hard = is_hard ? 1u : 0u;
+    return DADO_TAG_ERR | (uint64_t)(uintptr_t)e;
+}
+
+static DadoVal dado_fs_read(DadoVal path) {
+    if (dado_is_err(path)) return path;
+    if (!dado_is_strlike_v(path)) { dado_release(path); return dado_hard_err("ARG_ERR", "fs.read expects path"); }
+    const DadoHostSandbox* sb = dado_active_sandbox;
+    if (!sb || !sb->fs_read) {
+        dado_release(path);
+        return dado_hard_err("SELFHOST_SANDBOX", "selfhost sandbox fs.read unavailable");
+    }
+    const DadoStr* ps = dado_as_str(path);
+    char* out_data = NULL; size_t out_len = 0;
+    char* ec = NULL; size_t ecl = 0;
+    char* em = NULL; size_t eml = 0;
+    int rc = sb->fs_read(sb->ctx, ps->data, (size_t)ps->len, &out_data, &out_len, &ec, &ecl, &em, &eml);
+    dado_release(path);
+    if (rc != 0) {
+        if (out_data && sb->free_host_buf) sb->free_host_buf(out_data, out_len);
+        return dado_sandbox_make_err(sb, rc, "fs_read_err", ec, ecl, em, eml);
+    }
+    if (ec && sb->free_host_buf) sb->free_host_buf(ec, ecl);
+    if (em && sb->free_host_buf) sb->free_host_buf(em, eml);
+    DadoVal s = (out_data && out_len > 0) ? dado_val_str_len(out_data, out_len) : dado_val_from_str(dado_str_empty());
+    if (out_data && sb->free_host_buf) sb->free_host_buf(out_data, out_len);
+    return dado_val_ok(s);
+}
+
+static DadoVal dado_fs_exists(DadoVal path) {
+    if (dado_is_err(path)) return path;
+    if (!dado_is_strlike_v(path)) { dado_release(path); return dado_hard_err("ARG_ERR", "fs.exists expects path"); }
+    const DadoHostSandbox* sb = dado_active_sandbox;
+    if (!sb || !sb->fs_exists) {
+        dado_release(path);
+        return dado_hard_err("SELFHOST_SANDBOX", "selfhost sandbox fs.exists unavailable");
+    }
+    const DadoStr* ps = dado_as_str(path);
+    int exists = 0;
+    char* ec = NULL; size_t ecl = 0;
+    char* em = NULL; size_t eml = 0;
+    int rc = sb->fs_exists(sb->ctx, ps->data, (size_t)ps->len, &exists, &ec, &ecl, &em, &eml);
+    dado_release(path);
+    if (rc != 0) {
+        return dado_sandbox_make_err(sb, rc, "SELFHOST_SANDBOX", ec, ecl, em, eml);
+    }
+    if (ec && sb->free_host_buf) sb->free_host_buf(ec, ecl);
+    if (em && sb->free_host_buf) sb->free_host_buf(em, eml);
+    return dado_bool(exists != 0);
+}
+
+static DadoVal dado_fs_stat(DadoVal path) {
+    if (dado_is_err(path)) return path;
+    if (!dado_is_strlike_v(path)) { dado_release(path); return dado_hard_err("ARG_ERR", "fs.stat expects path"); }
+    const DadoHostSandbox* sb = dado_active_sandbox;
+    if (!sb || !sb->fs_stat) {
+        dado_release(path);
+        return dado_hard_err("SELFHOST_SANDBOX", "selfhost sandbox fs.stat unavailable");
+    }
+    const DadoStr* ps = dado_as_str(path);
+    int exists = 0;
+    int is_dir = 0;
+    int64_t fsize = 0;
+    char* ec = NULL; size_t ecl = 0;
+    char* em = NULL; size_t eml = 0;
+    int rc = sb->fs_stat(sb->ctx, ps->data, (size_t)ps->len, &exists, &is_dir, &fsize, &ec, &ecl, &em, &eml);
+    dado_release(path);
+    if (rc != 0) {
+        return dado_sandbox_make_err(sb, rc, "SELFHOST_SANDBOX", ec, ecl, em, eml);
+    }
+    if (ec && sb->free_host_buf) sb->free_host_buf(ec, ecl);
+    if (em && sb->free_host_buf) sb->free_host_buf(em, eml);
+    DadoVal rec = dado_val_rec_cap(3u);
+    DadoRec* rr = dado_as_rec(rec);
+    dado_rec_push_new(rr, dado_str_new("exists"), dado_bool(exists != 0));
+    dado_rec_push_new(rr, dado_str_new("is_dir"), dado_bool(is_dir != 0));
+    dado_rec_push_new(rr, dado_str_new("size"), dado_int(fsize));
+    return dado_val_ok(rec);
+}
+
+static DadoVal dado_fs_write(DadoVal path, DadoVal text) {
+    if (dado_is_err(path)) { dado_release(text); return path; }
+    if (dado_is_err(text)) { dado_release(path); return text; }
+    if (!dado_is_strlike_v(path) || !dado_is_strlike_v(text)) {
+        dado_release(path); dado_release(text);
+        return dado_hard_err("ARG_ERR", "fs.write expects path and text");
+    }
+    const DadoHostSandbox* sb = dado_active_sandbox;
+    if (!sb || !sb->fs_write) {
+        dado_release(path); dado_release(text);
+        return dado_hard_err("SELFHOST_SANDBOX", "selfhost sandbox fs.write unavailable");
+    }
+    const DadoStr* ps = dado_as_str(path);
+    const DadoStr* ts = dado_as_str(text);
+    char* ec = NULL; size_t ecl = 0;
+    char* em = NULL; size_t eml = 0;
+    int rc = sb->fs_write(sb->ctx, ps->data, (size_t)ps->len, ts->data, (size_t)ts->len, &ec, &ecl, &em, &eml);
+    if (rc != 0) {
+        dado_release(path); dado_release(text);
+        return dado_sandbox_make_err(sb, rc, "SELFHOST_SANDBOX", ec, ecl, em, eml);
+    }
+    if (ec && sb->free_host_buf) sb->free_host_buf(ec, ecl);
+    if (em && sb->free_host_buf) sb->free_host_buf(em, eml);
+    DadoVal rec = dado_val_rec_cap(2u);
+    DadoRec* rr = dado_as_rec(rec);
+    DadoVal p_out = dado_val_path_len(ps->data, ps->len);
+    dado_rec_push_new(rr, dado_str_new("bytes"), dado_int((int64_t)ts->len));
+    dado_rec_push_new(rr, dado_str_new("path"), p_out);
+    dado_release(path); dado_release(text);
+    return dado_val_ok(rec);
+}
+
+static DadoVal dado_fs_append(DadoVal path, DadoVal text) {
+    dado_release(path); dado_release(text);
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'fs.append'");
+}
+static DadoVal dado_fs_mkdir(DadoVal path) {
+    dado_release(path);
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'fs.mkdir'");
+}
+static DadoVal dado_fs_move(DadoVal from, DadoVal to) {
+    dado_release(from); dado_release(to);
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'fs.move'");
+}
+static DadoVal dado_fs_del(DadoVal path) {
+    dado_release(path);
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'fs.del'");
+}
+static DadoVal dado_fs_find(DadoVal dir, DadoVal glob, DadoVal exclude_dirs) {
+    dado_release(dir); dado_release(glob); dado_release(exclude_dirs);
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'fs.find'");
+}
+static DadoVal dado_env_get(DadoVal name) {
+    dado_release(name);
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'env.get'");
+}
+static DadoVal dado_env_has(DadoVal name) {
+    dado_release(name);
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'env.has'");
+}
+static DadoVal dado_env_cwd(void) {
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'env.cwd'");
+}
+static DadoVal dado_env_os(void) {
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'env.os'");
+}
+static DadoVal dado_env_arch(void) {
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'env.arch'");
+}
+static DadoVal dado_time_unix_ms(void) {
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'time.unix_ms'");
+}
+static DadoVal dado_time_now(void) {
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'time.now'");
+}
+static DadoVal dado_time_sleep_ms(DadoVal ms_val) {
+    dado_release(ms_val);
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'time.sleep_ms'");
+}
+static DadoVal dado_exec_run(DadoVal bin, DadoVal args, DadoVal cwd, DadoVal timeout_ms_v, DadoVal env_v) {
+    dado_release(bin); dado_release(args); dado_release(cwd); dado_release(timeout_ms_v); dado_release(env_v);
+    return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'exec.run'");
+}
+
+#else /* !DADO_EMBED_SELFHOST */
 
 /* fs pack (9 canonical ops) */
 static bool dado_fs_read_cstr_raw(const char* path, DadoBuf* out, char* err_buf, size_t err_sz) {
@@ -7891,6 +8142,8 @@ static DadoVal dado_exec_run(DadoVal bin, DadoVal args, DadoVal cwd, DadoVal tim
 #endif
 }
 
+#endif /* !DADO_EMBED_SELFHOST */
+
 /* ============================================================================
  * SECTION 8: Type Validation / Coercion & CLI Synthesizer (dado_cli_run)
  * ============================================================================ */
@@ -8926,6 +9179,82 @@ static DadoVal dado_data_from_json_typed(DadoVal text, const char* type_desc) {
     return dado_val_ok(coerced);
 }
 
+#ifdef DADO_EMBED_SELFHOST
+static char* dado_embed_invoke_json_impl(
+    const DadoHostSandbox* sandbox,
+    const char* req_json,
+    size_t req_len,
+    DadoEntryFn entry_fn,
+    size_t* out_len,
+    int* out_is_err
+) {
+    if (out_len) *out_len = 0;
+    if (out_is_err) *out_is_err = 0;
+    dado_rt_init();
+    dado_utf8_slice_cache.str = NULL;
+    dado_active_sandbox = sandbox;
+
+    DadoVal in_val = DADO_VAL_NONE;
+    const char* jerr = NULL;
+    DadoBuf out;
+    dado_buf_init(&out);
+
+    bool invalid_req_ptr = (!req_json && req_len > 0);
+    if (invalid_req_ptr) {
+        jerr = "null request JSON pointer with non-zero length";
+    }
+    if (invalid_req_ptr || !dado_json_parse_cstr(req_json ? req_json : "", req_len, &in_val, &jerr) || !dado_is_rec(in_val)) {
+        dado_release(in_val);
+        dado_active_sandbox = NULL;
+        dado_utf8_slice_cache.str = NULL;
+        dado_rt_reset_guards();
+        if (out_is_err) *out_is_err = 1;
+        const char* msg = jerr ? jerr : "request JSON must be an object";
+        dado_buf_push_cstr(&out, "{\"code\":\"SELFHOST_JSON\",\"msg\":");
+        dado_json_write_str(&out, msg, strlen(msg));
+        dado_buf_push_char(&out, '}');
+    } else {
+        DadoVal res = entry_fn(in_val);
+        dado_active_sandbox = NULL;
+        dado_utf8_slice_cache.str = NULL;
+        dado_rt_reset_guards();
+        if (dado_is_err(res)) {
+            if (out_is_err) *out_is_err = 1;
+            const DadoErr* e = dado_as_err(res);
+            const char* code_s = (e && e->code && e->code->len > 0) ? e->code->data : "VM001";
+            size_t code_l = (e && e->code && e->code->len > 0) ? (size_t)e->code->len : strlen(code_s);
+            const char* msg_s = (e && e->msg) ? e->msg->data : "";
+            size_t msg_l = (e && e->msg) ? (size_t)e->msg->len : 0u;
+            dado_buf_push_cstr(&out, "{\"code\":");
+            dado_json_write_str(&out, code_s, code_l);
+            dado_buf_push_cstr(&out, ",\"msg\":");
+            dado_json_write_str(&out, msg_s, msg_l);
+            dado_buf_push_char(&out, '}');
+            dado_release(res);
+        } else {
+            if (out_is_err) *out_is_err = 0;
+            DadoVal val = dado_unwrap_ok(res);
+            res = DADO_VAL_NONE;
+            dado_json_write_val(&out, &val, false, 0);
+            dado_release(val);
+        }
+    }
+
+    char* ret = (char*)malloc(out.len + 1u);
+    if (!ret) {
+        dado_buf_free(&out);
+        dado_oom_abort();
+    }
+    if (out.len > 0 && out.data) {
+        memcpy(ret, out.data, out.len);
+    }
+    ret[out.len] = '\0';
+    if (out_len) *out_len = out.len;
+    dado_buf_free(&out);
+    return ret;
+}
+#else /* !DADO_EMBED_SELFHOST */
+
 /* CLI string parser & runner */
 static void dado_cli_emit_json_str(const char* raw, size_t raw_len, bool has_max_chars, size_t max_chars) {
     if (has_max_chars && max_chars > 0) {
@@ -9311,5 +9640,6 @@ static int dado_cli_run(int argc, char** argv, const DadoEntrySpec* spec) {
 #endif
     return exit_code;
 }
+#endif /* !DADO_EMBED_SELFHOST */
 
 #endif /* DADO_RT_H */

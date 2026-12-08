@@ -5261,7 +5261,7 @@ fn test_v05_spec_audit_regression_guards() {
 
         let (ok_h, help_v) = run_dado(&["--help"]);
         assert!(ok_h);
-        assert_eq!(help_v["version"], "0.9.0");
+        assert_eq!(help_v["version"], "0.10.0");
         assert!(help_v["commands"]["bootstrap"].is_string());
     }
 
@@ -9133,4 +9133,731 @@ wire main {
     assert!(!nat_err.contains("DADO_RT_LEAK"), "memory leak detected: {}", nat_err);
     assert!(!nat_err.contains("DADO_RT_DOUBLE_FREE"), "double-free detected: {}", nat_err);
     assert_eq!(nat_val["out"], vm_val["out"], "native output diverged from VM!");
+}
+
+fn run_dado_env(args: &[&str], envs: &[(&str, &str)]) -> (bool, Value) {
+    let mut cmd = Command::new(dado_bin());
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("failed to execute dado");
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON from dado {:?} (envs={:?}): {}\nstdout: {}\nstderr: {}",
+            args,
+            envs,
+            e,
+            stdout,
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.success(), parsed)
+}
+
+#[test]
+fn test_v010_native_selfhost_engine_and_vm_parity() {
+    let ws = workspace_root();
+    let digest_main = ws.join("examples/digest/main.dado");
+    let selfhost_main = ws.join("selfhost/main.dado");
+    let boot_ast = ws.join("selfhost/bootstrap.ast.json.gz");
+    let tmp = tempfile::tempdir().unwrap();
+    let items_json = tmp.path().join("items.json");
+    std::fs::write(
+        &items_json,
+        r#"[{"id":"a","title":"alpha","score":10},{"id":"b","title":"beta","score":50},{"id":"c","title":"gamma","score":30}]"#,
+    )
+    .unwrap();
+
+    // 1. Verify default binary activates embedded native selfhost engine and switches cleanly to VM
+    let (h_ok, h_def) = run_dado(&["--help"]);
+    assert!(h_ok, "dado --help failed: {}", h_def);
+    assert_eq!(h_def["frontend"], "selfhost");
+    if std::env::var("DADO_DISABLE_NATIVE_SELFHOST").ok().as_deref() != Some("1") {
+        assert_eq!(
+            h_def["selfhost_engine"], "native",
+            "expected embedded native selfhost engine by default: {}",
+            h_def
+        );
+    }
+    let (hv_ok, h_vm) = run_dado_env(&["--help"], &[("DADO_FRONTEND", "vm")]);
+    assert!(hv_ok && h_vm["selfhost_engine"] == "vm", "DADO_FRONTEND=vm failed: {}", h_vm);
+
+    let (hb_ok, h_boot) = run_dado_env(
+        &["--help"],
+        &[("DADO_BOOTSTRAP_AST", &boot_ast.to_string_lossy())],
+    );
+    assert!(
+        hb_ok && h_boot["selfhost_engine"] == "vm",
+        "DADO_BOOTSTRAP_AST must force VM fallback: {}",
+        h_boot
+    );
+
+    // 2. Full command cross-verification: default native vs DADO_FRONTEND=vm
+    let digest_s = digest_main.to_string_lossy().to_string();
+    let items_s = items_json.to_string_lossy().to_string();
+    let selfhost_s = selfhost_main.to_string_lossy().to_string();
+
+    let parity_cmds: Vec<Vec<&str>> = vec![
+        vec!["check", &digest_s],
+        vec!["check", &selfhost_s],
+        vec!["run", &digest_s, "--path", &items_s],
+        vec!["map", &selfhost_s],
+        vec!["def", &selfhost_s, "selfhost_compile"],
+        vec!["refs", &selfhost_s, "norm_path"],
+        vec!["inspect", &selfhost_s, "selfhost_compile"],
+    ];
+    for args in parity_cmds {
+        let (ok_nat, v_nat) = run_dado(&args);
+        let (ok_vm, v_vm) = run_dado_env(&args, &[("DADO_FRONTEND", "vm")]);
+        assert!(ok_nat, "native {:?} failed: {}", args, v_nat);
+        assert!(ok_vm, "vm {:?} failed: {}", args, v_vm);
+        assert_eq!(
+            v_nat, v_vm,
+            "native vs VM output mismatch for {:?}",
+            args
+        );
+    }
+
+    // 3. Refactor rename dry-run parity on an isolated temp project
+    let ref_file = tmp.path().join("ref_test.dado");
+    std::fs::write(
+        &ref_file,
+        r#"fn helper(x: int) -> int { x + 1 }
+cell main_cell {
+  in  { n: int = 5 }
+  out { y: int }
+  run { { y: helper(n) } }
+}
+"#,
+    )
+    .unwrap();
+    let ref_s = ref_file.to_string_lossy().to_string();
+    let (rn_ok, rn_nat) = run_dado(&["refactor", "rename", &ref_s, "helper", "helper2"]);
+    let (rv_ok, rn_vm) = run_dado_env(
+        &["refactor", "rename", &ref_s, "helper", "helper2"],
+        &[("DADO_FRONTEND", "vm")],
+    );
+    assert!(rn_ok && rv_ok, "refactor rename failed: nat={} vm={}", rn_nat, rn_vm);
+    assert_eq!(rn_nat, rn_vm, "native vs VM refactor rename mismatch");
+
+    // 4. `dado build --emit-c` byte-for-byte parity between native and VM frontends
+    let c_nat = tmp.path().join("digest_nat.c");
+    let c_vm = tmp.path().join("digest_vm.c");
+    let (cn_ok, cn_res) = run_dado(&["build", &digest_s, "--emit-c", &c_nat.to_string_lossy()]);
+    let (cv_ok, cv_res) = run_dado_env(
+        &["build", &digest_s, "--emit-c", &c_vm.to_string_lossy()],
+        &[("DADO_FRONTEND", "vm")],
+    );
+    assert!(cn_ok, "native emit-c failed: {}", cn_res);
+    assert!(cv_ok, "vm emit-c failed: {}", cv_res);
+    assert_eq!(
+        std::fs::read(&c_nat).unwrap(),
+        std::fs::read(&c_vm).unwrap(),
+        "emitted C99 source diverged between native and VM frontends"
+    );
+
+    // 5. DADO_BOOTSTRAP_AST override check
+    let (bo_ok, bo_res) = run_dado_env(
+        &["check", &digest_s],
+        &[("DADO_BOOTSTRAP_AST", &boot_ast.to_string_lossy())],
+    );
+    assert!(bo_ok && bo_res["ok"] == true, "DADO_BOOTSTRAP_AST check failed: {}", bo_res);
+}
+
+#[test]
+fn test_v010_native_selfhost_sandbox_and_bootstrap_c_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    let pkg_dir = proj.join("vendor").join("goodpkg");
+    let outside = tmp.path().join("outside_secret.dado");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(
+        &outside,
+        "fn leak() -> int { 42 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("mod.dado"),
+        "fn ok_fn() -> int { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("dado.toml"),
+        "[project]\nname = \"sbx\"\nentry = \"main.dado\"\n\n[packages]\ngoodpkg = { path = \"./vendor/goodpkg\" }\n",
+    )
+    .unwrap();
+
+    // 1. Lexical traversal `@goodpkg/../...` rejected with MOD004 under native frontend
+    let trav_main = proj.join("trav.dado");
+    std::fs::write(
+        &trav_main,
+        "use \"@goodpkg/../../outside_secret.dado\" { leak }\ncell c { out { v: int } run { { v: leak() } } }\n",
+    )
+    .unwrap();
+    let (tok, tres) = run_dado(&["check", &trav_main.to_string_lossy()]);
+    assert!(!tok, "expected traversal failure: {}", tres);
+    let tdiags = tres["diagnostics"].as_array().expect("diagnostics");
+    assert!(
+        tdiags.iter().any(|d| d["code"] == "MOD004"),
+        "expected MOD004 on lexical traversal: {}",
+        tres
+    );
+
+    // 2. Symlink escape inside `@goodpkg` rejected with MOD004 under native frontend
+    let sym_path = pkg_dir.join("escape.dado");
+    #[cfg(unix)]
+    let sym_created = std::os::unix::fs::symlink(&outside, &sym_path).is_ok();
+    #[cfg(windows)]
+    let sym_created = std::os::windows::fs::symlink_file(&outside, &sym_path).is_ok();
+    if sym_created {
+        let sym_main = proj.join("sym.dado");
+        std::fs::write(
+            &sym_main,
+            "use \"@goodpkg/escape.dado\" { leak }\ncell c { out { v: int } run { { v: leak() } } }\n",
+        )
+        .unwrap();
+        let (sok, sres) = run_dado(&["check", &sym_main.to_string_lossy()]);
+        assert!(!sok, "expected symlink escape failure: {}", sres);
+        let sdiags = sres["diagnostics"].as_array().expect("diagnostics");
+        assert!(
+            sdiags.iter().any(|d| d["code"] == "MOD004"),
+            "expected MOD004 on symlink escape under native frontend: {}",
+            sres
+        );
+    }
+
+    // 3. Zero host disk writes during compile/IDE commands on valid project
+    let clean_proj = tmp.path().join("clean_proj");
+    std::fs::create_dir_all(&clean_proj).unwrap();
+    let clean_main = clean_proj.join("main.dado");
+    std::fs::write(
+        &clean_main,
+        "cell hi { out { v: int } run { { v: 7 } } }\n",
+    )
+    .unwrap();
+    let before: Vec<_> = std::fs::read_dir(&clean_proj)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let (ok1, r1) = run_dado(&["check", &clean_main.to_string_lossy()]);
+    let (ok2, r2) = run_dado(&["map", &clean_main.to_string_lossy()]);
+    let (ok3, r3) = run_dado(&["ast", &clean_main.to_string_lossy()]);
+    assert!(ok1 && ok2 && ok3, "clean commands failed: {} {} {}", r1, r2, r3);
+    let after: Vec<_> = std::fs::read_dir(&clean_proj)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before, after, "native selfhost must never write files to project directory");
+
+    // 4. Verify committed `selfhost/bootstrap.c.gz` is clean, LF-only, and contains no host paths
+    let c_gz_path = workspace_root().join("selfhost/bootstrap.c.gz");
+    assert!(c_gz_path.is_file(), "missing selfhost/bootstrap.c.gz");
+    let raw_gz = std::fs::read(&c_gz_path).unwrap();
+    let mut dec = flate2::read::GzDecoder::new(raw_gz.as_slice());
+    let mut c_text = String::new();
+    std::io::Read::read_to_string(&mut dec, &mut c_text).unwrap();
+    assert!(!c_text.contains('\r'), "bootstrap.c.gz must use deterministic LF line endings");
+    assert!(
+        c_text.contains("dado_selfhost_invoke_json"),
+        "bootstrap.c.gz missing embedded C ABI entry"
+    );
+    assert!(
+        !c_text.contains("C:/Users/") && !c_text.contains("/home/") && !c_text.contains("C:\\Users\\"),
+        "bootstrap.c.gz must not contain host absolute paths"
+    );
+}
+
+#[test]
+fn test_v010_native_selfhost_debug_alloc_20x_loop_zero_leaks() {
+    let ws = workspace_root();
+    let rt_h = std::fs::read_to_string(ws.join("crates/dado-cli/src/runtime_c/dado_rt.h")).unwrap();
+    let raw_gz = std::fs::read(ws.join("selfhost/bootstrap.c.gz")).unwrap();
+    let mut dec = flate2::read::GzDecoder::new(raw_gz.as_slice());
+    let mut boot_c = String::new();
+    std::io::Read::read_to_string(&mut dec, &mut boot_c).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let harness_c = tmp.path().join("embed_stress.c");
+    let driver = r#"
+#include <assert.h>
+
+typedef struct MockCtx {
+    int write_hits;
+    int force_mod004;
+    int force_stat_mod004;
+    int force_empty_file;
+    int use_pkg_source;
+} MockCtx;
+
+static char* mock_dup(const char* s, size_t* out_len) {
+    size_t n = strlen(s);
+    char* p = (char*)malloc(n + 1);
+    memcpy(p, s, n + 1);
+    *out_len = n;
+    return p;
+}
+
+static void mock_free(char* p, size_t len) {
+    (void)len;
+    free(p);
+}
+
+static int mock_fs_read(
+    void* ctx, const char* path, size_t path_len,
+    char** out_data, size_t* out_len,
+    char** err_code, size_t* err_code_len,
+    char** err_msg, size_t* err_msg_len
+) {
+    MockCtx* mc = (MockCtx*)ctx;
+    (void)path; (void)path_len;
+    if (mc->force_mod004) {
+        *err_code = mock_dup("SELFHOST_MOD004", err_code_len);
+        *err_msg = mock_dup("symlink escape blocked", err_msg_len);
+        return -1;
+    }
+    if (mc->force_empty_file) {
+        *out_data = NULL;
+        *out_len = 0;
+        return 0;
+    }
+    if (mc->use_pkg_source) {
+        *out_data = mock_dup("use \"@goodpkg/escape.dado\" { leak }\ncell c { out { v: int } run { { v: leak() } } }\n", out_len);
+        return 0;
+    }
+    *out_data = mock_dup("fn add(a: int, b: int) -> int { a + b }\ncell main_c {\n  in  { x: int = 3 }\n  out { y: int }\n  run { { y: add(x, 4) } }\n}\n", out_len);
+    return 0;
+}
+
+static int mock_fs_exists(
+    void* ctx, const char* path, size_t path_len,
+    int* out_exists,
+    char** err_code, size_t* err_code_len,
+    char** err_msg, size_t* err_msg_len
+) {
+    (void)ctx; (void)path; (void)path_len;
+    (void)err_code; (void)err_code_len; (void)err_msg; (void)err_msg_len;
+    *out_exists = 1;
+    return 0;
+}
+
+static int mock_fs_stat(
+    void* ctx, const char* path, size_t path_len,
+    int* out_exists, int* out_is_dir, int64_t* out_size,
+    char** err_code, size_t* err_code_len,
+    char** err_msg, size_t* err_msg_len
+) {
+    MockCtx* mc = (MockCtx*)ctx;
+    (void)path; (void)path_len;
+    if (mc->force_stat_mod004) {
+        *err_code = mock_dup("SELFHOST_MOD004", err_code_len);
+        *err_msg = mock_dup("stat symlink escape blocked", err_msg_len);
+        return -1;
+    }
+    *out_exists = 1;
+    *out_is_dir = 0;
+    *out_size = 100;
+    return 0;
+}
+
+static int mock_fs_write(
+    void* ctx, const char* path, size_t path_len,
+    const char* data, size_t data_len,
+    char** err_code, size_t* err_code_len,
+    char** err_msg, size_t* err_msg_len
+) {
+    MockCtx* mc = (MockCtx*)ctx;
+    (void)data; (void)data_len;
+    if (path_len == (sizeof("__dado_inproc_ast__.json") - 1) && memcmp(path, "__dado_inproc_ast__.json", sizeof("__dado_inproc_ast__.json") - 1) == 0) {
+        mc->write_hits++;
+        return 0;
+    }
+    *err_code = mock_dup("SELFHOST_SANDBOX", err_code_len);
+    *err_msg = mock_dup("disk write forbidden", err_msg_len);
+    return -1;
+}
+
+int main(void) {
+    MockCtx mc = { 0, 0, 0, 0, 0 };
+    DadoHostSandbox sb = { &mc, mock_fs_read, mock_fs_exists, mock_fs_stat, mock_fs_write, mock_free };
+
+    const char* req_ok = "{\"file\":\"virtual/main.dado\",\"out_ast\":\"__dado_inproc_ast__.json\",\"single_file\":false,\"format_out\":true,\"allow_repairs\":true}";
+    for (int i = 0; i < 20; i++) {
+        size_t out_len = 0;
+        int is_err = 0;
+        char* resp = dado_selfhost_invoke_json(&sb, req_ok, strlen(req_ok), &out_len, &is_err);
+        if (!resp || is_err != 0 || strstr(resp, "\"ok\":true") == NULL) {
+            fprintf(stderr, "iter %d failed: is_err=%d resp=%s\n", i, is_err, resp ? resp : "NULL");
+            return 2;
+        }
+        dado_selfhost_free_str(resp);
+    }
+    if (mc.write_hits != 20) {
+        fprintf(stderr, "expected 20 virtual AST writes, got %d\n", mc.write_hits);
+        return 3;
+    }
+
+    /* Hard-fault propagation: SELFHOST_MOD004 from fs.read must never be swallowed */
+    mc.force_mod004 = 1;
+    {
+        size_t out_len = 0;
+        int is_err = 0;
+        const char* req = "{\"file\":\"virtual/main.dado\",\"single_file\":false}";
+        char* resp = dado_selfhost_invoke_json(&sb, req, strlen(req), &out_len, &is_err);
+        if (!resp || is_err != 1 || strstr(resp, "SELFHOST_MOD004") == NULL) {
+            fprintf(stderr, "SELFHOST_MOD004 not propagated: is_err=%d resp=%s\n", is_err, resp ? resp : "NULL");
+            return 4;
+        }
+        dado_selfhost_free_str(resp);
+    }
+
+    /* Hard-fault propagation: SELFHOST_MOD004 from fs.stat must never be swallowed by !? */
+    mc.force_mod004 = 0;
+    mc.use_pkg_source = 1;
+    mc.force_stat_mod004 = 1;
+    {
+        size_t out_len = 0;
+        int is_err = 0;
+        const char* req = "{\"file\":\"virtual/main.dado\",\"single_file\":false,\"pkg_roots\":{\"goodpkg\":{\"root\":\"virtual/pkg\",\"is_file\":false}}}";
+        char* resp = dado_selfhost_invoke_json(&sb, req, strlen(req), &out_len, &is_err);
+        if (!resp || is_err != 1 || strstr(resp, "SELFHOST_MOD004") == NULL) {
+            fprintf(stderr, "fs.stat SELFHOST_MOD004 not propagated: is_err=%d resp=%s\n", is_err, resp ? resp : "NULL");
+            return 14;
+        }
+        dado_selfhost_free_str(resp);
+    }
+    mc.use_pkg_source = 0;
+    mc.force_stat_mod004 = 0;
+
+    /* Hard-fault propagation: forbidden disk write must return SELFHOST_SANDBOX */
+    {
+        size_t out_len = 0;
+        int is_err = 0;
+        const char* req = "{\"file\":\"virtual/main.dado\",\"out_ast\":\"evil.json\",\"single_file\":false}";
+        char* resp = dado_selfhost_invoke_json(&sb, req, strlen(req), &out_len, &is_err);
+        if (!resp || is_err != 1 || strstr(resp, "SELFHOST_SANDBOX") == NULL) {
+            fprintf(stderr, "SELFHOST_SANDBOX not propagated: is_err=%d resp=%s\n", is_err, resp ? resp : "NULL");
+            return 5;
+        }
+        dado_selfhost_free_str(resp);
+    }
+
+    /* Empty file boundary: must return valid JSON response without crashing or leaking */
+    mc.force_empty_file = 1;
+    {
+        size_t out_len = 0;
+        int is_err = 0;
+        const char* req = "{\"file\":\"virtual/empty.dado\",\"single_file\":false}";
+        char* resp = dado_selfhost_invoke_json(&sb, req, strlen(req), &out_len, &is_err);
+        if (!resp || is_err != 0 || out_len == 0) {
+            fprintf(stderr, "empty file failed: is_err=%d resp=%s\n", is_err, resp ? resp : "NULL");
+            return 6;
+        }
+        dado_selfhost_free_str(resp);
+    }
+    mc.force_empty_file = 0;
+
+    /* Malformed JSON request must return SELFHOST_JSON */
+    {
+        size_t out_len = 0;
+        int is_err = 0;
+        const char* bad_json = "{not valid json";
+        char* resp = dado_selfhost_invoke_json(&sb, bad_json, strlen(bad_json), &out_len, &is_err);
+        if (!resp || is_err != 1 || strstr(resp, "SELFHOST_JSON") == NULL) {
+            fprintf(stderr, "malformed JSON not rejected: is_err=%d resp=%s\n", is_err, resp ? resp : "NULL");
+            return 7;
+        }
+        dado_selfhost_free_str(resp);
+    }
+
+    /* Null pointer with non-zero length and zero length must be safely intercepted as SELFHOST_JSON */
+    {
+        size_t out_len = 0;
+        int is_err = 0;
+        char* resp = dado_selfhost_invoke_json(&sb, NULL, 16, &out_len, &is_err);
+        if (!resp || is_err != 1 || strstr(resp, "SELFHOST_JSON") == NULL) {
+            fprintf(stderr, "NULL+len>0 not rejected: is_err=%d resp=%s\n", is_err, resp ? resp : "NULL");
+            return 8;
+        }
+        dado_selfhost_free_str(resp);
+
+        out_len = 0;
+        is_err = 0;
+        char* resp0 = dado_selfhost_invoke_json(&sb, NULL, 0, &out_len, &is_err);
+        if (!resp0 || is_err != 1 || strstr(resp0, "SELFHOST_JSON") == NULL) {
+            fprintf(stderr, "NULL+len==0 not rejected: is_err=%d resp=%s\n", is_err, resp0 ? resp0 : "NULL");
+            return 9;
+        }
+        dado_selfhost_free_str(resp0);
+    }
+
+    dado_selfhost_shutdown();
+    if (dado_debug_live_allocs != 0) {
+        fprintf(stderr, "DADO_RT_LEAK: %zu live allocations after 20x loop + shutdown\n", dado_debug_live_allocs);
+        return 99;
+    }
+    puts("{\"ok\":true,\"iters\":20,\"leaks\":0}");
+    return 0;
+}
+"#;
+
+    let mut full = String::with_capacity(rt_h.len() + boot_c.len() + driver.len() + 64);
+    full.push_str("#define DADO_EMBED_SELFHOST 1\n");
+    full.push_str(&rt_h);
+    full.push('\n');
+    full.push_str(&boot_c);
+    full.push('\n');
+    full.push_str(driver);
+    std::fs::write(&harness_c, full).unwrap();
+
+    let cc = find_test_c_compiler();
+    let bin = tmp.path().join(if cfg!(windows) {
+        "embed_stress.exe"
+    } else {
+        "embed_stress"
+    });
+    let mut cmd = Command::new(&cc);
+    cmd.args([
+        "-std=c99",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-function",
+        "-Wno-unused-parameter",
+        "-DDADO_RT_DEBUG_ALLOC",
+    ]);
+    #[cfg(windows)]
+    {
+        let ver_out = Command::new(&cc).arg("--version").output().ok();
+        let is_msvc = ver_out
+            .map(|o| {
+                let mut t = String::from_utf8_lossy(&o.stdout).to_lowercase();
+                t.push_str(&String::from_utf8_lossy(&o.stderr).to_lowercase());
+                t.contains("msvc") && !t.contains("gnu") && !t.contains("mingw")
+            })
+            .unwrap_or(false);
+        if is_msvc {
+            cmd.arg("-Wl,/STACK:16777216");
+        } else {
+            cmd.arg("-Wl,--stack,16777216");
+        }
+    }
+    cmd.arg("-o").arg(&bin).arg(&harness_c);
+    #[cfg(not(windows))]
+    cmd.arg("-lm");
+
+    let cc_out = cmd.output().expect("failed to invoke C compiler");
+    assert!(
+        cc_out.status.success(),
+        "embed_stress -Werror -DDADO_RT_DEBUG_ALLOC compile failed:\n{}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let (ok, val, stderr) = run_native_bin(&bin, &[]);
+    assert!(
+        ok && val["ok"] == true && val["leaks"] == 0,
+        "embed_stress failed: val={} stderr={}",
+        val,
+        stderr
+    );
+}
+
+#[test]
+fn test_v010_native_selfhost_env_isolation_and_extended_parity() {
+    let ws = workspace_root();
+    let digest_main = ws.join("examples/digest/main.dado");
+    let digest_s = digest_main.to_string_lossy().to_string();
+    let selfhost_main = ws.join("selfhost/main.dado");
+    let selfhost_s = selfhost_main.to_string_lossy().to_string();
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. [P1-1] DADO_MAX_STEPS=10 & DADO_MAX_DEPTH=2 must NOT affect embedded native selfhost compiler
+    let (ok_steps, val_steps) = run_dado_env(
+        &["check", &digest_s],
+        &[("DADO_MAX_STEPS", "10"), ("DADO_MAX_DEPTH", "2")],
+    );
+    assert!(
+        ok_steps && val_steps["ok"] == true,
+        "DADO_MAX_STEPS=10 must not throttle embedded native selfhost: {}",
+        val_steps
+    );
+
+    // 2. DADO_PROFILE_FRONTEND=1 must force VM fallback and emit {"profile":...} on stderr
+    let (hp_ok, h_prof) = run_dado_env(&["--help"], &[("DADO_PROFILE_FRONTEND", "1")]);
+    assert!(
+        hp_ok && h_prof["selfhost_engine"] == "vm",
+        "DADO_PROFILE_FRONTEND=1 must report vm engine: {}",
+        h_prof
+    );
+    let prof_out = Command::new(dado_bin())
+        .args(["check", &digest_s])
+        .env("DADO_PROFILE_FRONTEND", "1")
+        .output()
+        .expect("failed to execute dado with DADO_PROFILE_FRONTEND=1");
+    assert!(prof_out.status.success(), "profiled check failed");
+    let prof_stderr = String::from_utf8_lossy(&prof_out.stderr);
+    assert!(
+        prof_stderr.contains("{\"profile\":"),
+        "expected {{\"profile\":...}} on stderr with DADO_PROFILE_FRONTEND=1, got: {}",
+        prof_stderr
+    );
+
+    // 3. Edge-case parity: non-existent file (MOD002), empty .dado, non-UTF-8 file, Chinese path + source
+    let missing_path = tmp.path().join("does_not_exist.dado");
+    let missing_s = missing_path.to_string_lossy().to_string();
+    let (mn_ok, mn_v) = run_dado(&["check", &missing_s]);
+    let (mv_ok, mv_v) = run_dado_env(&["check", &missing_s], &[("DADO_FRONTEND", "vm")]);
+    assert!(!mn_ok && !mv_ok);
+    assert_eq!(mn_v, mv_v, "MOD002 parity mismatch");
+    assert_eq!(mn_v["diagnostics"][0]["code"], "MOD002");
+
+    let empty_file = tmp.path().join("empty.dado");
+    std::fs::write(&empty_file, "").unwrap();
+    let empty_s = empty_file.to_string_lossy().to_string();
+    let (en_ok, en_v) = run_dado(&["check", &empty_s]);
+    let (ev_ok, ev_v) = run_dado_env(&["check", &empty_s], &[("DADO_FRONTEND", "vm")]);
+    assert_eq!(en_ok, ev_ok);
+    assert_eq!(en_v, ev_v, "empty .dado parity mismatch");
+
+    let bad_utf8 = tmp.path().join("non_utf8.dado");
+    std::fs::write(&bad_utf8, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+    let bad_utf8_s = bad_utf8.to_string_lossy().to_string();
+    let (un_ok, un_v) = run_dado(&["check", &bad_utf8_s]);
+    let (uv_ok, uv_v) = run_dado_env(&["check", &bad_utf8_s], &[("DADO_FRONTEND", "vm")]);
+    assert!(!un_ok && !uv_ok);
+    assert_eq!(un_v["ok"], false);
+    assert_eq!(uv_v["ok"], false);
+    assert_eq!(un_v["diagnostics"][0]["code"], "MOD002");
+    assert_eq!(uv_v["diagnostics"][0]["code"], "MOD002");
+    assert_eq!(un_v["diagnostics"][0]["file"], uv_v["diagnostics"][0]["file"]);
+    assert_eq!(un_v["diagnostics"][0]["line"], uv_v["diagnostics"][0]["line"]);
+    assert_eq!(un_v["diagnostics"][0]["col"], uv_v["diagnostics"][0]["col"]);
+    assert!(
+        un_v["diagnostics"][0]["msg"]
+            .as_str()
+            .unwrap_or("")
+            .contains("fs_read_err")
+            && uv_v["diagnostics"][0]["msg"]
+                .as_str()
+                .unwrap_or("")
+                .contains("fs_read_err"),
+        "expected fs_read_err in both native and VM non-UTF-8 diagnostics: nat={} vm={}",
+        un_v,
+        uv_v
+    );
+
+    let zh_dir = tmp.path().join("中文目录");
+    std::fs::create_dir_all(&zh_dir).unwrap();
+    let zh_file = zh_dir.join("示例.dado");
+    std::fs::write(
+        &zh_file,
+        "// 中文注释\nfn greet(name: str) -> str { f\"你好，{name}！\" }\ncell main_zh {\n  in  { who: str = \"榫卯\" }\n  out { msg: str }\n  run { { msg: greet(who) } }\n}\n",
+    )
+    .unwrap();
+    let zh_s = zh_file.to_string_lossy().to_string();
+    for args in [vec!["check", zh_s.as_str()], vec!["run", zh_s.as_str()], vec!["ast", zh_s.as_str()]] {
+        let (ok_n, v_n) = run_dado(&args);
+        let (ok_v, v_v) = run_dado_env(&args, &[("DADO_FRONTEND", "vm")]);
+        assert!(ok_n && ok_v, "Chinese {:?} failed: nat={} vm={}", args, v_n, v_v);
+        assert_eq!(v_n, v_v, "Chinese {:?} parity mismatch", args);
+    }
+
+    // 4. `dado fix` parity on identical temp copies
+    let unformatted = "fn   f( x:int )->int{x+1}\ncell  c{in{n:int=2} out{y:int} run{{y:f(n)}}}\n";
+    let fix_nat_file = tmp.path().join("fix_nat.dado");
+    let fix_vm_file = tmp.path().join("fix_vm.dado");
+    std::fs::write(&fix_nat_file, unformatted).unwrap();
+    std::fs::write(&fix_vm_file, unformatted).unwrap();
+    let (fn_ok, fn_v) = run_dado(&["fix", &fix_nat_file.to_string_lossy()]);
+    let (fv_ok, fv_v) = run_dado_env(
+        &["fix", &fix_vm_file.to_string_lossy()],
+        &[("DADO_FRONTEND", "vm")],
+    );
+    assert!(fn_ok && fv_ok, "dado fix failed: nat={} vm={}", fn_v, fv_v);
+    assert_eq!(
+        std::fs::read_to_string(&fix_nat_file).unwrap(),
+        std::fs::read_to_string(&fix_vm_file).unwrap(),
+        "dado fix formatted source diverged between native and VM"
+    );
+
+    // 5. `dado test` (cell + --fn) parity
+    let (tc_ok_n, tc_n) = run_dado(&["test", &zh_s, "main_zh", "--in", r#"{"who":"世界"}"#]);
+    let (tc_ok_v, tc_v) = run_dado_env(
+        &["test", &zh_s, "main_zh", "--in", r#"{"who":"世界"}"#],
+        &[("DADO_FRONTEND", "vm")],
+    );
+    assert!(tc_ok_n && tc_ok_v, "dado test cell failed: nat={} vm={}", tc_n, tc_v);
+    assert_eq!(tc_n, tc_v, "dado test cell parity mismatch");
+
+    let (tf_ok_n, tf_n) = run_dado(&["test", &zh_s, "--fn", "greet", "--args", r#"["世界"]"#, "--expect", r#""你好，世界！""#]);
+    let (tf_ok_v, tf_v) = run_dado_env(
+        &["test", &zh_s, "--fn", "greet", "--args", r#"["世界"]"#, "--expect", r#""你好，世界！""#],
+        &[("DADO_FRONTEND", "vm")],
+    );
+    assert!(tf_ok_n && tf_ok_v, "dado test --fn failed: nat={} vm={}", tf_n, tf_v);
+    assert_eq!(tf_n, tf_v, "dado test --fn parity mismatch");
+
+    // 6. `dado ast` parity on digest example
+    let (an_ok, an_v) = run_dado(&["ast", &digest_s]);
+    let (av_ok, av_v) = run_dado_env(&["ast", &digest_s], &[("DADO_FRONTEND", "vm")]);
+    assert!(an_ok && av_ok, "dado ast failed");
+    assert_eq!(an_v, av_v, "dado ast parity mismatch");
+
+    // 7. `dado refactor swap` parity
+    let swap_file = tmp.path().join("swap_proj.dado");
+    std::fs::write(
+        &swap_file,
+        "cell old_c {\n  in  { x: int }\n  out { y: int }\n  run { { y: x + 1 } }\n}\ncell new_c {\n  in  { x: int }\n  out { y: int }\n  run { { y: x * 2 } }\n}\nwire w {\n  in  { x: int = 3 }\n  out { y: int }\n  run {\n    let r = old_c(x: x)?\n    { y: r.y }\n  }\n}\n",
+    )
+    .unwrap();
+    let swap_s = swap_file.to_string_lossy().to_string();
+    let (sn_ok, sn_v) = run_dado(&["refactor", "swap", &swap_s, "w", "old_c", "new_c"]);
+    let (sv_ok, sv_v) = run_dado_env(
+        &["refactor", "swap", &swap_s, "w", "old_c", "new_c"],
+        &[("DADO_FRONTEND", "vm")],
+    );
+    assert!(sn_ok && sv_ok, "refactor swap failed: nat={} vm={}", sn_v, sv_v);
+    assert_eq!(sn_v, sv_v, "refactor swap parity mismatch");
+
+    // 8. `dado build` (standalone AST bundle) parity
+    let bin_nat = tmp.path().join(if cfg!(windows) { "zh_nat.exe" } else { "zh_nat" });
+    let bin_vm = tmp.path().join(if cfg!(windows) { "zh_vm.exe" } else { "zh_vm" });
+    let (bn_ok, bn_v) = run_dado(&["build", &zh_s, "-o", &bin_nat.to_string_lossy()]);
+    let (bv_ok, bv_v) = run_dado_env(
+        &["build", &zh_s, "-o", &bin_vm.to_string_lossy()],
+        &[("DADO_FRONTEND", "vm")],
+    );
+    assert!(bn_ok && bv_ok, "dado build failed: nat={} vm={}", bn_v, bv_v);
+    let (rn_ok, rn_out, rn_err) = run_native_bin(&bin_nat, &[]);
+    let (rv_ok, rv_out, rv_err) = run_native_bin(&bin_vm, &[]);
+    assert!(rn_ok && rv_ok, "built bin run failed: {} / {}", rn_err, rv_err);
+    assert_eq!(rn_out, rv_out, "built standalone bundle output diverged between native and VM");
+
+    // 9. `dado bootstrap -o <tmp>` dual-snapshot parity (native vs VM)
+    let boot_nat_ast = tmp.path().join("boot_nat.ast.json.gz");
+    let boot_nat_c = tmp.path().join("boot_nat.c.gz");
+    let boot_vm_ast = tmp.path().join("boot_vm.ast.json.gz");
+    let boot_vm_c = tmp.path().join("boot_vm.c.gz");
+    let (bpn_ok, bpn_v) = run_dado(&["bootstrap", &selfhost_s, "-o", &boot_nat_ast.to_string_lossy()]);
+    let (bpv_ok, bpv_v) = run_dado_env(
+        &["bootstrap", &selfhost_s, "-o", &boot_vm_ast.to_string_lossy()],
+        &[("DADO_FRONTEND", "vm")],
+    );
+    assert!(bpn_ok && bpn_v["fixed_point"] == true, "native bootstrap failed: {}", bpn_v);
+    assert!(bpv_ok && bpv_v["fixed_point"] == true, "vm bootstrap failed: {}", bpv_v);
+    assert!(boot_nat_ast.is_file() && boot_nat_c.is_file(), "native dual snapshots missing");
+    assert!(boot_vm_ast.is_file() && boot_vm_c.is_file(), "vm dual snapshots missing");
+    assert_eq!(bpn_v["ast_sha256"], bpv_v["ast_sha256"], "bootstrap ast_sha256 mismatch");
+    assert_eq!(bpn_v["c_sha256"], bpv_v["c_sha256"], "bootstrap c_sha256 mismatch");
+    assert_eq!(
+        std::fs::read(&boot_nat_ast).unwrap(),
+        std::fs::read(&boot_vm_ast).unwrap(),
+        "bootstrap.ast.json.gz bytes diverged"
+    );
+    assert_eq!(
+        std::fs::read(&boot_nat_c).unwrap(),
+        std::fs::read(&boot_vm_c).unwrap(),
+        "bootstrap.c.gz bytes diverged"
+    );
 }
