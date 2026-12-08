@@ -7986,3 +7986,405 @@ cell stress_all {{
     assert_eq!(r["fb_val"], "recovered");
     assert_eq!(r["sum_k"], 306);
 }
+
+#[test]
+fn test_v081_http_package_check_and_pure_fn_unit_tests() {
+    let root = workspace_root();
+    let http_mod = root.join("packages/http/mod.dado").to_string_lossy().to_string();
+    let fetch_main = root.join("examples/http_fetch/main.dado").to_string_lossy().to_string();
+
+    // 1. Strict static check: 0 diagnostics, 0 repairs, minimal `exec` capability only.
+    let (ok_pkg, chk_pkg) = run_dado(&["check", &http_mod]);
+    assert!(ok_pkg, "packages/http/mod.dado check failed: {}", chk_pkg);
+    assert_eq!(chk_pkg["ok"], true);
+    assert_eq!(chk_pkg["diagnostics"].as_array().unwrap().len(), 0);
+    assert_eq!(chk_pkg["repairs"].as_array().unwrap().len(), 0);
+    assert_eq!(chk_pkg["caps"], serde_json::json!(["exec"]));
+
+    let (ok_ex, chk_ex) = run_dado(&["check", &fetch_main]);
+    assert!(ok_ex, "examples/http_fetch/main.dado check failed: {}", chk_ex);
+    assert_eq!(chk_ex["ok"], true);
+    assert_eq!(chk_ex["diagnostics"].as_array().unwrap().len(), 0);
+    assert_eq!(chk_ex["repairs"].as_array().unwrap().len(), 0);
+    assert_eq!(chk_ex["caps"], serde_json::json!(["exec"]));
+
+    // 2. Offline pure-fn unit tests via `dado test --fn`
+    let tmp = tempfile::tempdir().unwrap();
+
+    let url_cases = tmp.path().join("url_cases.json");
+    std::fs::write(
+        &url_cases,
+        serde_json::to_string(&serde_json::json!([
+            {"name": "http_local", "args": ["http://127.0.0.1:8080/hello"], "expect": true},
+            {"name": "https_upper", "args": ["HTTPS://example.com/a?x=1&y=2"], "expect": true},
+            {"name": "reject_file", "args": ["file:///etc/passwd"], "expect": false},
+            {"name": "reject_gopher", "args": ["gopher://127.0.0.1/"], "expect": false},
+            {"name": "reject_leading_dash", "args": ["--config /tmp/x"], "expect": false},
+            {"name": "reject_short_flag", "args": ["-K"], "expect": false},
+            {"name": "reject_space", "args": ["http://example.com/a b"], "expect": false},
+            {"name": "reject_crlf", "args": ["http://example.com/a\r\nX-Inject: 1"], "expect": false},
+            {"name": "reject_nul", "args": ["http://example.com/a\u{0000}b"], "expect": false},
+            {"name": "reject_empty_host", "args": ["http:///path"], "expect": false},
+            {"name": "reject_empty", "args": [""], "expect": false}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let (ok_u, tu) = run_dado(&[
+        "test",
+        &http_mod,
+        "--fn",
+        "validate_http_url",
+        "--cases",
+        &url_cases.to_string_lossy(),
+    ]);
+    assert!(ok_u, "validate_http_url unit tests failed: {}", tu);
+    assert_eq!(tu["passed"], 11);
+    assert_eq!(tu["failed"], 0);
+
+    let hdr_cases = tmp.path().join("hdr_cases.json");
+    std::fs::write(
+        &hdr_cases,
+        serde_json::to_string(&serde_json::json!([
+            {"name": "custom_ok", "args": ["X-Custom-Header", "hello world"], "expect": true},
+            {"name": "auth_ok", "args": ["Authorization", "Bearer tok_123"], "expect": true},
+            {"name": "empty_val_ok", "args": ["X-Empty", ""], "expect": true},
+            {"name": "empty_name", "args": ["", "v"], "expect": false},
+            {"name": "space_in_name", "args": ["Bad Name", "v"], "expect": false},
+            {"name": "colon_in_name", "args": ["Bad:Name", "v"], "expect": false},
+            {"name": "crlf_in_val", "args": ["X-Bad", "a\r\nb"], "expect": false},
+            {"name": "lf_in_val", "args": ["X-Bad", "a\nb"], "expect": false},
+            {"name": "nul_in_val", "args": ["X-Bad", "a\u{0000}b"], "expect": false}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let (ok_h, th) = run_dado(&[
+        "test",
+        &http_mod,
+        "--fn",
+        "validate_header_pair",
+        "--cases",
+        &hdr_cases.to_string_lossy(),
+    ]);
+    assert!(ok_h, "validate_header_pair unit tests failed: {}", th);
+    assert_eq!(th["passed"], 9);
+    assert_eq!(th["failed"], 0);
+
+    // 3. `parse_curl_response`: 100 Continue + 302 redirect + final 200 OK headers, literal HTTP/ body, and HTTP_TOO_LARGE
+    let multi_raw = concat!(
+        "HTTP/1.1 100 Continue\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: /final\r\nX-Stale: old\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Trace: abc\r\nX-Multi: one\r\nX-Multi: two\r\n\r\n",
+        "{\"ok\":true}\n__DADO_HTTP_META__:200"
+    );
+    let (ok_p1, tp1) = run_dado(&[
+        "test",
+        &http_mod,
+        "--fn",
+        "parse_curl_response",
+        "--args",
+        &serde_json::to_string(&serde_json::json!([multi_raw, 1024])).unwrap(),
+    ]);
+    assert!(ok_p1, "parse_curl_response redirect test failed: {}", tp1);
+    assert_eq!(tp1["out"]["ok"], true);
+    assert_eq!(tp1["out"]["status"], 200);
+    assert_eq!(tp1["out"]["body"], "{\"ok\":true}");
+    assert_eq!(tp1["out"]["headers"]["content-type"], "application/json");
+    assert_eq!(tp1["out"]["headers"]["x-trace"], "abc");
+    assert_eq!(tp1["out"]["headers"]["x-multi"], "one, two");
+    assert!(tp1["out"]["headers"].get("x-stale").is_none());
+
+    let literal_http_body = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nHTTP/1.1 literal body\n__DADO_HTTP_META__:200";
+    let (ok_p2, tp2) = run_dado(&[
+        "test",
+        &http_mod,
+        "--fn",
+        "parse_curl_response",
+        "--args",
+        &serde_json::to_string(&serde_json::json!([literal_http_body, 1024])).unwrap(),
+    ]);
+    assert!(ok_p2, "parse_curl_response literal HTTP body failed: {}", tp2);
+    assert_eq!(tp2["out"]["body"], "HTTP/1.1 literal body");
+
+    let oversized_raw = "HTTP/1.1 200 OK\r\n\r\n0123456789\n__DADO_HTTP_META__:200";
+    let (ok_p3, tp3) = run_dado(&[
+        "test",
+        &http_mod,
+        "--fn",
+        "parse_curl_response",
+        "--args",
+        &serde_json::to_string(&serde_json::json!([oversized_raw, 5])).unwrap(),
+    ]);
+    assert!(ok_p3, "parse_curl_response max_bytes test failed: {}", tp3);
+    assert_eq!(tp3["out"]["err"], "HTTP_TOO_LARGE");
+}
+
+#[test]
+fn test_v081_http_fetch_local_server_vm_and_native_aot() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn read_http_req(stream: &mut TcpStream) -> Option<(String, String, Vec<(String, String)>, String)> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => return None,
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = header_str.split("\r\n");
+        let req_line = lines.next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+
+        let mut headers = Vec::new();
+        let mut content_len: usize = 0;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vt = v.trim().to_string();
+                if kl == "content-length" {
+                    content_len = vt.parse::<usize>().unwrap_or(0);
+                }
+                headers.push((kl, vt));
+            }
+        }
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_len {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let end = (body_start + content_len).min(buf.len());
+        let body = String::from_utf8_lossy(&buf[body_start..end]).to_string();
+        Some((method, path, headers, body))
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test http server");
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let hits_bg = Arc::clone(&hits);
+
+    let server_thread = std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if stop_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = incoming else { continue };
+            if stop_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            let Some((method, path, req_headers, req_body)) = read_http_req(&mut stream) else {
+                continue;
+            };
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+
+            let resp = match (method.as_str(), path.as_str()) {
+                ("GET", "/hello") => {
+                    let body = r#"{"greeting":"hello","pkg":"@http"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Dado-Test: from-local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+                ("HEAD", "/hello") => {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Head-Only: yes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                }
+                ("GET", "/redirect") => {
+                    "HTTP/1.1 302 Found\r\nLocation: /hello\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                }
+                ("POST", "/echo") => {
+                    let tag = req_headers
+                        .iter()
+                        .find(|(k, _)| k == "x-client-tag")
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("none");
+                    let ct = req_headers
+                        .iter()
+                        .find(|(k, _)| k == "content-type")
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Echo-Tag: {}\r\nX-Req-Ct: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        tag,
+                        ct,
+                        req_body.len(),
+                        req_body
+                    )
+                }
+                _ => {
+                    let body = r#"{"error":"not_found"}"#;
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
+        }
+    });
+
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let fetch_main = workspace_root()
+        .join("examples/http_fetch/main.dado")
+        .to_string_lossy()
+        .to_string();
+
+    // 1. VM (`dado run`): GET /hello, GET /redirect, POST /echo, HEAD /hello
+    let url_hello = format!("{}/hello", base_url);
+    let url_redir = format!("{}/redirect", base_url);
+    let url_echo = format!("{}/echo", base_url);
+    let post_body = r#"{"msg":"dado","n":42}"#;
+    let post_headers = r#"{"X-Client-Tag":"parity-check"}"#;
+
+    let (ok_g, vm_get) = run_dado(&["run", &fetch_main, "--url", &url_hello]);
+    assert!(ok_g, "VM GET /hello failed: {}", vm_get);
+    assert_eq!(vm_get["out"]["ok"], true);
+    assert_eq!(vm_get["out"]["status"], 200);
+    assert_eq!(vm_get["out"]["headers"]["x-dado-test"], "from-local");
+    assert_eq!(vm_get["out"]["json"]["greeting"], "hello");
+    assert_eq!(vm_get["out"]["json"]["pkg"], "@http");
+
+    let (ok_r, vm_redir) = run_dado(&["run", &fetch_main, "--url", &url_redir]);
+    assert!(ok_r, "VM GET /redirect failed: {}", vm_redir);
+    assert_eq!(vm_redir["out"]["ok"], true);
+    assert_eq!(vm_redir["out"]["status"], 200);
+    assert_eq!(vm_redir["out"]["headers"]["x-dado-test"], "from-local");
+    assert_eq!(vm_redir["out"]["json"]["greeting"], "hello");
+
+    let (ok_p, vm_post) = run_dado(&[
+        "run",
+        &fetch_main,
+        "--url",
+        &url_echo,
+        "--method",
+        "POST",
+        "--body",
+        post_body,
+        "--headers",
+        post_headers,
+    ]);
+    assert!(ok_p, "VM POST /echo failed: {}", vm_post);
+    assert_eq!(vm_post["out"]["ok"], true);
+    assert_eq!(vm_post["out"]["status"], 200);
+    assert_eq!(vm_post["out"]["headers"]["x-echo-tag"], "parity-check");
+    assert_eq!(vm_post["out"]["headers"]["x-req-ct"], "application/json");
+    assert_eq!(vm_post["out"]["json"], serde_json::json!({"msg": "dado", "n": 42}));
+
+    let (ok_hd, vm_head) = run_dado(&[
+        "run",
+        &fetch_main,
+        "--url",
+        &url_hello,
+        "--method",
+        "HEAD",
+    ]);
+    assert!(ok_hd, "VM HEAD /hello failed: {}", vm_head);
+    assert_eq!(vm_head["out"]["ok"], true);
+    assert_eq!(vm_head["out"]["status"], 200);
+    assert_eq!(vm_head["out"]["headers"]["x-head-only"], "yes");
+    assert_eq!(vm_head["out"]["body"], "");
+
+    // 2. Security guards (must reject BEFORE hitting local server / curl)
+    let hits_before_guard = hits.load(Ordering::SeqCst);
+    let (ok_file, v_file) = run_dado(&["run", &fetch_main, "--url", "file:///etc/passwd"]);
+    assert!(!ok_file);
+    assert_eq!(v_file["code"], "HTTP_INVALID_URL", "expected HTTP_INVALID_URL: {}", v_file);
+
+    let (ok_flag, v_flag) = run_dado(&["run", &fetch_main, "--url", "--config /tmp/x"]);
+    assert!(!ok_flag);
+    assert_eq!(v_flag["code"], "HTTP_INVALID_URL", "expected HTTP_INVALID_URL: {}", v_flag);
+
+    let (ok_crlf, v_crlf) = run_dado(&[
+        "run",
+        &fetch_main,
+        "--url",
+        &url_hello,
+        "--headers",
+        "{\"X-Bad\":\"a\\r\\nb\"}",
+    ]);
+    assert!(!ok_crlf);
+    assert_eq!(v_crlf["code"], "HTTP_INVALID_HEADER", "expected HTTP_INVALID_HEADER: {}", v_crlf);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        hits_before_guard,
+        "rejected URL/header must never reach the HTTP server"
+    );
+
+    // 3. Native C99 AOT build (`dado build --native`) -> 100% parity against the same local server!
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_path = tmp.path().join(if cfg!(windows) { "http_fetch.exe" } else { "http_fetch" });
+    let (ok_b, bres) = run_dado(&[
+        "build",
+        &fetch_main,
+        "--native",
+        "-o",
+        &bin_path.to_string_lossy(),
+    ]);
+    assert!(ok_b, "http_fetch --native build failed: {}", bres);
+    assert_eq!(bres["mode"], "native");
+    assert_eq!(bres["modules"], 2);
+
+    let (ok_ng, nat_get, _) = run_native_bin(&bin_path, &["--url", &url_hello]);
+    assert!(ok_ng, "native GET /hello failed: {}", nat_get);
+    assert_eq!(nat_get["out"], vm_get["out"]);
+
+    let (ok_nr, nat_redir, _) = run_native_bin(&bin_path, &["--url", &url_redir]);
+    assert!(ok_nr, "native GET /redirect failed: {}", nat_redir);
+    assert_eq!(nat_redir["out"], vm_redir["out"]);
+
+    let (ok_np, nat_post, _) = run_native_bin(
+        &bin_path,
+        &[
+            "--url",
+            &url_echo,
+            "--method",
+            "POST",
+            "--body",
+            post_body,
+            "--headers",
+            post_headers,
+        ],
+    );
+    assert!(ok_np, "native POST /echo failed: {}", nat_post);
+    assert_eq!(nat_post["out"], vm_post["out"]);
+
+    let hits_before_nat_guard = hits.load(Ordering::SeqCst);
+    let (ok_nfile, vn_file, _) = run_native_bin(&bin_path, &["--url", "file:///etc/passwd"]);
+    assert!(!ok_nfile);
+    assert_eq!(vn_file["code"], "HTTP_INVALID_URL", "native expected HTTP_INVALID_URL: {}", vn_file);
+
+    let (ok_ncrlf, vn_crlf, _) = run_native_bin(
+        &bin_path,
+        &["--url", &url_hello, "--headers", "{\"X-Bad\":\"a\\r\\nb\"}"],
+    );
+    assert!(!ok_ncrlf);
+    assert_eq!(vn_crlf["code"], "HTTP_INVALID_HEADER", "native expected HTTP_INVALID_HEADER: {}", vn_crlf);
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_nat_guard);
+
+    // Cleanly shut down background test server
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(addr);
+    let _ = server_thread.join();
+}

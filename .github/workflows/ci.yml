@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build, Test & Bootstrap (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure C99 compiler (clang) is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          else
+            if ! command -v clang >/dev/null 2>&1; then
+              if [[ -x "/c/Program Files/LLVM/bin/clang.exe" ]]; then
+                echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+                export PATH="/c/Program Files/LLVM/bin:$PATH"
+              else
+                choco install llvm -y
+                echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+                export PATH="/c/Program Files/LLVM/bin:$PATH"
+              fi
+            fi
+          fi
+          clang --version
+
+      - name: Cargo check (zero warnings)
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --all-targets
+
+      - name: Cargo build release
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release
+
+      - name: Cargo test workspace
+        shell: bash
+        run: cargo test --workspace
+
+      - name: Verify Dado sources with dado check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            DADO_BIN="./target/release/dado.exe"
+          else
+            DADO_BIN="./target/release/dado"
+          fi
+          "$DADO_BIN" check selfhost/main.dado
+          "$DADO_BIN" check packages/http/mod.dado
+          "$DADO_BIN" check examples/digest/main.dado
+          "$DADO_BIN" check examples/http_fetch/main.dado
+
+      - name: Verify self-hosted bootstrap fixed point & zero snapshot drift
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            DADO_BIN="./target/release/dado.exe"
+          else
+            DADO_BIN="./target/release/dado"
+          fi
+          OUT=$("$DADO_BIN" bootstrap)
+          echo "$OUT"
+          echo "$OUT" | grep -Eq '"fixed_point":[[:space:]]*true'
+          git diff --exit-code selfhost/bootstrap.ast.json.gz

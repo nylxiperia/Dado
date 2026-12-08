@@ -2,7 +2,7 @@
 
 **Dado** (`.dado`, CLI `dado`) is an Agent-first, canonical, Lego-modular programming language with hard capability isolation (`cell` / `wire` / `cap`), static type & ADT exhaustiveness checking, copy-on-write local mutability, a built-in headless Agent IDE (`map` / `def` / `refs` / `inspect` / `trace` / `refactor`), precompiled-AST single-file bundling, and a self-hosted C99 AOT native compiler (`dado build --native`).
 
-See [SPEC.md](SPEC.md) for the complete canonical language manual.
+See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLMS.md) for the single-page ultra-dense LLM/Agent cheat sheet, and [packages/http](packages/http/mod.dado) (`@http`) + [examples/http_fetch](examples/http_fetch/main.dado) for the first official zero-core-bloat pure-Dado package.
 
 ## Architecture (`v0.8.0-native-aot` — 2-Crate Microkernel + 10-Module Pure Self-Hosted Compiler)
 

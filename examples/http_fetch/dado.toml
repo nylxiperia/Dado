@@ -1,0 +1,6 @@
+[project]
+name = "http_fetch"
+entry = "main.dado"
+
+[packages]
+http = { path = "../../packages/http" }
