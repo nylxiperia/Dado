@@ -1,0 +1,351 @@
+use "./rng.dado" { rng_init }
+use "./gen.dado" { gen_diff_case, gen_mutate_case }
+
+type FuzzFailure = { oracle: str, case_idx: int, family: str, reason: str, saved_path: str? }
+
+fn exe_name(base: str, is_win: bool) -> str {
+  if is_win {
+    base + ".exe"
+  } else {
+    base
+  }
+}
+
+fn clip_text(text: str, max_len: int) -> str {
+  let trimmed = txt.trim(text)
+  if trimmed.len <= max_len {
+    ret trimmed
+  }
+  trimmed[..max_len] + "..."
+}
+
+fn combine_io(stdout: str, stderr: str) -> str {
+  (stdout + " ") + stderr
+}
+
+fn build_cc_args(opt_level: str, check_leaks: bool, is_win: bool, c_path: str, exe_path: str) -> list<str> {
+  let mut args: list<str> = ["-std=c99", f"-{opt_level}", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function"]
+  if check_leaks {
+    args.push("-DDADO_RT_DEBUG_ALLOC")
+  }
+  if is_win {
+    args.push("-Wl,--stack,16777216")
+  }
+  args.push(c_path)
+  args.push("-o")
+  args.push(exe_path)
+  if !is_win {
+    args.push("-lm")
+  }
+  args
+}
+
+fn parse_norm_json(raw: str) -> map<str, any>! {
+  let trimmed = txt.trim(raw)
+  if trimmed.len == 0 {
+    ret err("EMPTY_JSON", "empty stdout")
+  }
+  let mut obj = data.from_json<map<str, any>>(text: trimmed)?
+  let _dropped = obj.remove("repairs")
+  ok(obj)
+}
+
+fn is_valid_json(raw: str) -> bool {
+  let trimmed = txt.trim(raw)
+  if trimmed.len == 0 {
+    ret false
+  }
+  match data.from_json(text: trimmed) {
+    ok(_) => true,
+    err(_) => false
+  }
+}
+
+fn has_crash_marker(stderr: str) -> bool {
+  ((((txt.contains(text: stderr, sub: "panicked at") || txt.contains(text: stderr, sub: "RUST_BACKTRACE")) || txt.contains(text: stderr, sub: "SIGSEGV")) || txt.contains(text: stderr, sub: "stack overflow")) || txt.contains(text: stderr, sub: "DADO_RT_DOUBLE_FREE")) || txt.contains(text: stderr, sub: "Segmentation fault")
+}
+
+fn has_leak_marker(stderr: str) -> bool {
+  txt.contains(text: stderr, sub: "DADO_RT_LEAK") || txt.contains(text: stderr, sub: "DADO_RT_DOUBLE_FREE")
+}
+
+fn compare_json_pair(label: str, left_code: int, left_out: str, right_code: int, right_out: str) -> str? {
+  if left_code != right_code {
+    ret f"{label} exit code mismatch: left={left_code}, right={right_code}"
+  }
+  let lj = parse_norm_json(left_out)
+  let rj = parse_norm_json(right_out)
+  let lv = match lj {
+    ok(v) => v,
+    err(e) => {
+      ret f"{label} left stdout invalid JSON ({e.code}): {clip_text(text: left_out, max_len: 180)}"
+    }
+  }
+  let rv = match rj {
+    ok(v) => v,
+    err(e) => {
+      ret f"{label} right stdout invalid JSON ({e.code}): {clip_text(text: right_out, max_len: 180)}"
+    }
+  }
+  if lv != rv {
+    let ls = clip_text(text: left_out, max_len: 180)
+    let rs = clip_text(text: right_out, max_len: 180)
+    ret f"{label} JSON mismatch: left={ls} vs right={rs}"
+  }
+  none
+}
+
+fn check_mutate_response(cmd_name: str, code: int, stdout: str, stderr: str) -> str? {
+  if (code != 0) && (code != 1) {
+    ret f"{cmd_name} exited with unexpected code {code}: {clip_text(text: stderr, max_len: 240)}"
+  }
+  if has_crash_marker(stderr) {
+    ret f"{cmd_name} emitted crash marker on stderr: {clip_text(text: stderr, max_len: 240)}"
+  }
+  if !is_valid_json(stdout) {
+    ret f"{cmd_name} emitted non-JSON stdout (code={code}): {clip_text(text: stdout, max_len: 240)}"
+  }
+  none
+}
+
+cell fuzz_compiler {
+  cap fs.read, fs.write, fs.del, exec, env.read, time
+  in  { dado_bin: path = "target/release/dado.exe", cases: int(1..10000) = 20, seed: int = 20261208, mode: enum("all"|"diff"|"roundtrip"|"mutate") = "all", check_leaks: bool = true, cc: str = "clang", opt_level: enum("O0"|"O1"|"O2") = "O1", work_dir: path = ".dado_fuzz_tmp", save_failures_dir: path = ".dado_fuzz_failures", timeout_ms: int(500..60000) = 8000 }
+  out { ok: bool, seed: int, total_cases: int, diff_passed: int, diff_failed: int, roundtrip_passed: int, roundtrip_failed: int, mutate_passed: int, mutate_failed: int, elapsed_ms: int, failures: list<FuzzFailure> }
+  run {
+    let start_ms = time.unix_ms()
+    let is_win = env.os() == "windows"
+    let dado_cmd = str(dado_bin)
+    let run_diff = (mode == "all") || (mode == "diff")
+    let run_rt = (mode == "all") || (mode == "roundtrip")
+    let run_mut = (mode == "all") || (mode == "mutate")
+    fs.mkdir(path: work_dir)?
+    let case_path = path.join(base: work_dir, child: "case.dado")
+    let c_path = path.join(base: work_dir, child: "case.c")
+    let exe_path = path.join(base: work_dir, child: exe_name(base: "case", is_win: is_win))
+    let rt_path = path.join(base: work_dir, child: "rt.dado")
+    let mut_path = path.join(base: work_dir, child: "mut.dado")
+    let mut st = rng_init(seed)
+    let mut diff_passed = 0
+    let mut diff_failed = 0
+    let mut roundtrip_passed = 0
+    let mut roundtrip_failed = 0
+    let mut mutate_passed = 0
+    let mut mutate_failed = 0
+    let mut failures: list<FuzzFailure> = []
+    let mut idx = 0
+    while idx < cases {
+      let g_case = gen_diff_case(state: st, idx: idx)
+      st = g_case.state
+      let family = g_case.val.family
+      let case_src = g_case.val.src
+      if run_diff {
+        let mut diff_err: str? = none
+        let mut vm_code = 0
+        let mut vm_stdout = ""
+        let mut nat_code = 0
+        let mut nat_stdout = ""
+        let mut vm_sch_code = 0
+        let mut vm_sch_out = ""
+        fs.write(path: case_path, text: case_src)?
+        match exec.run(bin: dado_cmd, args: ["run", str(case_path)], timeout_ms: timeout_ms) {
+          err(e) => {
+            diff_err = f"VM run failed to execute ({e.code}): {e.detail}"
+          },
+          ok(ex) => {
+            vm_code = ex.code
+            vm_stdout = ex.stdout
+            if ex.code != 0 {
+              let io = combine_io(stdout: ex.stdout, stderr: ex.stderr)
+              diff_err = f"VM run exited {ex.code}: {clip_text(text: io, max_len: 280)}"
+            }
+          }
+        }
+        if diff_err == none {
+          match exec.run(bin: dado_cmd, args: ["build", str(case_path), "--emit-c", str(c_path)], timeout_ms: timeout_ms) {
+            err(e) => {
+              diff_err = f"emit-c failed to execute ({e.code}): {e.detail}"
+            },
+            ok(ex) => {
+              if ex.code != 0 {
+                let io = combine_io(stdout: ex.stdout, stderr: ex.stderr)
+                diff_err = f"emit-c exited {ex.code}: {clip_text(text: io, max_len: 280)}"
+              }
+            }
+          }
+        }
+        if diff_err == none {
+          let cc_args = build_cc_args(opt_level: opt_level, check_leaks: check_leaks, is_win: is_win, c_path: str(c_path), exe_path: str(exe_path))
+          match exec.run(bin: cc, args: cc_args, timeout_ms: timeout_ms) {
+            err(e) => {
+              diff_err = f"C compiler '{cc}' failed to execute ({e.code}): {e.detail}"
+            },
+            ok(ex) => {
+              if ex.code != 0 {
+                diff_err = f"C99 compile failed (code={ex.code}): {clip_text(text: ex.stderr, max_len: 320)}"
+              }
+            }
+          }
+        }
+        if diff_err == none {
+          match exec.run(bin: str(exe_path), args: [], timeout_ms: timeout_ms) {
+            err(e) => {
+              diff_err = f"Native binary failed to execute ({e.code}): {e.detail}"
+            },
+            ok(ex) => {
+              nat_code = ex.code
+              nat_stdout = ex.stdout
+              if check_leaks && ((ex.code == 99) || has_leak_marker(ex.stderr)) {
+                diff_err = f"Native memory leak/double-free (code={ex.code}): {clip_text(text: ex.stderr, max_len: 240)}"
+              }
+            }
+          }
+        }
+        if diff_err == none {
+          diff_err = compare_json_pair(label: "VM vs Native run", left_code: vm_code, left_out: vm_stdout, right_code: nat_code, right_out: nat_stdout)
+        }
+        if diff_err == none {
+          match exec.run(bin: dado_cmd, args: ["run", str(case_path), "--schema"], timeout_ms: timeout_ms) {
+            err(e) => {
+              diff_err = f"VM --schema exec error ({e.code}): {e.detail}"
+            },
+            ok(ex) => {
+              vm_sch_code = ex.code
+              vm_sch_out = ex.stdout
+            }
+          }
+        }
+        if diff_err == none {
+          match exec.run(bin: str(exe_path), args: ["--schema"], timeout_ms: timeout_ms) {
+            err(e) => {
+              diff_err = f"Native --schema exec error ({e.code}): {e.detail}"
+            },
+            ok(ex) => {
+              if (vm_sch_code != 0) || (ex.code != 0) {
+                diff_err = f"--schema exit mismatch: VM={vm_sch_code}, Native={ex.code}"
+              } else {
+                diff_err = compare_json_pair(label: "VM vs Native --schema", left_code: vm_sch_code, left_out: vm_sch_out, right_code: ex.code, right_out: ex.stdout)
+              }
+            }
+          }
+        }
+        if diff_err == none {
+          diff_passed = diff_passed + 1
+        } else {
+          diff_failed = diff_failed + 1
+          let _mk = fs.mkdir(path: save_failures_dir) !? false
+          let save_p = path.join(base: save_failures_dir, child: f"diff_{seed}_{idx}.dado")
+          let _wr = fs.write(path: save_p, text: case_src) !? { path: save_p, bytes: 0 }
+          failures.push({ oracle: "diff", case_idx: idx, family: family, reason: diff_err ?? "unknown diff failure", saved_path: str(save_p) })
+        }
+      }
+      if run_rt {
+        let mut rt_err: str? = none
+        let mut orig_code = 0
+        let mut orig_out = ""
+        let mut src1 = ""
+        fs.write(path: rt_path, text: case_src)?
+        match exec.run(bin: dado_cmd, args: ["run", str(rt_path)], timeout_ms: timeout_ms) {
+          err(e) => {
+            rt_err = f"original run failed ({e.code}): {e.detail}"
+          },
+          ok(ex) => {
+            orig_code = ex.code
+            orig_out = ex.stdout
+          }
+        }
+        if rt_err == none {
+          match exec.run(bin: dado_cmd, args: ["fix", str(rt_path)], timeout_ms: timeout_ms) {
+            err(e) => {
+              rt_err = f"dado fix #1 exec error ({e.code}): {e.detail}"
+            },
+            ok(ex) => {
+              if ex.code != 0 {
+                let io = combine_io(stdout: ex.stdout, stderr: ex.stderr)
+                rt_err = f"dado fix #1 exited {ex.code}: {clip_text(text: io, max_len: 240)}"
+              } else {
+                src1 = fs.read(path: rt_path)?
+              }
+            }
+          }
+        }
+        if rt_err == none {
+          match exec.run(bin: dado_cmd, args: ["fix", str(rt_path)], timeout_ms: timeout_ms) {
+            err(e) => {
+              rt_err = f"dado fix #2 exec error ({e.code}): {e.detail}"
+            },
+            ok(ex) => {
+              if ex.code != 0 {
+                let io = combine_io(stdout: ex.stdout, stderr: ex.stderr)
+                rt_err = f"dado fix #2 exited {ex.code}: {clip_text(text: io, max_len: 240)}"
+              } else {
+                let src2 = fs.read(path: rt_path)?
+                if src1 != src2 {
+                  rt_err = f"dado fix not idempotent (len1={src1.len}, len2={src2.len})"
+                }
+              }
+            }
+          }
+        }
+        if rt_err == none {
+          match exec.run(bin: dado_cmd, args: ["run", str(rt_path)], timeout_ms: timeout_ms) {
+            err(e) => {
+              rt_err = f"post-fix run exec error ({e.code}): {e.detail}"
+            },
+            ok(ex) => {
+              rt_err = compare_json_pair(label: "Roundtrip pre vs post fix", left_code: orig_code, left_out: orig_out, right_code: ex.code, right_out: ex.stdout)
+            }
+          }
+        }
+        if rt_err == none {
+          roundtrip_passed = roundtrip_passed + 1
+        } else {
+          roundtrip_failed = roundtrip_failed + 1
+          let _mk = fs.mkdir(path: save_failures_dir) !? false
+          let save_p = path.join(base: save_failures_dir, child: f"roundtrip_{seed}_{idx}.dado")
+          let _wr = fs.write(path: save_p, text: case_src) !? { path: save_p, bytes: 0 }
+          failures.push({ oracle: "roundtrip", case_idx: idx, family: family, reason: rt_err ?? "unknown roundtrip failure", saved_path: str(save_p) })
+        }
+      }
+      if run_mut {
+        let g_mut = gen_mutate_case(state: st, base_src: case_src)
+        st = g_mut.state
+        let mut_kind = g_mut.val.mutation
+        let mut_src = g_mut.val.src
+        let mut mut_err: str? = none
+        fs.write(path: mut_path, text: mut_src)?
+        match exec.run(bin: dado_cmd, args: ["check", str(mut_path)], timeout_ms: timeout_ms) {
+          err(e) => {
+            mut_err = f"dado check timed out or failed ({e.code}): {e.detail}"
+          },
+          ok(ex) => {
+            mut_err = check_mutate_response(cmd_name: "dado check", code: ex.code, stdout: ex.stdout, stderr: ex.stderr)
+          }
+        }
+        if mut_err == none {
+          match exec.run(bin: dado_cmd, args: ["map", str(mut_path)], timeout_ms: timeout_ms) {
+            err(e) => {
+              mut_err = f"dado map timed out or failed ({e.code}): {e.detail}"
+            },
+            ok(ex) => {
+              mut_err = check_mutate_response(cmd_name: "dado map", code: ex.code, stdout: ex.stdout, stderr: ex.stderr)
+            }
+          }
+        }
+        if mut_err == none {
+          mutate_passed = mutate_passed + 1
+        } else {
+          mutate_failed = mutate_failed + 1
+          let _mk = fs.mkdir(path: save_failures_dir) !? false
+          let save_p = path.join(base: save_failures_dir, child: f"mutate_{seed}_{idx}.dado")
+          let _wr = fs.write(path: save_p, text: mut_src) !? { path: save_p, bytes: 0 }
+          failures.push({ oracle: "mutate", case_idx: idx, family: f"{family}/{mut_kind}", reason: mut_err ?? "unknown mutate failure", saved_path: str(save_p) })
+        }
+      }
+      idx = idx + 1
+    }
+    let _cleaned = fs.del(path: work_dir) !? false
+    let elapsed_ms = time.unix_ms() - start_ms
+    { ok: failures.len == 0, seed: seed, total_cases: cases, diff_passed: diff_passed, diff_failed: diff_failed, roundtrip_passed: roundtrip_passed, roundtrip_failed: roundtrip_failed, mutate_passed: mutate_passed, mutate_failed: mutate_failed, elapsed_ms: elapsed_ms, failures: failures }
+  }
+}

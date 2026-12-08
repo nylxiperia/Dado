@@ -16,7 +16,7 @@
 
 **Dado** (`.dado`, CLI `dado`) is designed for reliable AI-Agent and human-in-the-loop software construction: hard capability isolation (`cell` / `wire` / `cap`), **lightweight parametric generics (`type / fn <T>`) with hybrid C99 codegen**, static type & ADT exhaustiveness checking, copy-on-write local mutability, **zero-copy `bytes` views with Perceus (`rc == 1`) in-place mutation**, **64-bit bitwise operators (`& | ^ << >> ~`) & `0x`/`0b` integer literals**, an **8-pack / 64-op** minimal runtime, a built-in headless Agent IDE (`map` / `def` / `refs` / `inspect` / `trace` / `refactor`), precompiled-AST single-file bundling, a self-hosted C99 AOT native compiler (`dado build --native`), and an embedded native C99 self-hosted frontend (`v0.12.0`).
 
-See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLMS.md) for the single-page ultra-dense LLM/Agent cheat sheet, and [packages/http](packages/http/mod.dado) (`@http`) + [examples/http_fetch](examples/http_fetch/main.dado) for the first official zero-core-bloat pure-Dado package.
+See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLMS.md) for the single-page ultra-dense LLM/Agent cheat sheet, and the official zero-core-bloat pure-Dado packages under `packages/`: [packages/http](packages/http/mod.dado) (`@http` + [examples/http_fetch](examples/http_fetch/main.dado)), [packages/fuzz](packages/fuzz/mod.dado) (`@fuzz`), and [packages/gate](packages/gate/mod.dado) (`@gate`).
 
 ## Highlights (`v0.12.0`)
 
@@ -36,7 +36,7 @@ See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLM
     - Default: `selfhost_engine: "native"` (embedded `libdado_selfhost`).
     - Runtime VM switch: set `DADO_FRONTEND=vm` to execute the frozen Rust VM (`selfhost/bootstrap.ast.json.gz` LEB128 binary cache) for differential verification. `DADO_BOOTSTRAP_AST=<path>` and `DADO_PROFILE_FRONTEND=1` also fall back automatically to the VM.
     - Build-time opt-out: set `DADO_DISABLE_NATIVE_SELFHOST=1` (or build without a compatible host C99 compiler) to build cleanly with the Rust VM only.
-- **10-module pure-Dado self-hosted compiler, C99 AOT backend & headless IDE (`selfhost/`, 15,230 lines)**:
+- **10-module pure-Dado self-hosted compiler, C99 AOT backend & headless IDE (`selfhost/`, 15,286 lines)**:
   Bootstrapped into dual deterministic, host-path-free snapshots: `selfhost/bootstrap.ast.json.gz` (VM fallback) and `selfhost/bootstrap.c.gz` (embedded native C99 engine).
 
 | Module | Role | Caps | Lines |
@@ -44,13 +44,23 @@ See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLM
 | `selfhost/main.dado` | Top-level `selfhost_compile` wire, DFS loader & IDE/AOT router | — (wire) | 587 |
 | `selfhost/cells/io.dado` | File read / exists / AST write cells | `fs.read`, `fs.write` | 32 |
 | `selfhost/cells/lexer.dado` | Unicode tokenizer (`0x`/`0b`, bitwise ops) & Tier-1 lexical repair | pure | 714 |
-| `selfhost/cells/parser.dado` | Pratt/recursive-descent parser (`type`/`fn <T>`) & span tracking | pure | 1,954 |
+| `selfhost/cells/parser.dado` | Pratt/recursive-descent parser (`type`/`fn <T>`) & span tracking | pure | 2,010 |
 | `selfhost/cells/checker.dado` | Parametric generics, static type (`bytes`), cap, isolation & ADT checker | pure | 3,885 |
 | `selfhost/cells/formatter.dado` | Canonical AST formatter (`dado fix` & refactor output) | pure | 548 |
 | `selfhost/cells/index.dado` | Shared cross-module symbol, scope & generic type index | pure | 358 |
 | `selfhost/cells/query.dado` | Read-only headless IDE cell (`map` / `def` / `refs` / `inspect`) | pure | 1,103 |
 | `selfhost/cells/refactor.dado` | Semantic AST rewrite cell (`refactor rename` / `refactor swap`) | pure | 1,212 |
 | `selfhost/cells/codegen_c.dado` | Hybrid C99 AOT Turbo backend (NaN-Box + scalar spec) & FFI entrypoint | pure | 4,837 |
+
+## Official Pure-Dado Packages (`packages/`)
+
+Zero-core-bloat packages built purely in Dado (directly runnable or compilable to native binaries via `dado build --native`):
+
+| Package | Entry | Role |
+| --- | --- | --- |
+| `@http` | [packages/http/mod.dado](packages/http/mod.dado) | Safe HTTP client (`http_get` / `http_post`) with URL & header validation over `exec` |
+| `@fuzz` | [packages/fuzz/mod.dado](packages/fuzz/mod.dado) | Automated 3-oracle compiler fuzzer (VM-vs-Native + `-DDADO_RT_DEBUG_ALLOC` diff, `dado fix` idempotency roundtrip, malformed-input `check`/`map` no-hang mutation) + reusable `xorshift64` / `Gen<T>` property generator ([rng.dado](packages/fuzz/rng.dado)) |
+| `@gate` | [packages/gate/mod.dado](packages/gate/mod.dado) | One-click 6-step release verification pipeline (`cargo_deps_clean`, `cargo_check_strict`, 2-round `bootstrap_zero_drift`, `cargo_test_workspace`, `spec_mirror_sync`, and `privacy_scan` incl. decompressed `.gz` snapshots) |
 
 ## Quick Start
 
@@ -90,9 +100,9 @@ DADO_FRONTEND=vm ./target/release/dado check examples/digest/main.dado
 
 ### Bootstrap Fixed Point, Memory Safety & Test Suite
 
-- **Stage 2 Dual-Snapshot Bootstrap Fixed Point (`dado bootstrap`)**: `10 modules`, `130,891 tokens`, `7,390,107 B` canonical AST (`735,917 B` `bootstrap.ast.json.gz`, `ast_sha256` `68188da8...98b16ed1`) + `449,187 B` `bootstrap.c.gz` (`c_sha256` `abc08c74...472f5e97`), `stages: 2`, `fixed_point: true`, zero drift across two consecutive full release rebuild + bootstrap rounds.
-- **Native Engine Stress & Leak Verification**: 20× consecutive in-process invocations + hybrid generics / `bytes` / bitwise regressions compiled under `-std=c99 -O2 -Wall -Wextra -Werror -Wno-unused-function -DDADO_RT_DEBUG_ALLOC` -> **0 warnings, 0 leaks, 0 double-frees**.
-- **Test Suite**: **`86/86` passing** (`18` unit + `68` integration tests, `0` compiler warnings under `RUSTFLAGS="-D warnings"`).
+- **Stage 2 Dual-Snapshot Bootstrap Fixed Point (`dado bootstrap`)**: `10 modules`, `131,266 tokens`, `7,415,471 B` canonical AST (`738,580 B` `bootstrap.ast.json.gz`, `ast_sha256` `806d9c49...8a25a4`) + `450,501 B` `bootstrap.c.gz` (`c_sha256` `67bf3a0d...a1275a`), `stages: 2`, `fixed_point: true`, zero drift across two consecutive full release rebuild + bootstrap rounds.
+- **Native Engine Stress, Leak & Differential Fuzz Verification**: 20× consecutive in-process invocations + hybrid generics / `bytes` / bitwise regressions compiled under `-std=c99 -O2 -Wall -Wextra -Werror -Wno-unused-function -DDADO_RT_DEBUG_ALLOC` -> **0 warnings, 0 leaks, 0 double-frees**; native `@fuzz` (`--cases 36 --mode all --seed 20261208`) -> **`108/108` passing** (`36/36` VM-vs-Native + leak diff, `36/36` `dado fix` roundtrip, `36/36` malformed-input `check`/`map` mutation).
+- **Test Suite & Release Gate (`@gate`)**: **`87/87` passing** (`18` unit + `69` integration tests, `0` compiler warnings under `RUSTFLAGS="-D warnings"`), verified end-to-end by native `@gate` 6/6 steps passing (`ok: true`).
 
 ## Brand, Wordmark & Joinery Icons (`assets/wordmark/`, `assets/icons/`)
 

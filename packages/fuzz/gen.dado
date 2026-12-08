@@ -1,0 +1,343 @@
+use "./rng.dado" { Gen, rng_next, gen_int, gen_bool, pick_one, gen_ascii, gen_bytes }
+
+type DiffCase = { family: str, src: str }
+type MutateCase = { mutation: str, src: str }
+
+fn to_hex_lit(n: int) -> str {
+  let v = if n < 0 {
+    0 - n
+  } else {
+    n
+  }
+  if v == 0 {
+    ret "0x0"
+  }
+  let digits = "0123456789abcdef"
+  let mut x = v
+  let mut parts: list<str> = []
+  while x > 0 {
+    parts.push(digits[x & 15])
+    x = x >> 4
+  }
+  let rev = parts |> reverse()
+  "0x" + txt.join(items: rev, sep: "")
+}
+
+fn to_bin_lit(n: int) -> str {
+  let v = if n < 0 {
+    0 - n
+  } else {
+    n
+  }
+  if v == 0 {
+    ret "0b0"
+  }
+  let mut x = v & 65535
+  if x == 0 {
+    ret "0b0"
+  }
+  let mut parts: list<str> = []
+  while x > 0 {
+    if (x & 1) == 1 {
+      parts.push("1")
+    } else {
+      parts.push("0")
+    }
+    x = x >> 1
+  }
+  let rev = parts |> reverse()
+  "0b" + txt.join(items: rev, sep: "")
+}
+
+fn format_int_lit(state: int, val: int) -> Gen<str> {
+  let kind = gen_int(state: state, lo: 0, hi: 2)
+  if val < 0 {
+    ret { state: kind.state, val: str(val) }
+  }
+  if kind.val == 0 {
+    ret { state: kind.state, val: to_hex_lit(val) }
+  }
+  if kind.val == 1 {
+    ret { state: kind.state, val: to_bin_lit(val) }
+  }
+  { state: kind.state, val: str(val) }
+}
+
+fn gen_bitwise_prec(state: int, idx: int) -> Gen<DiffCase> {
+  let mut st = state
+  let r_a = gen_int(state: st, lo: 1, hi: 65535)
+  st = r_a.state
+  let r_b = gen_int(state: st, lo: 1, hi: 65535)
+  st = r_b.state
+  let r_c = gen_int(state: st, lo: -500, hi: 500)
+  st = r_c.state
+  let r_k = gen_int(state: st, lo: 1, hi: 999)
+  st = r_k.state
+  let r_div = gen_int(state: st, lo: 2, hi: 37)
+  st = r_div.state
+  let r_depth = gen_int(state: st, lo: 2, hi: 4)
+  st = r_depth.state
+  let edge_shifts: list<int> = [0, 1, 3, 7, 13, 17, 31, 32, 48, 62, 63]
+  let rs1 = pick_one<int>(state: st, items: edge_shifts)
+  st = rs1.state
+  let rs2 = pick_one<int>(state: st, items: edge_shifts)
+  st = rs2.state
+  let rs3 = gen_int(state: st, lo: 0, hi: 63)
+  st = rs3.state
+  let la = format_int_lit(state: st, val: r_a.val)
+  st = la.state
+  let lb = format_int_lit(state: st, val: r_b.val)
+  st = lb.state
+  let lc = format_int_lit(state: st, val: r_c.val)
+  st = lc.state
+  let bin_ops: list<str> = ["&", "|", "^"]
+  let op1 = pick_one<str>(state: st, items: bin_ops)
+  st = op1.state
+  let op2 = pick_one<str>(state: st, items: bin_ops)
+  st = op2.state
+  let arith_ops: list<str> = ["+", "-", "*"]
+  let aop = pick_one<str>(state: st, items: arith_ops)
+  st = aop.state
+  let r_branch = gen_bool(st)
+  st = r_branch.state
+  let mut lines: list<str> = [f"// Generated bitwise_prec case #{idx}", "type CmpPair = { a: bool, b: bool }", "", "fn pair_cmp(a: bool, b: bool) -> CmpPair {", "  { a:, b: }", "}", "", "fn abs_i(x: int) -> int {", "  if x < 0 { 0 - x } else { x }", "}", "", "fn maybe_pos(x: int) -> int! {", "  if x < 0 { ret err(\"NEG\", \"negative\") }", "  x * 3 + 1", "}", "", "fn mix_loop(n: int, init_v: int) -> int {", "  let mut acc = init_v", "  let mut i = 0", "  while i < n {", f"    let sh = (i * 7 + {rs3.val}) % 64", f"    acc = ((acc ^ (i << (sh % 16))) + (~acc & 0xff)) {op1.val} ((acc >> (sh % 8)) {op2.val} {to_hex_lit(r_k.val)})", "    acc = acc & 0x00ffffffffffffff", "    i = i + 1", "  }", "  acc", "}", "", "cell main {", f"  in {{ seed_a: int = {la.val}, seed_b: int = {lb.val} }}", "  out {", "    prec: int,", "    shifted: int,", "    chain: int,", "    neg_pipe: str,", "    neg_abs: int,", "    cmp_ab: CmpPair,", "    soft_fb: int,", "    soft_ok: int,", "    hex_fb: int,", "    loop_v: int", "  }", "  run {", f"    let c = {lc.val}", f"    let d = {r_div.val}", f"    let prec = (~seed_a {op1.val} seed_b) + (seed_a {aop.val} (c % d)) {op2.val} ((seed_b & 0x7fff) << ({rs1.val} % 16))", f"    let shifted = ((seed_a << {rs1.val}) ^ (seed_b >> {rs2.val})) | ((~c) >> {rs3.val})", f"    let mut chain = prec ^ shifted"]
+  let mut step = 0
+  while step < r_depth.val {
+    let rop = pick_one<str>(state: st, items: bin_ops)
+    st = rop.state
+    let rsh = pick_one<int>(state: st, items: edge_shifts)
+    st = rsh.state
+    let rconst = gen_int(state: st, lo: 1, hi: 4095)
+    st = rconst.state
+    let lit = if (step & 1) == 0 {
+      to_hex_lit(rconst.val)
+    } else {
+      to_bin_lit(rconst.val)
+    }
+    lines.push(f"    chain = ((chain >> {rsh.val}) {rop.val} {lit}) ^ (~chain & 0x3ff)")
+    step = step + 1
+  }
+  let branch_cond = if r_branch.val {
+    "seed_a < seed_b"
+  } else {
+    "seed_a >= seed_b"
+  }
+  lines.push(f"    if {branch_cond} {{")
+  lines.push(f"      chain = chain ^ {to_bin_lit(r_a.val)}")
+  lines.push("    } else {")
+  lines.push(f"      chain = chain | {to_hex_lit(r_b.val)}")
+  lines.push("    }")
+  lines.push(f"    let neg_pipe = (-{r_k.val}) |> str()")
+  lines.push(f"    let neg_abs = (-{r_k.val}) |> abs_i()")
+  lines.push("    let cmp_ab = pair_cmp(a: seed_a < seed_b, b: (chain & 0xff) > (1))")
+  lines.push(f"    let soft_fb = maybe_pos(-{r_k.val}) !? (int(\"bad_int\") !? {r_k.val})")
+  lines.push(f"    let soft_ok = maybe_pos({r_k.val}) !? -1")
+  lines.push("    let fb_b = bytes.from_hex(\"zz_invalid\") !? bytes.from_str(\"ok\")")
+  lines.push("    let hex_fb = fb_b.len")
+  lines.push(f"    let loop_v = mix_loop(n: {r_depth.val + 3}, init_v: seed_a ^ seed_b)")
+  lines.push("    { prec:, shifted:, chain:, neg_pipe:, neg_abs:, cmp_ab:, soft_fb:, soft_ok:, hex_fb:, loop_v: }")
+  lines.push("  }")
+  lines.push("}")
+  { state: st, val: { family: "bitwise_prec", src: txt.join(items: lines, sep: "\n") } }
+}
+
+fn gen_bytes_perceus(state: int, idx: int) -> Gen<DiffCase> {
+  let mut st = state
+  let r_alloc = gen_int(state: st, lo: 4, hi: 16)
+  st = r_alloc.state
+  let r_str = gen_ascii(state: st, max_len: 10)
+  st = r_str.state
+  let r_raw = gen_bytes(state: st, max_len: 10)
+  st = r_raw.state
+  let r_raw2 = gen_bytes(state: st, max_len: 8)
+  st = r_raw2.state
+  let hex_lit = bytes.to_hex(r_raw.val)
+  let b64_lit = bytes.to_base64(r_raw2.val)
+  let r_b0 = gen_int(state: st, lo: 0, hi: 255)
+  st = r_b0.state
+  let r_b1 = gen_int(state: st, lo: 0, hi: 255)
+  st = r_b1.state
+  let r_push = gen_int(state: st, lo: 0, hi: 255)
+  st = r_push.state
+  let widths: list<int> = [1, 2, 4, 8]
+  let rw = pick_one<int>(state: st, items: widths)
+  st = rw.state
+  let endians: list<str> = ["le", "be"]
+  let re = pick_one<str>(state: st, items: endians)
+  st = re.state
+  let rsigned = gen_bool(st)
+  st = rsigned.state
+  let r_ival = gen_int(state: st, lo: -500000, hi: 500000)
+  st = r_ival.state
+  let r_slice_s = gen_int(state: st, lo: 0, hi: 2)
+  st = r_slice_s.state
+  let r_slice_e = gen_int(state: st, lo: 3, hi: r_alloc.val)
+  st = r_slice_e.state
+  let signed_str = if rsigned.val {
+    "true"
+  } else {
+    "false"
+  }
+  let lines: list<str> = [f"// Generated bytes_perceus case #{idx}", "cell main {", f"  in {{ tag: str = \"{r_str.val}\" }}", "  out {", "    snap_hex: str,", "    mut_hex: str,", "    raw_out: bytes,", "    slice_hex: str,", "    popped: int,", "    read_v: int,", "    loop_sum: int,", "    found_idx: int,", "    snap_lt_mut: bool,", "    hash_hex: str", "  }", "  run {", f"    let mut buf = bytes.alloc(len: {r_alloc.val})?", f"    buf[0] = {r_b0.val}", f"    buf[1] = {r_b1.val}", f"    buf.push({r_push.val})", "    let b_str = bytes.from_str(tag)", f"    let b_hex = bytes.from_hex(\"{hex_lit}\")?", f"    let b_b64 = bytes.from_base64(\"{b64_lit}\")?", "    buf = buf + b_str", "    buf = buf + b_hex", "    buf = buf + buf", f"    let view = buf[{r_slice_s.val}..{r_slice_e.val}]", "    let snap = buf", f"    buf[0] = ({r_b0.val} ^ 0x5a) & 255", f"    buf.push(({r_push.val} + 17) & 255)", "    let popped = buf.pop() ?? -1", "    buf = buf + b_b64", f"    let int_b = bytes.from_int(value: {r_ival.val}, width: {rw.val}, endian: \"{re.val}\")?", "    let padded = int_b + bytes.from_list(items: [1, 2, 3, 4, 5, 6, 7, 8])?", f"    let read_v = bytes.read_int(data: padded, offset: 0, width: {rw.val}, signed: {signed_str}, endian: \"{re.val}\")?", "    let mut loop_sum = 0", "    for x in buf {", "      loop_sum = ((loop_sum * 31) + x) & 0x7fffffff", "    }", "    let needle = view[..1]", "    let found_idx = bytes.index_of(data: buf, sub: needle)", "    let snap_lt_mut = snap < buf", "    let hash_hex = bytes.hash(buf)", "    {", "      snap_hex: bytes.to_hex(snap),", "      mut_hex: bytes.to_hex(buf),", "      raw_out: view,", "      slice_hex: bytes.to_hex(bytes.slice(data: snap, start: 0, end: 4)),", "      popped:,", "      read_v:,", "      loop_sum:,", "      found_idx:,", "      snap_lt_mut:,", "      hash_hex:", "    }", "  }", "}"]
+  { state: st, val: { family: "bytes_perceus", src: txt.join(items: lines, sep: "\n") } }
+}
+
+fn gen_tree_expr(state: int, depth: int) -> Gen<str> {
+  if depth <= 0 {
+    let rv = gen_int(state: state, lo: -50, hi: 50)
+    ret { state: rv.state, val: f"Tree.Leaf({rv.val})" }
+  }
+  let rleaf = gen_bool(state)
+  if rleaf.val && (depth == 1) {
+    let rv = gen_int(state: rleaf.state, lo: -50, hi: 50)
+    ret { state: rv.state, val: f"Tree.Leaf({rv.val})" }
+  }
+  let left = gen_tree_expr(state: rleaf.state, depth: depth - 1)
+  let right = gen_tree_expr(state: left.state, depth: depth - 1)
+  { state: right.state, val: ((("Tree.Node({ left: " + left.val) + ", right: ") + right.val) + " })" }
+}
+
+fn gen_generics_hybrid(state: int, idx: int) -> Gen<DiffCase> {
+  let mut st = state
+  let r_n = gen_int(state: st, lo: 5, hi: 25)
+  st = r_n.state
+  let r_i = gen_int(state: st, lo: -200, hi: 200)
+  st = r_i.state
+  let r_i2 = gen_int(state: st, lo: -200, hi: 200)
+  st = r_i2.state
+  let r_f = gen_int(state: st, lo: 1, hi: 40)
+  st = r_f.state
+  let r_cond = gen_bool(st)
+  st = r_cond.state
+  let r_s1 = gen_ascii(state: st, max_len: 8)
+  st = r_s1.state
+  let r_s2 = gen_ascii(state: st, max_len: 8)
+  st = r_s2.state
+  let r_by = gen_bytes(state: st, max_len: 6)
+  st = r_by.state
+  let r_depth = gen_int(state: st, lo: 1, hi: 3)
+  st = r_depth.state
+  let r_tree = gen_tree_expr(state: st, depth: r_depth.val)
+  st = r_tree.state
+  let cond_lit = if r_cond.val {
+    "true"
+  } else {
+    "false"
+  }
+  let by_hex = bytes.to_hex(r_by.val)
+  let float_lit = f"{r_f.val}.25"
+  let float_lit2 = f"{r_f.val + 3}.5"
+  let lines: list<str> = [f"// Generated generics_hybrid case #{idx}", "type Box<T> = { value: T }", "type Pair<A, B> = { first: A, second: B }", "type Maybe<T> = enum(Just(T) | Nothing)", "type Tree<T> = enum(Leaf(T) | Node({ left: Tree<T>, right: Tree<T> }))", "type Meta = { name: str, count: int }", "", "fn id<T>(x: T) -> T { x }", "", "fn pick<T>(cond: bool, a: T, b: T) -> T {", "  if cond { a } else { b }", "}", "", "fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {", "  { first: p.second, second: p.first }", "}", "", "fn wrap<T>(x: T) -> Box<T> { { value: x } }", "", "fn maybe_str<T>(m: Maybe<T>) -> str {", "  match m {", "    Maybe.Just(v) => str(v),", "    Maybe.Nothing => \"none\"", "  }", "}", "", "fn tree_sum(t: Tree<int>) -> int {", "  match t {", "    Tree.Leaf(v) => v,", "    Tree.Node(n) => tree_sum(n.left) + tree_sum(n.right)", "  }", "}", "", "fn hot_scalar_sum(n: int) -> int {", "  let mut acc = 0", "  let mut i = 0", "  while i < n {", "    let v = pick<int>(cond: (i & 1) == 0, a: id<int>(i), b: 1)", "    acc = acc + v", "    i = i + 1", "  }", "  acc", "}", "", "cell main {", f"  in {{ n: int = {r_n.val}, boxed: Box<int> = {{ value: {r_i.val} }} }}", "  out {", "    i_res: int,", "    f_res: float,", "    b_res: bool,", "    s_res: str,", "    by_hex: str,", "    list_res: list<int>,", "    rec_res: Meta,", "    swapped: Pair<str, int>,", "    tree_val: int,", "    tree_out: Tree<int>,", "    maybe_out: str,", "    json_box: Box<int>,", "    json_list_box: Box<list<int>>,", "    hot_sum: int,", "    dyn_str: str", "  }", "  run {", f"    let i_res = pick(cond: {cond_lit}, a: id<int>(boxed.value), b: id({r_i2.val}))", f"    let f_res = pick<float>(cond: {cond_lit}, a: id<float>({float_lit}), b: {float_lit2})", f"    let b_res = id<bool>(!{cond_lit})", f"    let s_res = (\"{r_s1.val}\" |> id() |> wrap()).value", f"    let by_raw = pick<bytes>(cond: {cond_lit}, a: bytes.from_hex(\"{by_hex}\")?, b: bytes.from_str(\"{r_s2.val}\"))", "    let by_hex = bytes.to_hex(id(by_raw))", f"    let list_res = id<list<int>>([{r_i.val}, {r_i2.val}, n])", f"    let rec_res = id<Meta>({{ name: \"{r_s1.val}\", count: n }})", f"    let p0: Pair<int, str> = {{ first: i_res, second: \"{r_s2.val}\" }}", "    let swapped = swap<int, str>(p0)", "    let tree_out: Tree<int> = " + r_tree.val, "    let tree_val = tree_sum(tree_out)", f"    let m1: Maybe<str> = if {cond_lit} {{ Maybe.Just(s_res) }} else {{ Maybe.Nothing }}", "    let maybe_out = maybe_str(m1)", f"    let j_text = data.to_json(value: {{ value: i_res + 7 }})?", "    let json_box = data.from_json<Box<int>>(text: j_text)?", "    let jl_text = data.to_json(value: { value: list_res })?", "    let json_list_box = data.from_json<Box<list<int>>>(text: jl_text)?", "    let hot_sum = hot_scalar_sum(n)", "    let mut dyn: any = i_res", "    dyn = swapped.first + \":\" + str(dyn)", "    let dyn_str = str(dyn)", "    {", "      i_res:,", "      f_res:,", "      b_res:,", "      s_res:,", "      by_hex:,", "      list_res:,", "      rec_res:,", "      swapped:,", "      tree_val:,", "      tree_out:,", "      maybe_out:,", "      json_box:,", "      json_list_box:,", "      hot_sum:,", "      dyn_str:", "    }", "  }", "}"]
+  { state: st, val: { family: "generics_hybrid", src: txt.join(items: lines, sep: "\n") } }
+}
+
+fn gen_mut_closure_adt(state: int, idx: int) -> Gen<DiffCase> {
+  let mut st = state
+  let r_n = gen_int(state: st, lo: 4, hi: 9)
+  st = r_n.state
+  let r_stop = gen_int(state: st, lo: 2, hi: r_n.val)
+  st = r_stop.state
+  let r_v0 = gen_int(state: st, lo: 1, hi: 40)
+  st = r_v0.state
+  let r_v1 = gen_int(state: st, lo: 1, hi: 40)
+  st = r_v1.state
+  let r_v2 = gen_int(state: st, lo: 1, hi: 40)
+  st = r_v2.state
+  let r_b0 = gen_int(state: st, lo: 10, hi: 240)
+  st = r_b0.state
+  let r_b1 = gen_int(state: st, lo: 10, hi: 240)
+  st = r_b1.state
+  let r_tag = gen_ascii(state: st, max_len: 6)
+  st = r_tag.state
+  let mut op_items: list<str> = []
+  let mut oi = 0
+  while oi < r_n.val {
+    let rk = gen_int(state: st, lo: 0, hi: 3)
+    st = rk.state
+    let rv = gen_int(state: st, lo: 1, hi: 20)
+    st = rv.state
+    if rk.val == 0 {
+      op_items.push(f"Step.Add({rv.val})")
+    } else {
+      if rk.val == 1 {
+        op_items.push(f"Step.Sub({rv.val})")
+      } else {
+        if rk.val == 2 {
+          op_items.push("Step.Skip")
+        } else {
+          op_items.push(f"Step.Fail(\"err_{oi}\")")
+        }
+      }
+    }
+    oi = oi + 1
+  }
+  let ops_lit = ("[" + txt.join(items: op_items, sep: ", ")) + "]"
+  let lines: list<str> = [f"// Generated mut_closure_adt case #{idx}", "type Step = enum(Add(int) | Sub(int) | Skip | Fail(str))", "type State = { tag: str, xs: list<int>, buf: bytes, counts: map<str, int> }", "", "fn apply_steps(steps: list<Step>, fail_fast: bool) -> int! {", "  let mut total = 0", "  for s in steps {", "    match s {", "      Step.Add(v) => {", "        total = total + v", "      },", "      Step.Sub(v) => {", "        total = total - v", "      },", "      Step.Skip => {", "        continue", "      },", "      Step.Fail(msg) => {", "        if fail_fast { ret err(\"STEP_FAIL\", msg) }", "        break", "      }", "    }", "  }", "  ok(total)", "}", "", "fn early_scan(xs: list<int>, limit: int) -> int {", "  let mut i = 0", "  let mut acc = 0", "  while i < xs.len {", "    if (xs[i] & 1) == 1 {", "      i = i + 1", "      continue", "    }", "    acc = acc + xs[i]", "    if i >= limit { ret acc }", "    i = i + 1", "  }", "  acc", "}", "", "cell main {", f"  in {{ tag: str = \"{r_tag.val}\" }}", "  out {", "    xs_final: list<int>,", "    popped_x: int,", "    popped_b: int,", "    buf_hex: str,", "    removed_c: int,", "    cow_mapped: list<int>,", "    early_v: int,", "    steps_safe: int,", "    steps_fb: int", "  }", "  run {", "    let mut st: State = {", "      tag:,", f"      xs: [{r_v0.val}, {r_v1.val}, {r_v2.val}],", f"      buf: bytes.from_list(items: [{r_b0.val}, {r_b1.val}, 99])?,", "      counts: { a: 10, b: 20 }", "    }", "    let snap_fn = x => x + st.xs.len + st.buf.len + st.xs[0]", f"    st.xs[0] = {r_v0.val + 100}", f"    st.xs.push({r_v2.val + 7})", "    let popped_x = st.xs.pop() ?? -1", f"    st.xs.push({r_v1.val + 3})", f"    st.buf[0] = ({r_b0.val} ^ 0xff) & 255", f"    st.buf.push(({r_b1.val} + 5) & 255)", "    let popped_b = st.buf.pop() ?? -1", "    st.counts[\"c\"] = 30", "    let removed_c = st.counts.remove(\"a\") ?? -1", "    let cow_mapped = [1, 2, 3] |> map(snap_fn)", f"    let early_v = early_scan(xs: st.xs, limit: {r_stop.val})", "    let steps: list<Step> = " + ops_lit, "    let steps_safe = apply_steps(steps:, fail_fast: false) !? -999", "    let steps_fb = apply_steps(steps:, fail_fast: true) !? -777", "    {", "      xs_final: st.xs,", "      popped_x:,", "      popped_b:,", "      buf_hex: bytes.to_hex(st.buf),", "      removed_c:,", "      cow_mapped:,", "      early_v:,", "      steps_safe:,", "      steps_fb:", "    }", "  }", "}"]
+  { state: st, val: { family: "mut_closure_adt", src: txt.join(items: lines, sep: "\n") } }
+}
+
+fn gen_diff_case(state: int, idx: int) -> Gen<DiffCase> {
+  let fam = idx % 4
+  if fam == 0 {
+    ret gen_bitwise_prec(state: state, idx: idx)
+  }
+  if fam == 1 {
+    ret gen_bytes_perceus(state: state, idx: idx)
+  }
+  if fam == 2 {
+    ret gen_generics_hybrid(state: state, idx: idx)
+  }
+  gen_mut_closure_adt(state: state, idx: idx)
+}
+
+fn gen_mutate_case(state: int, base_src: str) -> Gen<MutateCase> {
+  let mut st = state
+  let hazards: list<str> = ["<", ">", ">>", "<<", "|", "&", "^", "~", "0x", "0b", "=>", "->", "list<list<int>>", "type Loop<T> = Loop<list<T>>", "0xffffffffffffffffffff", "f\"{{\"", "|> |>", "fn bad<T, >(x: T<int>) -> T { x }"]
+  let r_kind = gen_int(state: st, lo: 0, hi: 4)
+  st = r_kind.state
+  if base_src.len == 0 {
+    let rh = pick_one<str>(state: st, items: hazards)
+    ret { state: rh.state, val: { mutation: "empty_hazard", src: rh.val } }
+  }
+  if r_kind.val == 0 {
+    let r_cut = gen_int(state: st, lo: 1, hi: base_src.len)
+    st = r_cut.state
+    ret { state: st, val: { mutation: "truncate", src: base_src[..r_cut.val] } }
+  }
+  if r_kind.val == 1 {
+    let r_pos = gen_int(state: st, lo: 0, hi: base_src.len)
+    st = r_pos.state
+    let rh = pick_one<str>(state: st, items: hazards)
+    st = rh.state
+    let mutated = (((base_src[..r_pos.val] + " ") + rh.val) + " ") + base_src[r_pos.val..]
+    ret { state: st, val: { mutation: "insert_hazard", src: mutated } }
+  }
+  if r_kind.val == 2 {
+    let cycle_snippets: list<str> = ["type Loop<T> = Loop<list<T>>\n", "type CycA<T> = CycB<list<T>>\ntype CycB<T> = CycA<T>\n", "type SelfBad = SelfBad\n"]
+    let rc = pick_one<str>(state: st, items: cycle_snippets)
+    st = rc.state
+    ret { state: st, val: { mutation: "prepend_cycle", src: rc.val + base_src } }
+  }
+  if r_kind.val == 3 {
+    let r_p1 = gen_int(state: st, lo: 0, hi: base_src.len)
+    st = r_p1.state
+    let r_del = gen_int(state: st, lo: 1, hi: 24)
+    st = r_del.state
+    let r_h1 = pick_one<str>(state: st, items: hazards)
+    st = r_h1.state
+    let r_h2 = pick_one<str>(state: st, items: hazards)
+    st = r_h2.state
+    let end_p = if (r_p1.val + r_del.val) > base_src.len {
+      base_src.len
+    } else {
+      r_p1.val + r_del.val
+    }
+    let mutated = ((base_src[..r_p1.val] + r_h1.val) + r_h2.val) + base_src[end_p..]
+    ret { state: st, val: { mutation: "splice_double_hazard", src: mutated } }
+  }
+  let r_pos = gen_int(state: st, lo: 0, hi: base_src.len)
+  st = r_pos.state
+  let storm = "list<list<list<list<list<int>>>>>"
+  let mutated = (((base_src[..r_pos.val] + " ") + storm) + " ") + base_src[r_pos.val..]
+  { state: st, val: { mutation: "generic_storm", src: mutated } }
+}

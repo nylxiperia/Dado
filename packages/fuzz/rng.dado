@@ -1,0 +1,99 @@
+type Gen<T> = { state: int, val: T }
+
+fn ushr(x: int, n: int) -> int {
+  if n == 0 {
+    ret x
+  }
+  if (n < 0) || (n >= 64) {
+    ret 0
+  }
+  let mask = 9223372036854775807 >> (n - 1)
+  (x >> n) & mask
+}
+
+fn rng_step(state: int) -> int {
+  let mut x = if state == 0 {
+    5871781006564002453
+  } else {
+    state
+  }
+  x = x ^ (x << 13)
+  x = x ^ ushr(x: x, n: 7)
+  x = x ^ (x << 17)
+  if x == 0 {
+    5871781006564002453
+  } else {
+    x
+  }
+}
+
+fn rng_init(seed: int) -> int {
+  let base = if seed == 0 {
+    5871781006564002453
+  } else {
+    seed
+  }
+  rng_step(rng_step(base))
+}
+
+fn rng_next(state: int) -> Gen<int> {
+  let next = rng_step(state)
+  let val = next & 9223372036854775807
+  { state: next, val: val }
+}
+
+fn gen_int(state: int, lo: int, hi: int) -> Gen<int> {
+  let r = rng_next(state)
+  if lo >= hi {
+    ret { state: r.state, val: lo }
+  }
+  let span = (hi - lo) + 1
+  let val = lo + (r.val % span)
+  { state: r.state, val: val }
+}
+
+fn gen_bool(state: int) -> Gen<bool> {
+  let r = rng_next(state)
+  { state: r.state, val: (r.val & 1) == 1 }
+}
+
+fn pick_one<T>(state: int, items: list<T>) -> Gen<T> {
+  let r = rng_next(state)
+  let idx = r.val % items.len
+  { state: r.state, val: items[idx] }
+}
+
+fn gen_ascii(state: int, max_len: int) -> Gen<str> {
+  if max_len <= 0 {
+    ret { state: rng_step(state), val: "" }
+  }
+  let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-+=.:/"
+  let rlen = gen_int(state: state, lo: 0, hi: max_len)
+  let mut st = rlen.state
+  let mut chars: list<str> = []
+  let mut i = 0
+  while i < rlen.val {
+    let rc = gen_int(state: st, lo: 0, hi: alphabet.len - 1)
+    st = rc.state
+    chars.push(alphabet[rc.val])
+    i = i + 1
+  }
+  { state: st, val: txt.join(items: chars, sep: "") }
+}
+
+fn gen_bytes(state: int, max_len: int) -> Gen<bytes> {
+  if max_len <= 0 {
+    ret { state: rng_step(state), val: bytes.empty() }
+  }
+  let rlen = gen_int(state: state, lo: 0, hi: max_len)
+  let mut st = rlen.state
+  let mut out = bytes.empty()
+  let mut i = 0
+  while i < rlen.val {
+    let rb = rng_next(st)
+    st = rb.state
+    out.push(rb.val & 255)
+    i = i + 1
+  }
+  { state: st, val: out }
+}

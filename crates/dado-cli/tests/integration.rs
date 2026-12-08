@@ -11813,3 +11813,225 @@ cell c { in { w: Wrap<int> } out { r: int } run { { r: g(a: w.a, b: w.b) } } }
     let (rn_ok, rn_ok_v) = run_dado(&["refactor", "rename", &p22_s, "Foo", "Bar"]);
     assert!(rn_ok && rn_ok_v["ok"] == true, "expected Foo->Bar rename to succeed, got {}", rn_ok_v);
 }
+
+#[test]
+fn test_v012_fuzz_parser_no_hang_on_stray_closers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = workspace_root();
+
+    // 1. Regression cases for parser monotonic-progress guards (must never hang on stray closers)
+    let malformed_cases = [
+        (
+            "stray_paren_in_block.dado",
+            "cell c { out { x: int } run { let x = (1 foo)\n{ x: x } } }\n",
+        ),
+        (
+            "typed_lambda_in_block.dado",
+            "fn f() -> int { let g = (x: int) => x + 1\n1 }\ncell c { out { r: int } run { { r: f() } } }\n",
+        ),
+        (
+            "stray_bracket_list.dado",
+            "cell c { out { xs: list<int> } run { let xs = [1 foo]\n{ xs: xs } } }\n",
+        ),
+        (
+            "stray_paren_in_list.dado",
+            "cell c { out { xs: list<int> } run { let xs = [1 )]\n{ xs: xs } } }\n",
+        ),
+        (
+            "stray_brace_in_list.dado",
+            "cell c { out { xs: list<int> } run { let xs = [1 }\n{ xs: xs } } }\n",
+        ),
+        (
+            "stray_closers_in_call_args.dado",
+            "fn g(a: int) -> int { a }\ncell c { out { r: int } run { let a = g(])\nlet b = g(})\n{ r: a + b } } }\n",
+        ),
+        (
+            "stray_closers_in_wire.dado",
+            "wire w { out { r: int } let x = (1 foo)\n]\n)\n{ r: 1 } }\n",
+        ),
+        (
+            "bare_stray_closers.dado",
+            ") ] ) ]\n",
+        ),
+    ];
+
+    for (fname, src) in malformed_cases {
+        let p = tmp.path().join(fname);
+        std::fs::write(&p, src).unwrap();
+        let ps = p.to_string_lossy().to_string();
+
+        let t0 = std::time::Instant::now();
+        let (chk_ok, chk_v) = run_dado(&["check", &ps]);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "dado check hung on {}",
+            fname
+        );
+        assert!(
+            !chk_ok && chk_v["ok"] == false,
+            "expected check diagnostics on {}, got {}",
+            fname,
+            chk_v
+        );
+        let diags = chk_v["diagnostics"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !diags.is_empty(),
+            "expected non-empty diagnostics on {}, got {}",
+            fname,
+            chk_v
+        );
+
+        let t1 = std::time::Instant::now();
+        let (_map_ok, map_v) = run_dado(&["map", &ps]);
+        assert!(
+            t1.elapsed() < std::time::Duration::from_secs(5),
+            "dado map hung on {}",
+            fname
+        );
+        assert!(
+            map_v.is_object(),
+            "expected valid JSON from dado map on {}, got {}",
+            fname,
+            map_v
+        );
+    }
+
+    // 2. Official pure-Dado packages `@fuzz` and `@gate` pass strict `dado check` with 0 diags / 0 repairs
+    for rel in ["packages/fuzz/mod.dado", "packages/gate/mod.dado"] {
+        let pkg = root.join(rel).to_string_lossy().to_string();
+        let (ok_pkg, chk_pkg) = run_dado(&["check", &pkg]);
+        assert!(ok_pkg, "{} check failed: {}", rel, chk_pkg);
+        assert_eq!(chk_pkg["ok"], true, "{} not ok: {}", rel, chk_pkg);
+        assert_eq!(
+            chk_pkg["diagnostics"].as_array().unwrap().len(),
+            0,
+            "{} had diagnostics: {}",
+            rel,
+            chk_pkg
+        );
+        assert_eq!(
+            chk_pkg["repairs"].as_array().unwrap().len(),
+            0,
+            "{} had repairs: {}",
+            rel,
+            chk_pkg
+        );
+    }
+
+    // 3. Offline pure-fn unit tests for `packages/fuzz/rng.dado` (`ushr`, `rng_init`, `Gen<T>`)
+    let rng_mod = root.join("packages/fuzz/rng.dado").to_string_lossy().to_string();
+    let ushr_cases = tmp.path().join("ushr_cases.json");
+    std::fs::write(
+        &ushr_cases,
+        serde_json::to_string(&serde_json::json!([
+            {"name": "zero_shift", "args": [-1, 0], "expect": -1},
+            {"name": "neg_one_shr1", "args": [-1, 1], "expect": 9223372036854775807_i64},
+            {"name": "neg_one_shr63", "args": [-1, 63], "expect": 1},
+            {"name": "out_of_range", "args": [-1, 64], "expect": 0},
+            {"name": "pos_shift", "args": [256, 3], "expect": 32}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let (ok_ushr, tu) = run_dado(&[
+        "test",
+        &rng_mod,
+        "--fn",
+        "ushr",
+        "--cases",
+        &ushr_cases.to_string_lossy(),
+    ]);
+    assert!(ok_ushr, "rng.ushr unit tests failed: {}", tu);
+    assert_eq!(tu["passed"], 5);
+    assert_eq!(tu["failed"], 0);
+
+    let gen_int_cases = tmp.path().join("gen_int_cases.json");
+    std::fs::write(
+        &gen_int_cases,
+        serde_json::to_string(&serde_json::json!([
+            {"name": "degenerate_range", "args": [12345, 7, 7], "expect": {"state": 13289605635609_i64, "val": 7}}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let (ok_gi, tgi) = run_dado(&[
+        "test",
+        &rng_mod,
+        "--fn",
+        "gen_int",
+        "--cases",
+        &gen_int_cases.to_string_lossy(),
+    ]);
+    assert!(ok_gi, "rng.gen_int unit tests failed: {}", tgi);
+    assert_eq!(tgi["passed"], 1);
+    assert_eq!(tgi["failed"], 0);
+
+    let rng_init_cases = tmp.path().join("rng_init_cases.json");
+    std::fs::write(
+        &rng_init_cases,
+        serde_json::to_string(&serde_json::json!([
+            {"name": "zero_seed_safe", "args": [0], "expect": 7212923006947345239_i64},
+            {"name": "fixed_seed", "args": [20261208], "expect": -2556291733212064864_i64}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let (ok_ri, tri) = run_dado(&[
+        "test",
+        &rng_mod,
+        "--fn",
+        "rng_init",
+        "--cases",
+        &rng_init_cases.to_string_lossy(),
+    ]);
+    assert!(ok_ri, "rng.rng_init unit tests failed: {}", tri);
+    assert_eq!(tri["passed"], 2);
+    assert_eq!(tri["failed"], 0);
+
+    // 4. Offline pure-fn unit tests for `packages/gate/mod.dado`
+    let gate_mod = root.join("packages/gate/mod.dado").to_string_lossy().to_string();
+    let clamp_cases = tmp.path().join("clamp_cases.json");
+    std::fs::write(
+        &clamp_cases,
+        serde_json::to_string(&serde_json::json!([
+            {"name": "too_small", "args": [100], "expect": 1000},
+            {"name": "in_range", "args": [60000], "expect": 60000},
+            {"name": "too_large", "args": [999999], "expect": 300000}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let (ok_clamp, tc) = run_dado(&[
+        "test",
+        &gate_mod,
+        "--fn",
+        "clamp_exec_timeout",
+        "--cases",
+        &clamp_cases.to_string_lossy(),
+    ]);
+    assert!(ok_clamp, "gate.clamp_exec_timeout unit tests failed: {}", tc);
+    assert_eq!(tc["passed"], 3);
+    assert_eq!(tc["failed"], 0);
+
+    let deps_cases = tmp.path().join("deps_cases.json");
+    std::fs::write(
+        &deps_cases,
+        serde_json::to_string(&serde_json::json!([
+            {"name": "clean", "args": [0, "", ""], "expect": {"ok": true, "detail": "Cargo.toml and Cargo.lock have no diff", "data": []}},
+            {"name": "dirty", "args": [0, "Cargo.toml\n", ""], "expect": {"ok": false, "detail": "unexpected diff in Cargo.toml", "data": ["Cargo.toml"]}}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let (ok_deps, td) = run_dado(&[
+        "test",
+        &gate_mod,
+        "--fn",
+        "eval_cargo_deps_clean",
+        "--cases",
+        &deps_cases.to_string_lossy(),
+    ]);
+    assert!(ok_deps, "gate.eval_cargo_deps_clean unit tests failed: {}", td);
+    assert_eq!(td["passed"], 2);
+    assert_eq!(td["failed"], 0);
+}
