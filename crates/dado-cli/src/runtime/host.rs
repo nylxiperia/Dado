@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 use dado_lang::abi::{CapabilityHost, CapabilityRegistry, EffectTag, OpSpec};
 use dado_lang::value::{
-    BytesView, Value, base64_decode, base64_encode, contains_handle, decode_mock_handle_json,
+    BytesView, Value, base64_decode, base64_encode, contains_cont, contains_handle,
+    decode_mock_handle_json,
 };
 use globset::Glob;
 use regex::Regex;
@@ -652,6 +653,13 @@ impl CapabilityHost for RuntimeHost {
             },
             ("data", "to_json") => {
                 let v = args.get("value").ok_or(("ARG_ERR".into(), "missing 'value'".into()))?;
+                if contains_cont(v) {
+                    return Err((
+                        "EFF003".into(),
+                        "effect continuation cannot cross isolation boundary or be serialized"
+                            .into(),
+                    ));
+                }
                 if contains_handle(v) {
                     return Err((
                         "ISO005".into(),
@@ -671,6 +679,13 @@ impl CapabilityHost for RuntimeHost {
             },
             ("data", "to_toml") => {
                 let v = args.get("value").ok_or(("ARG_ERR".into(), "missing 'value'".into()))?;
+                if contains_cont(v) {
+                    return Err((
+                        "EFF003".into(),
+                        "effect continuation cannot cross isolation boundary or be serialized"
+                            .into(),
+                    ));
+                }
                 if contains_handle(v) {
                     return Err((
                         "ISO005".into(),
@@ -703,6 +718,13 @@ impl CapabilityHost for RuntimeHost {
                     Some(Value::List(xs)) => xs,
                     _ => return Err(("ARG_ERR".into(), "data.to_csv expects rows: list<record>".into())),
                 };
+                if rows.iter().any(contains_cont) {
+                    return Err((
+                        "EFF003".into(),
+                        "effect continuation cannot cross isolation boundary or be serialized"
+                            .into(),
+                    ));
+                }
                 if rows.iter().any(contains_handle) {
                     return Err((
                         "ISO005".into(),
@@ -1009,6 +1031,13 @@ impl CapabilityHost for RuntimeHost {
                     debug_assert_eq!((pack, op), ("data", "to_json"));
                     let v = slice_get(args, "value")
                         .ok_or_else(|| ("ARG_ERR".into(), "missing 'value'".into()))?;
+                    if contains_cont(v) {
+                        return Err((
+                            "EFF003".into(),
+                            "effect continuation cannot cross isolation boundary or be serialized"
+                                .into(),
+                        ));
+                    }
                     if contains_handle(v) {
                         return Err((
                             "ISO005".into(),
@@ -1146,6 +1175,13 @@ impl CapabilityHost for RuntimeHost {
                 ("data", "to_json") => {
                     let v = slice_get(args, "value")
                         .ok_or_else(|| ("ARG_ERR".into(), "missing 'value'".into()))?;
+                    if contains_cont(v) {
+                        return Err((
+                            "EFF003".into(),
+                            "effect continuation cannot cross isolation boundary or be serialized"
+                                .into(),
+                        ));
+                    }
                     if contains_handle(v) {
                         return Err((
                             "ISO005".into(),
@@ -2477,12 +2513,14 @@ mod tests {
             file: "db_test.dado".into(),
             uses: vec![],
             types: vec![],
+            effects: vec![],
             fns: vec![
                 FnDecl {
                     name: "db_open".into(),
                     type_params: vec![],
                     params: vec![("url".into(), TypeExpr::Str(false))],
                     ret_ty: Some(TypeExpr::Fallible(Box::new(TypeExpr::Handle("Db".into())))),
+                    effects: vec![],
                     extern_spec: Some(ExternSpec {
                         abi: "c".into(),
                         symbol: "db_open".into(),
@@ -2496,6 +2534,7 @@ mod tests {
                     type_params: vec![],
                     params: vec![("conn".into(), TypeExpr::Handle("Db".into()))],
                     ret_ty: Some(TypeExpr::Str(false)),
+                    effects: vec![],
                     extern_spec: Some(ExternSpec {
                         abi: "c".into(),
                         symbol: "db_query".into(),
@@ -2509,6 +2548,7 @@ mod tests {
                     type_params: vec![],
                     params: vec![],
                     ret_ty: Some(TypeExpr::Fallible(Box::new(TypeExpr::Str(false)))),
+                    effects: vec![],
                     extern_spec: Some(ExternSpec {
                         abi: "c".into(),
                         symbol: "db_fail".into(),
@@ -2633,5 +2673,52 @@ mod tests {
         );
         let arg_err = parse_tool_args(&["--w".into(), "foo".into()], &sig.inputs, &types).unwrap_err();
         assert!(arg_err.contains("ISO005"), "expected ISO005, got: {}", arg_err);
+    }
+
+    #[test]
+    fn test_host_rejects_value_cont_serialization_with_eff003() {
+        use dado_lang::value::ContData;
+        let cont = Value::Cont(Rc::new(ContData {
+            handler_id: 1,
+            handler_desc_id: 0,
+            ret_ty: None,
+            used: std::cell::Cell::new(false),
+            state: std::cell::RefCell::new(None),
+        }));
+        let mut rt = RuntimeHost::new(RunMode::Run, MockStore::default());
+
+        // invoke() paths: to_json, to_toml, to_csv
+        let e1 = rt
+            .invoke("data", "to_json", &BTreeMap::from([("value".into(), cont.clone())]))
+            .unwrap_err();
+        assert_eq!(e1.0, "EFF003");
+        let e2 = rt
+            .invoke(
+                "data",
+                "to_toml",
+                &BTreeMap::from([(
+                    "value".into(),
+                    Value::record(BTreeMap::from([("k".into(), cont.clone())])),
+                )]),
+            )
+            .unwrap_err();
+        assert_eq!(e2.0, "EFF003");
+        let e3 = rt
+            .invoke(
+                "data",
+                "to_csv",
+                &BTreeMap::from([(
+                    "rows".into(),
+                    Value::list(vec![Value::record(BTreeMap::from([("k".into(), cont.clone())]))]),
+                )]),
+            )
+            .unwrap_err();
+        assert_eq!(e3.0, "EFF003");
+
+        // invoke_op() fast-path (op_id 31 = data.to_json) & invoke_slice()
+        let e4 = rt.invoke_op(31, "data", "to_json", &[("value", cont.clone())]).unwrap_err();
+        assert_eq!(e4.0, "EFF003");
+        let e5 = rt.invoke_slice("data", "to_json", &[("value", cont)]).unwrap_err();
+        assert_eq!(e5.0, "EFF003");
     }
 }

@@ -210,18 +210,26 @@ fn ide_extract_map(idx: any) -> any {
   let modules = idx.modules
   let mod_keys = keys(modules)
   let mut types_out: list<str> = []
+  let mut effects_out: list<str> = []
   let mut fns_out: list<str> = []
   for mk in mod_keys {
     let m = modules[mk]
     for t in m.types {
       types_out.push(f"{t.name}{fmt_tparams(t["type_params"])}={display_compact_ty(t.ty)}")
     }
+    for e in (m["effects"] ?? []) {
+      let mut onames: list<str> = []
+      for op in (e["ops"] ?? []) { onames.push(str(op.name)) }
+      effects_out.push(f"{e.name}({txt.join(items: onames, sep: ",")})")
+    }
     for f in m.fns {
       let ext = f["extern_spec"]
       if ext != none {
         fns_out.push(f"@extern({ext.abi}:{ext.symbol}) {f.name}")
       } else {
-        fns_out.push(f"{f.name}{fmt_tparams(f["type_params"])}")
+        let feffs = f["effects"] ?? []
+        let eff_s = if feffs.len > 0 { " with " + txt.join(items: feffs, sep: ",") } else { "" }
+        fns_out.push(f"{f.name}{fmt_tparams(f["type_params"])}{eff_s}")
       }
     }
   }
@@ -296,6 +304,7 @@ fn ide_extract_map(idx: any) -> any {
         entry: str(w.name),
         kind: "wire",
         types: types_out,
+        effects: effects_out,
         fns: fns_out,
         cells: cells_out,
         edges:
@@ -307,6 +316,7 @@ fn ide_extract_map(idx: any) -> any {
         entry: str(c.name),
         kind: "cell",
         types: types_out,
+        effects: effects_out,
         fns: fns_out,
         cells: cells_out,
         edges: [f"in->{c.name}->out"]
@@ -318,6 +328,7 @@ fn ide_extract_map(idx: any) -> any {
     entry: "none",
     kind: "empty",
     types: types_out,
+    effects: effects_out,
     fns: fns_out,
     cells: cells_out,
     edges: []
@@ -353,6 +364,17 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
                   defs.push({ kind: "enum_variant", name: symbol, file: f, line: get_line(t), col: get_col(t), sig: })
                 }
               }
+            }
+          }
+        }
+      }
+      for e in (m["effects"] ?? []) {
+        if e.name == unit {
+          for op in (e["ops"] ?? []) {
+            if op.name == field {
+              let mut ps: list<str> = []
+              for pair in op.params { ps.push(f"{pair[0]}:{display_compact_ty(pair[1])}") }
+              defs.push({ kind: "effect_op", name: symbol, file: f, line: get_line(op), col: get_col(op), sig: f"{e.name}.{op.name}({txt.join(items: ps, sep: ",")}) -> {display_compact_ty(op.ret_ty)}" })
             }
           }
         }
@@ -394,6 +416,13 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
     for t in m.types {
       if t.name == symbol {
         defs.push({ kind: "type", name: str(t.name), file: f, line: get_line(t), col: get_col(t), sig: f"type {t.name}{fmt_tparams(t["type_params"])} = {display_compact_ty(t.ty)}" })
+      }
+    }
+    for e in (m["effects"] ?? []) {
+      if e.name == symbol {
+        let mut onames: list<str> = []
+        for op in (e["ops"] ?? []) { onames.push(str(op.name)) }
+        defs.push({ kind: "effect", name: str(e.name), file: f, line: get_line(e), col: get_col(e), sig: f"effect {e.name} {{ {txt.join(items: onames, sep: ", ")} }}" })
       }
     }
     for fun in m.fns {
@@ -595,6 +624,8 @@ fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str,
       let n = str(v.callee.kind["Field"].target.kind["Ident"])
       if flags.is_tagged_enum && n == sym && !(shadowed[n] ?? false) && !(bound_tparams[n] ?? false) {
         res.push({ file:, line: ln, context: ctx, kind: "type_ref" })
+      } else if flags.effects && n == sym && !(shadowed[n] ?? false) {
+        res.push({ file:, line: ln, context: ctx, kind: "effect_op" })
       }
     } else {
       for h in collect_expr_refs(v.callee, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
@@ -728,6 +759,21 @@ fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str,
     }
     ret res
   }
+  if tag == "Handle" {
+    for h in collect_block_refs(v.body, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+    for cl in v.clauses {
+      if flags.effects && str(cl.effect) == sym {
+        res.push({ file:, line: get_line(cl), context: ctx, kind: "handle_clause" })
+      }
+      let mut inner = shadowed
+      for p in (cl["params"] ?? []) {
+        if str(p) != "_" { inner[str(p)] = true }
+      }
+      if str(cl.resume) != "_" { inner[str(cl.resume)] = true }
+      for h in collect_expr_refs(cl.body, sym, flags, inner, bound_tparams, file, ctx) { res.push(h) }
+    }
+    ret res
+  }
   if tag == "Block" {
     ret collect_block_refs(v, sym, flags, shadowed, bound_tparams, file, ctx)
   }
@@ -738,8 +784,9 @@ fn ide_find_refs(idx: any, symbol: str) -> any {
   let modules = idx.modules
   let entry_sc = idx.scopes[idx.entry]
   let target_type_key = if entry_sc != none { entry_sc.types[symbol] } else { none }
+  let target_effect_key = if entry_sc != none { entry_sc.effects[symbol] } else { none }
   let target_callable_key = if entry_sc != none { scope_lookup_callable(entry_sc, symbol) } else { none }
-  let scoped_filter = target_type_key != none || target_callable_key != none
+  let scoped_filter = target_type_key != none || target_effect_key != none || target_callable_key != none
 
   let mut hits: list<RefHit> = []
   for mk in keys(modules) {
@@ -747,18 +794,22 @@ fn ide_find_refs(idx: any, symbol: str) -> any {
     let f = str(m.file)
     let sc = idx.scopes[mk]
     let mod_type_key = if sc != none { sc.types[symbol] } else { none }
+    let mod_effect_key = if sc != none { sc.effects[symbol] } else { none }
     let mod_callable_key = if sc != none { scope_lookup_callable(sc, symbol) } else { none }
 
     let match_t = target_type_key != none && mod_type_key == target_type_key
+    let match_e = target_effect_key != none && mod_effect_key == target_effect_key
     let match_c = target_callable_key != none && mod_callable_key == target_callable_key
-    if scoped_filter && !match_t && !match_c { continue }
+    if scoped_filter && !match_t && !match_e && !match_c { continue }
 
     let has_t = mod_type_key != none
+    let has_e = mod_effect_key != none
     let has_c = mod_callable_key != none
     let search_types = if scoped_filter { match_t } else { has_t }
+    let search_effects = if scoped_filter { match_e } else { has_e }
     let search_callables = if scoped_filter { match_c } else { has_c }
     let is_tagged_enum = search_types && mod_type_key != none && resolves_to_tagged_enum(str(mod_type_key), idx.canon_types)
-    let flags: RefSearchFlags = { types: search_types, callables: search_callables, is_tagged_enum: }
+    let flags: RefSearchFlags = { types: search_types, effects: search_effects, callables: search_callables, is_tagged_enum: }
 
     let mut u_idx = 0
     while u_idx < m.uses.len {
@@ -773,7 +824,7 @@ fn ide_find_refs(idx: any, symbol: str) -> any {
           let tp = if sc != none && u_idx < sc.use_targets.len { sc.use_targets[u_idx] } else { none }
           if tp != none {
             let ck = canon_sym_key(str(tp), symbol)
-            keep = target_type_key == ck || target_callable_key == ck
+            keep = target_type_key == ck || target_effect_key == ck || target_callable_key == ck
           } else {
             keep = false
           }
@@ -791,6 +842,15 @@ fn ide_find_refs(idx: any, symbol: str) -> any {
         let t_tp = make_tparam_set(t["type_params"])
         for h in collect_type_refs(t.ty, symbol, t_tp, f, get_line(t), f"type:{t.name}") { hits.push(h) }
       }
+      for e in (m["effects"] ?? []) {
+        let ectx = f"effect:{e.name}"
+        for op in (e["ops"] ?? []) {
+          for pair in op.params {
+            for h in collect_type_refs(pair[1], symbol, empty_tp, f, get_line(op), ectx) { hits.push(h) }
+          }
+          for h in collect_type_refs(op.ret_ty, symbol, empty_tp, f, get_line(op), ectx) { hits.push(h) }
+        }
+      }
     }
 
     for fun in m.fns {
@@ -806,11 +866,25 @@ fn ide_find_refs(idx: any, symbol: str) -> any {
       if flags.types && fun.ret_ty != none {
         for h in collect_type_refs(fun.ret_ty, symbol, f_tp, f, get_line(fun), ctx) { hits.push(h) }
       }
+      if flags.effects {
+        for en in (fun["effects"] ?? []) {
+          if str(en) == symbol {
+            hits.push({ file: f, line: get_line(fun), context: ctx, kind: "fn_with" })
+          }
+        }
+      }
       for h in collect_block_refs(fun.body, symbol, flags, shadowed, f_tp, f, ctx) { hits.push(h) }
     }
 
     for c in m.cells {
       let ctx = f"cell:{c.name}"
+      if flags.effects {
+        for pair in c.caps {
+          if str(pair[0]) == symbol {
+            hits.push({ file: f, line: get_line(c), context: ctx, kind: "cell_cap" })
+          }
+        }
+      }
       let mut shadowed: map<str, bool> = {}
       for inp in c.inputs {
         if flags.types {
@@ -998,6 +1072,28 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any) -> any {
         )
       }
     }
+    if idx.flat_effects[pack] != none {
+      let item = idx.flat_effects[pack]
+      let e = item.decl
+      for eop in (e["ops"] ?? []) {
+        if eop.name == op {
+          let mut ps: list<str> = []
+          for pair in eop.params { ps.push(f"{pair[0]}:{display_compact_ty(pair[1])}") }
+          let ret_s = display_compact_ty(eop.ret_ty)
+          ret {
+            ok: true,
+            kind: "effect_op",
+            name: symbol,
+            effect: str(e.name),
+            file: str(item.file),
+            line: get_line(eop),
+            params: ps,
+            "ret": ret_s,
+            sig: f"{e.name}.{eop.name}({txt.join(items: ps, sep: ", ")}) -> {ret_s}"
+          }
+        }
+      }
+    }
   }
 
   // 2. Cell contract
@@ -1063,6 +1159,26 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any) -> any {
     }
   }
 
+  // 4b. Effect definition
+  if idx.flat_effects[symbol] != none {
+    let item = idx.flat_effects[symbol]
+    let e = item.decl
+    let mut ops_out: list<any> = []
+    for eop in (e["ops"] ?? []) {
+      let mut ps: list<str> = []
+      for pair in eop.params { ps.push(f"{pair[0]}:{display_compact_ty(pair[1])}") }
+      ops_out.push({ name: str(eop.name), params: ps, "ret": display_compact_ty(eop.ret_ty) })
+    }
+    ret {
+      ok: true,
+      kind: "effect",
+      name: str(e.name),
+      file: str(item.file),
+      line: get_line(e),
+      ops: ops_out
+    }
+  }
+
   // 5. Pure fn or @extern fn definition
   if idx.flat_fns[symbol] != none {
     let item = idx.flat_fns[symbol]
@@ -1090,6 +1206,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any) -> any {
       kind: "fn",
       name: str(f.name),
       type_params: f["type_params"] ?? [],
+      effects: f["effects"] ?? [],
       file: str(item.file),
       line: get_line(f),
       params: ps,

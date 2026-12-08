@@ -2,12 +2,13 @@
 // Shared pure zero-cap indexing, type formatting, and AST helpers for headless IDE query & refactor cells.
 
 type RefHit = { file: str, line: int, context: str, kind: str }
-type RefSearchFlags = { types: bool, callables: bool, is_tagged_enum: bool }
-type RenameFlags = { types: bool, tagged_enum: bool, callables: bool }
+type RefSearchFlags = { types: bool, effects: bool, callables: bool, is_tagged_enum: bool }
+type RenameFlags = { types: bool, effects: bool, tagged_enum: bool, callables: bool }
 type RenameOut = { node: any, count: int }
 type RefactorOutcome = { result: any, updated_modules: any? }
 type ModuleScope = {
   types: map<str, str>,
+  effects: map<str, str>,
   fns: map<str, str>,
   cells: map<str, str>,
   wires: map<str, str>,
@@ -204,6 +205,7 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
   let mod_keys = keys(modules)
   let mut scopes: map<str, ModuleScope> = {}
   let mut canon_types: map<str, any> = {}
+  let mut canon_effects: map<str, any> = {}
   let mut canon_fns: map<str, any> = {}
   let mut canon_cells: map<str, any> = {}
   let mut canon_wires: map<str, any> = {}
@@ -212,12 +214,20 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
   for mk in mod_keys {
     let m = modules[mk]
     let mut sc_types: map<str, str> = {}
+    let mut sc_effects: map<str, str> = {}
     let mut sc_fns: map<str, str> = {}
     let mut sc_cells: map<str, str> = {}
     let mut sc_wires: map<str, str> = {}
     for t in m.types {
       if sc_types[t.name] == none {
         sc_types[t.name] = canon_sym_key(mk, t.name)
+      }
+    }
+    for e in (m["effects"] ?? []) {
+      let ck = canon_sym_key(mk, e.name)
+      if sc_effects[e.name] == none {
+        sc_effects[e.name] = ck
+        canon_effects[ck] = { file: mk, decl: e }
       }
     }
     for f in m.fns {
@@ -241,7 +251,7 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
         canon_wires[ck] = { file: mk, decl: w }
       }
     }
-    scopes[mk] = { types: sc_types, fns: sc_fns, cells: sc_cells, wires: sc_wires, use_targets: [] }
+    scopes[mk] = { types: sc_types, effects: sc_effects, fns: sc_fns, cells: sc_cells, wires: sc_wires, use_targets: [] }
   }
 
   // Pass 2: Bind explicit `use` imports into each module's scope
@@ -256,6 +266,10 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
         let mut has_type = false
         for dt in dep_mod.types {
           if dt.name == sym { has_type = true }
+        }
+        let mut has_effect = false
+        for de in (dep_mod["effects"] ?? []) {
+          if de.name == sym { has_effect = true }
         }
         let mut has_fn = false
         for df in dep_mod.fns {
@@ -272,6 +286,9 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
         let target_ck = canon_sym_key(target, sym)
         if has_type && scopes[mk].types[sym] == none {
           scopes[mk].types[sym] = target_ck
+        }
+        if has_effect && scopes[mk].effects[sym] == none {
+          scopes[mk].effects[sym] = target_ck
         }
         if has_fn && scope_lookup_callable(scopes[mk], sym) == none {
           scopes[mk].fns[sym] = target_ck
@@ -302,6 +319,7 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
 
   // Pass 4: Flat compatibility maps (entry-module visible symbols first, then remaining)
   let mut flat_types: map<str, any> = {}
+  let mut flat_effects: map<str, any> = {}
   let mut flat_fns: map<str, any> = {}
   let mut flat_cells: map<str, any> = {}
   let mut flat_wires: map<str, any> = {}
@@ -311,6 +329,10 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
     for nm in keys(esc.types) {
       let ck = esc.types[nm]
       if canon_types[ck] != none { flat_types[nm] = canon_types[ck] }
+    }
+    for nm in keys(esc.effects) {
+      let ck = esc.effects[nm]
+      if canon_effects[ck] != none { flat_effects[nm] = canon_effects[ck] }
     }
     for nm in keys(esc.fns) {
       let ck = esc.fns[nm]
@@ -330,6 +352,10 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
     let t = canon_types[ck]
     if flat_types[t.name] == none { flat_types[t.name] = t }
   }
+  for ck in keys(canon_effects) {
+    let item = canon_effects[ck]
+    if flat_effects[item.decl.name] == none { flat_effects[item.decl.name] = item }
+  }
   for ck in keys(canon_fns) {
     let item = canon_fns[ck]
     if flat_fns[item.decl.name] == none { flat_fns[item.decl.name] = item }
@@ -348,10 +374,12 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
     modules:,
     scopes:,
     canon_types:,
+    canon_effects:,
     canon_fns:,
     canon_cells:,
     canon_wires:,
     flat_types:,
+    flat_effects:,
     flat_fns:,
     flat_cells:,
     flat_wires:

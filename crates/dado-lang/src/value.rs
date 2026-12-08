@@ -34,6 +34,26 @@ pub struct HandleData {
     pub closed: std::cell::Cell<bool>,
 }
 
+/// One-shot linear delimited continuation payload for algebraic effect handlers.
+/// Holds the type-erased suspended VM stack slice (`SuspendedCont`) inside `state`.
+pub struct ContData {
+    pub handler_id: u64,
+    pub handler_desc_id: u32,
+    pub ret_ty: Option<TypeExpr>,
+    pub used: std::cell::Cell<bool>,
+    pub state: std::cell::RefCell<Option<Box<dyn std::any::Any>>>,
+}
+
+impl std::fmt::Debug for ContData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContData")
+            .field("handler_id", &self.handler_id)
+            .field("handler_desc_id", &self.handler_desc_id)
+            .field("used", &self.used.get())
+            .finish()
+    }
+}
+
 const B64_ENCODE_TABLE: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -674,6 +694,7 @@ pub enum Value {
     Variant(Rc<VariantData>),
     Closure(Rc<ClosureData>),
     Handle(Rc<HandleData>),
+    Cont(Rc<ContData>),
 }
 
 impl PartialEq for Value {
@@ -786,6 +807,7 @@ impl Value {
                     format!("<handle:{}#{}>", h.tag, h.id)
                 }
             }
+            Value::Cont(_) => "<continuation>".into(),
             other => other.to_json().to_string(),
         }
     }
@@ -860,6 +882,7 @@ impl Value {
             Value::Variant(_) => "variant",
             Value::Closure(_) => "fn",
             Value::Handle(_) => "handle",
+            Value::Cont(_) => "continuation",
         }
     }
 
@@ -933,6 +956,7 @@ impl Value {
             },
             Value::Closure(_) => JsonValue::from("<fn>"),
             Value::Handle(_) => JsonValue::from(self.to_display_string()),
+            Value::Cont(_) => JsonValue::from("<continuation>"),
         }
     }
 
@@ -1042,6 +1066,11 @@ impl Value {
     }
 
     #[inline]
+    pub fn contains_cont(&self) -> bool {
+        contains_cont(self)
+    }
+
+    #[inline]
     pub fn eq_val(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) => a == b,
@@ -1080,6 +1109,7 @@ impl Value {
                     || (a.id == b.id
                         && (Rc::ptr_eq(&a.tag, &b.tag) || a.tag.as_ref() == b.tag.as_ref()))
             }
+            (Value::Cont(a), Value::Cont(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -1091,6 +1121,37 @@ pub fn contains_handle(val: &Value) -> bool {
     while let Some(cur) = stack.pop() {
         match cur {
             Value::Handle(_) => return true,
+            Value::List(xs) => stack.extend(xs.iter()),
+            Value::Record(m) => {
+                for (_, v) in m.iter() {
+                    stack.push(v);
+                }
+            }
+            Value::Ok(v) => stack.push(v),
+            Value::Err(e) => {
+                if let Some(d) = &e.detail {
+                    stack.push(d);
+                }
+            }
+            Value::Variant(v) => {
+                if let Some(p) = &v.payload {
+                    stack.push(p);
+                }
+            }
+            Value::Closure(cl) => stack.extend(cl.captures.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Iteratively checks whether `val` contains any one-shot effect continuation `Value::Cont`
+/// (including nested containers, error details, and closure captures).
+pub fn contains_cont(val: &Value) -> bool {
+    let mut stack: Vec<&Value> = vec![val];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Cont(_) => return true,
             Value::List(xs) => stack.extend(xs.iter()),
             Value::Record(m) => {
                 for (_, v) in m.iter() {
@@ -1256,6 +1317,9 @@ impl Serialize for Value {
             Value::Closure(_) => serializer.serialize_str("<fn>"),
             Value::Handle(_) => Err(serde::ser::Error::custom(
                 "ISO005: opaque handle cannot be serialized or cross isolation boundary",
+            )),
+            Value::Cont(_) => Err(serde::ser::Error::custom(
+                "EFF003: effect continuation cannot cross isolation boundary or be serialized",
             )),
         }
     }
@@ -2273,11 +2337,13 @@ mod tests {
             file: "test.dado".into(),
             uses: vec![],
             types: vec![],
+            effects: vec![],
             fns: vec![FnDecl {
                 name: "f".into(),
                 type_params: vec![],
                 params: vec![("b".into(), TypeExpr::Bytes)],
                 ret_ty: Some(TypeExpr::Int(None)),
+                effects: vec![],
                 extern_spec: None,
                 body: Block { stmts: vec![], tail: Some(Box::new(expr)), span: sp },
                 span: sp,
@@ -2370,6 +2436,7 @@ mod tests {
                 ]),
                 span: sp,
             }],
+            effects: vec![],
             fns: vec![FnDecl {
                 name: "swap".into(),
                 type_params: vec!["A".into(), "B".into()],
@@ -2384,6 +2451,7 @@ mod tests {
                     "Pair".into(),
                     vec![TypeExpr::Named("B".into()), TypeExpr::Named("A".into())],
                 )),
+                effects: vec![],
                 extern_spec: None,
                 body: Block { stmts: vec![], tail: Some(Box::new(call_expr)), span: sp },
                 span: sp,
@@ -2394,7 +2462,7 @@ mod tests {
         let mut mods = BTreeMap::new();
         mods.insert("gen.dado".into(), m);
         let blob = encode_bootstrap_bin("gen.dado", &mods);
-        assert_eq!(&blob[..8], b"DADOAST4");
+        assert_eq!(&blob[..8], b"DADOAST5");
         let (entry, decoded) = decode_bootstrap_bin(&blob).unwrap();
         assert_eq!(entry, "gen.dado");
         let dm = &decoded["gen.dado"];
@@ -2459,6 +2527,7 @@ mod tests {
                     span: sp,
                 },
             ],
+            effects: vec![],
             fns: vec![FnDecl {
                 name: "wrap".into(),
                 type_params: vec!["T".into()],
@@ -2468,6 +2537,7 @@ mod tests {
                     ("it".into(), TypeExpr::Named("Item".into())),
                 ],
                 ret_ty: Some(TypeExpr::App("Box".into(), vec![TypeExpr::Named("T".into())])),
+                effects: vec![],
                 extern_spec: None,
                 body: Block {
                     stmts: vec![Stmt::Let {
@@ -2516,6 +2586,7 @@ mod tests {
                 ty: TypeExpr::App("Box".into(), vec![TypeExpr::Named("Item".into())]),
                 span: sp,
             }],
+            effects: vec![],
             fns: vec![],
             cells: vec![CellDecl {
                 name: "entry".into(),
@@ -2773,6 +2844,7 @@ mod tests {
                 ("cfg".into(), TypeExpr::Named("Cfg".into())),
             ],
             ret_ty: Some(TypeExpr::Fallible(Box::new(TypeExpr::Handle("Window".into())))),
+            effects: vec![],
             extern_spec: Some(ExternSpec {
                 abi: "c".into(),
                 symbol: "dado_win_open".into(),
@@ -2786,6 +2858,7 @@ mod tests {
             type_params: vec![],
             params: vec![("x".into(), TypeExpr::Int(None))],
             ret_ty: Some(TypeExpr::Int(None)),
+            effects: vec![],
             extern_spec: None,
             body: Block { stmts: vec![], tail: None, span: sp },
             span: sp,
@@ -2809,6 +2882,7 @@ mod tests {
                 ty: TypeExpr::Record(vec![("w".into(), TypeExpr::Int(None))]),
                 span: sp,
             }],
+            effects: vec![],
             fns: vec![ext_fn.clone(), plain_fn],
             cells: vec![],
             wires: vec![],
@@ -2816,7 +2890,7 @@ mod tests {
         let mut mods = BTreeMap::new();
         mods.insert("ui.dado".into(), m.clone());
         let blob = encode_bootstrap_bin("ui.dado", &mods);
-        assert_eq!(&blob[..8], b"DADOAST4");
+        assert_eq!(&blob[..8], b"DADOAST5");
         let (entry, decoded) = decode_bootstrap_bin(&blob).unwrap();
         assert_eq!(entry, "ui.dado");
         let dfn = &decoded["ui.dado"].fns[0];
@@ -2915,5 +2989,191 @@ mod tests {
             "$handle": {"tag": "Db", "id": 1, "closed": "yes"}
         })))
         .is_err());
+    }
+
+    #[test]
+    fn test_ast_effects_serde_dadoast5_loader_and_value_cont() {
+        use crate::ast::{
+            Block, CellDecl, EffectDecl, EffectOpDecl, Expr, ExprKind, FnDecl, HandleClause,
+            Module, TypeDecl, TypeExpr, UseDecl, decode_bootstrap_bin, encode_bootstrap_bin,
+        };
+        use crate::loader::Program;
+        use std::path::PathBuf;
+
+        let sp = Span::default();
+
+        // 1. JSON serde + legacy compatibility + DADOAST5 binary round-trip
+        let eff_decl = EffectDecl {
+            name: "Log".into(),
+            ops: vec![EffectOpDecl {
+                name: "emit".into(),
+                params: vec![("entry".into(), TypeExpr::Named("Entry".into()))],
+                ret_ty: TypeExpr::Bool,
+                span: sp,
+            }],
+            span: sp,
+        };
+        let eff_mod = Module {
+            file: "eff.dado".into(),
+            uses: vec![],
+            types: vec![TypeDecl {
+                name: "Entry".into(),
+                type_params: vec![],
+                ty: TypeExpr::Record(vec![("msg".into(), TypeExpr::Str(false))]),
+                span: sp,
+            }],
+            effects: vec![eff_decl.clone()],
+            fns: vec![],
+            cells: vec![],
+            wires: vec![],
+        };
+        let handle_expr = Expr {
+            kind: ExprKind::Handle {
+                body: Block {
+                    stmts: vec![],
+                    tail: Some(Box::new(Expr { kind: ExprKind::Int(7), span: sp })),
+                    span: sp,
+                },
+                clauses: vec![HandleClause {
+                    effect: "Log".into(),
+                    op: "emit".into(),
+                    params: vec!["e".into()],
+                    resume: "k".into(),
+                    body: Expr { kind: ExprKind::Bool(true), span: sp },
+                    span: sp,
+                }],
+            },
+            span: sp,
+        };
+        let main_mod = Module {
+            file: "main.dado".into(),
+            uses: vec![UseDecl {
+                path: "./eff.dado".into(),
+                names: vec!["Log".into(), "Entry".into()],
+                span: sp,
+            }],
+            types: vec![],
+            effects: vec![],
+            fns: vec![FnDecl {
+                name: "worker".into(),
+                type_params: vec![],
+                params: vec![("e".into(), TypeExpr::Named("Entry".into()))],
+                ret_ty: Some(TypeExpr::Bool),
+                effects: vec!["Log".into()],
+                extern_spec: None,
+                body: Block { stmts: vec![], tail: Some(Box::new(handle_expr)), span: sp },
+                span: sp,
+            }],
+            cells: vec![CellDecl {
+                name: "entry".into(),
+                caps: vec![("Log".into(), sp)],
+                inputs: vec![],
+                outputs: vec![],
+                run: Block { stmts: vec![], tail: Some(Box::new(Expr { kind: ExprKind::Int(1), span: sp })), span: sp },
+                span: sp,
+            }],
+            wires: vec![],
+        };
+
+        // Legacy Module / FnDecl JSON without `effects` field still deserializes cleanly
+        let legacy_mod: Module = serde_json::from_str(r#"{"file":"old.dado"}"#).unwrap();
+        assert!(legacy_mod.effects.is_empty());
+
+        // DADOAST5 round-trip
+        let mut str_mods = BTreeMap::new();
+        str_mods.insert("eff.dado".into(), eff_mod.clone());
+        str_mods.insert("main.dado".into(), main_mod.clone());
+        let blob = encode_bootstrap_bin("main.dado", &str_mods);
+        assert_eq!(&blob[..8], b"DADOAST5");
+        let (entry, decoded) = decode_bootstrap_bin(&blob).unwrap();
+        assert_eq!(entry, "main.dado");
+        assert_eq!(decoded["eff.dado"].effects.len(), 1);
+        assert_eq!(decoded["eff.dado"].effects[0].name, "Log");
+        assert_eq!(decoded["eff.dado"].effects[0].ops[0].name, "emit");
+        assert_eq!(decoded["main.dado"].fns[0].effects, vec!["Log"]);
+        match &decoded["main.dado"].fns[0].body.tail.as_ref().unwrap().kind {
+            ExprKind::Handle { clauses, .. } => {
+                assert_eq!(clauses.len(), 1);
+                assert_eq!(clauses[0].effect, "Log");
+                assert_eq!(clauses[0].op, "emit");
+                assert_eq!(clauses[0].params, vec!["e"]);
+                assert_eq!(clauses[0].resume, "k");
+            }
+            other => panic!("expected Handle, got {:?}", other),
+        }
+
+        // 2. Cross-module loader effect resolution & canonical rewriting
+        let mut path_mods = BTreeMap::new();
+        path_mods.insert(PathBuf::from("eff.dado"), eff_mod.clone());
+        path_mods.insert(PathBuf::from("main.dado"), main_mod.clone());
+        let prog = Program::from_modules(PathBuf::from("main.dado"), path_mods);
+        assert!(prog.diags.is_empty(), "unexpected diags: {:?}", prog.diags);
+        let eff_ck = Program::canon_key(&PathBuf::from("eff.dado"), "Log");
+        let entry_ck = Program::canon_key(&PathBuf::from("eff.dado"), "Entry");
+        assert!(prog.canon_effects.contains_key(&eff_ck));
+        assert_eq!(prog.canon_effects[&eff_ck].1.ops[0].params[0].1, TypeExpr::Named(entry_ck));
+        let fn_ck = Program::canon_key(&PathBuf::from("main.dado"), "worker");
+        let qfn = &prog.canon_fns[&fn_ck].1;
+        assert_eq!(qfn.effects, vec![eff_ck.clone()]);
+        match &qfn.body.tail.as_ref().unwrap().kind {
+            ExprKind::Handle { clauses, .. } => assert_eq!(clauses[0].effect, eff_ck),
+            other => panic!("expected Handle, got {:?}", other),
+        }
+        let cell_ck = Program::canon_key(&PathBuf::from("main.dado"), "entry");
+        assert_eq!(prog.canon_cells[&cell_ck].1.caps[0].0, eff_ck);
+
+        // 3. DUP001 collision when effect clashes with same-module type
+        let dup_mod = Module {
+            file: "dup.dado".into(),
+            uses: vec![],
+            types: vec![TypeDecl {
+                name: "Clash".into(),
+                type_params: vec![],
+                ty: TypeExpr::Int(None),
+                span: sp,
+            }],
+            effects: vec![EffectDecl { name: "Clash".into(), ops: vec![], span: sp }],
+            fns: vec![],
+            cells: vec![],
+            wires: vec![],
+        };
+        let mut dup_mods = BTreeMap::new();
+        dup_mods.insert(PathBuf::from("dup.dado"), dup_mod);
+        let dup_prog = Program::from_modules(PathBuf::from("dup.dado"), dup_mods);
+        assert!(dup_prog.diags.iter().any(|d| d.code == "DUP001"));
+
+        // 4. Value::Cont properties, identity equality, contains_cont, and Serialize EFF003
+        assert!(std::mem::size_of::<Value>() <= 24);
+        let c1 = Value::Cont(Rc::new(ContData {
+            handler_id: 1,
+            handler_desc_id: 0,
+            ret_ty: Some(TypeExpr::Int(None)),
+            used: std::cell::Cell::new(false),
+            state: std::cell::RefCell::new(None),
+        }));
+        let c2 = c1.clone();
+        let c3 = Value::Cont(Rc::new(ContData {
+            handler_id: 1,
+            handler_desc_id: 0,
+            ret_ty: Some(TypeExpr::Int(None)),
+            used: std::cell::Cell::new(false),
+            state: std::cell::RefCell::new(None),
+        }));
+        assert_eq!(c1.type_name(), "continuation");
+        assert_eq!(c1.to_display_string(), "<continuation>");
+        assert_eq!(c1, c2);
+        assert_ne!(c1, c3);
+        assert_ne!(c1, Value::Int(1));
+        assert!(contains_cont(&c1));
+        assert!(contains_cont(&Value::list(vec![c1.clone()])));
+        assert!(contains_cont(&Value::closure(ClosureData {
+            chunk_id: 0,
+            params: vec![],
+            captures: vec![c1.clone()],
+            has_try: false,
+        })));
+        assert!(!contains_cont(&Value::Int(42)));
+        let ser_err = serde_json::to_string(&c1).unwrap_err().to_string();
+        assert!(ser_err.contains("EFF003"), "expected EFF003, got: {}", ser_err);
     }
 }

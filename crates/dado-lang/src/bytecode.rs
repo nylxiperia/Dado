@@ -188,6 +188,8 @@ pub enum Op {
     CallCell(u32),
     CallWire(u32),
     CallDynamic(u16),
+    Perform { site: u32, argc: u8 },
+    EnterHandleBody(u32),
     Return,
 
     // Runtime fault descriptor
@@ -214,6 +216,7 @@ pub struct Chunk {
     pub lines: Vec<u32>,
     pub num_locals: u16,
     pub num_params: u16,
+    pub owner_split: u16,
     pub slot_names: Vec<String>,
     pub scope_ranges: Vec<ScopeVarRange>,
     pub capture_dst_slots: Vec<u16>,
@@ -228,7 +231,7 @@ impl Chunk {
             }
         }
         self.slot_names
-            .get(slot as usize)
+            .get(slot.saturating_sub(self.owner_split) as usize)
             .map(|s| s.as_str())
             .unwrap_or("")
     }
@@ -251,6 +254,29 @@ pub struct ExternCallSite {
     pub cap: String,
     pub param_names: Vec<String>,
     pub ret_ty: Option<TypeExpr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PerformSite {
+    pub eff_canon: String,
+    pub op_name: String,
+    pub ret_ty: TypeExpr,
+}
+
+#[derive(Debug, Clone)]
+pub struct HandleClauseDesc {
+    pub eff_canon: String,
+    pub op_name: String,
+    pub chunk_id: u32,
+    pub param_count: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct HandleDesc {
+    pub body_chunk_id: u32,
+    pub body_capture_src_slots: Vec<u16>,
+    pub owner_split: u16,
+    pub clauses: Vec<HandleClauseDesc>,
 }
 
 #[derive(Debug, Clone)]
@@ -360,6 +386,8 @@ pub struct CompiledProgram {
     pub str_tables: Vec<HashMap<String, u32>>,
     pub pack_sites: Vec<PackCallSite>,
     pub extern_sites: Vec<ExternCallSite>,
+    pub perform_sites: Vec<PerformSite>,
+    pub handle_descs: Vec<HandleDesc>,
     pub builtin_sites: Vec<BuiltinCallSite>,
     pub unit_sites: Vec<UnitCallSite>,
     pub fn_arg_maps: Vec<FnArgMap>,
@@ -400,6 +428,8 @@ struct CompileFrame {
     lines: Vec<u32>,
     cur_slot: u16,
     max_locals: u16,
+    owner_split: u16,
+    is_clause: bool,
     slot_names: Vec<String>,
     scope_ranges: Vec<ScopeVarRange>,
     scopes: Vec<HashMap<String, LocalBinding>>,
@@ -425,11 +455,40 @@ impl CompileFrame {
             lines: Vec::new(),
             cur_slot: 0,
             max_locals: 0,
+            owner_split: 0,
+            is_clause: false,
             slot_names: Vec::new(),
             scope_ranges: Vec::new(),
             scopes: vec![HashMap::new()],
             scope_barrier: 0,
             scope_slot_bases: vec![0],
+            scope_range_indices: vec![Vec::new()],
+            capture_map: HashMap::new(),
+            capture_dst_slots: Vec::new(),
+            capture_src_slots: Vec::new(),
+            num_params,
+            reuse_slots,
+            loops: Vec::new(),
+            inline_rets: Vec::new(),
+            stack_depth: 0,
+            err_handler_depth: 0,
+        }
+    }
+
+    fn new_clause(name: String, num_params: u16, owner_split: u16, reuse_slots: bool) -> Self {
+        Self {
+            name,
+            ops: Vec::new(),
+            lines: Vec::new(),
+            cur_slot: owner_split,
+            max_locals: owner_split,
+            owner_split,
+            is_clause: true,
+            slot_names: Vec::new(),
+            scope_ranges: Vec::new(),
+            scopes: vec![HashMap::new()],
+            scope_barrier: 0,
+            scope_slot_bases: vec![owner_split],
             scope_range_indices: vec![Vec::new()],
             capture_map: HashMap::new(),
             capture_dst_slots: Vec::new(),
@@ -480,7 +539,7 @@ impl CompileFrame {
         if self.cur_slot > self.max_locals {
             self.max_locals = self.cur_slot;
         }
-        let idx = slot as usize;
+        let idx = (slot - self.owner_split) as usize;
         if idx < self.slot_names.len() {
             self.slot_names[idx] = name;
         } else {
@@ -532,8 +591,9 @@ impl CompileFrame {
             name: self.name,
             ops: self.ops,
             lines: self.lines,
-            num_locals: self.max_locals,
+            num_locals: self.max_locals - self.owner_split,
             num_params: self.num_params,
+            owner_split: self.owner_split,
             slot_names: self.slot_names,
             scope_ranges: self.scope_ranges,
             capture_dst_slots: self.capture_dst_slots,
@@ -557,6 +617,9 @@ struct Compiler<'a> {
     str_tables: Vec<HashMap<String, u32>>,
     pack_sites: Vec<PackCallSite>,
     extern_sites: Vec<ExternCallSite>,
+    perform_sites: Vec<PerformSite>,
+    handle_descs: Vec<HandleDesc>,
+    effect_ops: HashMap<(String, String), (Vec<String>, TypeExpr)>,
     builtin_sites: Vec<BuiltinCallSite>,
     unit_sites: Vec<UnitCallSite>,
     fn_arg_maps: Vec<FnArgMap>,
@@ -631,6 +694,13 @@ impl<'a> Compiler<'a> {
         for (i, wkey) in prog.canon_wires.keys().enumerate() {
             wire_by_canon.insert(wkey.clone(), i as u32);
         }
+        let mut effect_ops: HashMap<(String, String), (Vec<String>, TypeExpr)> = HashMap::new();
+        for (ekey, (_mpath, edecl)) in &prog.canon_effects {
+            for op in &edecl.ops {
+                let pnames = op.params.iter().map(|(p, _)| p.clone()).collect();
+                effect_ops.insert((ekey.clone(), op.name.clone()), (pnames, op.ret_ty.clone()));
+            }
+        }
 
         Self {
             prog,
@@ -647,6 +717,9 @@ impl<'a> Compiler<'a> {
             str_tables: Vec::new(),
             pack_sites: Vec::new(),
             extern_sites: Vec::new(),
+            perform_sites: Vec::new(),
+            handle_descs: Vec::new(),
+            effect_ops,
             builtin_sites: Vec::new(),
             unit_sites: Vec::new(),
             fn_arg_maps: Vec::new(),
@@ -767,6 +840,10 @@ impl<'a> Compiler<'a> {
         }
         if frame_idx == 0 || self.frames[frame_idx].scope_barrier > 0 {
             return None;
+        }
+        if self.frames[frame_idx].is_clause {
+            // Handler clauses directly access enclosing owner frame slots (preserving `let mut`).
+            return self.resolve_var_in(frame_idx - 1, name);
         }
         let parent_binding = self.resolve_var_in(frame_idx - 1, name)?;
         let f = &mut self.frames[frame_idx];
@@ -1661,6 +1738,71 @@ impl<'a> Compiler<'a> {
             ExprKind::Match { subject, arms } => {
                 self.compile_match(subject, arms, line);
             }
+            ExprKind::Handle { body, clauses } => {
+                // 1. Compile body as an isolated sub-chunk (captures outer vars read-only; free local `let mut`).
+                let body_frame =
+                    CompileFrame::new("<handle>".to_string(), 0, !self.trace_active);
+                self.frames.push(body_frame);
+                self.compile_block(body);
+                self.emit(Op::Return, body.span.line);
+                let finished_body = self.frames.pop().unwrap();
+                let (body_chunk, body_capture_src_slots) = finished_body.finish();
+                let body_chunk_id = self.chunks.len() as u32;
+                self.chunks.push(body_chunk);
+
+                // 2. If inside a nested frame (closure / handle body / clause), pre-resolve outer captures
+                //    referenced by handler clauses BEFORE freezing `owner_split`.
+                self.pre_resolve_clause_captures(clauses);
+                let owner_split = self.frame().cur_slot;
+
+                // 3. Compile each clause as its own clause chunk sharing owner_frame slots `< owner_split`.
+                let mut compiled_clauses = Vec::with_capacity(clauses.len());
+                for cl in clauses {
+                    let eff_canon = if self.prog.canon_effects.contains_key(&cl.effect) {
+                        cl.effect.clone()
+                    } else {
+                        self.cur_scope()
+                            .and_then(|sc| sc.effects.get(&cl.effect))
+                            .cloned()
+                            .unwrap_or_else(|| cl.effect.clone())
+                    };
+                    let param_count = cl.params.len() as u16;
+                    let mut cframe = CompileFrame::new_clause(
+                        format!("<clause:{}.{}>", Program::short_sym_name(&eff_canon), cl.op),
+                        param_count + 1,
+                        owner_split,
+                        !self.trace_active,
+                    );
+                    for p in &cl.params {
+                        cframe.declare_var(p.clone(), false, 0);
+                    }
+                    cframe.declare_var(cl.resume.clone(), false, 0);
+                    self.frames.push(cframe);
+                    self.compile_expr(&cl.body);
+                    self.emit(Op::Return, cl.body.span.line);
+                    let finished_cl = self.frames.pop().unwrap();
+                    let (cl_chunk, _) = finished_cl.finish();
+                    let cl_chunk_id = self.chunks.len() as u32;
+                    self.chunks.push(cl_chunk);
+                    compiled_clauses.push(HandleClauseDesc {
+                        eff_canon,
+                        op_name: cl.op.clone(),
+                        chunk_id: cl_chunk_id,
+                        param_count,
+                    });
+                }
+                debug_assert_eq!(self.frame().cur_slot, owner_split);
+
+                let desc_id = self.handle_descs.len() as u32;
+                self.handle_descs.push(HandleDesc {
+                    body_chunk_id,
+                    body_capture_src_slots,
+                    owner_split,
+                    clauses: compiled_clauses,
+                });
+                self.emit(Op::EnterHandleBody(desc_id), line);
+                self.frame().stack_depth += 1;
+            }
             ExprKind::Block(b) => {
                 self.compile_block(b);
             }
@@ -2020,6 +2162,81 @@ impl<'a> Compiler<'a> {
                         self.frame().stack_depth + 1 - total_pushed as u16;
                     return;
                 }
+                if let Some(eff_canon) = self.cur_scope().and_then(|sc| sc.effects.get(pack)).cloned() {
+                    if let Some((params, ret_ty)) =
+                        self.effect_ops.get(&(eff_canon.clone(), field.clone())).cloned()
+                    {
+                        let offset = if has_pipe { 1 } else { 0 };
+                        let mut named_idx: HashMap<&str, usize> = HashMap::new();
+                        let mut pos_indices: Vec<usize> = Vec::new();
+                        for (i, a) in args.iter().enumerate() {
+                            if let Some(n) = &a.name {
+                                named_idx.insert(n.as_str(), offset + i);
+                            } else {
+                                pos_indices.push(offset + i);
+                            }
+                        }
+                        let mut param_sources: Vec<Option<u16>> = Vec::with_capacity(params.len());
+                        let mut pos_cursor = 0usize;
+                        for (p_idx, pname) in params.iter().enumerate() {
+                            let src = if let Some(&idx) = named_idx.get(pname.as_str()) {
+                                Some(idx as u16)
+                            } else if p_idx == 0 && has_pipe {
+                                Some(0u16)
+                            } else if pos_cursor < pos_indices.len() {
+                                let idx = pos_indices[pos_cursor];
+                                pos_cursor += 1;
+                                Some(idx as u16)
+                            } else {
+                                None
+                            };
+                            param_sources.push(src);
+                        }
+                        let is_direct = total_pushed == params.len()
+                            && param_sources
+                                .iter()
+                                .enumerate()
+                                .all(|(i, s)| *s == Some(i as u16));
+                        if !is_direct {
+                            let mut tmp_slots = Vec::with_capacity(total_pushed);
+                            for _ in 0..total_pushed {
+                                tmp_slots.push(self.frame().alloc_raw_slot(String::new()));
+                            }
+                            for &slot in tmp_slots.iter().rev() {
+                                self.emit(Op::StoreLocal(slot), line);
+                            }
+                            for src_opt in &param_sources {
+                                if let Some(src_idx) = *src_opt {
+                                    self.emit(Op::LoadLocal(tmp_slots[src_idx as usize]), line);
+                                } else {
+                                    self.emit(Op::LoadNone, line);
+                                }
+                            }
+                        }
+                        let argc = u8::try_from(params.len()).unwrap_or(u8::MAX);
+                        let site_id = self.perform_sites.len() as u32;
+                        self.perform_sites.push(PerformSite {
+                            eff_canon,
+                            op_name: field.clone(),
+                            ret_ty,
+                        });
+                        self.emit(Op::Perform { site: site_id, argc }, line);
+                        self.frame().stack_depth =
+                            self.frame().stack_depth + 1 - total_pushed as u16;
+                        return;
+                    }
+                    if total_pushed > 0 {
+                        self.emit(Op::PopN(total_pushed as u16), line);
+                    }
+                    let fid = self.add_fault(
+                        "EFF001",
+                        format!("unknown effect op '{}.{}'", pack, field),
+                        None,
+                    );
+                    self.emit(Op::FaultRuntime(fid), line);
+                    self.frame().stack_depth = self.frame().stack_depth + 1 - total_pushed as u16;
+                    return;
+                }
                 }
                 if self.resolve_var(pack).is_none()
                     && !self.registry.packs().iter().any(|p| p == pack)
@@ -2290,6 +2507,28 @@ impl<'a> Compiler<'a> {
         self.frame().stack_depth = self.frame().stack_depth + 1 - total_pushed as u16;
     }
 
+    fn pre_resolve_clause_captures(&mut self, clauses: &[HandleClause]) {
+        if self.frames.len() <= 1 {
+            return;
+        }
+        for cl in clauses {
+            let mut bound: HashSet<&str> = HashSet::new();
+            for p in &cl.params {
+                if p != "_" {
+                    bound.insert(p.as_str());
+                }
+            }
+            if cl.resume != "_" {
+                bound.insert(cl.resume.as_str());
+            }
+            let mut refs: Vec<&str> = Vec::new();
+            collect_free_var_refs_expr(&cl.body, &bound, &mut refs);
+            for name in refs {
+                let _ = self.resolve_var(name);
+            }
+        }
+    }
+
     fn compile_default_expr(
         &mut self,
         unit_name: &str,
@@ -2515,7 +2754,7 @@ impl CompiledProgram {
 
         if !trace_active {
             for chunk in &mut c.chunks {
-                optimize_chunk_liveness(chunk, &c.str_tables, &c.closure_descs);
+                optimize_chunk_liveness(chunk, &c.str_tables, &c.closure_descs, &c.handle_descs);
             }
         }
 
@@ -2528,6 +2767,8 @@ impl CompiledProgram {
             str_tables: c.str_tables,
             pack_sites: c.pack_sites,
             extern_sites: c.extern_sites,
+            perform_sites: c.perform_sites,
+            handle_descs: c.handle_descs,
             builtin_sites: c.builtin_sites,
             unit_sites: c.unit_sites,
             fn_arg_maps: c.fn_arg_maps,
@@ -2554,33 +2795,44 @@ fn optimize_chunk_liveness(
     chunk: &mut Chunk,
     str_tables: &[HashMap<String, u32>],
     closure_descs: &[ClosureDesc],
+    handle_descs: &[HandleDesc],
 ) {
     let n = chunk.ops.len();
     let num_locals = chunk.num_locals as usize;
+    let owner_split = chunk.owner_split;
     if n == 0 || num_locals == 0 {
         return;
     }
     let words = (num_locals + 63) / 64;
 
     #[inline]
-    fn set_bit(bits: &mut [u64], slot: u16, num_locals: usize) {
-        let s = slot as usize;
+    fn set_bit(bits: &mut [u64], slot: u16, owner_split: u16, num_locals: usize) {
+        if slot < owner_split {
+            return;
+        }
+        let s = (slot - owner_split) as usize;
         if s < num_locals {
             bits[s >> 6] |= 1u64 << (s & 63);
         }
     }
 
     #[inline]
-    fn clear_bit(bits: &mut [u64], slot: u16, num_locals: usize) {
-        let s = slot as usize;
+    fn clear_bit(bits: &mut [u64], slot: u16, owner_split: u16, num_locals: usize) {
+        if slot < owner_split {
+            return;
+        }
+        let s = (slot - owner_split) as usize;
         if s < num_locals {
             bits[s >> 6] &= !(1u64 << (s & 63));
         }
     }
 
     #[inline]
-    fn get_bit(bits: &[u64], slot: u16, num_locals: usize) -> bool {
-        let s = slot as usize;
+    fn get_bit(bits: &[u64], slot: u16, owner_split: u16, num_locals: usize) -> bool {
+        if slot < owner_split {
+            return true; // outer owner-frame slots must never be moved out of a clause chunk
+        }
+        let s = (slot - owner_split) as usize;
         if s < num_locals {
             (bits[s >> 6] & (1u64 << (s & 63))) != 0
         } else {
@@ -2726,6 +2978,8 @@ fn optimize_chunk_liveness(
                 | Op::CallCell(_)
                 | Op::CallWire(_)
                 | Op::CallDynamic(_)
+                | Op::Perform { .. }
+                | Op::EnterHandleBody(_)
                 | Op::TraceStmtLine(_)
                 | Op::TraceLet { .. }
                 | Op::TracePipe { .. } => {
@@ -2747,15 +3001,15 @@ fn optimize_chunk_liveness(
             // 3. Apply DEF (kill) and USE (gen) exhaustively.
             match op {
                 Op::StoreLocal(s) => {
-                    clear_bit(&mut tmp_in, s, num_locals);
+                    clear_bit(&mut tmp_in, s, owner_split, num_locals);
                 }
                 Op::ForInit(base) => {
-                    clear_bit(&mut tmp_in, base, num_locals);
-                    clear_bit(&mut tmp_in, base + 1, num_locals);
+                    clear_bit(&mut tmp_in, base, owner_split, num_locals);
+                    clear_bit(&mut tmp_in, base + 1, owner_split, num_locals);
                 }
                 Op::ForNext { base_slot, .. } => {
-                    set_bit(&mut tmp_in, base_slot, num_locals);
-                    set_bit(&mut tmp_in, base_slot + 1, num_locals);
+                    set_bit(&mut tmp_in, base_slot, owner_split, num_locals);
+                    set_bit(&mut tmp_in, base_slot + 1, owner_split, num_locals);
                 }
                 Op::LoadLocal(s)
                 | Op::MoveLocal(s)
@@ -2780,17 +3034,26 @@ fn optimize_chunk_liveness(
                 | Op::PathPop { slot: s, .. }
                 | Op::PathRemove { slot: s, .. }
                 | Op::TraceLet { slot: s, .. } => {
-                    set_bit(&mut tmp_in, s, num_locals);
+                    set_bit(&mut tmp_in, s, owner_split, num_locals);
                 }
                 Op::LoadLocalIndexLocal { target: a, idx: b }
                 | Op::LoadLocalLtLocal { lhs: a, rhs: b }
                 | Op::JumpIfLocalGeLocal { lhs: a, rhs: b, .. } => {
-                    set_bit(&mut tmp_in, a, num_locals);
-                    set_bit(&mut tmp_in, b, num_locals);
+                    set_bit(&mut tmp_in, a, owner_split, num_locals);
+                    set_bit(&mut tmp_in, b, owner_split, num_locals);
                 }
                 Op::MakeClosure(desc_id) => {
                     for &src_slot in &closure_descs[desc_id as usize].capture_src_slots {
-                        set_bit(&mut tmp_in, src_slot, num_locals);
+                        set_bit(&mut tmp_in, src_slot, owner_split, num_locals);
+                    }
+                }
+                Op::EnterHandleBody(desc_id) => {
+                    let desc = &handle_descs[desc_id as usize];
+                    for s in owner_split..desc.owner_split {
+                        set_bit(&mut tmp_in, s, owner_split, num_locals);
+                    }
+                    for &src_slot in &desc.body_capture_src_slots {
+                        set_bit(&mut tmp_in, src_slot, owner_split, num_locals);
                     }
                 }
                 // MatchOk/MatchErr/MatchSome write `slot` only on match, not on miss -> keep DEF empty (conservative).
@@ -2863,6 +3126,7 @@ fn optimize_chunk_liveness(
                 | Op::CallCell(_)
                 | Op::CallWire(_)
                 | Op::CallDynamic(_)
+                | Op::Perform { .. }
                 | Op::Return
                 | Op::FaultRuntime(_)
                 | Op::TraceStmtLine(_)
@@ -2884,10 +3148,12 @@ fn optimize_chunk_liveness(
     for ip in 0..n {
         let out_slice = &live_out[ip * words..(ip + 1) * words];
         match chunk.ops[ip] {
-            Op::LoadLocal(slot) if !get_bit(out_slice, slot, num_locals) => {
+            Op::LoadLocal(slot) if !get_bit(out_slice, slot, owner_split, num_locals) => {
                 chunk.ops[ip] = Op::MoveLocal(slot);
             }
-            Op::LoadLocalField { slot, str_id } if !get_bit(out_slice, slot, num_locals) => {
+            Op::LoadLocalField { slot, str_id }
+                if !get_bit(out_slice, slot, owner_split, num_locals) =>
+            {
                 chunk.ops[ip] = Op::MoveLocalField { slot, str_id };
             }
             _ => {}
@@ -3067,6 +3333,16 @@ fn collect_bound_names_expr<'a>(e: &'a Expr, bound: &mut HashSet<&'a str>) {
                 collect_bound_names_expr(&a.body, bound);
             }
         }
+        ExprKind::Handle { body, clauses } => {
+            collect_bound_names_block(body, bound);
+            for cl in clauses {
+                for p in &cl.params {
+                    bound.insert(p.as_str());
+                }
+                bound.insert(cl.resume.as_str());
+                collect_bound_names_expr(&cl.body, bound);
+            }
+        }
         ExprKind::Block(b) => {
             collect_bound_names_block(b, bound);
         }
@@ -3079,6 +3355,217 @@ fn collect_bound_names_expr<'a>(e: &'a Expr, bound: &mut HashSet<&'a str>) {
     }
 }
 
+fn collect_free_var_refs_path<'a>(
+    path: &'a [PathSeg],
+    bound: &HashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) {
+    for seg in path {
+        if let PathSeg::Index(idx) = seg {
+            collect_free_var_refs_expr(idx, bound, out);
+        }
+    }
+}
+
+fn collect_free_var_refs_block<'a>(
+    b: &'a Block,
+    outer_bound: &HashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) {
+    let mut bound = outer_bound.clone();
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                collect_free_var_refs_expr(value, &bound, out);
+                if name != "_" {
+                    bound.insert(name.as_str());
+                }
+            }
+            Stmt::Ret { value, .. } | Stmt::Expr(value) => {
+                collect_free_var_refs_expr(value, &bound, out);
+            }
+            Stmt::Assign { name, path, value, .. } => {
+                if !bound.contains(name.as_str()) {
+                    out.push(name.as_str());
+                }
+                collect_free_var_refs_path(path, &bound, out);
+                collect_free_var_refs_expr(value, &bound, out);
+            }
+            Stmt::Push { target, path, value, .. } => {
+                if !bound.contains(target.as_str()) {
+                    out.push(target.as_str());
+                }
+                collect_free_var_refs_path(path, &bound, out);
+                collect_free_var_refs_expr(value, &bound, out);
+            }
+            Stmt::IndexAssign { target, index, value, .. } => {
+                if !bound.contains(target.as_str()) {
+                    out.push(target.as_str());
+                }
+                collect_free_var_refs_expr(index, &bound, out);
+                collect_free_var_refs_expr(value, &bound, out);
+            }
+            Stmt::For { var, iter, body, .. } => {
+                collect_free_var_refs_expr(iter, &bound, out);
+                let mut loop_bound = bound.clone();
+                if var != "_" {
+                    loop_bound.insert(var.as_str());
+                }
+                collect_free_var_refs_block(body, &loop_bound, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_free_var_refs_expr(cond, &bound, out);
+                collect_free_var_refs_block(body, &bound, out);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+    if let Some(t) = &b.tail {
+        collect_free_var_refs_expr(t, &bound, out);
+    }
+}
+
+fn collect_free_var_refs_expr<'a>(
+    e: &'a Expr,
+    bound: &HashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) {
+    match &e.kind {
+        ExprKind::Ident(name) => {
+            if !bound.contains(name.as_str()) {
+                out.push(name.as_str());
+            }
+        }
+        ExprKind::FStr(parts) => {
+            for p in parts {
+                if let FStrPart::Expr(sub) = p {
+                    collect_free_var_refs_expr(sub, bound, out);
+                }
+            }
+        }
+        ExprKind::List(xs) => {
+            for x in xs {
+                collect_free_var_refs_expr(x, bound, out);
+            }
+        }
+        ExprKind::Record(entries) => {
+            for en in entries {
+                match en {
+                    RecordEntry::Field(_, v) | RecordEntry::Spread(v) => {
+                        collect_free_var_refs_expr(v, bound, out);
+                    }
+                }
+            }
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Field { target: expr, .. }
+        | ExprKind::Try(expr) => {
+            collect_free_var_refs_expr(expr, bound, out);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_free_var_refs_expr(left, bound, out);
+            collect_free_var_refs_expr(right, bound, out);
+        }
+        ExprKind::Index { target, index } => {
+            collect_free_var_refs_expr(target, bound, out);
+            collect_free_var_refs_expr(index, bound, out);
+        }
+        ExprKind::Slice { target, start, end } => {
+            collect_free_var_refs_expr(target, bound, out);
+            if let Some(s) = start {
+                collect_free_var_refs_expr(s, bound, out);
+            }
+            if let Some(s) = end {
+                collect_free_var_refs_expr(s, bound, out);
+            }
+        }
+        ExprKind::Pop { target, path } => {
+            if !bound.contains(target.as_str()) {
+                out.push(target.as_str());
+            }
+            collect_free_var_refs_path(path, bound, out);
+        }
+        ExprKind::Remove { target, path, key } => {
+            if !bound.contains(target.as_str()) {
+                out.push(target.as_str());
+            }
+            collect_free_var_refs_path(path, bound, out);
+            collect_free_var_refs_expr(key, bound, out);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            collect_free_var_refs_expr(callee, bound, out);
+            for a in args {
+                collect_free_var_refs_expr(&a.value, bound, out);
+            }
+        }
+        ExprKind::ErrVal { code, detail } => {
+            collect_free_var_refs_expr(code, bound, out);
+            if let Some(d) = detail {
+                collect_free_var_refs_expr(d, bound, out);
+            }
+        }
+        ExprKind::Lambda { params, body } => {
+            let mut lbound = bound.clone();
+            for p in params {
+                if p != "_" {
+                    lbound.insert(p.as_str());
+                }
+            }
+            collect_free_var_refs_expr(body, &lbound, out);
+        }
+        ExprKind::If { cond, then_block, else_block } => {
+            collect_free_var_refs_expr(cond, bound, out);
+            collect_free_var_refs_block(then_block, bound, out);
+            if let Some(eb) = else_block {
+                collect_free_var_refs_block(eb, bound, out);
+            }
+        }
+        ExprKind::Match { subject, arms } => {
+            collect_free_var_refs_expr(subject, bound, out);
+            for a in arms {
+                let mut abound = bound.clone();
+                match &a.pat {
+                    MatchPat::Ok(b) | MatchPat::Err(b) | MatchPat::Some(b) => {
+                        if b != "_" {
+                            abound.insert(b.as_str());
+                        }
+                    }
+                    MatchPat::Variant { bind: Some(b), .. } => {
+                        if b != "_" {
+                            abound.insert(b.as_str());
+                        }
+                    }
+                    _ => {}
+                }
+                collect_free_var_refs_expr(&a.body, &abound, out);
+            }
+        }
+        ExprKind::Handle { body, clauses } => {
+            collect_free_var_refs_block(body, bound, out);
+            for cl in clauses {
+                let mut cbound = bound.clone();
+                for p in &cl.params {
+                    if p != "_" {
+                        cbound.insert(p.as_str());
+                    }
+                }
+                if cl.resume != "_" {
+                    cbound.insert(cl.resume.as_str());
+                }
+                collect_free_var_refs_expr(&cl.body, &cbound, out);
+            }
+        }
+        ExprKind::Block(b) => {
+            collect_free_var_refs_block(b, bound, out);
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::None => {}
+    }
+}
+
 fn is_inlineable_fn(
     fdecl: &FnDecl,
     registry: &dyn CapabilityRegistry,
@@ -3086,7 +3573,7 @@ fn is_inlineable_fn(
     tagged_enums: &HashSet<String>,
     extern_fns: &HashSet<String>,
 ) -> bool {
-    if fdecl.extern_spec.is_some() || fdecl.body.stmts.len() > 6 {
+    if fdecl.extern_spec.is_some() || !fdecl.effects.is_empty() || fdecl.body.stmts.len() > 6 {
         return false;
     }
     let mut bound: HashSet<&str> = HashSet::new();
@@ -3209,7 +3696,7 @@ fn expr_inline_ok(
     }
     *budget -= 1;
     match &e.kind {
-        ExprKind::Lambda { .. } | ExprKind::Try(_) => false,
+        ExprKind::Lambda { .. } | ExprKind::Try(_) | ExprKind::Handle { .. } => false,
         ExprKind::Binary { op: BinOp::ErrFallback, .. } => false,
         ExprKind::Binary { left, right, .. } => {
             expr_inline_ok(left, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
@@ -3245,6 +3732,7 @@ fn expr_inline_ok(
                 ExprKind::Field { target, field } => {
                     if let ExprKind::Ident(pack) = &target.kind {
                         !bound.contains(pack.as_str())
+                            && !mod_scope.effects.contains_key(pack)
                             && (registry
                                 .lookup_op(pack, field)
                                 .is_some_and(|spec| spec.cap.is_none())
@@ -3377,6 +3865,9 @@ fn expr_contains_try(e: &Expr) -> bool {
         }
         ExprKind::Match { subject, arms } => {
             expr_contains_try(subject) || arms.iter().any(|a| expr_contains_try(&a.body))
+        }
+        ExprKind::Handle { body, clauses } => {
+            block_contains_try(body) || clauses.iter().any(|c| expr_contains_try(&c.body))
         }
         _ => false,
     }

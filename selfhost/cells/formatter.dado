@@ -394,6 +394,24 @@ fn fmt_expr(e: any, indent: int) -> str {
     ret "match " + subj_s + " {\n" + arms_s + "\n" + pad + "}"
   }
 
+  if tag == "Handle" {
+    let pad = make_indent(indent)
+    let inner = make_indent(indent + 1)
+    let body_lines = fmt_block_lines(v.body, indent + 1)
+    let body_s = txt.join(items: body_lines, sep: "\n")
+    let b_block = if body_lines.len == 0 { "{}" } else { "{\n" + body_s + "\n" + pad + "}" }
+    let mut cl_lines = []
+    for cl in v.clauses {
+      let mut ps = []
+      for p in (cl["params"] ?? []) { ps.push(str(p)) }
+      ps.push(str(cl.resume))
+      let p_str = txt.join(items: ps, sep: ", ")
+      cl_lines.push(f"{inner}{cl.effect}.{cl.op}({p_str}) => {fmt_expr(cl.body, indent + 1)}")
+    }
+    let cls_s = txt.join(items: cl_lines, sep: ",\n")
+    ret "handle " + b_block + " with {\n" + cls_s + "\n" + pad + "}"
+  }
+
   if tag == "Block" {
     let pad = make_indent(indent)
     let lines = fmt_block_lines(v, indent + 1)
@@ -496,6 +514,18 @@ cell format_module {
       blocks.push(txt.join(items: t_lines, sep: "\n"))
     }
 
+    for e in (module_ast["effects"] ?? []) {
+      let mut el = []
+      el.push("effect " + e.name + " {")
+      for op in (e["ops"] ?? []) {
+        let ps = op.params |> map(pair => f"{pair[0]}: {fmt_type(pair[1])}")
+        let p_str = txt.join(items: ps, sep: ", ")
+        el.push("  " + op.name + "(" + p_str + ") -> " + fmt_type(op.ret_ty))
+      }
+      el.push("}")
+      blocks.push(txt.join(items: el, sep: "\n"))
+    }
+
     for f in module_ast.fns {
       let tps = f["type_params"] ?? []
       let tp_s = if tps.len > 0 { "<" + txt.join(items: tps, sep: ", ") + ">" } else { "" }
@@ -510,9 +540,11 @@ cell format_module {
         let hdr = "@extern(abi: \"" + abi_s + "\", symbol: \"" + sym_s + "\", cap: \"" + cap_s + "\")\n"
         blocks.push(hdr + "fn " + f.name + "(" + p_str + ")" + ret_s)
       } else {
+        let fn_effs = f["effects"] ?? []
+        let eff_s = if fn_effs.len > 0 { " with " + txt.join(items: fn_effs, sep: ", ") } else { "" }
         let b_lines = fmt_block_lines(f.body, 1)
         let b_str = txt.join(items: b_lines, sep: "\n")
-        blocks.push("fn " + f.name + tp_s + "(" + p_str + ")" + ret_s + " {\n" + b_str + "\n}")
+        blocks.push("fn " + f.name + tp_s + "(" + p_str + ")" + ret_s + eff_s + " {\n" + b_str + "\n}")
       }
     }
 

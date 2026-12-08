@@ -188,6 +188,14 @@ fn shift_expr_spans(e: any, delta_line: int, ecol: int, eoff: int) -> any {
     }
     ret { kind: { Match: { subject: shift_expr_spans(mv.subject, delta_line, ecol, eoff), arms: } }, span: sp }
   }
+  if tag == "Handle" {
+    let hv = e.kind["Handle"]
+    let mut clauses = []
+    for cl in hv.clauses {
+      clauses.push({ effect: cl.effect, op: cl.op, params: cl.params, resume: cl.resume, body: shift_expr_spans(cl.body, delta_line, ecol, eoff), span: shift_span(cl.span, delta_line, ecol, eoff) })
+    }
+    ret { kind: { Handle: { body: shift_block_spans(hv.body, delta_line, ecol, eoff), clauses: } }, span: sp }
+  }
   if tag == "Block" {
     ret { kind: { Block: shift_block_spans(e.kind["Block"], delta_line, ecol, eoff) }, span: sp }
   }
@@ -379,6 +387,27 @@ fn looks_like_record_lit(tokens: list<any>, pos: int) -> bool {
   if k1 == "RBrace" || k1 == "DotDotDot" { ret true }
   let first_key = is_ident_or_ctx(k1) || k1 == "Str"
   first_key && tok_at(tokens, pos + 2).kind == "Colon"
+}
+
+fn looks_like_handle_expr(tokens: list<any>, pos: int) -> bool {
+  let t0 = tok_at(tokens, pos)
+  if t0.kind != "Ident" || str(t0.val) != "handle" { ret false }
+  if tok_at(tokens, pos + 1).kind != "LBrace" { ret false }
+  let mut p = pos + 2
+  let mut depth = 1
+  while p < tokens.len && depth > 0 {
+    let k = tok_at(tokens, p).kind
+    if k == "Eof" { ret false }
+    if k == "LBrace" {
+      depth = depth + 1
+    } else if k == "RBrace" {
+      depth = depth - 1
+    }
+    p = p + 1
+  }
+  if depth != 0 { ret false }
+  let wt = tok_at(tokens, p)
+  wt.kind == "Ident" && str(wt.val) == "with" && tok_at(tokens, p + 1).kind == "LBrace"
 }
 
 fn looks_like_paren_lambda(tokens: list<any>, pos: int) -> bool {
@@ -1617,6 +1646,106 @@ fn p_prefix(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>
 
   if tok.kind == "Ident" {
     let s = str(tok.val)
+    if s == "handle" && looks_like_handle_expr(tokens, pos) {
+      pos = pos + 1
+      let br = p_block(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+      pos = br.pos
+      scopes = br.scopes
+      diags = br.diags
+      repairs = br.repairs
+      if tok_at(tokens, pos).kind == "Ident" && str(tok_at(tokens, pos).val) == "with" {
+        pos = pos + 1
+      } else {
+        diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "expected 'with' after 'handle { ... }'"))
+      }
+      let lb = expect_tok(tokens, pos, "LBrace", diags, file, "'{' after 'with'")
+      pos = lb.pos
+      diags = lb.diags
+      let mut clauses = []
+      while tok_at(tokens, pos).kind != "RBrace" && tok_at(tokens, pos).kind != "Eof" {
+        let before = pos
+        let before_diags = diags.len
+        let ct = tok_at(tokens, pos)
+        if !is_ident_or_ctx(ct.kind) {
+          diags.push(mk_diag("SYN002", file, ct, "expected effect name in handle clause"))
+          pos = pos + 1
+          continue
+        }
+        let eff_name = str(ct.val)
+        pos = pos + 1
+        let dot_r = expect_tok(tokens, pos, "Dot", diags, file, "'.' after effect name in handle clause")
+        pos = dot_r.pos
+        diags = dot_r.diags
+        let ot = tok_at(tokens, pos)
+        let mut op_name = ""
+        if !is_ident_or_ctx(ot.kind) {
+          diags.push(mk_diag("SYN002", file, ot, "expected operation name in handle clause"))
+        } else {
+          op_name = str(ot.val)
+          pos = pos + 1
+        }
+        let lp_r = expect_tok(tokens, pos, "LParen", diags, file, "'(' after effect operation in handle clause")
+        pos = lp_r.pos
+        diags = lp_r.diags
+        let mut raw_params: list<str> = []
+        while tok_at(tokens, pos).kind != "RParen" && tok_at(tokens, pos).kind != "Eof" {
+          let pbefore = pos
+          let pt = tok_at(tokens, pos)
+          if !is_ident_or_ctx(pt.kind) {
+            diags.push(mk_diag("SYN002", file, pt, "expected parameter name in handle clause"))
+            break
+          }
+          raw_params.push(str(pt.val))
+          pos = pos + 1
+          if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+          if pos <= pbefore { pos = pbefore + 1 }
+        }
+        let rp_r = expect_tok(tokens, pos, "RParen", diags, file, "')' closing handle clause parameters")
+        pos = rp_r.pos
+        diags = rp_r.diags
+        let mut cl_params: list<str> = []
+        let mut resume_name = "_"
+        if raw_params.len == 0 {
+          diags.push(mk_diag("SYN005", file, ct, "handle clause must declare at least a continuation parameter (e.g. Eff.op(..., resume) => ...)"))
+        } else {
+          let mut pi = 0
+          while pi < raw_params.len - 1 {
+            cl_params.push(raw_params[pi])
+            pi = pi + 1
+          }
+          resume_name = raw_params[raw_params.len - 1]
+        }
+        let fa_r = expect_tok(tokens, pos, "FatArrow", diags, file, "'=>' after handle clause pattern")
+        pos = fa_r.pos
+        diags = fa_r.diags
+        scopes.push({})
+        for cp in cl_params {
+          if cp != "_" { scopes[scopes.len - 1][cp] = true }
+        }
+        if resume_name != "_" { scopes[scopes.len - 1][resume_name] = true }
+        let er = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+        pos = er.pos
+        scopes = scope_pop(er.scopes)
+        diags = er.diags
+        repairs = er.repairs
+        clauses.push({ effect: eff_name, op: op_name, params: cl_params, resume: resume_name, body: er.node, span: mk_span(ct) })
+        if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+        if pos <= before {
+          if diags.len == before_diags {
+            let st = tok_at(tokens, before)
+            diags.push(mk_diag("SYN008", file, st, f"unexpected token '{st.kind}' in handle with block"))
+          }
+          pos = before + 1
+        }
+      }
+      if clauses.len == 0 {
+        diags.push(mk_diag("SYN005", file, tok, "handle ... with { ... } requires at least one clause"))
+      }
+      let rb = expect_tok(tokens, pos, "RBrace", diags, file, "'}' closing handle with block")
+      pos = rb.pos
+      diags = rb.diags
+      ret { pos:, scopes:, diags:, repairs:, node: { kind: { Handle: { body: br.node, clauses: } }, span: sp } }
+    }
     if allow_repairs {
       if s == "True" || s == "False" {
         let bv = s == "True"
@@ -1804,6 +1933,7 @@ cell parse_tokens {
     let mut repairs: list<RepairReceipt> = []
     let mut uses = []
     let mut types = []
+    let mut effects = []
     let mut fns = []
     let mut cells = []
     let mut wires = []
@@ -1819,9 +1949,9 @@ cell parse_tokens {
           repairs.push({ kind: "fn_reflex", file:, line: tok.line, from: eff_val, to: "fn" })
           eff_kind = "Fn"
           eff_val = "fn"
-        } else if eff_val != "cell" && eff_val != "wire" {
+        } else if eff_val != "cell" && eff_val != "wire" && eff_val != "effect" {
           let mut matched = []
-          for kw in ["use", "type", "fn", "cell", "wire"] {
+          for kw in ["use", "type", "fn", "cell", "wire", "effect"] {
             if edit_dist(eff_val, kw) == 1 {
               matched.push(kw)
             }
@@ -1871,6 +2001,98 @@ cell parse_tokens {
         pos = tr.pos
         diags = tr.diags
         types.push({ name: nt.val, type_params: tparams, ty: tr.node, span: mk_span(tok) })
+        continue
+      }
+
+      if eff_kind == "Ident" && eff_val == "effect" {
+        pos = pos + 1
+        let nt = tok_at(tokens, pos)
+        if !is_ident_or_ctx(nt.kind) {
+          diags.push(mk_diag("SYN002", file, nt, "expected effect name"))
+          continue
+        }
+        let ename = str(nt.val)
+        if is_builtin_type_name(ename) {
+          diags.push(mk_diag("SYN005", file, nt, f"effect name '{ename}' cannot shadow built-in type name"))
+        }
+        pos = pos + 1
+        if tok_at(tokens, pos).kind == "Lt" {
+          diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "effect declarations do not support generic type parameters"))
+          pos = skip_bad_type_params(tokens, pos)
+        }
+        let lb = expect_tok(tokens, pos, "LBrace", diags, file, "'{' opening effect declaration")
+        pos = lb.pos
+        diags = lb.diags
+        let mut ops = []
+        while tok_at(tokens, pos).kind != "RBrace" && tok_at(tokens, pos).kind != "Eof" {
+          let before = pos
+          let before_diags = diags.len
+          let ot = tok_at(tokens, pos)
+          if !is_ident_or_ctx(ot.kind) {
+            diags.push(mk_diag("SYN002", file, ot, "expected operation name inside effect declaration"))
+            pos = pos + 1
+            continue
+          }
+          let op_name = str(ot.val)
+          pos = pos + 1
+          if tok_at(tokens, pos).kind == "Lt" {
+            diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "effect operations do not support generic type parameters"))
+            pos = skip_bad_type_params(tokens, pos)
+          }
+          let lp_op = expect_tok(tokens, pos, "LParen", diags, file, "'(' after effect operation name")
+          pos = lp_op.pos
+          diags = lp_op.diags
+          let mut op_params = []
+          while tok_at(tokens, pos).kind != "RParen" && tok_at(tokens, pos).kind != "Eof" {
+            let pbefore = pos
+            let pt = tok_at(tokens, pos)
+            if !is_ident_or_ctx(pt.kind) {
+              diags.push(mk_diag("SYN002", file, pt, "expected parameter name in effect operation"))
+              break
+            }
+            let pn = str(pt.val)
+            pos = pos + 1
+            let mut pty = "Any"
+            if tok_at(tokens, pos).kind == "Colon" {
+              pos = pos + 1
+              let tr = p_type_expr(tokens, pos, diags, file)
+              pos = tr.pos
+              diags = tr.diags
+              pty = tr.node
+            } else {
+              diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), f"effect operation parameter '{pn}' requires an explicit type annotation"))
+            }
+            op_params.push([pn, pty])
+            if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+            if pos <= pbefore { pos = pbefore + 1 }
+          }
+          let rp_op = expect_tok(tokens, pos, "RParen", diags, file, "')' closing effect operation params")
+          pos = rp_op.pos
+          diags = rp_op.diags
+          let mut op_ret_ty = "Any"
+          if tok_at(tokens, pos).kind == "Arrow" {
+            pos = pos + 1
+            let tr = p_type_expr(tokens, pos, diags, file)
+            pos = tr.pos
+            diags = tr.diags
+            op_ret_ty = tr.node
+          } else {
+            diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), f"effect operation '{op_name}' requires an explicit return type '-> RetTy'"))
+          }
+          ops.push({ name: op_name, params: op_params, ret_ty: op_ret_ty, span: mk_span(ot) })
+          if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+          if pos <= before {
+            if diags.len == before_diags {
+              let st = tok_at(tokens, before)
+              diags.push(mk_diag("SYN008", file, st, f"unexpected token '{st.kind}' in effect declaration"))
+            }
+            pos = before + 1
+          }
+        }
+        let rb = expect_tok(tokens, pos, "RBrace", diags, file, "'}' closing effect declaration")
+        pos = rb.pos
+        diags = rb.diags
+        effects.push({ name: ename, ops:, span: mk_span(tok) })
         continue
       }
 
@@ -2016,6 +2238,21 @@ cell parse_tokens {
         } else {
           diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), f"@extern fn '{fname}' requires an explicit return type '-> RetTy'"))
         }
+        if tok_at(tokens, pos).kind == "Ident" && str(tok_at(tokens, pos).val) == "with" {
+          diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), f"@extern fn '{fname}' cannot declare a 'with' effect clause"))
+          pos = pos + 1
+          while tok_at(tokens, pos).kind != "LBrace" && tok_at(tokens, pos).kind != "Eof" {
+            let wt = tok_at(tokens, pos)
+            if is_ident_or_ctx(wt.kind) && str(wt.val) != "cell" && str(wt.val) != "wire" && str(wt.val) != "effect" {
+              pos = pos + 1
+              if tok_at(tokens, pos).kind == "Comma" {
+                pos = pos + 1
+                continue
+              }
+            }
+            break
+          }
+        }
         if tok_at(tokens, pos).kind == "LBrace" {
           diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), f"@extern fn '{fname}' cannot have a function body"))
           let br = p_block(tokens, pos, scopes, diags, repairs, file, allow_repairs)
@@ -2029,6 +2266,7 @@ cell parse_tokens {
           type_params: [],
           params:,
           ret_ty:,
+          effects: [],
           extern_spec: {
             abi: attrs["abi"] ?? "",
             symbol: attrs["symbol"] ?? "",
@@ -2087,11 +2325,34 @@ cell parse_tokens {
           diags = tr.diags
           ret_ty = tr.node
         }
+        let mut fn_effects: list<str> = []
+        if tok_at(tokens, pos).kind == "Ident" && str(tok_at(tokens, pos).val) == "with" {
+          pos = pos + 1
+          while tok_at(tokens, pos).kind != "LBrace" && tok_at(tokens, pos).kind != "Eof" {
+            let before = pos
+            let et = tok_at(tokens, pos)
+            if !is_ident_or_ctx(et.kind) {
+              diags.push(mk_diag("SYN002", file, et, "expected effect name after 'with'"))
+              break
+            }
+            fn_effects.push(str(et.val))
+            pos = pos + 1
+            if tok_at(tokens, pos).kind == "Comma" {
+              pos = pos + 1
+            } else {
+              break
+            }
+            if pos <= before { pos = before + 1 }
+          }
+          if fn_effects.len == 0 {
+            diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "expected at least one effect name after 'with'"))
+          }
+        }
         let br = p_block(tokens, pos, scopes, diags, repairs, file, allow_repairs)
         pos = br.pos
         diags = br.diags
         repairs = br.repairs
-        fns.push({ name: nt.val, type_params: tparams, params:, ret_ty:, extern_spec: none, body: br.node, span: mk_span(tok) })
+        fns.push({ name: nt.val, type_params: tparams, params:, ret_ty:, effects: fn_effects, extern_spec: none, body: br.node, span: mk_span(tok) })
         continue
       }
 
@@ -2289,7 +2550,7 @@ cell parse_tokens {
       pos = pos + 1
     }
 
-    let module_ast = { file:, uses:, types:, fns:, cells:, wires: }
+    let module_ast = { file:, uses:, types:, effects:, fns:, cells:, wires: }
     { module_ast:, diags:, repairs: }
   }
 }

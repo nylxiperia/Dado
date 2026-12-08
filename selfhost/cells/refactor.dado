@@ -374,7 +374,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
   if tag == "Field" {
     if expr_tag(v.target) == "Ident" {
       let n = str(v.target.kind["Ident"])
-      if flags.tagged_enum && n == old && !(shadowed[n] ?? false) && !(bound_tparams[n] ?? false) {
+      if (flags.tagged_enum && n == old && !(shadowed[n] ?? false) && !(bound_tparams[n] ?? false)) || (flags.effects && n == old && !(shadowed[n] ?? false)) {
         let nt = { ...v.target, kind: { Ident: new } }
         ret { node: { ...e, kind: { Field: { ...v, target: nt } } }, count: 1 }
       }
@@ -488,6 +488,27 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
     }
     ret { node: { ...e, kind: { Match: { subject: rs.node, arms: arms_out } } }, count: total }
   }
+  if tag == "Handle" {
+    let rb = rename_in_block(v.body, old, new, flags, shadowed, bound_tparams)
+    let mut total = rb.count
+    let mut cls_out: list<any> = []
+    for cl in v.clauses {
+      let mut eff_out = str(cl.effect)
+      if flags.effects && eff_out == old {
+        eff_out = new
+        total = total + 1
+      }
+      let mut inner = shadowed
+      for p in (cl["params"] ?? []) {
+        if str(p) != "_" { inner[str(p)] = true }
+      }
+      if str(cl.resume) != "_" { inner[str(cl.resume)] = true }
+      let rcb = rename_in_expr(cl.body, old, new, flags, inner, bound_tparams)
+      total = total + rcb.count
+      cls_out.push({ ...cl, effect: eff_out, body: rcb.node })
+    }
+    ret { node: { ...e, kind: { Handle: { body: rb.node, clauses: cls_out } } }, count: total }
+  }
   if tag == "Block" {
     let rb = rename_in_block(v, old, new, flags, shadowed, bound_tparams)
     ret { node: { ...e, kind: { Block: rb.node } }, count: rb.count }
@@ -592,6 +613,13 @@ fn expr_calls_symbol(e: any, sym: str) -> bool {
     }
     ret false
   }
+  if tag == "Handle" {
+    if block_calls_symbol(v.body, sym) { ret true }
+    for cl in v.clauses {
+      if expr_calls_symbol(cl.body, sym) { ret true }
+    }
+    ret false
+  }
   if tag == "Block" { ret block_calls_symbol(v, sym) }
   false
 }
@@ -611,12 +639,17 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
   // 1. Resolve canonical target(s): prioritize entry scope; fallback to unique symbol across modules.
   let entry_sc = idx.scopes[idx.entry]
   let mut target_type_key: str? = if entry_sc != none { entry_sc.types[old] } else { none }
+  let mut target_effect_key: str? = if entry_sc != none { entry_sc.effects[old] } else { none }
   let mut target_callable_key: str? = if entry_sc != none { scope_lookup_callable(entry_sc, old) } else { none }
 
-  if target_type_key == none && target_callable_key == none {
+  if target_type_key == none && target_effect_key == none && target_callable_key == none {
     let mut type_hits: list<str> = []
     for k in keys(idx.canon_types) {
       if idx.canon_types[k].name == old { type_hits.push(k) }
+    }
+    let mut effect_hits: list<str> = []
+    for k in keys(idx.canon_effects) {
+      if idx.canon_effects[k].decl.name == old { effect_hits.push(k) }
     }
     let mut callable_hits: list<str> = []
     for k in keys(idx.canon_fns) {
@@ -628,7 +661,7 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
     for k in keys(idx.canon_wires) {
       if idx.canon_wires[k].decl.name == old { callable_hits.push(k) }
     }
-    if type_hits.len > 1 || callable_hits.len > 1 {
+    if type_hits.len > 1 || effect_hits.len > 1 || callable_hits.len > 1 {
       ret {
         result: {
           ok: false,
@@ -639,10 +672,11 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
       }
     }
     if type_hits.len == 1 { target_type_key = type_hits[0] }
+    if effect_hits.len == 1 { target_effect_key = effect_hits[0] }
     if callable_hits.len == 1 { target_callable_key = callable_hits[0] }
   }
 
-  if target_type_key == none && target_callable_key == none {
+  if target_type_key == none && target_effect_key == none && target_callable_key == none {
     ret {
       result: {
         ok: false,
@@ -653,12 +687,12 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
     }
   }
 
-  if target_type_key != none && is_builtin_type_name(new) {
+  if (target_type_key != none || target_effect_key != none) && is_builtin_type_name(new) {
     ret {
       result: {
         ok: false,
         code: "REF003",
-        msg: f"cannot rename type '{old}' to built-in type name '{new}'"
+        msg: f"cannot rename '{old}' to built-in type name '{new}'"
       },
       updated_modules: none
     }
@@ -669,6 +703,13 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
     let tk = str(target_type_key)
     if idx.canon_types[tk] != none {
       type_decl_mod = str(idx.canon_types[tk].file)
+    }
+  }
+  let mut effect_decl_mod: str? = none
+  if target_effect_key != none {
+    let ek = str(target_effect_key)
+    if idx.canon_effects[ek] != none {
+      effect_decl_mod = str(idx.canon_effects[ek].file)
     }
   }
   let mut callable_decl_mod: str? = none
@@ -688,9 +729,10 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
   for mk in keys(idx.scopes) {
     let sc = idx.scopes[mk]
     let sees_type = target_type_key != none && sc.types[old] == target_type_key
+    let sees_effect = target_effect_key != none && sc.effects[old] == target_effect_key
     let sees_callable = target_callable_key != none && scope_lookup_callable(sc, old) == target_callable_key
-    if sees_type || sees_callable {
-      if sc.types[new] != none || scope_lookup_callable(sc, new) != none {
+    if sees_type || sees_effect || sees_callable {
+      if sc.types[new] != none || sc.effects[new] != none || scope_lookup_callable(sc, new) != none {
         ret {
           result: {
             ok: false,
@@ -700,7 +742,7 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
           updated_modules: none
         }
       }
-      affected[mk] = { sees_type:, sees_callable: }
+      affected[mk] = { sees_type:, sees_effect:, sees_callable: }
     }
   }
 
@@ -727,7 +769,7 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
         }
       }
     }
-    let cap_flags: RenameFlags = { types: true, tagged_enum: is_tagged_enum, callables: false }
+    let cap_flags: RenameFlags = { types: true, effects: false, tagged_enum: is_tagged_enum, callables: false }
     for f in m.fns {
       let f_tp = make_tparam_set(f["type_params"])
       if f_tp[new] ?? false {
@@ -762,9 +804,11 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
     let aff = affected[mk]
     if aff == none { continue }
     let sees_type: bool = aff.sees_type
+    let sees_effect: bool = aff.sees_effect
     let sees_callable: bool = aff.sees_callable
-    let flags: RenameFlags = { types: sees_type, tagged_enum: sees_type && is_tagged_enum, callables: sees_callable }
+    let flags: RenameFlags = { types: sees_type, effects: sees_effect, tagged_enum: sees_type && is_tagged_enum, callables: sees_callable }
     let is_type_decl_mod = type_decl_mod == mk
+    let is_effect_decl_mod = effect_decl_mod == mk
     let is_callable_decl_mod = callable_decl_mod == mk
     let sc = idx.scopes[mk]
     let m = idx.modules[mk]
@@ -775,7 +819,7 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
     while u_idx < m.uses.len {
       let u = m.uses[u_idx]
       let tp = if sc != none && u_idx < sc.use_targets.len { sc.use_targets[u_idx] } else { none }
-      let matches_use = tp != none && ((sees_type && type_decl_mod == tp) || (sees_callable && callable_decl_mod == tp))
+      let matches_use = tp != none && ((sees_type && type_decl_mod == tp) || (sees_effect && effect_decl_mod == tp) || (sees_callable && callable_decl_mod == tp))
       if matches_use {
         let mut new_names: list<str> = []
         for n in u.names {
@@ -811,6 +855,36 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
       out_types.push({ ...t, name: tname, ty: tty })
     }
 
+    let mut out_effects: list<any> = []
+    for e in (m["effects"] ?? []) {
+      let mut ename = str(e.name)
+      if flags.effects && is_effect_decl_mod && ename == old {
+        ename = new
+        count = count + 1
+      }
+      let mut out_ops: list<any> = []
+      for op in (e["ops"] ?? []) {
+        let mut op_ps: list<any> = []
+        for pair in op.params {
+          if flags.types {
+            let rp = rename_in_type(pair[1], old, new, empty_tp)
+            count = count + rp.count
+            op_ps.push([pair[0], rp.node])
+          } else {
+            op_ps.push(pair)
+          }
+        }
+        let mut op_ret = op.ret_ty
+        if flags.types {
+          let rr = rename_in_type(op.ret_ty, old, new, empty_tp)
+          op_ret = rr.node
+          count = count + rr.count
+        }
+        out_ops.push({ ...op, params: op_ps, ret_ty: op_ret })
+      }
+      out_effects.push({ ...e, name: ename, ops: out_ops })
+    }
+
     let mut out_fns: list<any> = []
     for f in m.fns {
       let f_tp = make_tparam_set(f["type_params"])
@@ -838,9 +912,19 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
         ret_out = rr.node
         count = count + rr.count
       }
+      let mut effs_out: list<str> = []
+      for en in (f["effects"] ?? []) {
+        let ens = str(en)
+        if flags.effects && ens == old {
+          effs_out.push(new)
+          count = count + 1
+        } else {
+          effs_out.push(ens)
+        }
+      }
       let rb = rename_in_block(f.body, old, new, flags, shadowed, f_tp)
       count = count + rb.count
-      out_fns.push({ ...f, name: fname, params: out_params, ret_ty: ret_out, body: rb.node })
+      out_fns.push({ ...f, name: fname, params: out_params, ret_ty: ret_out, effects: effs_out, body: rb.node })
     }
 
     let mut out_cells: list<any> = []
@@ -849,6 +933,15 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
       if flags.callables && is_callable_decl_mod && cname == old {
         cname = new
         count = count + 1
+      }
+      let mut out_caps: list<any> = []
+      for pair in c.caps {
+        if flags.effects && str(pair[0]) == old {
+          out_caps.push([new, pair[1]])
+          count = count + 1
+        } else {
+          out_caps.push(pair)
+        }
       }
       let mut shadowed: map<str, bool> = {}
       let mut out_ins: list<any> = []
@@ -880,7 +973,7 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
       }
       let rr = rename_in_block(c.run, old, new, flags, shadowed, empty_tp)
       count = count + rr.count
-      out_cells.push({ ...c, name: cname, inputs: out_ins, outputs: out_outs, run: rr.node })
+      out_cells.push({ ...c, name: cname, caps: out_caps, inputs: out_ins, outputs: out_outs, run: rr.node })
     }
 
     let mut out_wires: list<any> = []
@@ -924,7 +1017,7 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
     }
 
     if count > 0 {
-      updated_mods[mk] = { ...m, uses: out_uses, types: out_types, fns: out_fns, cells: out_cells, wires: out_wires }
+      updated_mods[mk] = { ...m, uses: out_uses, types: out_types, effects: out_effects, fns: out_fns, cells: out_cells, wires: out_wires }
       files_out.push({ file: mk, edits: count })
     }
   }
@@ -1165,7 +1258,7 @@ fn ide_swap_cell(
       }
     }
 
-    let swap_flags: RenameFlags = { types: false, tagged_enum: false, callables: true }
+    let swap_flags: RenameFlags = { types: false, effects: false, tagged_enum: false, callables: true }
     let mut out_wires: list<any> = []
     for w in m.wires {
       if w.name == wire_name {

@@ -618,6 +618,12 @@ pub fn find_used_external_packs(
                     walk_expr(&a.body, set, out);
                 }
             }
+            ExprKind::Handle { body, clauses } => {
+                walk_block(body, set, out);
+                for cl in clauses {
+                    walk_expr(&cl.body, set, out);
+                }
+            }
             ExprKind::Block(b) => walk_block(b, set, out),
             _ => {}
         }

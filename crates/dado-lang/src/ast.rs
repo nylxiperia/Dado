@@ -11,11 +11,44 @@ pub struct Module {
     #[serde(default)]
     pub types: Vec<TypeDecl>,
     #[serde(default)]
+    pub effects: Vec<EffectDecl>,
+    #[serde(default)]
     pub fns: Vec<FnDecl>,
     #[serde(default)]
     pub cells: Vec<CellDecl>,
     #[serde(default)]
     pub wires: Vec<WireDecl>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectOpDecl {
+    pub name: String,
+    #[serde(default)]
+    pub params: Vec<(String, TypeExpr)>,
+    pub ret_ty: TypeExpr,
+    #[serde(default)]
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectDecl {
+    pub name: String,
+    #[serde(default)]
+    pub ops: Vec<EffectOpDecl>,
+    #[serde(default)]
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandleClause {
+    pub effect: String,
+    pub op: String,
+    #[serde(default)]
+    pub params: Vec<String>,
+    pub resume: String,
+    pub body: Expr,
+    #[serde(default)]
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +243,8 @@ pub struct FnDecl {
     pub params: Vec<(String, TypeExpr)>,
     #[serde(default)]
     pub ret_ty: Option<TypeExpr>,
+    #[serde(default)]
+    pub effects: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extern_spec: Option<ExternSpec>,
     pub body: Block,
@@ -512,6 +547,10 @@ pub enum ExprKind {
         subject: Box<Expr>,
         arms: Vec<MatchArm>,
     },
+    Handle {
+        body: Block,
+        clauses: Vec<HandleClause>,
+    },
     Block(Block),
 }
 
@@ -548,7 +587,7 @@ pub fn first_type_arg<'a>(
 // into a fast-loading embedded binary snapshot (`OUT_DIR/bootstrap.ast.bin`).
 // ============================================================================
 
-const BIN_AST_MAGIC: &[u8; 8] = b"DADOAST4";
+const BIN_AST_MAGIC: &[u8; 8] = b"DADOAST5";
 
 struct BinWriter {
     buf: Vec<u8>,
@@ -1074,6 +1113,22 @@ impl BinWriter {
                 self.write_u8(22);
                 self.write_block(b);
             }
+            ExprKind::Handle { body, clauses } => {
+                self.write_u8(23);
+                self.write_block(body);
+                self.write_usize(clauses.len());
+                for cl in clauses {
+                    self.write_str(&cl.effect);
+                    self.write_str(&cl.op);
+                    self.write_usize(cl.params.len());
+                    for p in &cl.params {
+                        self.write_str(p);
+                    }
+                    self.write_str(&cl.resume);
+                    self.write_expr(&cl.body);
+                    self.write_span(&cl.span);
+                }
+            }
         }
         self.write_span(&e.span);
     }
@@ -1099,6 +1154,22 @@ impl BinWriter {
             self.write_type_expr(&t.ty);
             self.write_span(&t.span);
         }
+        self.write_usize(m.effects.len());
+        for eff in &m.effects {
+            self.write_str(&eff.name);
+            self.write_usize(eff.ops.len());
+            for op in &eff.ops {
+                self.write_str(&op.name);
+                self.write_usize(op.params.len());
+                for (pn, pt) in &op.params {
+                    self.write_str(pn);
+                    self.write_type_expr(pt);
+                }
+                self.write_type_expr(&op.ret_ty);
+                self.write_span(&op.span);
+            }
+            self.write_span(&eff.span);
+        }
         self.write_usize(m.fns.len());
         for f in &m.fns {
             self.write_str(&f.name);
@@ -1117,6 +1188,10 @@ impl BinWriter {
                     self.write_type_expr(rt);
                 }
                 None => self.write_bool(false),
+            }
+            self.write_usize(f.effects.len());
+            for eff in &f.effects {
+                self.write_str(eff);
             }
             match &f.extern_spec {
                 Some(es) => {
@@ -1616,6 +1691,32 @@ impl<'a> BinReader<'a> {
                 ExprKind::Match { subject, arms }
             }
             22 => ExprKind::Block(self.read_block()?),
+            23 => {
+                let body = self.read_block()?;
+                let n = self.read_usize()?;
+                let mut clauses = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let effect = self.read_str()?;
+                    let op = self.read_str()?;
+                    let np = self.read_usize()?;
+                    let mut params = Vec::with_capacity(np);
+                    for _ in 0..np {
+                        params.push(self.read_str()?);
+                    }
+                    let resume = self.read_str()?;
+                    let body = self.read_expr()?;
+                    let span = self.read_span()?;
+                    clauses.push(HandleClause {
+                        effect,
+                        op,
+                        params,
+                        resume,
+                        body,
+                        span,
+                    });
+                }
+                ExprKind::Handle { body, clauses }
+            }
             t => return Err(format!("invalid ExprKind tag {} in binary AST", t)),
         };
         let span = self.read_span()?;
@@ -1649,6 +1750,31 @@ impl<'a> BinReader<'a> {
             let span = self.read_span()?;
             types.push(TypeDecl { name, type_params, ty, span });
         }
+        let n_effects = self.read_usize()?;
+        let mut effects = Vec::with_capacity(n_effects);
+        for _ in 0..n_effects {
+            let name = self.read_str()?;
+            let n_ops = self.read_usize()?;
+            let mut ops = Vec::with_capacity(n_ops);
+            for _ in 0..n_ops {
+                let op_name = self.read_str()?;
+                let np = self.read_usize()?;
+                let mut params = Vec::with_capacity(np);
+                for _ in 0..np {
+                    params.push((self.read_str()?, self.read_type_expr()?));
+                }
+                let ret_ty = self.read_type_expr()?;
+                let span = self.read_span()?;
+                ops.push(EffectOpDecl {
+                    name: op_name,
+                    params,
+                    ret_ty,
+                    span,
+                });
+            }
+            let span = self.read_span()?;
+            effects.push(EffectDecl { name, ops, span });
+        }
         let n_fns = self.read_usize()?;
         let mut fns = Vec::with_capacity(n_fns);
         for _ in 0..n_fns {
@@ -1668,6 +1794,11 @@ impl<'a> BinReader<'a> {
             } else {
                 None
             };
+            let neff = self.read_usize()?;
+            let mut fn_effects = Vec::with_capacity(neff);
+            for _ in 0..neff {
+                fn_effects.push(self.read_str()?);
+            }
             let extern_spec = if self.read_bool()? {
                 Some(ExternSpec {
                     abi: self.read_str()?,
@@ -1679,7 +1810,16 @@ impl<'a> BinReader<'a> {
             };
             let body = self.read_block()?;
             let span = self.read_span()?;
-            fns.push(FnDecl { name, type_params, params, ret_ty, extern_spec, body, span });
+            fns.push(FnDecl {
+                name,
+                type_params,
+                params,
+                ret_ty,
+                effects: fn_effects,
+                extern_spec,
+                body,
+                span,
+            });
         }
         let n_cells = self.read_usize()?;
         let mut cells = Vec::with_capacity(n_cells);
@@ -1722,7 +1862,7 @@ impl<'a> BinReader<'a> {
             let span = self.read_span()?;
             wires.push(WireDecl { name, inputs, outputs, body, span });
         }
-        Ok(Module { file, uses, types, fns, cells, wires })
+        Ok(Module { file, uses, types, effects, fns, cells, wires })
     }
 }
 

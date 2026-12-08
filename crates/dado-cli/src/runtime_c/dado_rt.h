@@ -82,6 +82,12 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -121,6 +127,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 #endif
 #endif /* !DADO_EMBED_SELFHOST */
@@ -457,7 +464,8 @@ static void dado_buf_printf(DadoBuf* b, const char* fmt, ...) {
  *                             S=0: DadoStr* (PATH), S=1: DadoVar*, S=2: DadoBox* (OK),
  *                             S=3: DadoClosure*, S=4: DadoIntBox* (64-bit BigInt),
  *                             S=5: DadoBytes* (zero-copy byte buffer view),
- *                             S=6: DadoHandle* (linear opaque resource handle<Tag>)
+ *                             S=6: DadoHandle* (linear opaque resource handle<Tag>),
+ *                             S=7: DadoCont* (one-shot algebraic effect continuation)
  * ============================================================================ */
 
 typedef struct DadoStr DadoStr;
@@ -471,6 +479,9 @@ typedef struct DadoErr DadoErr;
 typedef struct DadoClosure DadoClosure;
 typedef struct DadoIntBox DadoIntBox;
 typedef struct DadoHandle DadoHandle;
+typedef struct DadoFiber DadoFiber;
+typedef struct DadoEffHandler DadoEffHandler;
+typedef struct DadoCont DadoCont;
 
 typedef enum DadoTag {
     DADO_NONE = 0,
@@ -486,7 +497,8 @@ typedef enum DadoTag {
     DADO_OK,
     DADO_ERR,
     DADO_CLOSURE,
-    DADO_HANDLE
+    DADO_HANDLE,
+    DADO_CONT
 } DadoTag;
 
 typedef uint64_t DadoVal;
@@ -521,6 +533,7 @@ typedef char dado_static_assert_val_size[(sizeof(DadoVal) == 8) ? 1 : -1];
 #define DADO_SUB_BIGINT       4ULL
 #define DADO_SUB_BYTES        5ULL
 #define DADO_SUB_HANDLE       6ULL
+#define DADO_SUB_CONT         7ULL
 
 #define DADO_SINT_MIN         (-140737488355328LL)
 #define DADO_SINT_MAX         ( 140737488355327LL)
@@ -624,6 +637,36 @@ struct DadoHandle {
     DadoHandleDestructor dtor;
 };
 
+typedef DadoVal (*DadoHandleBodyFn)(void* env);
+typedef DadoVal (*DadoHandleClauseFn)(void* env, int op_idx, int argc, const DadoVal* argv, DadoVal resume_val);
+
+typedef struct DadoEffOpSpec {
+    const char* eff_canon;
+    const char* op_name;
+} DadoEffOpSpec;
+
+struct DadoEffHandler {
+    uint32_t rc;
+    uint32_t live;
+    uint64_t id;
+    DadoHandleClauseFn clause_fn;
+    void* clause_env;
+    const DadoEffOpSpec* ops;
+    int op_count;
+    int _pad;
+    DadoFiber* owner_fiber;
+};
+
+struct DadoCont {
+    uint32_t rc;
+    uint32_t used;
+    uint64_t handler_id;
+    DadoFiber* fiber;
+    DadoEffHandler* handler;
+    uint32_t owns_fiber;
+    uint32_t _pad;
+};
+
 /* Compile-time pool-class size bounds & 8-byte alignment guarantees (NaN-Boxing low-3-bit subtag safety) */
 #define DADO_STATIC_ASSERT(name, cond) typedef char dado_static_assert_##name[(cond) ? 1 : -1]
 #define DADO_ASSERT_ALIGN8(name, T) \
@@ -642,6 +685,8 @@ DADO_STATIC_ASSERT(box_size,         sizeof(DadoBox)      <=  32u && (sizeof(Dad
 DADO_STATIC_ASSERT(err_size,         sizeof(DadoErr)      <=  64u && (sizeof(DadoErr)      % 8u) == 0u);
 DADO_STATIC_ASSERT(closure_size,     sizeof(DadoClosure)  <=  32u && (sizeof(DadoClosure)  % 8u) == 0u);
 DADO_STATIC_ASSERT(handle_size,      sizeof(DadoHandle)   <=  64u && (sizeof(DadoHandle)   % 8u) == 0u);
+DADO_STATIC_ASSERT(effhandler_size,  sizeof(DadoEffHandler) <= 64u && (sizeof(DadoEffHandler) % 8u) == 0u);
+DADO_STATIC_ASSERT(cont_size,        sizeof(DadoCont)     <=  64u && (sizeof(DadoCont)     % 8u) == 0u);
 DADO_ASSERT_ALIGN8(pool_slab, DadoPoolSlab);
 DADO_ASSERT_ALIGN8(rec,       DadoRec);
 DADO_ASSERT_ALIGN8(str,       DadoStr);
@@ -654,6 +699,8 @@ DADO_ASSERT_ALIGN8(box,       DadoBox);
 DADO_ASSERT_ALIGN8(err,       DadoErr);
 DADO_ASSERT_ALIGN8(closure,   DadoClosure);
 DADO_ASSERT_ALIGN8(handle,    DadoHandle);
+DADO_ASSERT_ALIGN8(effhandler, DadoEffHandler);
+DADO_ASSERT_ALIGN8(cont,      DadoCont);
 
 /* Inline type predicates and payload extractors */
 static inline bool dado_is_float(DadoVal v)   { return v < DADO_TAG_BASE; }
@@ -675,6 +722,7 @@ static inline bool dado_is_variant(DadoVal v) { return (v & DADO_OTHER_MASK) == 
 static inline bool dado_is_ok(DadoVal v)      { return (v & DADO_OTHER_MASK) == (DADO_TAG_OTHER | DADO_SUB_OK); }
 static inline bool dado_is_closure(DadoVal v) { return (v & DADO_OTHER_MASK) == (DADO_TAG_OTHER | DADO_SUB_CLOSURE); }
 static inline bool dado_is_handle(DadoVal v)  { return (v & DADO_OTHER_MASK) == (DADO_TAG_OTHER | DADO_SUB_HANDLE); }
+static inline bool dado_is_cont(DadoVal v)    { return (v & DADO_OTHER_MASK) == (DADO_TAG_OTHER | DADO_SUB_CONT); }
 
 static inline bool dado_as_bool(DadoVal v) { return (v & 1ULL) != 0ULL; }
 
@@ -703,6 +751,7 @@ static inline DadoBox* dado_as_ok(DadoVal v)          { return (DadoBox*)(uintpt
 static inline DadoErr* dado_as_err(DadoVal v)         { return (DadoErr*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
 static inline DadoClosure* dado_as_closure(DadoVal v) { return (DadoClosure*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
 static inline DadoHandle* dado_as_handle(DadoVal v)   { return (DadoHandle*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
+static inline DadoCont* dado_as_cont(DadoVal v)       { return (DadoCont*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
 
 static inline DadoTag dado_tag(DadoVal v) {
     if (v < DADO_TAG_BASE) return DADO_FLOAT;
@@ -723,6 +772,7 @@ static inline DadoTag dado_tag(DadoVal v) {
                 case DADO_SUB_BIGINT:  return DADO_INT;
                 case DADO_SUB_BYTES:   return DADO_BYTES;
                 case DADO_SUB_HANDLE:  return DADO_HANDLE;
+                case DADO_SUB_CONT:    return DADO_CONT;
                 default:               return DADO_NONE;
             }
     }
@@ -999,8 +1049,11 @@ static size_t dado_utf8_encode_one(uint32_t cp, char out[4]) {
 static inline DadoVal dado_retain(DadoVal v);
 static void dado_destroy_heap(DadoVal v);
 static inline void dado_release(DadoVal v);
+static void dado_cont_destroy(DadoCont* cont);
+static DadoVal dado_cont_resume(DadoCont* cont, int argc, const DadoVal* argv);
 static uint32_t dado_rt_live_closures = 0u;
 static uint32_t dado_rt_live_handles = 0u;
+static uint32_t dado_rt_live_conts = 0u;
 static uint64_t dado_next_handle_id = 1ULL;
 
 static inline DadoVal dado_none(void) {
@@ -1201,6 +1254,8 @@ static bool dado_is_hard_fault_code(const char* code) {
            (strncmp(code, "ISO", 3) == 0) ||
            (strncmp(code, "CAP", 3) == 0) ||
            (strncmp(code, "EXT", 3) == 0) ||
+           (strncmp(code, "EFF", 3) == 0) ||
+           (strcmp(code, "__DADO_EFF_ABORT__") == 0) ||
            (strncmp(code, "SELFHOST_", 9) == 0);
 }
 
@@ -1398,6 +1453,12 @@ static void dado_destroy_heap(DadoVal v) {
                     dado_pool_free(h, sizeof(DadoHandle));
                     break;
                 }
+                case DADO_SUB_CONT: {
+                    DadoCont* ct = dado_as_cont(v);
+                    if (dado_rt_live_conts > 0u) dado_rt_live_conts--;
+                    dado_cont_destroy(ct);
+                    break;
+                }
                 default:
                     break;
             }
@@ -1559,6 +1620,56 @@ static inline bool dado_contains_handle(DadoVal v) {
     return dado_contains_handle_iter(v);
 }
 
+static bool dado_contains_cont_iter(DadoVal root) {
+    if (root < DADO_RC_MIN) return false;
+    DadoValWorkstack ws;
+    dado_ws_init(&ws);
+    dado_ws_push(&ws, root);
+    bool found = false;
+    while (ws.len > 0u) {
+        DadoVal v = ws.data[--ws.len];
+        if (dado_is_cont(v)) {
+            found = true;
+            break;
+        }
+        if (dado_is_list(v)) {
+            const DadoList* l = dado_as_list(v);
+            for (uint32_t i = 0u; i < l->len; i++) {
+                dado_ws_push(&ws, l->items[i]);
+            }
+        } else if (dado_is_rec(v)) {
+            const DadoRec* r = dado_as_rec(v);
+            for (uint32_t i = 0u; i < r->len; i++) {
+                dado_ws_push(&ws, r->entries[i].val);
+            }
+        } else if (dado_is_variant(v)) {
+            const DadoVar* vd = dado_as_var(v);
+            if (vd->has_payload != 0u) {
+                dado_ws_push(&ws, vd->payload);
+            }
+        } else if (dado_is_ok(v)) {
+            dado_ws_push(&ws, dado_as_ok(v)->val);
+        } else if (dado_is_err(v)) {
+            const DadoErr* e = dado_as_err(v);
+            if (e) dado_ws_push(&ws, e->detail);
+        } else if (dado_is_closure(v)) {
+            const DadoClosure* cl = dado_as_closure(v);
+            if (cl && cl->env) {
+                for (uint32_t i = 0u; i < cl->env_len; i++) {
+                    dado_ws_push(&ws, cl->env[i]);
+                }
+            }
+        }
+    }
+    dado_ws_free(&ws);
+    return found;
+}
+
+static inline bool dado_contains_cont(DadoVal v) {
+    if (dado_rt_live_conts == 0u) return false;
+    return dado_contains_cont_iter(v);
+}
+
 static const char* dado_find_closed_handle_iter(DadoVal root) {
     if (root < DADO_RC_MIN) return NULL;
     DadoValWorkstack ws;
@@ -1629,6 +1740,7 @@ static const char* dado_type_name(DadoTag tag) {
         case DADO_ERR:     return "err";
         case DADO_CLOSURE: return "fn";
         case DADO_HANDLE:  return "handle";
+        case DADO_CONT:    return "continuation";
         default:           return "unknown";
     }
 }
@@ -1645,6 +1757,21 @@ static uint32_t dado_rt_depth = 0u;
 static uint32_t dado_rt_max_depth = DADO_DEFAULT_MAX_DEPTH;
 static uint64_t dado_rt_steps = 0ULL;
 static uint64_t dado_rt_max_steps = DADO_DEFAULT_MAX_STEPS;
+static bool dado_prop_err_active = false;
+static inline void dado_set_prop_err(bool v) { dado_prop_err_active = v; }
+static inline bool dado_take_prop_err(void) {
+    bool v = dado_prop_err_active;
+    dado_prop_err_active = false;
+    return v;
+}
+#ifndef DADO_EMBED_SELFHOST
+static uint32_t dado_hof_depth = 0u;
+static inline void dado_enter_isolation(void) { dado_hof_depth++; }
+static inline void dado_leave_isolation(void) { if (dado_hof_depth > 0u) dado_hof_depth--; }
+#else
+static inline void dado_enter_isolation(void) {}
+static inline void dado_leave_isolation(void) {}
+#endif
 #ifndef DADO_EMBED_SELFHOST
 static size_t dado_rt_committed_ops = 0;
 static struct {
@@ -1669,8 +1796,13 @@ static void dado_rt_record_op(const char* op_name) {
 static void dado_rt_reset_guards(void) {
     dado_rt_depth = 0u;
     dado_rt_steps = 0ULL;
+    dado_prop_err_active = false;
+#ifndef DADO_EMBED_SELFHOST
+    dado_hof_depth = 0u;
+#endif
     dado_rt_live_closures = 0u;
     dado_rt_live_handles = 0u;
+    dado_rt_live_conts = 0u;
     dado_next_handle_id = 1ULL;
 #ifdef DADO_EMBED_SELFHOST
     dado_rt_max_steps = DADO_DEFAULT_MAX_STEPS;
@@ -1818,6 +1950,7 @@ static DadoVal dado_coalesce(DadoVal v, DadoVal fallback) {
 /* Across wire -> cell/wire boundary: non-hard-code faults become soft catchable errs,
  * while hard codes (VM*, DIV*, OVF*, ISO*, CAP*, SELFHOST_*) stay uncatchable hard faults. */
 static DadoVal dado_cell_boundary_err(DadoVal v) {
+    dado_prop_err_active = false;
     if (!dado_is_err(v)) return dado_val_ok(v);
     DadoErr* e = dado_as_err(v);
     if (dado_is_hard_fault_code(e->code->data)) {
@@ -2589,6 +2722,8 @@ static bool dado_eq_ref_depth(const DadoVal* ap, const DadoVal* bp, int depth) {
                 if (ha == hb) return true;
                 return ha->id == hb->id && strcmp(ha->tag, hb->tag) == 0;
             }
+            case DADO_CONT:
+                return dado_as_cont(a) == dado_as_cont(b);
             default:
                 return false;
         }
@@ -3774,6 +3909,8 @@ static void dado_write_display_val(DadoBuf* b, const DadoVal* vp) {
         dado_b64_encode_buf(b, bv->len > 0u ? (bv->buf->data + bv->offset) : NULL, bv->len);
     } else if (dado_is_handle(v)) {
         dado_write_handle_display(b, dado_as_handle(v));
+    } else if (dado_is_cont(v)) {
+        dado_buf_push_mem(b, "<continuation>", 14);
     } else if (dado_is_none(v)) {
         dado_buf_push_mem(b, "none", 4);
     } else {
@@ -3799,6 +3936,10 @@ static DadoVal dado_to_str(DadoVal v) {
         dado_write_handle_display(&b, dado_as_handle(v));
         dado_release(v);
         return dado_val_from_str(dado_str_from_buf(&b));
+    }
+    if (dado_is_cont(v)) {
+        dado_release(v);
+        return dado_val_str("<continuation>");
     }
     if (dado_is_none(v)) return dado_val_str("none");
     DadoBuf b;
@@ -4176,6 +4317,9 @@ static void dado_json_write_val(DadoBuf* b, const DadoVal* vp, bool pretty, int 
             dado_buf_free(&hb);
             break;
         }
+        case DADO_CONT:
+            dado_buf_push_mem(b, "\"<continuation>\"", 16);
+            break;
     }
 }
 
@@ -4562,6 +4706,11 @@ static DadoVal dado_data_to_json(DadoVal value, DadoVal pretty_val) {
         dado_release(pretty_val);
         return dado_hard_err("ISO005", "opaque handle cannot be serialized to JSON");
     }
+    if (dado_contains_cont(value)) {
+        dado_release(value);
+        dado_release(pretty_val);
+        return dado_hard_err("EFF003", "effect continuation cannot be serialized to JSON");
+    }
     bool pretty = dado_is_bool(pretty_val) ? dado_as_bool(pretty_val) : false;
     dado_release(pretty_val);
     DadoBuf b;
@@ -4712,6 +4861,10 @@ static DadoVal dado_data_to_csv(DadoVal rows) {
     if (dado_contains_handle(rows)) {
         dado_release(rows);
         return dado_hard_err("ISO005", "opaque handle cannot be serialized to CSV");
+    }
+    if (dado_contains_cont(rows)) {
+        dado_release(rows);
+        return dado_hard_err("EFF003", "effect continuation cannot be serialized to CSV");
     }
     if (!dado_is_list(rows)) {
         dado_release(rows);
@@ -5243,6 +5396,10 @@ static DadoVal dado_data_to_toml(DadoVal value) {
     if (dado_contains_handle(value)) {
         dado_release(value);
         return dado_hard_err("ISO005", "opaque handle cannot be serialized to TOML");
+    }
+    if (dado_contains_cont(value)) {
+        dado_release(value);
+        return dado_hard_err("EFF003", "effect continuation cannot be serialized to TOML");
     }
     if (!dado_is_rec(value)) {
         dado_release(value);
@@ -5974,6 +6131,482 @@ static DadoVal dado_bytes_from_int(DadoVal value_v, DadoVal width_v, DadoVal end
 }
 
 /* ============================================================================
+ * SECTION 4B: Algebraic Effects — Unwind-on-Drop One-Shot Fiber Engine
+ * (Physically stripped under DADO_EMBED_SELFHOST: zero OS Fiber dependency)
+ * ============================================================================ */
+
+#ifdef DADO_EMBED_SELFHOST
+
+static void dado_cont_destroy(DadoCont* cont) {
+    if (cont) dado_pool_free(cont, sizeof(DadoCont));
+}
+
+static DadoVal dado_cont_resume(DadoCont* cont, int argc, const DadoVal* argv) {
+    (void)cont; (void)argc; (void)argv;
+    return dado_hard_err("EFF003", "algebraic effects unavailable in embedded selfhost sandbox");
+}
+
+static DadoVal dado_perform(const char* eff_canon, const char* op_name, int argc, const DadoVal* argv) {
+    (void)eff_canon; (void)op_name; (void)argc; (void)argv;
+    return dado_hard_err("EFF001", "algebraic effects unavailable in embedded selfhost sandbox");
+}
+
+static DadoVal dado_handle_run(
+    DadoHandleBodyFn body_fn,
+    void* body_env,
+    DadoHandleClauseFn clause_fn,
+    void* clause_env,
+    const DadoEffOpSpec* ops,
+    int op_count
+) {
+    (void)body_fn; (void)body_env; (void)clause_fn; (void)clause_env; (void)ops; (void)op_count;
+    return dado_hard_err("EFF001", "algebraic effects unavailable in embedded selfhost sandbox");
+}
+
+#else /* !DADO_EMBED_SELFHOST */
+
+#ifndef DADO_FIBER_STACK_BYTES
+#define DADO_FIBER_STACK_BYTES 262144u
+#endif
+
+typedef enum DadoFiberState {
+    DADO_FIBER_READY = 0,
+    DADO_FIBER_RUNNING,
+    DADO_FIBER_SUSPENDED,
+    DADO_FIBER_DONE
+} DadoFiberState;
+
+struct DadoFiber {
+#ifdef _WIN32
+    void* os_fiber;
+    void* caller_os_fiber;
+#else
+    ucontext_t ctx;
+    ucontext_t* caller_ctx;
+    void* stack_mem;
+    uint32_t started;
+#endif
+    DadoFiber* caller_dado_fiber;
+    DadoHandleBodyFn body_fn;
+    void* body_env;
+    DadoFiberState state;
+    uint32_t aborting;
+    uint32_t entry_depth;
+    uint32_t saved_depth_delta;
+    DadoEffHandler* target_handler;
+    int perform_op_idx;
+    int perform_argc;
+    const DadoVal* perform_argv;
+    DadoVal resume_val;
+    DadoVal result_val;
+};
+
+typedef struct DadoEffActiveNode {
+    DadoEffHandler* handler;
+    uint32_t hof_depth;
+    struct DadoEffActiveNode* prev;
+} DadoEffActiveNode;
+
+static DadoFiber* dado_cur_fiber = NULL;
+static DadoEffActiveNode* dado_eff_handler_top = NULL;
+static uint64_t dado_next_handler_id = 1ULL;
+
+static inline void dado_eff_handler_retain(DadoEffHandler* h) {
+    if (h) h->rc++;
+}
+
+static inline void dado_eff_handler_release(DadoEffHandler* h) {
+    if (h && --h->rc == 0u) {
+        dado_pool_free(h, sizeof(DadoEffHandler));
+    }
+}
+
+#ifdef _WIN32
+static void* dado_ensure_thread_fiber(void) {
+    if (!IsThreadAFiber()) {
+        void* f = ConvertThreadToFiber(NULL);
+        if (!f) dado_oom_abort();
+        return f;
+    }
+    return GetCurrentFiber();
+}
+
+static VOID WINAPI dado_win32_fiber_trampoline(LPVOID param) {
+    DadoFiber* f = (DadoFiber*)param;
+    DadoVal res = f->body_fn(f->body_env);
+    f->result_val = res;
+    f->state = DADO_FIBER_DONE;
+    /* Win32 Fiber iron law: NEVER call DeleteFiber(GetCurrentFiber()) inside child fiber! */
+    void* back = f->caller_os_fiber;
+    dado_cur_fiber = f->caller_dado_fiber;
+    SwitchToFiber(back);
+}
+#else
+#if defined(__APPLE__) && defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+static DadoFiber* dado_posix_starting_fiber = NULL;
+
+static void dado_posix_fiber_trampoline(void) {
+    DadoFiber* f = dado_posix_starting_fiber;
+    dado_posix_starting_fiber = NULL;
+    DadoVal res = f->body_fn(f->body_env);
+    f->result_val = res;
+    f->state = DADO_FIBER_DONE;
+    ucontext_t* back = f->caller_ctx;
+    dado_cur_fiber = f->caller_dado_fiber;
+    swapcontext(&f->ctx, back);
+}
+#endif
+
+static DadoFiber* dado_fiber_create(DadoHandleBodyFn body_fn, void* body_env) {
+    DadoFiber* f = (DadoFiber*)dado_calloc(1u, sizeof(DadoFiber));
+    f->body_fn = body_fn;
+    f->body_env = body_env;
+    f->state = DADO_FIBER_READY;
+    f->saved_depth_delta = 1u;
+    f->resume_val = DADO_VAL_NONE;
+    f->result_val = DADO_VAL_NONE;
+#ifdef _WIN32
+    f->os_fiber = CreateFiber((SIZE_T)DADO_FIBER_STACK_BYTES, dado_win32_fiber_trampoline, (LPVOID)f);
+    if (!f->os_fiber) {
+        dado_free(f);
+        dado_oom_abort();
+    }
+#else
+    if (getcontext(&f->ctx) != 0) {
+        dado_free(f);
+        dado_oom_abort();
+    }
+    f->stack_mem = dado_malloc((size_t)DADO_FIBER_STACK_BYTES);
+    f->ctx.uc_stack.ss_sp = f->stack_mem;
+    f->ctx.uc_stack.ss_size = (size_t)DADO_FIBER_STACK_BYTES;
+    f->ctx.uc_link = NULL;
+    makecontext(&f->ctx, dado_posix_fiber_trampoline, 0);
+#endif
+    return f;
+}
+
+static void dado_fiber_delete(DadoFiber* f) {
+    if (!f) return;
+#ifdef _WIN32
+    if (f->os_fiber) {
+        DeleteFiber(f->os_fiber);
+        f->os_fiber = NULL;
+    }
+#else
+    if (f->stack_mem) {
+        dado_free(f->stack_mem);
+        f->stack_mem = NULL;
+    }
+#endif
+    dado_free(f);
+}
+
+static void dado_fiber_switch_in(DadoFiber* f) {
+    f->caller_dado_fiber = dado_cur_fiber;
+#ifdef _WIN32
+    f->caller_os_fiber = dado_ensure_thread_fiber();
+    dado_cur_fiber = f;
+    SwitchToFiber(f->os_fiber);
+#else
+    ucontext_t caller_ctx;
+    f->caller_ctx = &caller_ctx;
+    dado_cur_fiber = f;
+    if (!f->started) {
+        f->started = 1u;
+        dado_posix_starting_fiber = f;
+    }
+    swapcontext(&caller_ctx, &f->ctx);
+#endif
+}
+
+static void dado_fiber_switch_out(DadoFiber* f) {
+    dado_cur_fiber = f->caller_dado_fiber;
+#ifdef _WIN32
+    SwitchToFiber(f->caller_os_fiber);
+#else
+    swapcontext(&f->ctx, f->caller_ctx);
+#endif
+}
+#if !defined(_WIN32) && defined(__APPLE__) && defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+static DadoVal dado_val_cont(DadoFiber* fiber, DadoEffHandler* h) {
+    DadoCont* c = (DadoCont*)dado_pool_alloc(sizeof(DadoCont));
+    c->rc = 1u;
+    c->used = 0u;
+    c->handler_id = h->id;
+    c->fiber = fiber;
+    c->handler = h;
+    c->owns_fiber = 1u;
+    c->_pad = 0u;
+    dado_eff_handler_retain(h);
+    dado_rt_live_conts++;
+    return DADO_TAG_OTHER | (uint64_t)(uintptr_t)c | DADO_SUB_CONT;
+}
+
+static void dado_cont_destroy(DadoCont* cont) {
+    if (!cont) return;
+    if (cont->owns_fiber && cont->fiber) {
+        DadoFiber* fiber = cont->fiber;
+        cont->owns_fiber = 0u;
+        cont->fiber = NULL;
+        if (fiber->state == DADO_FIBER_SUSPENDED) {
+            uint32_t saved_depth = dado_rt_depth;
+            bool saved_prop_err = dado_prop_err_active;
+            dado_prop_err_active = false;
+            fiber->aborting = 1u;
+            dado_release(fiber->resume_val);
+            fiber->resume_val = dado_hard_err("__DADO_EFF_ABORT__", "effect aborted");
+            fiber->entry_depth = 0u;
+            dado_rt_depth = 0u;
+            dado_fiber_switch_in(fiber);
+            dado_rt_depth = saved_depth;
+            dado_prop_err_active = saved_prop_err;
+            dado_release(fiber->result_val);
+            fiber->result_val = DADO_VAL_NONE;
+        }
+        dado_fiber_delete(fiber);
+    }
+    if (cont->handler) {
+        dado_eff_handler_release(cont->handler);
+        cont->handler = NULL;
+    }
+    dado_pool_free(cont, sizeof(DadoCont));
+}
+
+static DadoVal dado_fiber_drive(DadoFiber* fiber, DadoEffHandler* h) {
+    DadoEffActiveNode node;
+    node.handler = h;
+    node.hof_depth = dado_hof_depth;
+    node.prev = dado_eff_handler_top;
+    dado_eff_handler_top = &node;
+
+    uint32_t caller_depth = dado_rt_depth;
+
+    for (;;) {
+        if (caller_depth + fiber->saved_depth_delta > dado_rt_max_depth) {
+            dado_eff_handler_top = node.prev;
+            dado_prop_err_active = false;
+            if (fiber->state == DADO_FIBER_SUSPENDED) {
+                fiber->aborting = 1u;
+                dado_release(fiber->resume_val);
+                fiber->resume_val = dado_hard_err("__DADO_EFF_ABORT__", "effect aborted");
+                fiber->entry_depth = 0u;
+                dado_rt_depth = 0u;
+                dado_fiber_switch_in(fiber);
+                dado_rt_depth = caller_depth;
+                dado_release(fiber->result_val);
+                fiber->result_val = DADO_VAL_NONE;
+            } else {
+                dado_release(fiber->resume_val);
+                fiber->resume_val = DADO_VAL_NONE;
+            }
+            dado_fiber_delete(fiber);
+            return dado_depth_fault();
+        }
+        fiber->entry_depth = caller_depth;
+        dado_rt_depth = caller_depth + fiber->saved_depth_delta;
+        fiber->state = DADO_FIBER_RUNNING;
+        dado_prop_err_active = false;
+        dado_fiber_switch_in(fiber);
+
+        if (fiber->state == DADO_FIBER_DONE) {
+            dado_rt_depth = caller_depth;
+            dado_eff_handler_top = node.prev;
+            DadoVal res = fiber->result_val;
+            fiber->result_val = DADO_VAL_NONE;
+            dado_fiber_delete(fiber);
+            return res;
+        }
+
+        dado_rt_depth = caller_depth;
+        dado_eff_handler_top = node.prev;
+
+        if (fiber->target_handler == h) {
+            int op_idx = fiber->perform_op_idx;
+            int argc = fiber->perform_argc;
+            const DadoVal* argv = fiber->perform_argv;
+            DadoVal cont_val = dado_val_cont(fiber, h);
+            dado_prop_err_active = false;
+            DadoVal res = h->clause_fn(h->clause_env, op_idx, argc, argv, cont_val);
+            dado_release(cont_val);
+            return res;
+        }
+
+        /* Forward unhandled effect transparently to enclosing handler fiber */
+        DadoFiber* cur = dado_cur_fiber;
+        if (!cur) {
+            dado_prop_err_active = false;
+            fiber->aborting = 1u;
+            dado_release(fiber->resume_val);
+            fiber->resume_val = dado_hard_err("__DADO_EFF_ABORT__", "effect aborted");
+            fiber->entry_depth = 0u;
+            dado_rt_depth = 0u;
+            dado_fiber_switch_in(fiber);
+            dado_rt_depth = caller_depth;
+            dado_release(fiber->result_val);
+            fiber->result_val = DADO_VAL_NONE;
+            dado_fiber_delete(fiber);
+            return dado_hard_err("EFF001", "unhandled effect");
+        }
+        uint32_t prev_live = h->live;
+        h->live = 0u;
+        cur->state = DADO_FIBER_SUSPENDED;
+        cur->target_handler = fiber->target_handler;
+        cur->perform_op_idx = fiber->perform_op_idx;
+        cur->perform_argc = fiber->perform_argc;
+        cur->perform_argv = fiber->perform_argv;
+        cur->saved_depth_delta = (dado_rt_depth >= cur->entry_depth) ? (dado_rt_depth - cur->entry_depth) : 1u;
+        dado_prop_err_active = false;
+        dado_fiber_switch_out(cur);
+
+        caller_depth = dado_rt_depth;
+        if (cur->aborting) {
+            dado_prop_err_active = false;
+            fiber->aborting = 1u;
+            dado_release(fiber->resume_val);
+            fiber->resume_val = cur->resume_val;
+            cur->resume_val = DADO_VAL_NONE;
+            fiber->entry_depth = 0u;
+            dado_rt_depth = 0u;
+            dado_fiber_switch_in(fiber);
+            dado_rt_depth = caller_depth;
+            DadoVal res = fiber->result_val;
+            fiber->result_val = DADO_VAL_NONE;
+            dado_fiber_delete(fiber);
+            return res;
+        }
+
+        h->live = prev_live;
+        node.prev = dado_eff_handler_top;
+        node.hof_depth = dado_hof_depth;
+        dado_eff_handler_top = &node;
+        fiber->resume_val = cur->resume_val;
+        cur->resume_val = DADO_VAL_NONE;
+    }
+}
+
+static DadoVal dado_handle_run(
+    DadoHandleBodyFn body_fn,
+    void* body_env,
+    DadoHandleClauseFn clause_fn,
+    void* clause_env,
+    const DadoEffOpSpec* ops,
+    int op_count
+) {
+    if (!dado_step()) return dado_step_fault();
+    DadoEffHandler* h = (DadoEffHandler*)dado_pool_alloc(sizeof(DadoEffHandler));
+    h->rc = 1u;
+    h->live = 1u;
+    h->id = dado_next_handler_id++;
+    h->clause_fn = clause_fn;
+    h->clause_env = clause_env;
+    h->ops = ops;
+    h->op_count = op_count;
+    h->_pad = 0;
+    h->owner_fiber = dado_cur_fiber;
+
+    DadoFiber* fiber = dado_fiber_create(body_fn, body_env);
+    DadoVal res = dado_fiber_drive(fiber, h);
+    h->live = 0u;
+    h->owner_fiber = NULL;
+    h->clause_fn = NULL;
+    h->clause_env = NULL;
+    dado_eff_handler_release(h);
+    return res;
+}
+
+static DadoVal dado_cont_resume(DadoCont* cont, int argc, const DadoVal* argv) {
+    if (!dado_step()) return dado_step_fault();
+    if (argc != 1) {
+        return dado_hard_err("VM002", "effect continuation expects 1 argument");
+    }
+    if (cont->used) {
+        return dado_hard_err("EFF002", "effect continuation already resumed");
+    }
+    if (!cont->handler || !cont->handler->live) {
+        return dado_hard_err("EFF003", "cannot resume expired effect continuation");
+    }
+    for (DadoFiber* of = cont->handler->owner_fiber; of != NULL; of = of->caller_dado_fiber) {
+        if (of->state != DADO_FIBER_RUNNING) {
+            return dado_hard_err("EFF003", "cannot resume continuation while enclosing handler fiber is suspended");
+        }
+    }
+    if (!cont->owns_fiber || !cont->fiber || cont->fiber->state != DADO_FIBER_SUSPENDED) {
+        return dado_hard_err("EFF002", "effect continuation already resumed");
+    }
+    cont->used = 1u;
+    cont->owns_fiber = 0u;
+    DadoFiber* fiber = cont->fiber;
+    cont->fiber = NULL;
+    DadoEffHandler* h = cont->handler;
+    dado_eff_handler_retain(h);
+    fiber->resume_val = dado_retain(argv[0]);
+    DadoVal res = dado_fiber_drive(fiber, h);
+    dado_eff_handler_release(h);
+    return res;
+}
+
+static DadoVal dado_perform(const char* eff_canon, const char* op_name, int argc, const DadoVal* argv) {
+    if (!dado_step()) return dado_step_fault();
+    DadoEffActiveNode* node = dado_eff_handler_top;
+    DadoEffHandler* matched_h = NULL;
+    int matched_op = -1;
+    uint32_t matched_hof_depth = 0u;
+    while (node) {
+        DadoEffHandler* h = node->handler;
+        if (h && h->live) {
+            for (int i = 0; i < h->op_count; i++) {
+                if (strcmp(h->ops[i].eff_canon, eff_canon) == 0 &&
+                    strcmp(h->ops[i].op_name, op_name) == 0) {
+                    matched_h = h;
+                    matched_op = i;
+                    matched_hof_depth = node->hof_depth;
+                    break;
+                }
+            }
+            if (matched_h) break;
+        }
+        node = node->prev;
+    }
+    if (!matched_h) {
+        char msg[256];
+        const char* short_eff = eff_canon ? eff_canon : "";
+        const char* sep = strstr(short_eff, "::");
+        while (sep) {
+            short_eff = sep + 2;
+            sep = strstr(short_eff, "::");
+        }
+        snprintf(msg, sizeof(msg), "unhandled effect '%s.%s'", short_eff, op_name ? op_name : "");
+        return dado_hard_err("EFF001", msg);
+    }
+    if (matched_hof_depth < dado_hof_depth) {
+        return dado_hard_err("EFF003", "cannot suspend effect continuation across builtin HOF or isolation boundary");
+    }
+    DadoFiber* f = dado_cur_fiber;
+    if (!f) {
+        return dado_hard_err("EFF003", "cannot perform effect outside active handle block");
+    }
+    f->state = DADO_FIBER_SUSPENDED;
+    f->target_handler = matched_h;
+    f->perform_op_idx = matched_op;
+    f->perform_argc = argc;
+    f->perform_argv = argv;
+    f->saved_depth_delta = (dado_rt_depth >= f->entry_depth) ? (dado_rt_depth - f->entry_depth) : 1u;
+    dado_prop_err_active = false;
+    dado_fiber_switch_out(f);
+    DadoVal r = f->resume_val;
+    f->resume_val = DADO_VAL_NONE;
+    return r;
+}
+
+#endif /* DADO_EMBED_SELFHOST */
+
+/* ============================================================================
  * SECTION 5: Closures & Builtin Pure Functions (23 Canonical + Extended)
  * ============================================================================ */
 
@@ -5985,8 +6618,25 @@ static DadoVal dado_closure_call_ref(const DadoClosure* cl, int argc, const Dado
     return r;
 }
 
+static DadoVal dado_hof_call_ref(const DadoClosure* cl, int argc, const DadoVal* argv) {
+#ifndef DADO_EMBED_SELFHOST
+    dado_hof_depth++;
+#endif
+    DadoVal r = dado_closure_call_ref(cl, argc, argv);
+    dado_prop_err_active = false;
+#ifndef DADO_EMBED_SELFHOST
+    dado_hof_depth--;
+#endif
+    return r;
+}
+
 static DadoVal dado_closure_call(DadoVal cl_val, int argc, const DadoVal* argv) {
     if (dado_is_err(cl_val)) return cl_val;
+    if (dado_is_cont(cl_val)) {
+        DadoVal r = dado_cont_resume(dado_as_cont(cl_val), argc, argv);
+        dado_release(cl_val);
+        return r;
+    }
     if (!dado_is_closure(cl_val)) {
         dado_release(cl_val);
         return dado_hard_err("CAL001", "unknown callable target");
@@ -6023,6 +6673,10 @@ static DadoVal dado_bi_str(DadoVal v) {
         dado_write_handle_display(&b, dado_as_handle(v));
         dado_release(v);
         return dado_val_from_str(dado_str_from_buf(&b));
+    }
+    if (dado_is_cont(v)) {
+        dado_release(v);
+        return dado_val_str("<continuation>");
     }
     DadoBuf b;
     dado_buf_init(&b);
@@ -6136,7 +6790,7 @@ static DadoVal dado_bi_map(DadoVal xs, DadoVal cl) {
     DadoVal out = dado_val_list(l->len);
     DadoList* ol = dado_as_list(out);
     for (uint32_t i = 0; i < l->len; i++) {
-        DadoVal r = dado_closure_call_ref(c, 1, &l->items[i]);
+        DadoVal r = dado_hof_call_ref(c, 1, &l->items[i]);
         if (dado_is_err(r)) {
             dado_release(out); dado_release(xs); dado_release(cl);
             return r;
@@ -6165,7 +6819,7 @@ static DadoVal dado_bi_flat_map(DadoVal xs, DadoVal cl) {
     DadoVal out = dado_val_list(0);
     DadoList* ol = dado_as_list(out);
     for (uint32_t i = 0; i < l->len; i++) {
-        DadoVal r = dado_closure_call_ref(c, 1, &l->items[i]);
+        DadoVal r = dado_hof_call_ref(c, 1, &l->items[i]);
         if (dado_is_err(r)) {
             dado_release(out); dado_release(xs); dado_release(cl);
             return r;
@@ -6202,7 +6856,7 @@ static DadoVal dado_bi_filter_map(DadoVal xs, DadoVal cl) {
     DadoVal out = dado_val_list(0);
     DadoList* ol = dado_as_list(out);
     for (uint32_t i = 0; i < l->len; i++) {
-        DadoVal r = dado_closure_call_ref(c, 1, &l->items[i]);
+        DadoVal r = dado_hof_call_ref(c, 1, &l->items[i]);
         if (dado_is_err(r)) {
             dado_release(out); dado_release(xs); dado_release(cl);
             return r;
@@ -6231,7 +6885,7 @@ static DadoVal dado_bi_filter(DadoVal xs, DadoVal cl) {
     DadoVal out = dado_val_list(0);
     DadoList* ol = dado_as_list(out);
     for (uint32_t i = 0; i < l->len; i++) {
-        DadoVal r = dado_closure_call_ref(c, 1, &l->items[i]);
+        DadoVal r = dado_hof_call_ref(c, 1, &l->items[i]);
         if (dado_is_err(r)) {
             dado_release(out); dado_release(xs); dado_release(cl);
             return r;
@@ -6265,7 +6919,7 @@ static DadoVal dado_bi_fold(DadoVal xs, DadoVal init, DadoVal cl) {
     DadoVal acc = init;
     for (uint32_t i = 0; i < l->len; i++) {
         DadoVal args[2] = {acc, l->items[i]};
-        DadoVal r = dado_closure_call_ref(c, 2, args);
+        DadoVal r = dado_hof_call_ref(c, 2, args);
         dado_release(acc);
         if (dado_is_err(r)) {
             dado_release(xs); dado_release(cl);
@@ -6293,7 +6947,7 @@ static DadoVal dado_bi_any(DadoVal xs, DadoVal cl) {
     const DadoClosure* c = dado_as_closure(cl);
     bool fallible = c->has_try != 0u;
     for (uint32_t i = 0; i < l->len; i++) {
-        DadoVal r = dado_closure_call_ref(c, 1, &l->items[i]);
+        DadoVal r = dado_hof_call_ref(c, 1, &l->items[i]);
         if (dado_is_err(r)) { dado_release(xs); dado_release(cl); return r; }
         if (dado_is_ok(r)) { fallible = true; r = dado_unwrap_ok(r); }
         if (!dado_is_bool(r)) {
@@ -6321,7 +6975,7 @@ static DadoVal dado_bi_all(DadoVal xs, DadoVal cl) {
     const DadoClosure* c = dado_as_closure(cl);
     bool fallible = c->has_try != 0u;
     for (uint32_t i = 0; i < l->len; i++) {
-        DadoVal r = dado_closure_call_ref(c, 1, &l->items[i]);
+        DadoVal r = dado_hof_call_ref(c, 1, &l->items[i]);
         if (dado_is_err(r)) { dado_release(xs); dado_release(cl); return r; }
         if (dado_is_ok(r)) { fallible = true; r = dado_unwrap_ok(r); }
         if (!dado_is_bool(r)) {
@@ -6349,7 +7003,7 @@ static DadoVal dado_bi_find(DadoVal xs, DadoVal cl) {
     const DadoClosure* c = dado_as_closure(cl);
     bool fallible = c->has_try != 0u;
     for (uint32_t i = 0; i < l->len; i++) {
-        DadoVal r = dado_closure_call_ref(c, 1, &l->items[i]);
+        DadoVal r = dado_hof_call_ref(c, 1, &l->items[i]);
         if (dado_is_err(r)) { dado_release(xs); dado_release(cl); return r; }
         if (dado_is_ok(r)) { fallible = true; r = dado_unwrap_ok(r); }
         if (!dado_is_bool(r)) {
@@ -6380,7 +7034,7 @@ static DadoVal dado_bi_group_by(DadoVal xs, DadoVal cl) {
     DadoVal out = dado_val_rec();
     DadoRec* or_rec = dado_as_rec(out);
     for (uint32_t i = 0; i < l->len; i++) {
-        DadoVal kv = dado_closure_call_ref(c, 1, &l->items[i]);
+        DadoVal kv = dado_hof_call_ref(c, 1, &l->items[i]);
         if (dado_is_err(kv)) { dado_release(out); dado_release(xs); dado_release(cl); return kv; }
         if (dado_is_ok(kv)) { fallible = true; kv = dado_unwrap_ok(kv); }
         DadoVal ks = dado_to_str(kv);
@@ -6445,7 +7099,7 @@ static DadoVal dado_bi_sort_by(DadoVal xs, DadoVal by_cl, DadoVal desc_val) {
     if (l->len == 0) { dado_release(xs); dado_release(by_cl); return dado_val_list(0); }
     DadoSortPair* pairs = (DadoSortPair*)dado_malloc(dado_checked_mul_sz((size_t)l->len, sizeof(DadoSortPair)));
     for (uint32_t i = 0; i < l->len; i++) {
-        DadoVal k = dado_closure_call_ref(c, 1, &l->items[i]);
+        DadoVal k = dado_hof_call_ref(c, 1, &l->items[i]);
         if (dado_is_err(k)) {
             for (uint32_t j = 0; j < i; j++) {
                 dado_release(pairs[j].key);
@@ -6484,7 +7138,7 @@ static DadoVal dado_bi_sum(DadoVal xs, DadoVal by_opt) {
     double total_f = 0.0;
     bool is_float = false;
     for (uint32_t i = 0; i < l->len; i++) {
-        DadoVal v = c ? dado_closure_call_ref(c, 1, &l->items[i]) : dado_retain(l->items[i]);
+        DadoVal v = c ? dado_hof_call_ref(c, 1, &l->items[i]) : dado_retain(l->items[i]);
         if (dado_is_err(v)) { dado_release(xs); dado_release(by_opt); return v; }
         if (dado_is_int(v)) {
             int64_t iv = dado_as_int(v);
@@ -6691,7 +7345,7 @@ static DadoVal dado_list_count(DadoVal xs, DadoVal cl) {
     bool fallible = c->has_try != 0u;
     int64_t cnt = 0;
     for (uint32_t i = 0; i < l->len; i++) {
-        DadoVal r = dado_closure_call_ref(c, 1, &l->items[i]);
+        DadoVal r = dado_hof_call_ref(c, 1, &l->items[i]);
         if (dado_is_err(r)) { dado_release(xs); dado_release(cl); return r; }
         if (dado_is_ok(r)) { fallible = true; r = dado_unwrap_ok(r); }
         if (!dado_is_bool(r)) {
@@ -10801,6 +11455,10 @@ static DadoVal dado_check_out(DadoVal val, const char* out_desc) {
     if (dado_contains_handle(val)) {
         dado_release(val);
         return dado_hard_err("ISO005", "opaque handle cannot cross cell/wire boundary");
+    }
+    if (dado_contains_cont(val)) {
+        dado_release(val);
+        return dado_hard_err("EFF003", "effect continuation cannot cross cell/wire boundary");
     }
     if (dado_contains_closure(&val)) {
         dado_release(val);

@@ -1,6 +1,6 @@
 use crate::ast::{
-    Block, CellDecl, EnumVariant, Expr, ExprKind, FStrPart, FieldSpec, FnDecl, Module, PathSeg,
-    RecordEntry, Stmt, TypeDecl, TypeExpr, WireDecl,
+    Block, CellDecl, EffectDecl, EnumVariant, Expr, ExprKind, FStrPart, FieldSpec, FnDecl, Module,
+    PathSeg, RecordEntry, Stmt, TypeDecl, TypeExpr, WireDecl,
 };
 use crate::diag::{Diagnostic, RepairReceipt};
 use std::collections::{BTreeMap, HashMap};
@@ -40,6 +40,7 @@ impl SourceLoader for OsSourceLoader {
 #[derive(Debug, Clone, Default)]
 pub struct ModuleScope {
     pub types: BTreeMap<String, String>,
+    pub effects: BTreeMap<String, String>,
     pub fns: BTreeMap<String, String>,
     pub cells: BTreeMap<String, String>,
     pub wires: BTreeMap<String, String>,
@@ -70,6 +71,8 @@ pub struct Program {
     /// All type declarations keyed by canonical symbol key, with nested `TypeExpr::Named`
     /// already qualified using each type's declaring module scope.
     pub canon_types: BTreeMap<String, TypeDecl>,
+    /// All algebraic effect declarations keyed by canonical symbol key.
+    pub canon_effects: BTreeMap<String, (PathBuf, EffectDecl)>,
     /// All pure fn declarations keyed by canonical symbol key.
     pub canon_fns: BTreeMap<String, (PathBuf, FnDecl)>,
     /// All cell declarations keyed by canonical symbol key.
@@ -354,6 +357,15 @@ impl Program {
                     Self::qualify_expr_types(&mut arm.body, scope, bound_params);
                 }
             }
+            ExprKind::Handle { body, clauses } => {
+                Self::qualify_block_types(body, scope, bound_params);
+                for cl in clauses {
+                    if let Some(ck) = scope.effects.get(&cl.effect) {
+                        cl.effect = ck.clone();
+                    }
+                    Self::qualify_expr_types(&mut cl.body, scope, bound_params);
+                }
+            }
             ExprKind::Block(b) => {
                 Self::qualify_block_types(b, scope, bound_params);
             }
@@ -361,6 +373,17 @@ impl Program {
     }
 
     fn qualify_canon_decls(&mut self) {
+        for (mpath, eff) in self.canon_effects.values_mut() {
+            let Some(scope) = self.scopes.get(mpath) else {
+                continue;
+            };
+            for op in &mut eff.ops {
+                for (_, pty) in &mut op.params {
+                    *pty = Self::qualify_type_expr_bound(pty, scope, &[]);
+                }
+                op.ret_ty = Self::qualify_type_expr_bound(&op.ret_ty, scope, &[]);
+            }
+        }
         for (mpath, f) in self.canon_fns.values_mut() {
             let Some(scope) = self.scopes.get(mpath) else {
                 continue;
@@ -371,6 +394,11 @@ impl Program {
             if let Some(rt) = &mut f.ret_ty {
                 *rt = Self::qualify_type_expr_bound(rt, scope, &f.type_params);
             }
+            for eff_name in &mut f.effects {
+                if let Some(ck) = scope.effects.get(eff_name) {
+                    *eff_name = ck.clone();
+                }
+            }
             if f.extern_spec.is_none() {
                 Self::qualify_block_types(&mut f.body, scope, &f.type_params);
             }
@@ -379,6 +407,11 @@ impl Program {
             let Some(scope) = self.scopes.get(mpath) else {
                 continue;
             };
+            for (cap_name, _) in &mut c.caps {
+                if let Some(ck) = scope.effects.get(cap_name) {
+                    *cap_name = ck.clone();
+                }
+            }
             for inp in &mut c.inputs {
                 Self::qualify_field_spec_types(inp, scope, &[]);
             }
@@ -481,6 +514,7 @@ impl Program {
             modules: BTreeMap::new(),
             scopes: BTreeMap::new(),
             canon_types: BTreeMap::new(),
+            canon_effects: BTreeMap::new(),
             canon_fns: BTreeMap::new(),
             canon_cells: BTreeMap::new(),
             canon_wires: BTreeMap::new(),
@@ -574,6 +608,7 @@ impl Program {
     fn finalize_scopes(&mut self, loader: Option<&dyn SourceLoader>) {
         self.scopes.clear();
         self.canon_types.clear();
+        self.canon_effects.clear();
         self.canon_fns.clear();
         self.canon_cells.clear();
         self.canon_wires.clear();
@@ -649,6 +684,23 @@ impl Program {
                     self.canon_wires.insert(ck, (path.clone(), w.clone()));
                 }
             }
+            for e in &module.effects {
+                if scope.effects.contains_key(&e.name)
+                    || scope.types.contains_key(&e.name)
+                    || scope.has_callable(&e.name)
+                {
+                    self.diags.push(Diagnostic::error(
+                        "DUP001",
+                        &file_s,
+                        e.span,
+                        format!("duplicate effect definition '{}'", e.name),
+                    ));
+                } else {
+                    let ck = Self::canon_key(path, &e.name);
+                    scope.effects.insert(e.name.clone(), ck.clone());
+                    self.canon_effects.insert(ck, (path.clone(), e.clone()));
+                }
+            }
             self.scopes.insert(path.clone(), scope);
         }
 
@@ -690,10 +742,11 @@ impl Program {
                 };
                 for sym in &u.names {
                     let has_type = dep_mod.types.iter().any(|t| &t.name == sym);
+                    let has_effect = dep_mod.effects.iter().any(|e| &e.name == sym);
                     let has_fn = dep_mod.fns.iter().any(|f| &f.name == sym);
                     let has_cell = dep_mod.cells.iter().any(|c| &c.name == sym);
                     let has_wire = dep_mod.wires.iter().any(|w| &w.name == sym);
-                    if !has_type && !has_fn && !has_cell && !has_wire {
+                    if !has_type && !has_effect && !has_fn && !has_cell && !has_wire {
                         self.diags.push(Diagnostic::error(
                             "MOD003",
                             &file_s,
@@ -704,7 +757,7 @@ impl Program {
                     }
                     let target_ck = Self::canon_key(&target_path, sym);
                     if has_type {
-                        if scope.types.contains_key(sym) {
+                        if scope.types.contains_key(sym) || scope.effects.contains_key(sym) {
                             self.diags.push(Diagnostic::error(
                                 "DUP001",
                                 &file_s,
@@ -715,8 +768,23 @@ impl Program {
                             scope.types.insert(sym.clone(), target_ck.clone());
                         }
                     }
+                    if has_effect {
+                        if scope.effects.contains_key(sym)
+                            || scope.types.contains_key(sym)
+                            || scope.has_callable(sym)
+                        {
+                            self.diags.push(Diagnostic::error(
+                                "DUP001",
+                                &file_s,
+                                u.span,
+                                format!("duplicate imported effect '{}'", sym),
+                            ));
+                        } else {
+                            scope.effects.insert(sym.clone(), target_ck.clone());
+                        }
+                    }
                     if has_fn {
-                        if scope.has_callable(sym) {
+                        if scope.has_callable(sym) || scope.effects.contains_key(sym) {
                             self.diags.push(Diagnostic::error(
                                 "DUP001",
                                 &file_s,
@@ -728,7 +796,7 @@ impl Program {
                         }
                     }
                     if has_cell {
-                        if scope.has_callable(sym) {
+                        if scope.has_callable(sym) || scope.effects.contains_key(sym) {
                             self.diags.push(Diagnostic::error(
                                 "DUP001",
                                 &file_s,
@@ -740,7 +808,7 @@ impl Program {
                         }
                     }
                     if has_wire {
-                        if scope.has_callable(sym) {
+                        if scope.has_callable(sym) || scope.effects.contains_key(sym) {
                             self.diags.push(Diagnostic::error(
                                 "DUP001",
                                 &file_s,
@@ -778,6 +846,7 @@ impl Program {
     fn finalize_scopes_moving(&mut self, mut modules: BTreeMap<PathBuf, Module>) {
         self.scopes.clear();
         self.canon_types.clear();
+        self.canon_effects.clear();
         self.canon_fns.clear();
         self.canon_cells.clear();
         self.canon_wires.clear();
@@ -797,6 +866,7 @@ impl Program {
             file: String::new(),
             uses: Vec::new(),
             types: Vec::new(),
+            effects: Vec::new(),
             fns: Vec::new(),
             cells: Vec::new(),
             wires: Vec::new(),
@@ -905,6 +975,24 @@ impl Program {
                     self.canon_wires.insert(ck, (path.clone(), w));
                 }
             }
+            for e in std::mem::take(&mut module.effects) {
+                if scope.effects.contains_key(&e.name)
+                    || scope.types.contains_key(&e.name)
+                    || scope.has_callable(&e.name)
+                {
+                    self.diags.push(Diagnostic::error(
+                        "DUP001",
+                        &file_s,
+                        e.span,
+                        format!("duplicate effect definition '{}'", e.name),
+                    ));
+                } else {
+                    let ck = Self::canon_key(&path, &e.name);
+                    *decl_bits.entry(e.name.clone()).or_insert(0) |= 16;
+                    scope.effects.insert(e.name.clone(), ck.clone());
+                    self.canon_effects.insert(ck, (path.clone(), e));
+                }
+            }
             mod_uses.push((path.clone(), std::mem::take(&mut module.uses)));
             mod_types.push((path.clone(), std::mem::take(&mut module.types)));
             declared_syms.insert(path.clone(), (decl_bits,));
@@ -947,7 +1035,7 @@ impl Program {
                     }
                     let target_ck = Self::canon_key(&target_path, sym);
                     if (bits & 1) != 0 {
-                        if scope.types.contains_key(sym) {
+                        if scope.types.contains_key(sym) || scope.effects.contains_key(sym) {
                             self.diags.push(Diagnostic::error(
                                 "DUP001",
                                 &file_s,
@@ -958,8 +1046,23 @@ impl Program {
                             scope.types.insert(sym.clone(), target_ck.clone());
                         }
                     }
+                    if (bits & 16) != 0 {
+                        if scope.effects.contains_key(sym)
+                            || scope.types.contains_key(sym)
+                            || scope.has_callable(sym)
+                        {
+                            self.diags.push(Diagnostic::error(
+                                "DUP001",
+                                &file_s,
+                                u.span,
+                                format!("duplicate imported effect '{}'", sym),
+                            ));
+                        } else {
+                            scope.effects.insert(sym.clone(), target_ck.clone());
+                        }
+                    }
                     if (bits & 2) != 0 {
-                        if scope.has_callable(sym) {
+                        if scope.has_callable(sym) || scope.effects.contains_key(sym) {
                             self.diags.push(Diagnostic::error(
                                 "DUP001",
                                 &file_s,
@@ -971,7 +1074,7 @@ impl Program {
                         }
                     }
                     if (bits & 4) != 0 {
-                        if scope.has_callable(sym) {
+                        if scope.has_callable(sym) || scope.effects.contains_key(sym) {
                             self.diags.push(Diagnostic::error(
                                 "DUP001",
                                 &file_s,
@@ -983,7 +1086,7 @@ impl Program {
                         }
                     }
                     if (bits & 8) != 0 {
-                        if scope.has_callable(sym) {
+                        if scope.has_callable(sym) || scope.effects.contains_key(sym) {
                             self.diags.push(Diagnostic::error(
                                 "DUP001",
                                 &file_s,

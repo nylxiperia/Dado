@@ -564,6 +564,11 @@ fn collect_call_targs_expr(e: any, cur_mod: str, scopes: map<str, any>, bound_tp
     for a in v.arms { out = collect_call_targs_expr(a.body, cur_mod, scopes, bound_tparams, out) }
     ret out
   }
+  if tag == "Handle" {
+    out = collect_call_targs_block(v.body, cur_mod, scopes, bound_tparams, out)
+    for cl in v.clauses { out = collect_call_targs_expr(cl.body, cur_mod, scopes, bound_tparams, out) }
+    ret out
+  }
   if tag == "Block" { ret collect_call_targs_block(v, cur_mod, scopes, bound_tparams, out) }
   out
 }
@@ -640,6 +645,7 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
 
   // First pass: local declarations per module + global deterministic Named type table
   let mut local_types: map<str, any> = {}
+  let mut local_effects: map<str, any> = {}
   let mut local_fns: map<str, any> = {}
   let mut local_cells: map<str, any> = {}
   let mut local_wires: map<str, any> = {}
@@ -668,6 +674,19 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
       ts[tnm] = tentry
     }
     local_types[mk] = ts
+
+    let mut es: map<str, any> = {}
+    for e in (m["effects"] ?? []) {
+      let enm = str(e.name)
+      let mut ops_map: map<str, any> = {}
+      for op in (e["ops"] ?? []) {
+        let mut pnames: list<str> = []
+        for p in op.params { pnames.push(str(p[0])) }
+        ops_map[str(op.name)] = { name: str(op.name), params: pnames }
+      }
+      es[enm] = { mod: mk, mod_id: id, name: enm, canon: f"m{id}::{enm}", ops: ops_map }
+    }
+    local_effects[mk] = es
 
     let mut fs: map<str, any> = {}
     for f in m.fns {
@@ -701,6 +720,7 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
   let mut scopes: map<str, any> = {}
   for mk in mod_keys {
     let mut ts: map<str, any> = { ...local_types[mk] }
+    let mut es: map<str, any> = { ...local_effects[mk] }
     let mut fs: map<str, any> = { ...local_fns[mk] }
     let mut cs: map<str, any> = { ...local_cells[mk] }
     let mut ws: map<str, any> = { ...local_wires[mk] }
@@ -709,12 +729,14 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
       for dep in module_deps[mk] {
         let tgt = str(dep.target)
         let d_ts = local_types[tgt]
+        let d_es = local_effects[tgt]
         let d_fs = local_fns[tgt]
         let d_cs = local_cells[tgt]
         let d_ws = local_wires[tgt]
         for sym in dep.names {
           let sn = str(sym)
           if d_ts != none && d_ts[sn] != none && ts[sn] == none { ts[sn] = d_ts[sn] }
+          if d_es != none && d_es[sn] != none && es[sn] == none { es[sn] = d_es[sn] }
           if d_fs != none && d_fs[sn] != none && fs[sn] == none { fs[sn] = d_fs[sn] }
           if d_cs != none && d_cs[sn] != none && cs[sn] == none { cs[sn] = d_cs[sn] }
           if d_ws != none && d_ws[sn] != none && ws[sn] == none { ws[sn] = d_ws[sn] }
@@ -722,7 +744,7 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
       }
     }
 
-    scopes[mk] = { mod_id: mod_ids[mk], types: ts, fns: fs, cells: cs, wires: ws, tagged_enums: {} }
+    scopes[mk] = { mod_id: mod_ids[mk], types: ts, effects: es, fns: fs, cells: cs, wires: ws, tagged_enums: {} }
   }
 
   // Populate canonically qualified type bodies (preserving bound TypeVars!)
@@ -1534,6 +1556,16 @@ fn scan_generic_cands_expr(e: any, cur_mod: str, idx: any, svars: map<str, str>,
     }
     ret gen_cands
   }
+  if tag == "Handle" {
+    gen_cands = scan_generic_cands_block(v.body, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    for cl in v.clauses {
+      let mut csv = svars
+      for p in (cl["params"] ?? []) { csv.remove(str(p)) }
+      csv.remove(str(cl.resume))
+      gen_cands = scan_generic_cands_expr(cl.body, cur_mod, idx, csv, ufns, gen_cands, cur_tsubst)
+    }
+    ret gen_cands
+  }
   if tag == "Block" { ret scan_generic_cands_block(v, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
   gen_cands
 }
@@ -1605,6 +1637,7 @@ fn analyze_unboxed_fns(modules: any, idx: any) -> any {
     for f in m.fns {
       if f["extern_spec"] != none { continue }
       if (f["type_params"] ?? []).len > 0 { continue }
+      if (f["effects"] ?? []).len > 0 { continue }
       let rpt = prim_ty_of(f.ret_ty, mk, idx)
       if rpt == none { continue }
       let mut ptys: list<str> = []
@@ -2229,6 +2262,12 @@ fn expr_has_try(e: any) -> bool {
     for a in mv.arms { if expr_has_try(a.body) { ret true } }
     ret false
   }
+  if tag == "Handle" {
+    let hv = e.kind["Handle"]
+    if block_has_try(hv.body) { ret true }
+    for cl in hv.clauses { if expr_has_try(cl.body) { ret true } }
+    ret false
+  }
   if tag == "Block" { ret block_has_try(e.kind["Block"]) }
   false
 }
@@ -2375,6 +2414,17 @@ fn collect_free_in_expr(e: any, bound: map<str, bool>, avail: map<str, str>, out
     }
     ret out
   }
+  if tag == "Handle" {
+    let hv = e.kind["Handle"]
+    out = collect_free_in_block(hv.body, bound, avail, out)
+    for cl in hv.clauses {
+      let mut nb = bound
+      for p in (cl["params"] ?? []) { nb[str(p)] = true }
+      if str(cl.resume) != "_" { nb[str(cl.resume)] = true }
+      out = collect_free_in_expr(cl.body, nb, avail, out)
+    }
+    ret out
+  }
   if tag == "Block" { ret collect_free_in_block(e.kind["Block"], bound, avail, out) }
   out
 }
@@ -2480,7 +2530,7 @@ fn expr_can_mut_local(e: any) -> bool {
   if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Ident" || tag == "Lambda" {
     ret false
   }
-  if tag == "Pop" || tag == "Remove" || tag == "Block" || tag == "If" || tag == "Match" {
+  if tag == "Pop" || tag == "Remove" || tag == "Block" || tag == "If" || tag == "Match" || tag == "Handle" {
     ret true
   }
   if tag == "Unary" { ret expr_can_mut_local(e.kind["Unary"].expr) }
@@ -2566,7 +2616,7 @@ fn expr_inline_cost(e: any) -> int {
   if e == none { ret 0 }
   let tag = expr_tag(e)
   if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Ident" { ret 0 }
-  if tag == "Lambda" { ret 100 }
+  if tag == "Lambda" || tag == "Handle" { ret 100 }
   if tag == "If" {
     let iv = e.kind["If"]
     let mut c = 1 + expr_inline_cost(iv.cond) + block_inline_cost(iv.then_block)
@@ -2643,6 +2693,12 @@ fn expr_calls_name(e: any, fn_name: str) -> bool {
     for a in mv.arms { if expr_calls_name(a.body, fn_name) { ret true } }
     ret false
   }
+  if tag == "Handle" {
+    let hv = e.kind["Handle"]
+    if block_calls_name(hv.body, fn_name) { ret true }
+    for cl in hv.clauses { if expr_calls_name(cl.body, fn_name) { ret true } }
+    ret false
+  }
   if tag == "Block" { ret block_calls_name(e.kind["Block"], fn_name) }
   if tag == "List" {
     for x in e.kind["List"] { if expr_calls_name(x, fn_name) { ret true } }
@@ -2703,6 +2759,17 @@ fn emit_clear_live_tmps(st: any, base_live: any, skip_id: int) -> str {
     i = i + 1
   }
   txt.join(items: parts, sep: "")
+}
+
+fn emit_prop_err_check(tmp_name: str, tmp_id: int, ctx: any, st: any) -> str {
+  if ctx.err_label != "" {
+    let clr = emit_clear_live_tmps(st, ctx.err_base_tmps, tmp_id)
+    ret f"  if (dado_is_soft_err({tmp_name}) && dado_take_prop_err()) {{ dado_assign(&d_prop_err, dado_move(&{tmp_name}));\n{clr}    goto {ctx.err_label}; }}\n"
+  }
+  if ctx["in_handle_fn"] ?? false {
+    ret f"  if (dado_is_soft_err({tmp_name}) && dado_take_prop_err()) {{ dado_set_prop_err(true); d_ret = dado_move(&{tmp_name}); goto cleanup; }}\n"
+  }
+  f"  if (dado_is_soft_err({tmp_name}) && dado_take_prop_err()) {{ d_ret = dado_move(&{tmp_name}); goto cleanup; }}\n"
 }
 
 fn alloc_tmp(st: any) -> any {
@@ -2869,8 +2936,76 @@ fn emit_call_impl(callee: any, type_arg: any, type_args: list<any>, args: list<a
           ret { code: txt.join(items: parts, sep: ""), tmp_id: rt.id, tmp_name: rt.name, st: }
         }
 
-        // TaggedEnum.Variant(payload)
+        // Algebraic Effect Operation: Eff.op(...)
         let cur_sc = ctx.idx.scopes[ctx.cur_mod]
+        if cur_sc != none && cur_sc.effects[pack] != none {
+          let einfo = cur_sc.effects[pack]
+          let op_info = einfo.ops[field]
+          if op_info == none {
+            for at in arg_tmps {
+              parts.push(f"  dado_release({at.tname}); {at.tname} = dado_none();\n")
+              st = free_tmp(st, at.tid)
+            }
+            if has_pipe {
+              parts.push(f"  dado_release({pipe_tmp.tname}); {pipe_tmp.tname} = dado_none();\n")
+              st = free_tmp(st, pipe_tmp.tid)
+            }
+            let rt = alloc_tmp(st)
+            st = rt.st
+            parts.push(f"  d_ret = dado_hard_err(\"EFF001\", {c_str_lit(f"unknown effect op '{pack}.{field}'")}); goto cleanup;\n")
+            ret { code: txt.join(items: parts, sep: ""), tmp_id: rt.id, tmp_name: rt.name, st: }
+          }
+          let mut named_map: map<str, any> = {}
+          let mut pos_list: list<any> = []
+          for at in arg_tmps {
+            if at.name != none {
+              named_map[str(at.name)] = at
+            } else {
+              pos_list.push(at)
+            }
+          }
+          let mut ordered_exprs: list<str> = []
+          let mut p_idx = 0
+          let mut pos_c = 0
+          for pnm in op_info.params {
+            let mut src = named_map[str(pnm)]
+            if src == none && p_idx == 0 && has_pipe {
+              src = pipe_tmp
+            }
+            if src == none && pos_c < pos_list.len {
+              src = pos_list[pos_c]
+              pos_c = pos_c + 1
+            }
+            if src != none {
+              ordered_exprs.push(str(src.tname))
+            } else {
+              ordered_exprs.push("dado_none()")
+            }
+            p_idx = p_idx + 1
+          }
+          let rt = alloc_tmp(st)
+          st = rt.st
+          if ordered_exprs.len == 0 {
+            parts.push(f"  {rt.name} = dado_perform({c_str_lit(str(einfo.canon))}, {c_str_lit(field)}, 0, NULL);\n")
+          } else {
+            let lb = alloc_lbl(st)
+            st = lb.st
+            let arr_s = txt.join(items: ordered_exprs, sep: ", ")
+            parts.push(f"  {{ DadoVal d_eav_{lb.id}[{ordered_exprs.len}] = {{ {arr_s} }}; {rt.name} = dado_perform({c_str_lit(str(einfo.canon))}, {c_str_lit(field)}, {ordered_exprs.len}, d_eav_{lb.id}); }}\n")
+          }
+          for at in arg_tmps {
+            parts.push(f"  dado_release({at.tname}); {at.tname} = dado_none();\n")
+            st = free_tmp(st, at.tid)
+          }
+          if has_pipe {
+            parts.push(f"  dado_release({pipe_tmp.tname}); {pipe_tmp.tname} = dado_none();\n")
+            st = free_tmp(st, pipe_tmp.tid)
+          }
+          parts.push(f"  if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n")
+          ret { code: txt.join(items: parts, sep: ""), tmp_id: rt.id, tmp_name: rt.name, st: }
+        }
+
+        // TaggedEnum.Variant(payload)
         if cur_sc != none && !((ctx.bound_tparams ?? {})[pack] ?? false) && (cur_sc.tagged_enums[pack] ?? false) {
           let payload_src = if arg_tmps.len > 0 { arg_tmps[0] } else if has_pipe { pipe_tmp } else { none }
           let vs = intern_str(st, field)
@@ -3233,13 +3368,15 @@ fn emit_call_impl(callee: any, type_arg: any, type_args: list<any>, args: list<a
         }
         let fast_cond = if cond_parts.len > 0 { txt.join(items: cond_parts, sep: " && ") } else { "true" }
         let fb_unused = txt.join(items: unused_rels, sep: "")
-        parts.push(f"  if ({fast_cond}) {{\n" + txt.join(items: unbox_lines, sep: "") + f"    dado_assign(&d_err, dado_none());\n    {rcty} u_res = {gs.c_name}({uca});\n    if (dado_is_err(d_err)) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    {rt.name} = {box_res};\n  }} else {{\n{fb_unused}    {rt.name} = {finfo.c_name}({ca});\n    if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n  }}\n")
+        let prop_chk = emit_prop_err_check(rt.name, rt.id, ctx, st)
+        parts.push(f"  if ({fast_cond}) {{\n" + txt.join(items: unbox_lines, sep: "") + f"    dado_assign(&d_err, dado_none());\n    {rcty} u_res = {gs.c_name}({uca});\n    if (dado_is_err(d_err)) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    {rt.name} = {box_res};\n  }} else {{\n{fb_unused}    {rt.name} = {finfo.c_name}({ca});\n    if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n{prop_chk}  }}\n")
         ret { code: txt.join(items: parts, sep: ""), tmp_id: rt.id, tmp_name: rt.name, st: }
       }
 
       for ur in unused_rels { parts.push(ur) }
       parts.push(f"  {rt.name} = {finfo.c_name}({ca});\n")
       parts.push(f"  if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n")
+      parts.push(emit_prop_err_check(rt.name, rt.id, ctx, st))
       ret { code: txt.join(items: parts, sep: ""), tmp_id: rt.id, tmp_name: rt.name, st: }
     }
   }
@@ -3250,6 +3387,7 @@ fn emit_call_impl(callee: any, type_arg: any, type_args: list<any>, args: list<a
   parts.push(cr.code)
 
   let mut pos_tmps: list<any> = []
+  if has_pipe { pos_tmps.push(pipe_tmp) }
   for at in arg_tmps {
     if at.name == none { pos_tmps.push(at) }
   }
@@ -3276,6 +3414,7 @@ fn emit_call_impl(callee: any, type_arg: any, type_args: list<any>, args: list<a
   }
   st = free_tmp(st, cr.tmp_id)
   parts.push(f"  if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n")
+  parts.push(emit_prop_err_check(rt.name, rt.id, ctx, st))
   { code: txt.join(items: parts, sep: ""), tmp_id: rt.id, tmp_name: rt.name, st: }
 }
 
@@ -3511,6 +3650,9 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
           let clr = emit_clear_live_tmps(st, ctx.err_base_tmps, cr.tmp_id)
           parts.push(f"  if (dado_is_hard_err({cr.tmp_name})) {{ d_ret = dado_move(&{cr.tmp_name}); goto cleanup; }}\n")
           parts.push(f"  if (dado_is_err({cr.tmp_name})) {{ dado_assign(&d_prop_err, dado_move(&{cr.tmp_name}));\n{clr}    goto {ctx.err_label}; }}\n")
+        } else if ctx["in_handle_fn"] ?? false {
+          parts.push(f"  if (dado_is_hard_err({cr.tmp_name})) {{ d_ret = dado_move(&{cr.tmp_name}); goto cleanup; }}\n")
+          parts.push(f"  if (dado_is_err({cr.tmp_name})) {{ dado_set_prop_err(true); d_ret = dado_move(&{cr.tmp_name}); goto cleanup; }}\n")
         } else {
           parts.push(f"  if (dado_is_err({cr.tmp_name})) {{ d_ret = dado_move(&{cr.tmp_name}); goto cleanup; }}\n")
         }
@@ -3630,7 +3772,7 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
       _ => "dado_mod"
     }
     let lbr0 = try_borrow_expr(b.left, ctx, st)
-    let use_lb = lbr0.ok && (!lbr0.is_ident || !expr_can_mut_local(b.right))
+    let use_lb = lbr0.ok && (!lbr0.is_ident || (!expr_can_mut_local(b.right) && !txt.starts_with(text: str(lbr0.expr), prefix: "(*(")))
     if use_lb { st = lbr0.st }
     let rbr = try_borrow_expr(b.right, ctx, st)
     if rbr.ok { st = rbr.st }
@@ -3717,7 +3859,7 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
   if tag == "Index" {
     let ix = e.kind["Index"]
     let tb0 = try_borrow_expr(ix.target, ctx, st)
-    let use_tb = tb0.ok && (!tb0.is_ident || !expr_can_mut_local(ix.index))
+    let use_tb = tb0.ok && (!tb0.is_ident || (!expr_can_mut_local(ix.index) && !txt.starts_with(text: str(tb0.expr), prefix: "(*(")))
     if use_tb { st = tb0.st }
     let ib = try_borrow_expr(ix.index, ctx, st)
     if ib.ok { st = ib.st }
@@ -3846,6 +3988,9 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
       let clr = emit_clear_live_tmps(st, ctx.err_base_tmps, ir.tmp_id)
       parts.push(f"  if (dado_is_hard_err({ir.tmp_name})) {{ d_ret = dado_move(&{ir.tmp_name}); goto cleanup; }}\n")
       parts.push(f"  if (dado_is_err({ir.tmp_name})) {{ dado_assign(&d_prop_err, dado_move(&{ir.tmp_name}));\n{clr}    goto {ctx.err_label}; }}\n")
+    } else if ctx["in_handle_fn"] ?? false {
+      parts.push(f"  if (dado_is_hard_err({ir.tmp_name})) {{ d_ret = dado_move(&{ir.tmp_name}); goto cleanup; }}\n")
+      parts.push(f"  if (dado_is_err({ir.tmp_name})) {{ dado_set_prop_err(true); d_ret = dado_move(&{ir.tmp_name}); goto cleanup; }}\n")
     } else {
       parts.push(f"  if (dado_is_err({ir.tmp_name})) {{ d_ret = dado_move(&{ir.tmp_name}); goto cleanup; }}\n")
     }
@@ -4123,6 +4268,172 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
     ret { code: txt.join(items: parts, sep: ""), tmp_id: rt.id, tmp_name: rt.name, st: }
   }
 
+  if tag == "Handle" {
+    let hv = e.kind["Handle"]
+    let cur_sc = ctx.idx.scopes[ctx.cur_mod]
+    let hid = st.next_cl
+    let hb_fn = f"d_hbody_{hid}"
+    let hc_fn = f"d_hclause_{hid}"
+    let hb_struct = f"DadoHBodyEnv_{hid}"
+    let hc_struct = f"DadoHClauseEnv_{hid}"
+
+    // 1. Collect read-only captures for handle body fiber
+    let body_free = collect_free_in_block(hv.body, {}, ctx.vars, {})
+    let body_caps = keys(body_free) |> sort_by(by: k => k)
+
+    let mut bst = mk_fn_state(hid + 1, st.str_pool_map, st.str_pool_list)
+    let mut bvars: map<str, str> = {}
+    let mut b_init: list<str> = []
+    if body_caps.len > 0 {
+      b_init.push(f"  const {hb_struct}* d_be = (const {hb_struct}*)d_raw_env;\n")
+      let mut bi = 0
+      for cn in body_caps {
+        let la = alloc_loc(bst, cn)
+        bst = la.st
+        bvars[cn] = la.name
+        b_init.push(f"  dado_assign(&{la.name}, dado_retain(d_be->v_{bi}));\n")
+        bi = bi + 1
+      }
+    } else {
+      b_init.push("  (void)d_raw_env;\n")
+    }
+    let bctx = { cur_mod: ctx.cur_mod, idx: ctx.idx, vars: bvars, scalar_vars: {}, bound_tparams: ctx.bound_tparams ?? {}, ufns: ctx.ufns, gen_specs: ctx.gen_specs, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: true, in_handle_fn: true }
+    let br = emit_block(hv.body, bctx, bst, true)
+    bst = br.st
+    let hb_sig = f"static DadoVal {hb_fn}(void* d_raw_env)"
+    let hb_decls = emit_slot_decls(bst)
+    let hb_rels = emit_slot_releases(bst, [])
+    let hb_cleanup_lbl = if txt.contains(text: br.code, sub: "goto cleanup;") { "cleanup: ;\n" } else { "" }
+    let hb_def = f"{hb_sig} {{\n{hb_decls}" + txt.join(items: b_init, sep: "") + f"{br.code}  d_ret = dado_move(&{br.tmp_name});\n{hb_cleanup_lbl}{hb_rels}  return d_ret;\n}}\n"
+
+    // 2. Collect mutable pointer captures for handle clauses (direct access to outer same-frame let mut)
+    let mut cl_free: map<str, bool> = {}
+    for cl in hv.clauses {
+      let mut cb: map<str, bool> = {}
+      for p in (cl["params"] ?? []) { cb[str(p)] = true }
+      if str(cl.resume) != "_" { cb[str(cl.resume)] = true }
+      cl_free = collect_free_in_expr(cl.body, cb, ctx.vars, cl_free)
+    }
+    let cl_caps = keys(cl_free) |> sort_by(by: k => k)
+
+    let mut cst = mk_fn_state(bst.next_cl, bst.str_pool_map, bst.str_pool_list)
+    let mut base_cvars: map<str, str> = {}
+    let mut c_hdr: list<str> = []
+    c_hdr.push("  (void)d_raw_env; (void)d_op_idx; (void)d_argc; (void)d_argv; (void)d_resume;\n")
+    if cl_caps.len > 0 {
+      c_hdr.push(f"  {hc_struct}* d_ce = ({hc_struct}*)d_raw_env;\n  (void)d_ce;\n")
+      let mut ci = 0
+      for cn in cl_caps {
+        base_cvars[cn] = f"(*(d_ce->p_{ci}))"
+        ci = ci + 1
+      }
+    }
+    let mut case_parts: list<str> = []
+    case_parts.push("  switch (d_op_idx) {\n")
+    let mut cl_i = 0
+    for cl in hv.clauses {
+      let mut cvars: map<str, str> = { ...base_cvars }
+      let mut bind_lines: list<str> = []
+      let mut pi = 0
+      for pn in (cl["params"] ?? []) {
+        let pns = str(pn)
+        if pns != "_" {
+          let la = alloc_loc(cst, pns)
+          cst = la.st
+          cvars[pns] = la.name
+          bind_lines.push(f"      dado_assign(&{la.name}, ({pi} < d_argc) ? dado_retain(d_argv[{pi}]) : dado_none());\n")
+        }
+        pi = pi + 1
+      }
+      let rnm = str(cl.resume)
+      if rnm != "_" {
+        let lr = alloc_loc(cst, rnm)
+        cst = lr.st
+        cvars[rnm] = lr.name
+        bind_lines.push(f"      dado_assign(&{lr.name}, dado_retain(d_resume));\n")
+      }
+      let cctx = { cur_mod: ctx.cur_mod, idx: ctx.idx, vars: cvars, scalar_vars: {}, bound_tparams: ctx.bound_tparams ?? {}, ufns: ctx.ufns, gen_specs: ctx.gen_specs, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: true, in_handle_fn: true }
+      let cr = emit_expr(cl.body, cctx, cst)
+      cst = cr.st
+      case_parts.push(f"    case {cl_i}: {{\n" + txt.join(items: bind_lines, sep: "") + f"{cr.code}      d_ret = dado_move(&{cr.tmp_name});\n      goto cleanup;\n    }}\n")
+      cst = free_tmp(cst, cr.tmp_id)
+      cl_i = cl_i + 1
+    }
+    case_parts.push("    default: ;\n      d_ret = dado_hard_err(\"EFF001\", \"unknown handle clause\");\n      goto cleanup;\n  }\n")
+
+    let hc_sig = f"static DadoVal {hc_fn}(void* d_raw_env, int d_op_idx, int d_argc, const DadoVal* d_argv, DadoVal d_resume)"
+    let hc_decls = emit_slot_decls(cst)
+    let hc_rels = emit_slot_releases(cst, [])
+    let hc_def = f"{hc_sig} {{\n{hc_decls}" + txt.join(items: c_hdr, sep: "") + "  if (!dado_enter_frame()) { d_ret = dado_depth_fault(); goto cleanup_noframe; }\n" + txt.join(items: case_parts, sep: "") + f"cleanup: ;\n  dado_leave_frame();\ncleanup_noframe: ;\n{hc_rels}  return d_ret;\n}}\n"
+
+    // 3. Emit struct typedefs + forward decls + definitions into outer state
+    let mut all_fwds: list<str> = st.cl_fwds
+    if body_caps.len > 0 {
+      let mut bf: list<str> = []
+      let mut bi = 0
+      while bi < body_caps.len {
+        bf.push(f"DadoVal v_{bi};")
+        bi = bi + 1
+      }
+      all_fwds.push(f"typedef struct {hb_struct} {{ " + txt.join(items: bf, sep: " ") + f" }} {hb_struct};\n")
+    }
+    if cl_caps.len > 0 {
+      let mut cf: list<str> = []
+      let mut ci = 0
+      while ci < cl_caps.len {
+        cf.push(f"DadoVal* p_{ci};")
+        ci = ci + 1
+      }
+      all_fwds.push(f"typedef struct {hc_struct} {{ " + txt.join(items: cf, sep: " ") + f" }} {hc_struct};\n")
+    }
+    for f in bst.cl_fwds { all_fwds.push(f) }
+    for f in cst.cl_fwds { all_fwds.push(f) }
+    all_fwds.push(f"{hb_sig};\n")
+    all_fwds.push(f"{hc_sig};\n")
+
+    let mut all_cls: list<str> = st.closures
+    for d in bst.closures { all_cls.push(d) }
+    for d in cst.closures { all_cls.push(d) }
+    all_cls.push(hb_def)
+    all_cls.push(hc_def)
+    st = { ...st, next_cl: cst.next_cl, cl_fwds: all_fwds, closures: all_cls, str_pool_map: cst.str_pool_map, str_pool_list: cst.str_pool_list }
+
+    // 4. Emit call to dado_handle_run at expression site
+    let rt = alloc_tmp(st)
+    st = rt.st
+    let lb = alloc_lbl(st)
+    st = lb.st
+    let mut call_parts: list<str> = []
+    call_parts.push("  {\n")
+    let mut b_env_arg = "NULL"
+    if body_caps.len > 0 {
+      let mut bv_inits: list<str> = []
+      for cn in body_caps { bv_inits.push(str(ctx.vars[cn])) }
+      call_parts.push(f"    {hb_struct} d_hbe_{lb.id} = {{ " + txt.join(items: bv_inits, sep: ", ") + " };\n")
+      b_env_arg = f"&d_hbe_{lb.id}"
+    }
+    let mut c_env_arg = "NULL"
+    if cl_caps.len > 0 {
+      let mut cv_inits: list<str> = []
+      for cn in cl_caps { cv_inits.push(f"&{ctx.vars[cn]}") }
+      call_parts.push(f"    {hc_struct} d_hce_{lb.id} = {{ " + txt.join(items: cv_inits, sep: ", ") + " };\n")
+      c_env_arg = f"&d_hce_{lb.id}"
+    }
+    let mut op_specs: list<str> = []
+    for cl in hv.clauses {
+      let ename = str(cl.effect)
+      let einfo = if cur_sc != none { cur_sc.effects[ename] } else { none }
+      let ecanon = if einfo != none { str(einfo.canon) } else { ename }
+      op_specs.push(f"{{ {c_str_lit(ecanon)}, {c_str_lit(str(cl.op))} }}")
+    }
+    call_parts.push(f"    static const DadoEffOpSpec d_hops_{lb.id}[{op_specs.len}] = {{ " + txt.join(items: op_specs, sep: ", ") + " };\n")
+    call_parts.push(f"    {rt.name} = dado_handle_run({hb_fn}, {b_env_arg}, {hc_fn}, {c_env_arg}, d_hops_{lb.id}, {op_specs.len});\n")
+    call_parts.push("  }\n")
+    call_parts.push(f"  if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n")
+    call_parts.push(emit_prop_err_check(rt.name, rt.id, ctx, st))
+    ret { code: txt.join(items: call_parts, sep: ""), tmp_id: rt.id, tmp_name: rt.name, st: }
+  }
+
   if tag == "Block" {
     ret emit_block(e.kind["Block"], ctx, st, true)
   }
@@ -4184,7 +4495,7 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
       if expr_tag(av.value) == "Binary" {
         let bv = av.value.kind["Binary"]
         let bop = str(bv.op)
-        if (bop == "Add" || bop == "Sub") && expr_tag(bv.left) == "Ident" && str(bv.left.kind["Ident"]) == aname && !expr_can_mut_local(bv.right) {
+        if (bop == "Add" || bop == "Sub") && expr_tag(bv.left) == "Ident" && str(bv.left.kind["Ident"]) == aname && !expr_can_mut_local(bv.right) && !txt.starts_with(text: str(root), prefix: "(*(") {
           let rfn = if bop == "Add" { "dado_add" } else { "dado_sub" }
           let rb = try_borrow_expr(bv.right, ctx, st)
           if rb.ok && !(rb.is_ident && rb.ident_name == aname) {
@@ -4671,9 +4982,10 @@ fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, ufns: map<str, any>, gen_sp
   let mut scalar_vars: map<str, str> = {}
   let mut bind_parts: list<str> = []
 
-  // Hard isolation ISO004 / ISO005: reject closures and opaque handles entering cell/wire boundary
+  // Hard isolation ISO004 / ISO005 / EFF003: reject closures, handles, and continuations entering cell/wire boundary
   bind_parts.push("  if (dado_contains_closure(&p_in)) { d_ret = dado_hard_err(\"ISO004\", \"cannot pass closure across cell/wire boundary\"); goto cleanup; }\n")
   bind_parts.push("  if (dado_contains_handle(p_in)) { d_ret = dado_hard_err(\"ISO005\", \"opaque handle cannot cross cell/wire boundary\"); goto cleanup; }\n")
+  bind_parts.push("  if (dado_contains_cont(p_in)) { d_ret = dado_hard_err(\"EFF003\", \"effect continuation cannot cross cell/wire boundary\"); goto cleanup; }\n")
 
   for spec in uinfo.inputs {
     let nm = str(spec.name)
@@ -4732,7 +5044,7 @@ fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, ufns: map<str, any>, gen_sp
   let bind_code = txt.join(items: bind_parts, sep: "")
   let has_cleanup = txt.contains(text: bind_code, sub: "goto cleanup;") || txt.contains(text: br.code, sub: "goto cleanup;")
   let cleanup_lbl = if has_cleanup { "cleanup: ;\n" } else { "" }
-  let def = f"{sig} {{\n{decls}  if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup_noframe; }}\n  if (!dado_enter_frame()) {{ d_ret = dado_depth_fault(); goto cleanup_noframe; }}\n{bind_code}{br.code}  d_ret = dado_move(&{br.tmp_name});\n{cleanup_lbl}  if (dado_is_ok(d_ret)) {{ d_ret = dado_unwrap_ok(d_ret); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_handle(d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"ISO005\", \"opaque handle cannot cross cell/wire boundary\"); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_closure(&d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"ISO004\", \"cannot return closure across cell/wire boundary\"); }}\n{out_check_c}  dado_leave_frame();\ncleanup_noframe: ;\n{rels}  return d_ret;\n}}\n"
+  let def = f"{sig} {{\n{decls}  if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup_noframe; }}\n  if (!dado_enter_frame()) {{ d_ret = dado_depth_fault(); goto cleanup_noframe; }}\n  dado_enter_isolation();\n{bind_code}{br.code}  d_ret = dado_move(&{br.tmp_name});\n{cleanup_lbl}  dado_set_prop_err(false);\n  if (dado_is_ok(d_ret)) {{ d_ret = dado_unwrap_ok(d_ret); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_handle(d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"ISO005\", \"opaque handle cannot cross cell/wire boundary\"); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_cont(d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"EFF003\", \"effect continuation cannot cross cell/wire boundary\"); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_closure(&d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"ISO004\", \"cannot return closure across cell/wire boundary\"); }}\n{out_check_c}  dado_leave_isolation();\n  dado_leave_frame();\ncleanup_noframe: ;\n{rels}  return d_ret;\n}}\n"
   { fwd: f"{sig};\n", def:, cl_fwds: st.cl_fwds, closures: st.closures, next_cl: st.next_cl, str_pool_map: st.str_pool_map, str_pool_list: st.str_pool_list }
 }
 

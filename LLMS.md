@@ -1,11 +1,12 @@
-# Dado v0.13 — LLM & Agent Cheat Sheet
+# Dado v0.14 — LLM & Agent Cheat Sheet
 
 Agent-first, canonical, Lego-modular language (`.dado`, CLI `dado`). Every `cell`/`wire` auto-synthesizes CLI flags (`--arg`, `@-` stdin, `@path`), validation, `--schema`, `--max-chars`, and compact JSON output. Full spec: [SPEC.md](SPEC.md).
 
 ## 1. Structure, Modules & Hard Isolation
-- **4 Units**: `type` (alias/ADT, supports `<T, U>`), `fn` (pure, supports `<T, U>`), `cell` (leaf capability unit with `run`, monomorphic), `wire` (orchestrator calling cells/wires with `run`, monomorphic). Entry = first `wire`, else first `cell`.
+- **5 Units**: `type` (alias/ADT, supports `<T, U>`), `effect` (named algebraic effect op interface), `fn` (pure by default, supports `<T, U>` & `with Eff1, Eff2`), `cell` (leaf capability/effect unit with `run`, monomorphic), `wire` (orchestrator calling cells/wires with `run`, monomorphic). Entry = first `wire`, else first `cell`.
 - **Imports**: `use "./rel.dado" { A, B }`, `use "@pkg" { A }`, `use "@pkg/sub.dado" { B }` (`dado.toml` `[packages]`/`[capabilities]`/`[extern]`, upward discovery). Module-isolated lexical scope (`DUP001` on clash).
-- **Isolation**: `cell` cannot call `cell`/`wire` (`ISO001`); `wire` cannot call caps/`@extern` (`ISO002`, no cycles `WIR001`); `fn` & `in` defaults cannot call caps/`@extern`/cells/wires (`ISO003`); no closures across cell/wire boundaries (`ISO004`); no opaque `handle<Tag>` across cell/wire boundaries or serialization (`ISO005`).
+- **Isolation**: `cell` cannot call `cell`/`wire` (`ISO001`); `wire` cannot call caps/`@extern`/unhandled effects (`ISO002`, no cycles `WIR001`); pure `fn` & `in` defaults cannot call caps/`@extern`/cells/wires/undeclared effects (`ISO003`); no closures across cell/wire boundaries (`ISO004`); no opaque `handle<Tag>` across cell/wire boundaries or serialization (`ISO005`); one-shot effect continuations (`resume`) cannot escape exited `handle`, cross cell/wire/HOF boundaries, or be serialized (`EFF003`).
+- **Algebraic Effects (`effect` / `with` / `handle`)**: Declare `effect Log { emit(msg: str) -> any }`; mark effectful fns `fn f(s: str) -> int with Log` (cells reuse `cap Log`); invoke via ordinary call/pipe syntax (`Log.emit("hi")`, `"hi" |> Log.emit()` — zero `async`/`await` coloring); intercept via `handle { ... } with { Log.emit(msg, resume) => { ...; resume(none) } }` (body captures outer vars read-only `MUT001`; clauses may mutate outer same-frame `let mut` and invoke one-shot `resume(v)` at most once `EFF002`, or abort early with deterministic RAII cleanup; `?` propagates out to enclosing `!?`/unit boundary). Hard faults: `EFF001` (unhandled/unknown op), `EFF002` (double resume), `EFF003` (expired/suspended-owner resume, HOF/cell/wire/JSON boundary).
 - **Controlled Host Bridge (`@extern`)**: `@extern(abi: "c"|"js"|"wasm"|"jni", symbol: "...", cap: "...") fn name(p: T) -> R` (no body; mandatory `cap`; `EXT003` on bad attrs, reserved C symbols `dado_*`/`main`/C99 keywords, or conflicting arity). Callable only inside a `cell` with matching `cap` (`CAP001`). Offline tests mock `"extern.<symbol>"` via `--mock-cap` (`EXT001` if unmocked); native C99 builds (`dado build --native`) compile/link `[extern]` `c_sources`/`include_dirs`/`link_libs` with embedded `"dado_extern.h"` (`BLD002` in bytecode mode, `BLD005` for non-`"c"` ABI). Runtime return-type/`handle<Tag>` violations fail hard `EXT004`.
 
 ```dado
@@ -21,7 +22,7 @@ cell rank {
 
 ## 2. Keywords, Literals & Types
 - **15 Hard**: `use`, `type`, `fn`, `in`, `let`, `mut`, `if`, `else`, `match`, `for`, `while`, `break`, `continue`, `ret`, `err`.
-- **5 Contextual** (header-only; valid as vars/fields/params/shorthand elsewhere): `cell`, `wire`, `out`, `cap`, `run`.
+- **8 Contextual** (header/clause-only; valid as vars/fields/params/shorthand elsewhere): `cell`, `wire`, `out`, `cap`, `run`, `effect`, `handle`, `with`.
 - Literals: `true`, `false`, `none`, decimal / hex (`0x...`) / binary (`0b...`) `int` | Strict `bool` (`if`/`while`/`&&`/`||`) | `//` comments | No semicolons | Strings: `"..."`, `r"..."`, `f"..."` (`{{`/`}}`).
 - Primitives: `int`, `int(lo..hi)`, `float`, `bool`, `str`, `str(non_empty)`, `bytes`, `path`, `enum("a"|"b")`, `handle<Tag>`, `any`.
 - **`handle<Tag>` (Opaque Linear Resource Handle)**: nominal host resource handle (passing, containers/ADTs, `==`/`!=` by tag+id, `str(h)` -> `<handle:Tag#id[:closed]>`; no ops/fields/indexing). Forbidden in `cell`/`wire` `in`/`out`, error payloads across boundaries, and serialization (`ISO005`). Deterministic Perceus RC destructor on last drop; explicit close rejects use-after-close with hard `EXT002`.
@@ -58,11 +59,11 @@ Declare caps in `cell` via `cap fs.read, fs.write, exec` (or broad `cap fs`, `ca
 ## 6. CLI, IDE & Diagnostic Codes
 - `dado check|fix|run|test|build|ast|run-ast|bootstrap|doc` (`build --native [--emit-c f.c] [--cc cc]`; `test --fn f --args/--in/--expect/--cases` | `--cell c --in --mock-cap`).
 - `dado map|def|refs|inspect|trace`, `dado refactor rename|swap [--apply]`, `dado init|add|remove|list`.
-- Codes: `SYN005` `NAM001` `DUP001` `TYP000/001/002/005` `FLD002` `CAL001` `MUT001` `CTL001` `MAT002` `CAP001` `ISO001..005` `EXT001..004` `WIR001` `MOD004` `REF001..004` `IN003` `OUT001` `DIV001` `OVF001` `BYTES001..005` `VM002..005` `BLD001..005`.
+- Codes: `SYN005` `NAM001` `DUP001` `TYP000/001/002/005` `FLD002` `CAL001` `MUT001` `CTL001` `MAT002` `CAP001` `ISO001..005` `EXT001..004` `EFF001..003` `WIR001` `MOD004` `REF001..004` `IN003` `OUT001` `DIV001` `OVF001` `BYTES001..005` `VM002..005` `BLD001..005`.
 
 ## 7. Top 5 Agent Pitfalls
-1. **`fn` is pure & forbids default params**: defaults belong only in `cell`/`wire` `in { ... }` (`ISO003` on caps/`@extern`/cells/wires).
+1. **`fn` forbids default params & undeclared effects/caps**: defaults belong only in `cell`/`wire` `in { ... }`; effectful fns must declare `with Eff1, Eff2` (`ISO003` on caps/`@extern`/cells/wires/undeclared effects).
 2. **`cell`/`wire` must declare `out { ... }` & `run { ... }`**: `cell` calls caps/`@extern` only (`ISO001`); `wire` orchestrates cells/wires only (`ISO002`).
-3. **No closures or `handle<Tag>` across `cell`/`wire` boundaries (`ISO004`/`ISO005`)**: pass plain data/records/lists/ADTs only.
+3. **No closures, `handle<Tag>`, or effect continuations across `cell`/`wire` boundaries (`ISO004`/`ISO005`/`EFF003`)**: pass plain data/records/lists/ADTs only; use `for`/`while` loops (not HOF callbacks) when performing outer effects.
 4. **Strict JSON protocol**: never print debug text — use `dado trace`, `dado test --fn`, and `--mock-cap`.
-5. **Hard faults cannot be swallowed by `!?`**: `DIV*`, `OVF*`, `VM*`, `TYP005`, `ISO*`, `CAP*`, `EXT*`, `SELFHOST_*` always abort; only soft `err(...)`/`T!` fall back.
+5. **Hard faults cannot be swallowed by `!?`**: `DIV*`, `OVF*`, `VM*`, `TYP005`, `ISO*`, `CAP*`, `EXT*`, `EFF*`, `SELFHOST_*` always abort; only soft `err(...)`/`T!` fall back.

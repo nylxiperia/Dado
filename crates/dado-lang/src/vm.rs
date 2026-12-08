@@ -5,7 +5,7 @@ use crate::diag::FaultSnapshot;
 use crate::loader::Program;
 use crate::profile::{VmProfileReport, VmProfiler};
 use crate::value::{
-    ClosureData, RecordMap, Value, base64_encode, bytes_concat, bytes_pop_in_place,
+    ClosureData, ContData, RecordMap, Value, base64_encode, bytes_concat, bytes_pop_in_place,
     bytes_push_in_place, bytes_set_in_place, intern_str, resolve_type_cow, substitute_type_expr,
     validate_and_coerce_value, validate_value,
 };
@@ -31,6 +31,10 @@ struct CallFrame {
     stack_base: usize,
     scope: RuntimeScope,
     is_closure: bool,
+    owner_split: u16,
+    owner_frame_idx: usize,
+    root_handler_id: Option<u64>,
+    clause_handler_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,6 +42,28 @@ struct ErrHandler {
     frame_depth: usize,
     stack_len: usize,
     catch_ip: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveEffHandler {
+    id: u64,
+    desc_id: u32,
+    owner_frame_idx: usize,
+    body_depth: usize,
+    is_root: bool,
+}
+
+struct SuspendedCont {
+    frames: Vec<CallFrame>,
+    locals: Vec<Value>,
+    stack: Vec<Value>,
+    err_handlers: Vec<ErrHandler>,
+    active_handlers: Vec<ActiveEffHandler>,
+    suspended_live_handlers: Vec<(u64, usize)>,
+    orig_body_depth: usize,
+    orig_locals_base: usize,
+    orig_stack_base: usize,
+    handler_desc_id: u32,
 }
 
 enum ExecOutcome {
@@ -57,7 +83,30 @@ struct VmState<'a> {
     locals: Vec<Value>,
     stack: Vec<Value>,
     err_handlers: Vec<ErrHandler>,
+    next_handler_id: u64,
+    active_handlers: Vec<ActiveEffHandler>,
+    live_handlers: HashMap<u64, usize>,
     profiler: Option<Box<VmProfiler>>,
+}
+
+#[cold]
+fn resolve_owner_local_idx(frames: &[CallFrame], mut frame_idx: usize, slot: u16) -> usize {
+    loop {
+        let f = frames[frame_idx];
+        if slot >= f.owner_split {
+            return f.locals_base + (slot - f.owner_split) as usize;
+        }
+        frame_idx = f.owner_frame_idx;
+    }
+}
+
+#[inline(always)]
+fn local_idx(frames: &[CallFrame], locals_base: usize, owner_split: u16, slot: u16) -> usize {
+    if slot >= owner_split {
+        locals_base + (slot - owner_split) as usize
+    } else {
+        resolve_owner_local_idx(frames, frames.len() - 1, slot)
+    }
 }
 
 pub struct Vm<'a> {
@@ -106,6 +155,9 @@ impl<'a> Vm<'a> {
                 locals: Vec::with_capacity(512),
                 stack: Vec::with_capacity(256),
                 err_handlers: Vec::with_capacity(16),
+                next_handler_id: 1,
+                active_handlers: Vec::with_capacity(8),
+                live_handlers: HashMap::new(),
                 profiler,
             },
         }
@@ -651,6 +703,18 @@ fn bind_inputs(
             ));
         };
 
+        if val.contains_cont() {
+            let env = build_partial_env(specs, &vals);
+            return Err(*fault_named(
+                st,
+                unit_name,
+                "EFF003",
+                spec.line,
+                "effect continuation cannot cross isolation boundary or be serialized",
+                &env,
+                None,
+            ));
+        }
         if val.contains_handle() {
             let env = build_partial_env(specs, &vals);
             return Err(*fault_named(
@@ -697,6 +761,23 @@ fn finalize_unit(
         ExecOutcome::Val(v) => match v {
             Value::Ok(inner) => *inner,
             Value::Err(e) => {
+                if e.detail.as_ref().is_some_and(|d| d.contains_cont()) {
+                    return Err(FaultSnapshot {
+                        ok: false,
+                        code: "EFF003".into(),
+                        cell: unit_name.to_string(),
+                        line: 0,
+                        msg: "effect continuation cannot cross isolation boundary or be serialized"
+                            .into(),
+                        detail: None,
+                        locals: serde_json::json!({}),
+                        committed_ops: st.host.committed_ops(),
+                        hint: Some(
+                            "effect continuations cannot cross cell/wire isolation boundaries"
+                                .into(),
+                        ),
+                    });
+                }
                 if e.detail.as_ref().is_some_and(|d| d.contains_handle()) {
                     return Err(FaultSnapshot {
                         ok: false,
@@ -744,6 +825,22 @@ fn finalize_unit(
             other => other,
         },
         ExecOutcome::PropErr(code, detail) => {
+            if detail.as_ref().is_some_and(|d| d.contains_cont()) {
+                return Err(FaultSnapshot {
+                    ok: false,
+                    code: "EFF003".into(),
+                    cell: unit_name.to_string(),
+                    line: 0,
+                    msg: "effect continuation cannot cross isolation boundary or be serialized"
+                        .into(),
+                    detail: None,
+                    locals: serde_json::json!({}),
+                    committed_ops: st.host.committed_ops(),
+                    hint: Some(
+                        "effect continuations cannot cross cell/wire isolation boundaries".into(),
+                    ),
+                });
+            }
             if detail.as_ref().is_some_and(|d| d.contains_handle()) {
                 return Err(FaultSnapshot {
                     ok: false,
@@ -793,6 +890,19 @@ fn finalize_unit(
         ExecOutcome::Fault(f) => return Err(*f),
     };
 
+    if val.contains_cont() {
+        return Err(FaultSnapshot {
+            ok: false,
+            code: "EFF003".into(),
+            cell: unit_name.to_string(),
+            line: 0,
+            msg: "effect continuation cannot cross isolation boundary or be serialized".into(),
+            detail: None,
+            locals: serde_json::json!({}),
+            committed_ops: st.host.committed_ops(),
+            hint: Some("effect continuations cannot cross cell/wire isolation boundaries".into()),
+        });
+    }
     if val.contains_handle() {
         return Err(FaultSnapshot {
             ok: false,
@@ -861,6 +971,10 @@ fn push_frame(
         stack_base: st.stack.len(),
         scope,
         is_closure,
+        owner_split: 0,
+        owner_frame_idx: usize::MAX,
+        root_handler_id: None,
+        clause_handler_id: None,
     });
     if let Some(p) = st.profiler.as_deref_mut() {
         p.on_enter(chunk_id);
@@ -887,8 +1001,8 @@ fn build_env_at(
     let mut env = BTreeMap::new();
     let ip_u32 = ip as u32;
     for r in &chunk.scope_ranges {
-        if r.start_ip <= ip_u32 && ip_u32 < r.end_ip {
-            let slot = r.slot as usize;
+        if r.start_ip <= ip_u32 && ip_u32 < r.end_ip && r.slot >= chunk.owner_split {
+            let slot = (r.slot - chunk.owner_split) as usize;
             if let Some(v) = st.locals.get(locals_base + slot) {
                 env.insert(r.name.clone(), v.clone());
             }
@@ -974,6 +1088,9 @@ fn unwind_to(st: &mut VmState<'_>, target_depth: usize) {
     };
     while st.frames.len() > target_depth {
         let f = st.frames.pop().unwrap();
+        if let Some(hid) = f.root_handler_id {
+            st.live_handlers.remove(&hid);
+        }
         st.locals.truncate(f.locals_base);
         st.stack.truncate(f.stack_base);
         if let (Some(t), Some(p)) = (now, st.profiler.as_deref_mut()) {
@@ -987,6 +1104,16 @@ fn unwind_to(st: &mut VmState<'_>, target_depth: usize) {
     {
         st.err_handlers.pop();
     }
+    while st
+        .active_handlers
+        .last()
+        .is_some_and(|h| h.body_depth >= target_depth)
+    {
+        let h = st.active_handlers.pop().unwrap();
+        if h.is_root {
+            st.live_handlers.remove(&h.id);
+        }
+    }
 }
 
 #[cold]
@@ -994,7 +1121,7 @@ fn unwind_to(st: &mut VmState<'_>, target_depth: usize) {
 fn handle_prop_err(
     st: &mut VmState<'_>,
     min_depth: usize,
-) -> Option<(u32, usize, usize)> {
+) -> Option<(u32, usize, usize, u16)> {
     if let Some(h) = st.err_handlers.last().copied() {
         if h.frame_depth > min_depth {
             st.err_handlers.pop();
@@ -1005,15 +1132,28 @@ fn handle_prop_err(
             };
             while st.frames.len() > h.frame_depth {
                 let f = st.frames.pop().unwrap();
+                if let Some(hid) = f.root_handler_id {
+                    st.live_handlers.remove(&hid);
+                }
                 st.locals.truncate(f.locals_base);
                 if let (Some(t), Some(p)) = (now, st.profiler.as_deref_mut()) {
                     p.on_exit_at(t);
                 }
             }
+            while st
+                .active_handlers
+                .last()
+                .is_some_and(|ah| ah.body_depth >= h.frame_depth)
+            {
+                let ah = st.active_handlers.pop().unwrap();
+                if ah.is_root {
+                    st.live_handlers.remove(&ah.id);
+                }
+            }
             st.stack.truncate(h.stack_len);
             let top = st.frames.last_mut().unwrap();
             top.ip = h.catch_ip;
-            return Some((top.chunk_id, top.ip, top.locals_base));
+            return Some((top.chunk_id, top.ip, top.locals_base, top.owner_split));
         }
     }
     unwind_to(st, min_depth);
@@ -1142,6 +1282,10 @@ fn call_closure_sync(
         stack_base: st.stack.len(),
         scope,
         is_closure: true,
+        owner_split: 0,
+        owner_frame_idx: usize::MAX,
+        root_handler_id: None,
+        clause_handler_id: None,
     });
     if let Some(p) = st.profiler.as_deref_mut() {
         p.on_enter(chunk_id);
@@ -1154,6 +1298,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
     let mut chunk_id = top.chunk_id;
     let mut ip = top.ip;
     let mut locals_base = top.locals_base;
+    let mut owner_split = top.owner_split;
     let mut ops: &[Op] = &compiled.chunks[chunk_id as usize].ops;
     let consts: &[Value] = &compiled.consts;
     let strings: &[Rc<str>] = &compiled.strings;
@@ -1173,19 +1318,23 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             Op::LoadInt(n) => st.stack.push(Value::Int(n as i64)),
 
             Op::LoadLocal(slot) => {
-                st.stack.push(st.locals[locals_base + slot as usize].clone());
+                let idx = local_idx(&st.frames, locals_base, owner_split, slot);
+                st.stack.push(st.locals[idx].clone());
             }
             Op::MoveLocal(slot) => {
-                let v = std::mem::replace(&mut st.locals[locals_base + slot as usize], Value::None);
+                let idx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let v = std::mem::replace(&mut st.locals[idx], Value::None);
                 st.stack.push(v);
             }
             Op::StoreLocal(slot) => {
                 let v = st.stack.pop().unwrap();
-                st.locals[locals_base + slot as usize] = v;
+                let idx = local_idx(&st.frames, locals_base, owner_split, slot);
+                st.locals[idx] = v;
             }
 
             Op::IncLocal(slot) => {
-                let loc = &mut st.locals[locals_base + slot as usize];
+                let idx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let loc = &mut st.locals[idx];
                 match loc {
                     Value::Int(n) => match n.checked_add(1) {
                         Some(v) => *n = v,
@@ -1207,7 +1356,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 }
             }
             Op::DecLocal(slot) => {
-                let loc = &mut st.locals[locals_base + slot as usize];
+                let idx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let loc = &mut st.locals[idx];
                 match loc {
                     Value::Int(n) => match n.checked_sub(1) {
                         Some(v) => *n = v,
@@ -1230,7 +1380,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             Op::LoadLocalField { slot, str_id } => {
                 let field_arc = &strings[str_id as usize];
                 let field = field_arc.as_ref();
-                let res = match &st.locals[locals_base + slot as usize] {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let res = match &st.locals[lidx] {
                     Value::Record(m) => {
                         if let Some(v) = m.get_rc(field_arc) {
                             v.clone()
@@ -1264,8 +1415,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             Op::MoveLocalField { slot, str_id } => {
                 let field_rc = &strings[str_id as usize];
                 let field = field_rc.as_ref();
-                let local_val =
-                    std::mem::replace(&mut st.locals[locals_base + slot as usize], Value::None);
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let local_val = std::mem::replace(&mut st.locals[lidx], Value::None);
                 let res = match local_val {
                     Value::Record(mut m) => {
                         if let Some(rm) = Rc::get_mut(&mut m) {
@@ -1274,7 +1425,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                             } else if field == "len" {
                                 Value::Int(rm.len() as i64)
                             } else {
-                                st.locals[locals_base + slot as usize] = Value::Record(m);
+                                st.locals[lidx] = Value::Record(m);
                                 return fault_at(
                                     compiled, st, min_depth, chunk_id, locals_base, op_ip,
                                     "FLD002", format!("record has no field '{}'", field), None,
@@ -1285,7 +1436,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         } else if field == "len" {
                             Value::Int(m.len() as i64)
                         } else {
-                            st.locals[locals_base + slot as usize] = Value::Record(m);
+                            st.locals[lidx] = Value::Record(m);
                             return fault_at(
                                 compiled, st, min_depth, chunk_id, locals_base, op_ip,
                                 "FLD002", format!("record has no field '{}'", field), None,
@@ -1302,7 +1453,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     Value::Err(e) if field == "detail" => e.detail.unwrap_or(Value::None),
                     other => {
                         let ty = other.type_name();
-                        st.locals[locals_base + slot as usize] = other;
+                        st.locals[lidx] = other;
                         return fault_at(
                             compiled, st, min_depth, chunk_id, locals_base, op_ip,
                             "FLD003", format!("cannot access '.{}' on {}", field, ty), None,
@@ -1312,7 +1463,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 st.stack.push(res);
             }
             Op::LoadLocalLen(slot) => {
-                let res = match &st.locals[locals_base + slot as usize] {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let res = match &st.locals[lidx] {
                     Value::List(xs) => Value::Int(xs.len() as i64),
                     Value::Bytes(b) => Value::Int(b.len() as i64),
                     Value::Record(m) => {
@@ -1337,8 +1489,10 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 st.stack.push(res);
             }
             Op::LoadLocalIndexLocal { target, idx } => {
-                let tv = &st.locals[locals_base + target as usize];
-                let iv = &st.locals[locals_base + idx as usize];
+                let tidx = local_idx(&st.frames, locals_base, owner_split, target);
+                let iidx = local_idx(&st.frames, locals_base, owner_split, idx);
+                let tv = &st.locals[tidx];
+                let iv = &st.locals[iidx];
                 match (tv, iv) {
                     (Value::List(xs), Value::Int(i)) => {
                         let i = *i;
@@ -1395,23 +1549,24 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 }
             }
             Op::LoadLocalEqConst { slot, const_idx } => {
-                let eq = st.locals[locals_base + slot as usize].eq_val(&consts[const_idx as usize]);
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let eq = st.locals[lidx].eq_val(&consts[const_idx as usize]);
                 st.stack.push(Value::Bool(eq));
             }
             Op::LoadLocalNeConst { slot, const_idx } => {
-                let eq = st.locals[locals_base + slot as usize].eq_val(&consts[const_idx as usize]);
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let eq = st.locals[lidx].eq_val(&consts[const_idx as usize]);
                 st.stack.push(Value::Bool(!eq));
             }
             Op::LoadLocalLtLocal { lhs, rhs } => {
-                let lt = cmp_values(
-                    &st.locals[locals_base + lhs as usize],
-                    &st.locals[locals_base + rhs as usize],
-                )
-                .is_lt();
+                let lidx = local_idx(&st.frames, locals_base, owner_split, lhs);
+                let ridx = local_idx(&st.frames, locals_base, owner_split, rhs);
+                let lt = cmp_values(&st.locals[lidx], &st.locals[ridx]).is_lt();
                 st.stack.push(Value::Bool(lt));
             }
             Op::LoadLocalIntAdd { slot, imm } => {
-                let res = match &st.locals[locals_base + slot as usize] {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let res = match &st.locals[lidx] {
                     Value::Int(n) => match n.checked_add(imm as i64) {
                         Some(v) => Value::Int(v),
                         None => {
@@ -1433,7 +1588,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 st.stack.push(res);
             }
             Op::LoadLocalGeInt { slot, imm } => {
-                let res = match &st.locals[locals_base + slot as usize] {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let res = match &st.locals[lidx] {
                     Value::Int(n) => *n >= imm as i64,
                     Value::Float(f) => *f >= imm as f64,
                     other => cmp_values(other, &Value::Int(imm as i64)).is_ge(),
@@ -1441,7 +1597,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 st.stack.push(Value::Bool(res));
             }
             Op::LoadLocalLeInt { slot, imm } => {
-                let res = match &st.locals[locals_base + slot as usize] {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let res = match &st.locals[lidx] {
                     Value::Int(n) => *n <= imm as i64,
                     Value::Float(f) => *f <= imm as f64,
                     other => cmp_values(other, &Value::Int(imm as i64)).is_le(),
@@ -1449,22 +1606,21 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 st.stack.push(Value::Bool(res));
             }
             Op::JumpIfLocalNeConst { slot, const_idx, target } => {
-                if !st.locals[locals_base + slot as usize].eq_val(&consts[const_idx as usize]) {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                if !st.locals[lidx].eq_val(&consts[const_idx as usize]) {
                     ip = target as usize;
                 }
             }
             Op::JumpIfLocalEqConst { slot, const_idx, target } => {
-                if st.locals[locals_base + slot as usize].eq_val(&consts[const_idx as usize]) {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                if st.locals[lidx].eq_val(&consts[const_idx as usize]) {
                     ip = target as usize;
                 }
             }
             Op::JumpIfLocalGeLocal { lhs, rhs, target } => {
-                if !cmp_values(
-                    &st.locals[locals_base + lhs as usize],
-                    &st.locals[locals_base + rhs as usize],
-                )
-                .is_lt()
-                {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, lhs);
+                let ridx = local_idx(&st.frames, locals_base, owner_split, rhs);
+                if !cmp_values(&st.locals[lidx], &st.locals[ridx]).is_lt() {
                     ip = target as usize;
                 }
             }
@@ -1575,7 +1731,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         Value::Str(s) | Value::Path(s) => out.push_str(s),
                         Value::Bytes(b) => out.push_str(&base64_encode(b.as_slice())),
                         Value::None => out.push_str("none"),
-                        Value::Handle(_) => out.push_str(&v.to_display_string()),
+                        Value::Handle(_) | Value::Cont(_) => out.push_str(&v.to_display_string()),
                         other => out.push_str(&other.to_json().to_string()),
                     }
                 }
@@ -1708,7 +1864,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             Op::IndexSet(slot) => {
                 let val = st.stack.pop().unwrap();
                 let idx_v = st.stack.pop().unwrap();
-                match (&mut st.locals[locals_base + slot as usize], idx_v) {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                match (&mut st.locals[lidx], idx_v) {
                     (Value::Record(m), Value::Str(k) | Value::Path(k)) => {
                         if let Some(p) = st.profiler.as_deref_mut() {
                             if Rc::strong_count(m) > 1 {
@@ -1766,7 +1923,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             }
             Op::LocalPush(slot) => {
                 let val = st.stack.pop().unwrap();
-                match &mut st.locals[locals_base + slot as usize] {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                match &mut st.locals[lidx] {
                     Value::List(xs) => {
                         if let Some(p) = st.profiler.as_deref_mut() {
                             if Rc::strong_count(xs) > 1 {
@@ -1802,7 +1960,9 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     }
                 }
             }
-            Op::LocalPop(slot) => match &mut st.locals[locals_base + slot as usize] {
+            Op::LocalPop(slot) => {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                match &mut st.locals[lidx] {
                 Value::List(xs) => {
                     if let Some(p) = st.profiler.as_deref_mut() {
                         if Rc::strong_count(xs) > 1 {
@@ -1826,10 +1986,11 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         "TYP005", format!("'{}.pop' expects list", target), None,
                     );
                 }
-            },
+            }}
             Op::LocalRemove(slot) => {
                 let kv = st.stack.pop().unwrap();
-                match (&mut st.locals[locals_base + slot as usize], kv) {
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                match (&mut st.locals[lidx], kv) {
                     (Value::Record(m), Value::Str(k) | Value::Path(k)) => {
                         if let Some(p) = st.profiler.as_deref_mut() {
                             if Rc::strong_count(m) > 1 {
@@ -1873,8 +2034,9 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     let start = st.stack.len() - parent_idx_n;
                     st.stack.drain(start..).collect()
                 };
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
                 let parent = match descend_mut_path(
-                    &mut st.locals[locals_base + slot as usize],
+                    &mut st.locals[lidx],
                     parent_segs,
                     &parent_indices,
                     strings,
@@ -1979,8 +2141,9 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     let start = st.stack.len() - idx_n;
                     st.stack.drain(start..).collect()
                 };
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
                 let leaf = match descend_mut_path(
-                    &mut st.locals[locals_base + slot as usize],
+                    &mut st.locals[lidx],
                     &desc.segs,
                     &indices,
                     strings,
@@ -2039,8 +2202,9 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     let start = st.stack.len() - idx_n;
                     st.stack.drain(start..).collect()
                 };
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
                 let leaf = match descend_mut_path(
-                    &mut st.locals[locals_base + slot as usize],
+                    &mut st.locals[lidx],
                     &desc.segs,
                     &indices,
                     strings,
@@ -2090,8 +2254,9 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     let start = st.stack.len() - idx_n;
                     st.stack.drain(start..).collect()
                 };
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
                 let leaf = match descend_mut_path(
-                    &mut st.locals[locals_base + slot as usize],
+                    &mut st.locals[lidx],
                     &desc.segs,
                     &indices,
                     strings,
@@ -2596,8 +2761,9 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 let iter_v = st.stack.pop().unwrap();
                 match iter_v {
                     Value::List(_) | Value::Bytes(_) => {
-                        st.locals[locals_base + base_slot as usize] = iter_v;
-                        st.locals[locals_base + base_slot as usize + 1] = Value::Int(0);
+                        let b0 = local_idx(&st.frames, locals_base, owner_split, base_slot);
+                        st.locals[b0] = iter_v;
+                        st.locals[b0 + 1] = Value::Int(0);
                     }
                     other => {
                         return fault_at(
@@ -2616,21 +2782,22 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         Some("check for infinite 'while' loop".into()),
                     );
                 }
-                let idx_slot = locals_base + base_slot as usize + 1;
+                let b0 = local_idx(&st.frames, locals_base, owner_split, base_slot);
+                let idx_slot = b0 + 1;
                 let idx = match st.locals[idx_slot] {
                     Value::Int(n) => n as usize,
                     _ => unreachable!(),
                 };
-                let next_item = match &st.locals[locals_base + base_slot as usize] {
+                let next_item = match &st.locals[b0] {
                     Value::List(xs) => xs.get(idx).cloned(),
                     Value::Bytes(b) => b.as_slice().get(idx).map(|&byte| Value::Int(byte as i64)),
                     _ => None,
                 };
                 if let Some(item) = next_item {
                     st.locals[idx_slot] = Value::Int((idx + 1) as i64);
-                    st.locals[locals_base + base_slot as usize + 2] = item;
+                    st.locals[b0 + 2] = item;
                 } else {
-                    st.locals[locals_base + base_slot as usize] = Value::None;
+                    st.locals[b0] = Value::None;
                     ip = end_ip as usize;
                 }
             }
@@ -2691,7 +2858,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             Op::MatchOk { slot, miss_ip } => {
                 if matches!(st.stack.last().unwrap(), Value::Ok(_)) {
                     if let Value::Ok(inner) = st.stack.pop().unwrap() {
-                        st.locals[locals_base + slot as usize] = *inner;
+                        let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                        st.locals[lidx] = *inner;
                     }
                 } else {
                     ip = miss_ip as usize;
@@ -2700,7 +2868,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             Op::MatchErr { slot, miss_ip } => {
                 if matches!(st.stack.last().unwrap(), Value::Err(_)) {
                     let ev = st.stack.pop().unwrap();
-                    st.locals[locals_base + slot as usize] = ev;
+                    let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                    st.locals[lidx] = ev;
                 } else {
                     ip = miss_ip as usize;
                 }
@@ -2708,7 +2877,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             Op::MatchSome { slot, miss_ip } => {
                 if !matches!(st.stack.last().unwrap(), Value::None) {
                     let sv = st.stack.pop().unwrap();
-                    st.locals[locals_base + slot as usize] = sv;
+                    let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                    st.locals[lidx] = sv;
                 } else {
                     ip = miss_ip as usize;
                 }
@@ -2754,10 +2924,12 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 Value::Ok(v) => st.stack.push(*v),
                 Value::Err(e) => {
                     let detail_box = e.detail.map(Box::new);
-                    if let Some((new_cid, new_ip, new_lb)) = handle_prop_err(st, min_depth) {
+                    if let Some((new_cid, new_ip, new_lb, new_os)) = handle_prop_err(st, min_depth)
+                    {
                         chunk_id = new_cid;
                         ip = new_ip;
                         locals_base = new_lb;
+                        owner_split = new_os;
                         ops = &compiled.chunks[chunk_id as usize].ops;
                     } else {
                         return ExecOutcome::PropErr(e.code, detail_box);
@@ -2801,7 +2973,8 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 let desc = &compiled.closure_descs[desc_id as usize];
                 let mut captures = Vec::with_capacity(desc.capture_src_slots.len());
                 for &src_slot in &desc.capture_src_slots {
-                    captures.push(st.locals[locals_base + src_slot as usize].clone());
+                    let lidx = local_idx(&st.frames, locals_base, owner_split, src_slot);
+                    captures.push(st.locals[lidx].clone());
                 }
                 st.stack.push(Value::closure(ClosureData {
                     chunk_id: desc.chunk_id,
@@ -2860,6 +3033,10 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     stack_base: st.stack.len(),
                     scope: RuntimeScope::PureFn,
                     is_closure: false,
+                    owner_split: 0,
+                    owner_frame_idx: usize::MAX,
+                    root_handler_id: None,
+                    clause_handler_id: None,
                 });
                 if let Some(p) = st.profiler.as_deref_mut() {
                     p.on_enter(target_chunk);
@@ -2867,6 +3044,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 chunk_id = target_chunk;
                 ip = 0;
                 locals_base = new_lb;
+                owner_split = 0;
                 ops = &compiled.chunks[chunk_id as usize].ops;
             }
             Op::CallFnMapped { fn_id, map_id } => {
@@ -2911,6 +3089,10 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     stack_base: st.stack.len(),
                     scope: RuntimeScope::PureFn,
                     is_closure: false,
+                    owner_split: 0,
+                    owner_frame_idx: usize::MAX,
+                    root_handler_id: None,
+                    clause_handler_id: None,
                 });
                 if let Some(p) = st.profiler.as_deref_mut() {
                     p.on_enter(target_chunk);
@@ -2918,18 +3100,270 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 chunk_id = target_chunk;
                 ip = 0;
                 locals_base = new_lb;
+                owner_split = 0;
                 ops = &compiled.chunks[chunk_id as usize].ops;
             }
             Op::CallDynamic(argc) => {
                 let callee = st.stack.pop().unwrap();
-                let Value::Closure(cd) = callee else {
-                    let new_len = st.stack.len() - argc as usize;
-                    st.stack.truncate(new_len);
-                    return fault_at(
-                        compiled, st, min_depth, chunk_id, locals_base, op_ip,
-                        "CAL001", "unknown callable target", None,
-                    );
-                };
+                match callee {
+                    Value::Closure(cd) => {
+                        st.steps += 1;
+                        if st.steps > MAX_STEPS {
+                            return fault_at(
+                                compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                "VM005", format!("execution exceeded {} step limit", MAX_STEPS),
+                                Some("check for infinite 'while' loop".into()),
+                            );
+                        }
+                        if st.frames.len() >= MAX_CALL_DEPTH {
+                            return fault_at(
+                                compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                "VM004", format!("maximum call depth ({}) exceeded in closure", MAX_CALL_DEPTH),
+                                Some("check for infinite recursion".into()),
+                            );
+                        }
+                        st.frames.last_mut().unwrap().ip = ip;
+                        let scope = st.frames.last().unwrap().scope;
+                        let target_chunk = cd.chunk_id;
+                        let tchunk = &compiled.chunks[target_chunk as usize];
+                        let num_locals = tchunk.num_locals as usize;
+                        let num_params = tchunk.num_params as usize;
+                        let arg_start = st.stack.len() - argc as usize;
+                        let new_lb = st.locals.len();
+                        let pass_n = (argc as usize).min(num_params);
+                        st.locals.extend(st.stack.drain(arg_start..arg_start + pass_n));
+                        if (argc as usize) > pass_n {
+                            st.stack.truncate(arg_start);
+                        }
+                        if num_locals > pass_n {
+                            st.locals.resize(new_lb + num_locals, Value::None);
+                        }
+                        for (&dst, cap_val) in tchunk.capture_dst_slots.iter().zip(cd.captures.iter()) {
+                            st.locals[new_lb + dst as usize] = cap_val.clone();
+                        }
+                        st.frames.push(CallFrame {
+                            chunk_id: target_chunk,
+                            ip: 0,
+                            locals_base: new_lb,
+                            stack_base: st.stack.len(),
+                            scope,
+                            is_closure: true,
+                            owner_split: 0,
+                            owner_frame_idx: usize::MAX,
+                            root_handler_id: None,
+                            clause_handler_id: None,
+                        });
+                        if let Some(p) = st.profiler.as_deref_mut() {
+                            p.on_enter(target_chunk);
+                        }
+                        chunk_id = target_chunk;
+                        ip = 0;
+                        locals_base = new_lb;
+                        owner_split = 0;
+                        ops = &compiled.chunks[chunk_id as usize].ops;
+                    }
+                    Value::Cont(cont) => {
+                        if argc != 1 {
+                            let new_len = st.stack.len().saturating_sub(argc as usize);
+                            st.stack.truncate(new_len);
+                            return fault_at(
+                                compiled,
+                                st,
+                                min_depth,
+                                chunk_id,
+                                locals_base,
+                                op_ip,
+                                "VM002",
+                                format!("effect continuation expects 1 argument, got {}", argc),
+                                None,
+                            );
+                        }
+                        let resume_val = st.stack.pop().unwrap();
+                        if cont.used.replace(true) {
+                            return fault_at(
+                                compiled,
+                                st,
+                                min_depth,
+                                chunk_id,
+                                locals_base,
+                                op_ip,
+                                "EFF002",
+                                "effect continuation already resumed",
+                                None,
+                            );
+                        }
+                        let Some(&cur_owner_idx) = st.live_handlers.get(&cont.handler_id) else {
+                            return fault_at(
+                                compiled,
+                                st,
+                                min_depth,
+                                chunk_id,
+                                locals_base,
+                                op_ip,
+                                "EFF003",
+                                "cannot resume expired effect continuation",
+                                None,
+                            );
+                        };
+                        let Some(boxed_any) = cont.state.borrow_mut().take() else {
+                            return fault_at(
+                                compiled,
+                                st,
+                                min_depth,
+                                chunk_id,
+                                locals_base,
+                                op_ip,
+                                "EFF002",
+                                "effect continuation already resumed",
+                                None,
+                            );
+                        };
+                        let saved: Box<SuspendedCont> = boxed_any
+                            .downcast::<SuspendedCont>()
+                            .expect("invalid SuspendedCont payload");
+
+                        st.steps += 1;
+                        if st.steps > MAX_STEPS {
+                            return fault_at(
+                                compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                "VM005", format!("execution exceeded {} step limit", MAX_STEPS),
+                                Some("check for infinite 'while' loop".into()),
+                            );
+                        }
+                        if st.frames.len() + saved.frames.len() > MAX_CALL_DEPTH {
+                            return fault_at(
+                                compiled,
+                                st,
+                                min_depth,
+                                chunk_id,
+                                locals_base,
+                                op_ip,
+                                "VM004",
+                                format!(
+                                    "maximum call depth ({}) exceeded resuming continuation",
+                                    MAX_CALL_DEPTH
+                                ),
+                                Some("check for infinite recursion".into()),
+                            );
+                        }
+
+                        st.frames.last_mut().unwrap().ip = ip;
+
+                        let new_body_depth = st.frames.len();
+                        let new_locals_base = st.locals.len();
+                        let new_stack_base = st.stack.len();
+                        let frame_delta = new_body_depth as isize - saved.orig_body_depth as isize;
+                        let locals_delta =
+                            new_locals_base as isize - saved.orig_locals_base as isize;
+                        let stack_delta = new_stack_base as isize - saved.orig_stack_base as isize;
+                        let orig_body_depth = saved.orig_body_depth;
+
+                        for f in &saved.frames {
+                            if let Some(hid) = f.clause_handler_id {
+                                if !st.live_handlers.contains_key(&hid)
+                                    && !saved
+                                        .suspended_live_handlers
+                                        .iter()
+                                        .any(|(shid, _)| *shid == hid)
+                                {
+                                    return fault_at(
+                                        compiled,
+                                        st,
+                                        min_depth,
+                                        chunk_id,
+                                        locals_base,
+                                        op_ip,
+                                        "EFF003",
+                                        "cannot resume continuation whose handler clause expired",
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+
+                        for (hid, orig_owner_idx) in saved.suspended_live_handlers {
+                            let new_owner_idx = if orig_owner_idx >= orig_body_depth {
+                                (orig_owner_idx as isize + frame_delta) as usize
+                            } else {
+                                orig_owner_idx
+                            };
+                            st.live_handlers.insert(hid, new_owner_idx);
+                        }
+
+                        for mut f in saved.frames {
+                            f.locals_base = (f.locals_base as isize + locals_delta) as usize;
+                            f.stack_base = (f.stack_base as isize + stack_delta) as usize;
+                            if let Some(hid) = f.clause_handler_id {
+                                let Some(&latest_owner_idx) = st.live_handlers.get(&hid) else {
+                                    return fault_at(
+                                        compiled,
+                                        st,
+                                        min_depth,
+                                        chunk_id,
+                                        locals_base,
+                                        op_ip,
+                                        "EFF003",
+                                        "cannot resume continuation whose handler clause expired",
+                                        None,
+                                    );
+                                };
+                                f.owner_frame_idx = latest_owner_idx;
+                            } else if f.owner_split > 0 && f.owner_frame_idx >= orig_body_depth {
+                                f.owner_frame_idx =
+                                    (f.owner_frame_idx as isize + frame_delta) as usize;
+                            }
+                            if let Some(p) = st.profiler.as_deref_mut() {
+                                p.on_enter(f.chunk_id);
+                            }
+                            st.frames.push(f);
+                        }
+                        st.locals.extend(saved.locals);
+                        st.stack.extend(saved.stack);
+
+                        for mut eh in saved.err_handlers {
+                            eh.frame_depth = (eh.frame_depth as isize + frame_delta) as usize;
+                            eh.stack_len = (eh.stack_len as isize + stack_delta) as usize;
+                            st.err_handlers.push(eh);
+                        }
+
+                        st.active_handlers.push(ActiveEffHandler {
+                            id: cont.handler_id,
+                            desc_id: saved.handler_desc_id,
+                            owner_frame_idx: cur_owner_idx,
+                            body_depth: new_body_depth,
+                            is_root: false,
+                        });
+                        for mut nh in saved.active_handlers {
+                            nh.body_depth = (nh.body_depth as isize + frame_delta) as usize;
+                            if let Some(&latest_owner_idx) = st.live_handlers.get(&nh.id) {
+                                nh.owner_frame_idx = latest_owner_idx;
+                            } else if nh.owner_frame_idx >= orig_body_depth {
+                                nh.owner_frame_idx =
+                                    (nh.owner_frame_idx as isize + frame_delta) as usize;
+                            }
+                            st.active_handlers.push(nh);
+                        }
+
+                        st.stack.push(resume_val);
+
+                        let top_f = *st.frames.last().unwrap();
+                        chunk_id = top_f.chunk_id;
+                        ip = top_f.ip;
+                        locals_base = top_f.locals_base;
+                        owner_split = top_f.owner_split;
+                        ops = &compiled.chunks[chunk_id as usize].ops;
+                    }
+                    _ => {
+                        let new_len = st.stack.len().saturating_sub(argc as usize);
+                        st.stack.truncate(new_len);
+                        return fault_at(
+                            compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                            "CAL001", "unknown callable target", None,
+                        );
+                    }
+                }
+            }
+            Op::EnterHandleBody(desc_id) => {
                 st.steps += 1;
                 if st.steps > MAX_STEPS {
                     return fault_at(
@@ -2941,43 +3375,226 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 if st.frames.len() >= MAX_CALL_DEPTH {
                     return fault_at(
                         compiled, st, min_depth, chunk_id, locals_base, op_ip,
-                        "VM004", format!("maximum call depth ({}) exceeded in closure", MAX_CALL_DEPTH),
+                        "VM004", format!("maximum call depth ({}) exceeded in handle", MAX_CALL_DEPTH),
                         Some("check for infinite recursion".into()),
                     );
                 }
                 st.frames.last_mut().unwrap().ip = ip;
-                let scope = st.frames.last().unwrap().scope;
-                let target_chunk = cd.chunk_id;
-                let tchunk = &compiled.chunks[target_chunk as usize];
-                let num_locals = tchunk.num_locals as usize;
-                let num_params = tchunk.num_params as usize;
-                let arg_start = st.stack.len() - argc as usize;
+                let owner_frame_idx = st.frames.len() - 1;
+                let owner_scope = st.frames[owner_frame_idx].scope;
+                let desc = &compiled.handle_descs[desc_id as usize];
+                let body_chunk_id = desc.body_chunk_id;
+                let body_chunk = &compiled.chunks[body_chunk_id as usize];
+                let num_locals = body_chunk.num_locals as usize;
+
+                let mut captures = Vec::with_capacity(desc.body_capture_src_slots.len());
+                for &src_slot in &desc.body_capture_src_slots {
+                    let lidx = local_idx(&st.frames, locals_base, owner_split, src_slot);
+                    captures.push(st.locals[lidx].clone());
+                }
+
                 let new_lb = st.locals.len();
-                let pass_n = (argc as usize).min(num_params);
-                st.locals.extend(st.stack.drain(arg_start..arg_start + pass_n));
-                if (argc as usize) > pass_n {
-                    st.stack.truncate(arg_start);
+                st.locals.resize(new_lb + num_locals, Value::None);
+                for (&dst, cap_val) in body_chunk.capture_dst_slots.iter().zip(captures.into_iter()) {
+                    st.locals[new_lb + dst as usize] = cap_val;
                 }
-                if num_locals > pass_n {
-                    st.locals.resize(new_lb + num_locals, Value::None);
-                }
-                for (&dst, cap_val) in tchunk.capture_dst_slots.iter().zip(cd.captures.iter()) {
-                    st.locals[new_lb + dst as usize] = cap_val.clone();
-                }
+
+                let handler_id = st.next_handler_id;
+                st.next_handler_id += 1;
+                let body_depth = st.frames.len();
+                st.live_handlers.insert(handler_id, owner_frame_idx);
+                st.active_handlers.push(ActiveEffHandler {
+                    id: handler_id,
+                    desc_id,
+                    owner_frame_idx,
+                    body_depth,
+                    is_root: true,
+                });
                 st.frames.push(CallFrame {
-                    chunk_id: target_chunk,
+                    chunk_id: body_chunk_id,
                     ip: 0,
                     locals_base: new_lb,
                     stack_base: st.stack.len(),
-                    scope,
+                    scope: owner_scope,
                     is_closure: true,
+                    owner_split: 0,
+                    owner_frame_idx: usize::MAX,
+                    root_handler_id: None,
+                    clause_handler_id: None,
                 });
                 if let Some(p) = st.profiler.as_deref_mut() {
-                    p.on_enter(target_chunk);
+                    p.on_enter(body_chunk_id);
                 }
-                chunk_id = target_chunk;
+                chunk_id = body_chunk_id;
                 ip = 0;
                 locals_base = new_lb;
+                owner_split = 0;
+                ops = &compiled.chunks[chunk_id as usize].ops;
+            }
+            Op::Perform { site: site_id, argc } => {
+                st.steps += 1;
+                if st.steps > MAX_STEPS {
+                    return fault_at(
+                        compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                        "VM005", format!("execution exceeded {} step limit", MAX_STEPS),
+                        Some("check for infinite 'while' loop".into()),
+                    );
+                }
+                let site = &compiled.perform_sites[site_id as usize];
+                let mut matched: Option<(usize, usize)> = None;
+                for (h_idx, ah) in st.active_handlers.iter().enumerate().rev() {
+                    let desc = &compiled.handle_descs[ah.desc_id as usize];
+                    if let Some(cl_idx) = desc
+                        .clauses
+                        .iter()
+                        .position(|c| c.eff_canon == site.eff_canon && c.op_name == site.op_name)
+                    {
+                        matched = Some((h_idx, cl_idx));
+                        break;
+                    }
+                }
+                let Some((h_idx, cl_idx)) = matched else {
+                    let short_eff = Program::short_sym_name(&site.eff_canon);
+                    let new_len = st.stack.len().saturating_sub(argc as usize);
+                    st.stack.truncate(new_len);
+                    return fault_at(
+                        compiled,
+                        st,
+                        min_depth,
+                        chunk_id,
+                        locals_base,
+                        op_ip,
+                        "EFF001",
+                        format!("unhandled effect '{}.{}'", short_eff, site.op_name),
+                        Some("wrap the call in `handle { ... } with { ... }`".into()),
+                    );
+                };
+
+                let ah = st.active_handlers[h_idx];
+                if ah.body_depth <= min_depth {
+                    let new_len = st.stack.len().saturating_sub(argc as usize);
+                    st.stack.truncate(new_len);
+                    return fault_at(
+                        compiled,
+                        st,
+                        min_depth,
+                        chunk_id,
+                        locals_base,
+                        op_ip,
+                        "EFF003",
+                        "cannot suspend effect continuation across builtin HOF or isolation boundary",
+                        Some(
+                            "use a 'for' loop instead of builtin HOF callbacks when performing outer effects, or place 'handle' inside the callback"
+                                .into(),
+                        ),
+                    );
+                }
+
+                let n = argc as usize;
+                let arg_start = st.stack.len() - n;
+                let args: Vec<Value> = st.stack.drain(arg_start..).collect();
+                st.frames.last_mut().unwrap().ip = ip;
+
+                let body_depth = ah.body_depth;
+                let orig_locals_base = st.frames[body_depth].locals_base;
+                let orig_stack_base = st.frames[body_depth].stack_base;
+
+                let saved_frames: Vec<CallFrame> = st.frames.drain(body_depth..).collect();
+                let saved_locals: Vec<Value> = st.locals.drain(orig_locals_base..).collect();
+                let saved_stack: Vec<Value> = st.stack.drain(orig_stack_base..).collect();
+
+                if let Some(p) = st.profiler.as_deref_mut() {
+                    let now = Instant::now();
+                    for _ in 0..saved_frames.len() {
+                        p.on_exit_at(now);
+                    }
+                }
+
+                let eh_split = st
+                    .err_handlers
+                    .iter()
+                    .position(|eh| eh.frame_depth > body_depth)
+                    .unwrap_or(st.err_handlers.len());
+                let saved_err_handlers: Vec<ErrHandler> =
+                    st.err_handlers.drain(eh_split..).collect();
+
+                let saved_active_handlers: Vec<ActiveEffHandler> =
+                    st.active_handlers.drain(h_idx + 1..).collect();
+                st.active_handlers.pop();
+
+                let mut suspended_live_handlers: Vec<(u64, usize)> = Vec::new();
+                for f in &saved_frames {
+                    if let Some(hid) = f.root_handler_id {
+                        if let Some(owner_idx) = st.live_handlers.remove(&hid) {
+                            suspended_live_handlers.push((hid, owner_idx));
+                        }
+                    }
+                }
+                for inner_ah in &saved_active_handlers {
+                    if inner_ah.is_root {
+                        if let Some(owner_idx) = st.live_handlers.remove(&inner_ah.id) {
+                            suspended_live_handlers.push((inner_ah.id, owner_idx));
+                        }
+                    }
+                }
+
+                let suspended = SuspendedCont {
+                    frames: saved_frames,
+                    locals: saved_locals,
+                    stack: saved_stack,
+                    err_handlers: saved_err_handlers,
+                    active_handlers: saved_active_handlers,
+                    suspended_live_handlers,
+                    orig_body_depth: body_depth,
+                    orig_locals_base,
+                    orig_stack_base,
+                    handler_desc_id: ah.desc_id,
+                };
+                let cont_val = Value::Cont(Rc::new(ContData {
+                    handler_id: ah.id,
+                    handler_desc_id: ah.desc_id,
+                    ret_ty: Some(site.ret_ty.clone()),
+                    used: std::cell::Cell::new(false),
+                    state: std::cell::RefCell::new(Some(Box::new(suspended))),
+                }));
+
+                let desc = &compiled.handle_descs[ah.desc_id as usize];
+                let cl_desc = &desc.clauses[cl_idx];
+                let cl_chunk = &compiled.chunks[cl_desc.chunk_id as usize];
+                let cl_num_locals = cl_chunk.num_locals as usize;
+                let param_count = cl_desc.param_count as usize;
+                let new_lb = st.locals.len();
+                let pass_n = args.len().min(param_count);
+                st.locals.extend(args.into_iter().take(pass_n));
+                if param_count > pass_n {
+                    st.locals.resize(new_lb + param_count, Value::None);
+                }
+                st.locals.push(cont_val);
+                if cl_num_locals > param_count + 1 {
+                    st.locals.resize(new_lb + cl_num_locals, Value::None);
+                }
+
+                let cur_owner_idx = *st.live_handlers.get(&ah.id).unwrap_or(&ah.owner_frame_idx);
+                let owner_scope = st.frames[cur_owner_idx].scope;
+                st.frames.push(CallFrame {
+                    chunk_id: cl_desc.chunk_id,
+                    ip: 0,
+                    locals_base: new_lb,
+                    stack_base: st.stack.len(),
+                    scope: owner_scope,
+                    is_closure: true,
+                    owner_split: desc.owner_split,
+                    owner_frame_idx: cur_owner_idx,
+                    root_handler_id: if ah.is_root { Some(ah.id) } else { None },
+                    clause_handler_id: Some(ah.id),
+                });
+                if let Some(p) = st.profiler.as_deref_mut() {
+                    p.on_enter(cl_desc.chunk_id);
+                }
+                chunk_id = cl_desc.chunk_id;
+                ip = 0;
+                locals_base = new_lb;
+                owner_split = desc.owner_split;
                 ops = &compiled.chunks[chunk_id as usize].ops;
             }
             Op::CallPack(site_id) => {
@@ -3375,10 +3992,13 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 match eval_builtin(compiled, st, site_id, chunk_id, locals_base, op_ip) {
                     ExecOutcome::Val(v) => st.stack.push(v),
                     ExecOutcome::PropErr(code, detail) => {
-                        if let Some((new_cid, new_ip, new_lb)) = handle_prop_err(st, min_depth) {
+                        if let Some((new_cid, new_ip, new_lb, new_os)) =
+                            handle_prop_err(st, min_depth)
+                        {
                             chunk_id = new_cid;
                             ip = new_ip;
                             locals_base = new_lb;
+                            owner_split = new_os;
                             ops = &compiled.chunks[chunk_id as usize].ops;
                         } else {
                             return ExecOutcome::PropErr(code, detail);
@@ -3410,6 +4030,9 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 if let Some(p) = st.profiler.as_deref_mut() {
                     p.on_exit();
                 }
+                if let Some(hid) = frame.root_handler_id {
+                    st.live_handlers.remove(&hid);
+                }
                 st.locals.truncate(frame.locals_base);
                 st.stack.truncate(frame.stack_base);
                 while st
@@ -3419,6 +4042,16 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 {
                     st.err_handlers.pop();
                 }
+                while st
+                    .active_handlers
+                    .last()
+                    .is_some_and(|h| h.body_depth >= st.frames.len())
+                {
+                    let h = st.active_handlers.pop().unwrap();
+                    if h.is_root {
+                        st.live_handlers.remove(&h.id);
+                    }
+                }
                 if st.frames.len() == min_depth {
                     return ExecOutcome::Val(ret_val);
                 }
@@ -3427,6 +4060,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 chunk_id = caller.chunk_id;
                 ip = caller.ip;
                 locals_base = caller.locals_base;
+                owner_split = caller.owner_split;
                 ops = &compiled.chunks[chunk_id as usize].ops;
             }
 
@@ -3445,9 +4079,10 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             }
             Op::TraceLet { slot, line } => {
                 let cell = current_cell_name(compiled, st);
-                let var_name = &compiled.chunks[chunk_id as usize].slot_names[slot as usize];
-                let val = &st.locals[locals_base + slot as usize];
-                st.trace.on_let(&cell, line as usize, var_name, val);
+                let var_name = compiled.chunks[chunk_id as usize].var_name_at(slot, op_ip).to_string();
+                let lidx = local_idx(&st.frames, locals_base, owner_split, slot);
+                let val = &st.locals[lidx];
+                st.trace.on_let(&cell, line as usize, &var_name, val);
             }
             Op::TracePipe { str_id, line } => {
                 let cell = current_cell_name(compiled, st);
@@ -3599,7 +4234,7 @@ fn eval_builtin(
             let s = match v {
                 Value::Str(s) | Value::Path(s) => Value::Str(s),
                 Value::Bytes(b) => Value::from_string(base64_encode(b.as_slice())),
-                Value::Handle(_) => Value::from_string(v.to_display_string()),
+                Value::Handle(_) | Value::Cont(_) => Value::from_string(v.to_display_string()),
                 other => Value::from_string(other.to_json().to_string()),
             };
             ExecOutcome::Val(s)
@@ -4124,6 +4759,7 @@ fn is_hard_vm_fault(code: &str) -> bool {
         || code.starts_with("ISO")
         || code.starts_with("CAP")
         || code.starts_with("EXT")
+        || code.starts_with("EFF")
         || code.starts_with("SELFHOST_")
 }
 
@@ -4199,7 +4835,7 @@ fn val_to_display_str(v: &Value) -> String {
         Value::Str(s) | Value::Path(s) => s.to_string(),
         Value::Bytes(b) => base64_encode(b.as_slice()),
         Value::None => "none".into(),
-        Value::Handle(_) => v.to_display_string(),
+        Value::Handle(_) | Value::Cont(_) => v.to_display_string(),
         other => other.to_json().to_string(),
     }
 }
@@ -4276,6 +4912,7 @@ mod tests {
             file: "t.dado".into(),
             uses: vec![],
             types: vec![],
+            effects: vec![],
             fns: vec![],
             cells: vec![cell],
             wires: vec![],
@@ -4676,12 +5313,14 @@ mod tests {
                     span: sp,
                 },
             ],
+            effects: vec![],
             fns: vec![
                 FnDecl {
                     name: "id".into(),
                     type_params: vec!["T".into()],
                     params: vec![("x".into(), TypeExpr::Named("T".into()))],
                     ret_ty: Some(TypeExpr::Named("T".into())),
+                    effects: vec![],
                     extern_spec: None,
                     body: Block {
                         stmts: vec![],
@@ -4704,6 +5343,7 @@ mod tests {
                         "Pair".into(),
                         vec![TypeExpr::Named("B".into()), TypeExpr::Named("A".into())],
                     )),
+                    effects: vec![],
                     extern_spec: None,
                     body: Block {
                         stmts: vec![],
@@ -4899,6 +5539,7 @@ mod tests {
                         ("w".into(), TypeExpr::Int(None)),
                     ],
                     ret_ty: Some(TypeExpr::Fallible(Box::new(TypeExpr::Handle("Window".into())))),
+                    effects: vec![],
                     extern_spec: Some(ExternSpec {
                         abi: "c".into(),
                         symbol: "dado_win_open".into(),
@@ -4912,6 +5553,7 @@ mod tests {
                     type_params: vec![],
                     params: vec![("h".into(), TypeExpr::Handle("Window".into()))],
                     ret_ty: Some(TypeExpr::Str(false)),
+                    effects: vec![],
                     extern_spec: Some(ExternSpec {
                         abi: "c".into(),
                         symbol: "dado_win_title".into(),
@@ -4934,6 +5576,7 @@ mod tests {
                 file: "ext.dado".into(),
                 uses: vec![],
                 types: vec![],
+                effects: vec![],
                 fns,
                 cells: vec![cell],
                 wires: extra_wires,
@@ -4997,6 +5640,7 @@ mod tests {
             type_params: vec![],
             params: vec![],
             ret_ty: Some(TypeExpr::Any),
+            effects: vec![],
             extern_spec: None,
             body: Block { stmts: vec![], tail: Some(Box::new(call_open.clone())), span: sp },
             span: sp,
@@ -5237,5 +5881,1297 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err_in.code, "ISO005");
+    }
+
+    fn call_expr(callee: Expr, args: Vec<CallArg>) -> Expr {
+        ex(ExprKind::Call {
+            callee: Box::new(callee),
+            type_arg: None,
+            type_args: vec![],
+            args,
+        })
+    }
+
+    fn eff_call(eff: &str, op: &str, args: Vec<CallArg>) -> Expr {
+        call_expr(
+            ex(ExprKind::Field {
+                target: Box::new(ex(ExprKind::Ident(eff.into()))),
+                field: op.into(),
+            }),
+            args,
+        )
+    }
+
+    fn pos_arg(v: Expr) -> CallArg {
+        CallArg { name: None, value: v, span: Span::default() }
+    }
+
+    fn named_arg(n: &str, v: Expr) -> CallArg {
+        CallArg { name: Some(n.into()), value: v, span: Span::default() }
+    }
+
+    fn blk(stmts: Vec<Stmt>, tail: Option<Expr>) -> Block {
+        Block {
+            stmts,
+            tail: tail.map(Box::new),
+            span: Span::default(),
+        }
+    }
+
+    #[test]
+    fn test_vm_effects_logging_mut_state_config_di_and_cross_module() {
+        let sp = Span::default();
+
+        // Cross-module: `eff.dado` defines `Log` and `Config`; `main.dado` imports & handles both!
+        let eff_mod = Module {
+            file: "eff.dado".into(),
+            uses: vec![],
+            types: vec![],
+            effects: vec![
+                EffectDecl {
+                    name: "Log".into(),
+                    ops: vec![EffectOpDecl {
+                        name: "emit".into(),
+                        params: vec![("msg".into(), TypeExpr::Str(false))],
+                        ret_ty: TypeExpr::Any,
+                        span: sp,
+                    }],
+                    span: sp,
+                },
+                EffectDecl {
+                    name: "Config".into(),
+                    ops: vec![EffectOpDecl {
+                        name: "get".into(),
+                        params: vec![("key".into(), TypeExpr::Str(false))],
+                        ret_ty: TypeExpr::Str(false),
+                        span: sp,
+                    }],
+                    span: sp,
+                },
+            ],
+            fns: vec![],
+            cells: vec![],
+            wires: vec![],
+        };
+
+        // Helper fn `build_url() -> str with Log, Config`:
+        //   Log.emit(msg: "start")
+        //   "piped" |> Log.emit()
+        //   let host = Config.get(key: "host")
+        //   let port = Config.get("port")
+        //   Log.emit("done")
+        //   f"{host}:{port}"
+        let build_url_fn = FnDecl {
+            name: "build_url".into(),
+            type_params: vec![],
+            params: vec![],
+            ret_ty: Some(TypeExpr::Str(false)),
+            effects: vec!["Log".into(), "Config".into()],
+            extern_spec: None,
+            body: blk(
+                vec![
+                    Stmt::Expr(eff_call("Log", "emit", vec![named_arg("msg", ex(ExprKind::Str("start".into())))])),
+                    Stmt::Expr(bin(
+                        BinOp::Pipe,
+                        ex(ExprKind::Str("piped".into())),
+                        eff_call("Log", "emit", vec![]),
+                    )),
+                    Stmt::Let {
+                        name: "host".into(),
+                        mutable: false,
+                        ty: None,
+                        value: eff_call("Config", "get", vec![named_arg("key", ex(ExprKind::Str("host".into())))]),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "port".into(),
+                        mutable: false,
+                        ty: None,
+                        value: eff_call("Config", "get", vec![pos_arg(ex(ExprKind::Str("port".into())))]),
+                        span: sp,
+                    },
+                    Stmt::Expr(eff_call("Log", "emit", vec![pos_arg(ex(ExprKind::Str("done".into())))])),
+                ],
+                Some(ex(ExprKind::FStr(vec![
+                    FStrPart::Expr(ex(ExprKind::Ident("host".into()))),
+                    FStrPart::Lit(":".into()),
+                    FStrPart::Expr(ex(ExprKind::Ident("port".into()))),
+                ]))),
+            ),
+            span: sp,
+        };
+
+        let make_config_handle = |host_s: &str, port_s: &str| {
+            ex(ExprKind::Handle {
+                body: blk(vec![], Some(call_expr(ex(ExprKind::Ident("build_url".into())), vec![]))),
+                clauses: vec![HandleClause {
+                    effect: "Config".into(),
+                    op: "get".into(),
+                    params: vec!["key".into()],
+                    resume: "resume".into(),
+                    body: ex(ExprKind::If {
+                        cond: Box::new(bin(
+                            BinOp::Eq,
+                            ex(ExprKind::Ident("key".into())),
+                            ex(ExprKind::Str("host".into())),
+                        )),
+                        then_block: blk(
+                            vec![],
+                            Some(call_expr(
+                                ex(ExprKind::Ident("resume".into())),
+                                vec![pos_arg(ex(ExprKind::Str(host_s.into())))],
+                            )),
+                        ),
+                        else_block: Some(blk(
+                            vec![],
+                            Some(call_expr(
+                                ex(ExprKind::Ident("resume".into())),
+                                vec![pos_arg(ex(ExprKind::Str(port_s.into())))],
+                            )),
+                        )),
+                    }),
+                    span: sp,
+                }],
+            })
+        };
+
+        let main_mod = Module {
+            file: "main.dado".into(),
+            uses: vec![UseDecl {
+                path: "./eff.dado".into(),
+                names: vec!["Log".into(), "Config".into()],
+                span: sp,
+            }],
+            types: vec![],
+            effects: vec![],
+            fns: vec![build_url_fn],
+            cells: vec![CellDecl {
+                name: "main".into(),
+                caps: vec![],
+                inputs: vec![],
+                outputs: vec![],
+                run: blk(
+                    vec![
+                        Stmt::Let {
+                            name: "logs".into(),
+                            mutable: true,
+                            ty: None,
+                            value: ex(ExprKind::List(vec![])),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "count".into(),
+                            mutable: true,
+                            ty: None,
+                            value: ex(ExprKind::Int(0)),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "urls".into(),
+                            mutable: false,
+                            ty: None,
+                            value: ex(ExprKind::Handle {
+                                body: blk(
+                                    vec![
+                                        Stmt::Let {
+                                            name: "u1".into(),
+                                            mutable: false,
+                                            ty: None,
+                                            value: make_config_handle("localhost", "8080"),
+                                            span: sp,
+                                        },
+                                        Stmt::Let {
+                                            name: "u2".into(),
+                                            mutable: false,
+                                            ty: None,
+                                            value: make_config_handle("prod.io", "443"),
+                                            span: sp,
+                                        },
+                                    ],
+                                    Some(ex(ExprKind::List(vec![
+                                        ex(ExprKind::Ident("u1".into())),
+                                        ex(ExprKind::Ident("u2".into())),
+                                    ]))),
+                                ),
+                                clauses: vec![HandleClause {
+                                    effect: "Log".into(),
+                                    op: "emit".into(),
+                                    params: vec!["msg".into()],
+                                    resume: "resume".into(),
+                                    body: ex(ExprKind::Block(blk(
+                                        vec![
+                                            Stmt::Push {
+                                                target: "logs".into(),
+                                                path: vec![],
+                                                value: ex(ExprKind::Ident("msg".into())),
+                                                span: sp,
+                                            },
+                                            Stmt::Assign {
+                                                name: "count".into(),
+                                                path: vec![],
+                                                value: bin(
+                                                    BinOp::Add,
+                                                    ex(ExprKind::Ident("count".into())),
+                                                    ex(ExprKind::Int(1)),
+                                                ),
+                                                span: sp,
+                                            },
+                                        ],
+                                        Some(call_expr(
+                                            ex(ExprKind::Ident("resume".into())),
+                                            vec![pos_arg(ex(ExprKind::None))],
+                                        )),
+                                    ))),
+                                    span: sp,
+                                }],
+                            }),
+                            span: sp,
+                        },
+                    ],
+                    Some(ex(ExprKind::Record(vec![
+                        RecordEntry::Field("urls".into(), ex(ExprKind::Ident("urls".into()))),
+                        RecordEntry::Field("logs".into(), ex(ExprKind::Ident("logs".into()))),
+                        RecordEntry::Field("count".into(), ex(ExprKind::Ident("count".into()))),
+                    ]))),
+                ),
+                span: sp,
+            }],
+            wires: vec![],
+        };
+
+        let mut mods = BTreeMap::new();
+        mods.insert(PathBuf::from("eff.dado"), eff_mod);
+        mods.insert(PathBuf::from("main.dado"), main_mod);
+        let prog = Program::from_modules(PathBuf::from("main.dado"), mods);
+        assert!(prog.diags.is_empty(), "diags: {:?}", prog.diags);
+        let mut host = EmptyHost(EmptyRegistry);
+        let out = Vm::run_entry_quiet(&prog, &mut host, BTreeMap::new()).unwrap();
+        assert_eq!(
+            out.to_json(),
+            serde_json::json!({
+                "urls": ["localhost:8080", "prod.io:443"],
+                "logs": ["start", "piped", "done", "start", "piped", "done"],
+                "count": 6
+            })
+        );
+    }
+
+    #[test]
+    fn test_vm_effects_early_abort_around_interception_and_multi_arg_reorder() {
+        let sp = Span::default();
+        let effects = vec![
+            EffectDecl {
+                name: "Fail".into(),
+                ops: vec![EffectOpDecl {
+                    name: "abort".into(),
+                    params: vec![("msg".into(), TypeExpr::Str(false))],
+                    ret_ty: TypeExpr::Any,
+                    span: sp,
+                }],
+                span: sp,
+            },
+            EffectDecl {
+                name: "Ask".into(),
+                ops: vec![EffectOpDecl {
+                    name: "num".into(),
+                    params: vec![],
+                    ret_ty: TypeExpr::Int(None),
+                    span: sp,
+                }],
+                span: sp,
+            },
+            EffectDecl {
+                name: "Kv".into(),
+                ops: vec![EffectOpDecl {
+                    name: "set".into(),
+                    params: vec![
+                        ("key".into(), TypeExpr::Str(false)),
+                        ("val".into(), TypeExpr::Int(None)),
+                    ],
+                    ret_ty: TypeExpr::Str(false),
+                    span: sp,
+                }],
+                span: sp,
+            },
+        ];
+
+        // 1. Early abort skips `1 / 0` after Fail.abort("boom")
+        let abort_expr = ex(ExprKind::Handle {
+            body: blk(
+                vec![Stmt::Let {
+                    name: "x".into(),
+                    mutable: false,
+                    ty: None,
+                    value: eff_call("Fail", "abort", vec![pos_arg(ex(ExprKind::Str("boom".into())))]),
+                    span: sp,
+                }],
+                Some(bin(BinOp::Div, ex(ExprKind::Int(1)), ex(ExprKind::Int(0)))),
+            ),
+            clauses: vec![HandleClause {
+                effect: "Fail".into(),
+                op: "abort".into(),
+                params: vec!["msg".into()],
+                resume: "_resume".into(),
+                body: bin(BinOp::Add, ex(ExprKind::Str("caught:".into())), ex(ExprKind::Ident("msg".into()))),
+                span: sp,
+            }],
+        });
+
+        // 2. Around-interception: two Ask.num() calls with `let r = resume(10); r + 1` -> 10 + 10 + 1 + 1 = 22
+        let around_expr = ex(ExprKind::Handle {
+            body: blk(
+                vec![
+                    Stmt::Let {
+                        name: "a".into(),
+                        mutable: false,
+                        ty: None,
+                        value: eff_call("Ask", "num", vec![]),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "b".into(),
+                        mutable: false,
+                        ty: None,
+                        value: eff_call("Ask", "num", vec![]),
+                        span: sp,
+                    },
+                ],
+                Some(bin(BinOp::Add, ex(ExprKind::Ident("a".into())), ex(ExprKind::Ident("b".into())))),
+            ),
+            clauses: vec![HandleClause {
+                effect: "Ask".into(),
+                op: "num".into(),
+                params: vec![],
+                resume: "resume".into(),
+                body: ex(ExprKind::Block(blk(
+                    vec![Stmt::Let {
+                        name: "r".into(),
+                        mutable: false,
+                        ty: None,
+                        value: call_expr(
+                            ex(ExprKind::Ident("resume".into())),
+                            vec![pos_arg(ex(ExprKind::Int(10)))],
+                        ),
+                        span: sp,
+                    }],
+                    Some(bin(BinOp::Add, ex(ExprKind::Ident("r".into())), ex(ExprKind::Int(1)))),
+                ))),
+                span: sp,
+            }],
+        });
+
+        // 3. Reversed named args: Kv.set(val: 99, key: "k")
+        let kv_expr = ex(ExprKind::Handle {
+            body: blk(
+                vec![],
+                Some(eff_call(
+                    "Kv",
+                    "set",
+                    vec![
+                        named_arg("val", ex(ExprKind::Int(99))),
+                        named_arg("key", ex(ExprKind::Str("k".into()))),
+                    ],
+                )),
+            ),
+            clauses: vec![HandleClause {
+                effect: "Kv".into(),
+                op: "set".into(),
+                params: vec!["key".into(), "val".into()],
+                resume: "resume".into(),
+                body: call_expr(
+                    ex(ExprKind::Ident("resume".into())),
+                    vec![pos_arg(ex(ExprKind::FStr(vec![
+                        FStrPart::Expr(ex(ExprKind::Ident("key".into()))),
+                        FStrPart::Lit("=".into()),
+                        FStrPart::Expr(ex(ExprKind::Ident("val".into()))),
+                    ])))],
+                ),
+                span: sp,
+            }],
+        });
+
+        let m = Module {
+            file: "eff2.dado".into(),
+            uses: vec![],
+            types: vec![],
+            effects,
+            fns: vec![],
+            cells: vec![CellDecl {
+                name: "main".into(),
+                caps: vec![],
+                inputs: vec![],
+                outputs: vec![],
+                run: blk(
+                    vec![],
+                    Some(ex(ExprKind::Record(vec![
+                        RecordEntry::Field("abort".into(), abort_expr),
+                        RecordEntry::Field("around".into(), around_expr),
+                        RecordEntry::Field("kv".into(), kv_expr),
+                    ]))),
+                ),
+                span: sp,
+            }],
+            wires: vec![],
+        };
+        let mut mods = BTreeMap::new();
+        mods.insert(PathBuf::from("eff2.dado"), m);
+        let prog = Program::from_modules(PathBuf::from("eff2.dado"), mods);
+        let mut host = EmptyHost(EmptyRegistry);
+        let out = Vm::run_entry_quiet(&prog, &mut host, BTreeMap::new()).unwrap();
+        assert_eq!(
+            out.to_json(),
+            serde_json::json!({ "abort": "caught:boom", "around": 22, "kv": "k=99" })
+        );
+    }
+
+    #[test]
+    fn test_vm_effects_nested_two_layer_handle_with_err_fallback() {
+        let sp = Span::default();
+        let effects = vec![
+            EffectDecl {
+                name: "Outer".into(),
+                ops: vec![EffectOpDecl {
+                    name: "tick".into(),
+                    params: vec![],
+                    ret_ty: TypeExpr::Int(None),
+                    span: sp,
+                }],
+                span: sp,
+            },
+            EffectDecl {
+                name: "Inner".into(),
+                ops: vec![EffectOpDecl {
+                    name: "log".into(),
+                    params: vec![("m".into(), TypeExpr::Str(false))],
+                    ret_ty: TypeExpr::Any,
+                    span: sp,
+                }],
+                span: sp,
+            },
+        ];
+
+        // Inner handle inside Outer handle's body:
+        //   let mut inner_log = []
+        //   let sum = handle {
+        //     Inner.log("before")
+        //     let t = Outer.tick()            // suspends & re-bases BOTH Inner's owner frame & body!
+        //     let rec = ({ Inner.log("mid"); err("soft")? }) !? 40  // tests ErrHandler re-basing!
+        //     Inner.log("after")
+        //     t + rec
+        //   } with {
+        //     Inner.log(m, k) => { inner_log.push(m); k(none) }
+        //   }
+        //   { sum:, log: inner_log }
+        // Outer handle wraps result: `let r = resume(1); { sum: r.sum + 100, log: r.log }`
+        let inner_body = blk(
+            vec![
+                Stmt::Expr(eff_call("Inner", "log", vec![pos_arg(ex(ExprKind::Str("before".into())))])),
+                Stmt::Let {
+                    name: "t".into(),
+                    mutable: false,
+                    ty: None,
+                    value: eff_call("Outer", "tick", vec![]),
+                    span: sp,
+                },
+                Stmt::Let {
+                    name: "rec".into(),
+                    mutable: false,
+                    ty: None,
+                    value: bin(
+                        BinOp::ErrFallback,
+                        ex(ExprKind::Block(blk(
+                            vec![Stmt::Expr(eff_call(
+                                "Inner",
+                                "log",
+                                vec![pos_arg(ex(ExprKind::Str("mid".into())))],
+                            ))],
+                            Some(ex(ExprKind::Try(Box::new(ex(ExprKind::ErrVal {
+                                code: Box::new(ex(ExprKind::Str("soft".into()))),
+                                detail: None,
+                            }))))),
+                        ))),
+                        ex(ExprKind::Int(40)),
+                    ),
+                    span: sp,
+                },
+                Stmt::Expr(eff_call("Inner", "log", vec![pos_arg(ex(ExprKind::Str("after".into())))])),
+            ],
+            Some(bin(BinOp::Add, ex(ExprKind::Ident("t".into())), ex(ExprKind::Ident("rec".into())))),
+        );
+
+        let outer_body = blk(
+            vec![
+                Stmt::Let {
+                    name: "inner_log".into(),
+                    mutable: true,
+                    ty: None,
+                    value: ex(ExprKind::List(vec![])),
+                    span: sp,
+                },
+                Stmt::Let {
+                    name: "sum".into(),
+                    mutable: false,
+                    ty: None,
+                    value: ex(ExprKind::Handle {
+                        body: inner_body,
+                        clauses: vec![HandleClause {
+                            effect: "Inner".into(),
+                            op: "log".into(),
+                            params: vec!["m".into()],
+                            resume: "k".into(),
+                            body: ex(ExprKind::Block(blk(
+                                vec![Stmt::Push {
+                                    target: "inner_log".into(),
+                                    path: vec![],
+                                    value: ex(ExprKind::Ident("m".into())),
+                                    span: sp,
+                                }],
+                                Some(call_expr(
+                                    ex(ExprKind::Ident("k".into())),
+                                    vec![pos_arg(ex(ExprKind::None))],
+                                )),
+                            ))),
+                            span: sp,
+                        }],
+                    }),
+                    span: sp,
+                },
+            ],
+            Some(ex(ExprKind::Record(vec![
+                RecordEntry::Field("sum".into(), ex(ExprKind::Ident("sum".into()))),
+                RecordEntry::Field("log".into(), ex(ExprKind::Ident("inner_log".into()))),
+            ]))),
+        );
+
+        let nested_expr = ex(ExprKind::Handle {
+            body: outer_body,
+            clauses: vec![HandleClause {
+                effect: "Outer".into(),
+                op: "tick".into(),
+                params: vec![],
+                resume: "resume".into(),
+                body: ex(ExprKind::Block(blk(
+                    vec![Stmt::Let {
+                        name: "r".into(),
+                        mutable: false,
+                        ty: None,
+                        value: call_expr(
+                            ex(ExprKind::Ident("resume".into())),
+                            vec![pos_arg(ex(ExprKind::Int(1)))],
+                        ),
+                        span: sp,
+                    }],
+                    Some(ex(ExprKind::Record(vec![
+                        RecordEntry::Field(
+                            "sum".into(),
+                            bin(
+                                BinOp::Add,
+                                ex(ExprKind::Field {
+                                    target: Box::new(ex(ExprKind::Ident("r".into()))),
+                                    field: "sum".into(),
+                                }),
+                                ex(ExprKind::Int(100)),
+                            ),
+                        ),
+                        RecordEntry::Field(
+                            "log".into(),
+                            ex(ExprKind::Field {
+                                target: Box::new(ex(ExprKind::Ident("r".into()))),
+                                field: "log".into(),
+                            }),
+                        ),
+                    ]))),
+                ))),
+                span: sp,
+            }],
+        });
+
+        // Also test `?` propagating OUT of a handle block to an outer `!?`
+        let unwind_err_expr = bin(
+            BinOp::ErrFallback,
+            ex(ExprKind::Handle {
+                body: blk(
+                    vec![Stmt::Expr(eff_call(
+                        "Inner",
+                        "log",
+                        vec![pos_arg(ex(ExprKind::Str("x".into())))],
+                    ))],
+                    Some(ex(ExprKind::Try(Box::new(ex(ExprKind::ErrVal {
+                        code: Box::new(ex(ExprKind::Str("boom".into()))),
+                        detail: None,
+                    }))))),
+                ),
+                clauses: vec![HandleClause {
+                    effect: "Inner".into(),
+                    op: "log".into(),
+                    params: vec!["m".into()],
+                    resume: "k".into(),
+                    body: call_expr(
+                        ex(ExprKind::Ident("k".into())),
+                        vec![pos_arg(ex(ExprKind::None))],
+                    ),
+                    span: sp,
+                }],
+            }),
+            ex(ExprKind::Str("outer_recovered".into())),
+        );
+
+        let m = Module {
+            file: "nested.dado".into(),
+            uses: vec![],
+            types: vec![],
+            effects,
+            fns: vec![],
+            cells: vec![CellDecl {
+                name: "main".into(),
+                caps: vec![],
+                inputs: vec![],
+                outputs: vec![],
+                run: blk(
+                    vec![],
+                    Some(ex(ExprKind::Record(vec![
+                        RecordEntry::Field("nested".into(), nested_expr),
+                        RecordEntry::Field("unwind".into(), unwind_err_expr),
+                    ]))),
+                ),
+                span: sp,
+            }],
+            wires: vec![],
+        };
+        let mut mods = BTreeMap::new();
+        mods.insert(PathBuf::from("nested.dado"), m);
+        let prog = Program::from_modules(PathBuf::from("nested.dado"), mods);
+        let mut host = EmptyHost(EmptyRegistry);
+        let out = Vm::run_entry_quiet(&prog, &mut host, BTreeMap::new()).unwrap();
+        assert_eq!(
+            out.to_json(),
+            serde_json::json!({
+                "nested": { "sum": 141, "log": ["before", "mid", "after"] },
+                "unwind": "outer_recovered"
+            })
+        );
+    }
+
+    #[test]
+    fn test_vm_effects_mini_cooperative_scheduler_queue() {
+        let sp = Span::default();
+        // Two cooperative tasks A and B yielding into a shared FIFO `queue` of continuations:
+        // Expected interleaved trace: ["A1", "B1", "A2", "B2", "A3", "B3"]
+        let yield_eff = EffectDecl {
+            name: "Yield".into(),
+            ops: vec![EffectOpDecl {
+                name: "step".into(),
+                params: vec![("tag".into(), TypeExpr::Str(false))],
+                ret_ty: TypeExpr::Any,
+                span: sp,
+            }],
+            span: sp,
+        };
+
+        // Helper: `drain_next`: if queue.len > 0 { let nxt = queue[0]; queue = queue[1..]; nxt(none) }
+        let pop_and_resume_stmts = || -> Block {
+            blk(
+                vec![Stmt::While {
+                    cond: bin(
+                        BinOp::Gt,
+                        ex(ExprKind::Field {
+                            target: Box::new(ex(ExprKind::Ident("queue".into()))),
+                            field: "len".into(),
+                        }),
+                        ex(ExprKind::Int(0)),
+                    ),
+                    body: blk(
+                        vec![
+                            Stmt::Let {
+                                name: "nxt".into(),
+                                mutable: false,
+                                ty: None,
+                                value: ex(ExprKind::Index {
+                                    target: Box::new(ex(ExprKind::Ident("queue".into()))),
+                                    index: Box::new(ex(ExprKind::Int(0))),
+                                }),
+                                span: sp,
+                            },
+                            Stmt::Assign {
+                                name: "queue".into(),
+                                path: vec![],
+                                value: ex(ExprKind::Slice {
+                                    target: Box::new(ex(ExprKind::Ident("queue".into()))),
+                                    start: Some(Box::new(ex(ExprKind::Int(1)))),
+                                    end: None,
+                                }),
+                                span: sp,
+                            },
+                            Stmt::Expr(call_expr(
+                                ex(ExprKind::Ident("nxt".into())),
+                                vec![pos_arg(ex(ExprKind::None))],
+                            )),
+                        ],
+                        None,
+                    ),
+                    span: sp,
+                }],
+                Some(ex(ExprKind::None)),
+            )
+        };
+
+        // Task B body inside H2
+        let task_b_handle = ex(ExprKind::Handle {
+            body: blk(
+                vec![
+                    Stmt::Expr(eff_call("Yield", "step", vec![pos_arg(ex(ExprKind::Str("B1".into())))])),
+                    Stmt::Expr(eff_call("Yield", "step", vec![pos_arg(ex(ExprKind::Str("B2".into())))])),
+                    Stmt::Expr(eff_call("Yield", "step", vec![pos_arg(ex(ExprKind::Str("B3".into())))])),
+                ],
+                Some(ex(ExprKind::Str("B_done".into()))),
+            ),
+            clauses: vec![HandleClause {
+                effect: "Yield".into(),
+                op: "step".into(),
+                params: vec!["tag".into()],
+                resume: "k".into(),
+                body: ex(ExprKind::Block(blk(
+                    vec![
+                        Stmt::Push {
+                            target: "trace".into(),
+                            path: vec![],
+                            value: ex(ExprKind::Ident("tag".into())),
+                            span: sp,
+                        },
+                        Stmt::Push {
+                            target: "queue".into(),
+                            path: vec![],
+                            value: ex(ExprKind::Ident("k".into())),
+                            span: sp,
+                        },
+                    ],
+                    Some(ex(ExprKind::Block(pop_and_resume_stmts()))),
+                ))),
+                span: sp,
+            }],
+        });
+
+        // Task A body inside H1
+        let task_a_handle = ex(ExprKind::Handle {
+            body: blk(
+                vec![
+                    Stmt::Expr(eff_call("Yield", "step", vec![pos_arg(ex(ExprKind::Str("A1".into())))])),
+                    Stmt::Expr(eff_call("Yield", "step", vec![pos_arg(ex(ExprKind::Str("A2".into())))])),
+                    Stmt::Expr(eff_call("Yield", "step", vec![pos_arg(ex(ExprKind::Str("A3".into())))])),
+                ],
+                Some(ex(ExprKind::Str("A_done".into()))),
+            ),
+            clauses: vec![HandleClause {
+                effect: "Yield".into(),
+                op: "step".into(),
+                params: vec!["tag".into()],
+                resume: "k".into(),
+                body: ex(ExprKind::Block(blk(
+                    vec![
+                        Stmt::Push {
+                            target: "trace".into(),
+                            path: vec![],
+                            value: ex(ExprKind::Ident("tag".into())),
+                            span: sp,
+                        },
+                        Stmt::Push {
+                            target: "queue".into(),
+                            path: vec![],
+                            value: ex(ExprKind::Ident("k".into())),
+                            span: sp,
+                        },
+                    ],
+                    Some(ex(ExprKind::If {
+                        cond: Box::new(un(UnaryOp::Not, ex(ExprKind::Ident("started_b".into())))),
+                        then_block: blk(
+                            vec![Stmt::Assign {
+                                name: "started_b".into(),
+                                path: vec![],
+                                value: ex(ExprKind::Bool(true)),
+                                span: sp,
+                            }],
+                            Some(task_b_handle),
+                        ),
+                        else_block: Some(pop_and_resume_stmts()),
+                    })),
+                ))),
+                span: sp,
+            }],
+        });
+
+        let m = Module {
+            file: "sched.dado".into(),
+            uses: vec![],
+            types: vec![],
+            effects: vec![yield_eff],
+            fns: vec![],
+            cells: vec![CellDecl {
+                name: "main".into(),
+                caps: vec![],
+                inputs: vec![],
+                outputs: vec![],
+                run: blk(
+                    vec![
+                        Stmt::Let {
+                            name: "queue".into(),
+                            mutable: true,
+                            ty: None,
+                            value: ex(ExprKind::List(vec![])),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "trace".into(),
+                            mutable: true,
+                            ty: None,
+                            value: ex(ExprKind::List(vec![])),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "started_b".into(),
+                            mutable: true,
+                            ty: None,
+                            value: ex(ExprKind::Bool(false)),
+                            span: sp,
+                        },
+                        Stmt::Expr(task_a_handle),
+                    ],
+                    Some(ex(ExprKind::Ident("trace".into()))),
+                ),
+                span: sp,
+            }],
+            wires: vec![],
+        };
+
+        let mut mods = BTreeMap::new();
+        mods.insert(PathBuf::from("sched.dado"), m);
+        let prog = Program::from_modules(PathBuf::from("sched.dado"), mods);
+        let mut host = EmptyHost(EmptyRegistry);
+        let out = Vm::run_entry_quiet(&prog, &mut host, BTreeMap::new()).unwrap();
+        assert_eq!(
+            out.to_json(),
+            serde_json::json!(["A1", "B1", "A2", "B2", "A3", "B3"])
+        );
+    }
+
+    #[test]
+    fn test_vm_effects_diagnostics_eff001_eff002_eff003_hof_and_hard_faults() {
+        let sp = Span::default();
+        let make_eff_prog = |inputs: Vec<FieldSpec>, body: Block| {
+            let m = Module {
+                file: "diag.dado".into(),
+                uses: vec![],
+                types: vec![],
+                effects: vec![
+                    EffectDecl {
+                        name: "Ping".into(),
+                        ops: vec![EffectOpDecl {
+                            name: "send".into(),
+                            params: vec![("v".into(), TypeExpr::Int(None))],
+                            ret_ty: TypeExpr::Int(None),
+                            span: sp,
+                        }],
+                        span: sp,
+                    },
+                    EffectDecl {
+                        name: "Outer".into(),
+                        ops: vec![EffectOpDecl {
+                            name: "abort".into(),
+                            params: vec![("payload".into(), TypeExpr::Any)],
+                            ret_ty: TypeExpr::Any,
+                            span: sp,
+                        }],
+                        span: sp,
+                    },
+                ],
+                fns: vec![],
+                cells: vec![CellDecl {
+                    name: "main".into(),
+                    caps: vec![],
+                    inputs,
+                    outputs: vec![],
+                    run: body,
+                    span: sp,
+                }],
+                wires: vec![],
+            };
+            let mut mods = BTreeMap::new();
+            mods.insert(PathBuf::from("diag.dado"), m);
+            Program::from_modules(PathBuf::from("diag.dado"), mods)
+        };
+        let mut host = EmptyHost(EmptyRegistry);
+
+        // 1. EFF001: unhandled effect (and never swallowed by !?)
+        let p_eff001 = make_eff_prog(
+            vec![],
+            blk(
+                vec![],
+                Some(bin(
+                    BinOp::ErrFallback,
+                    eff_call("Ping", "send", vec![pos_arg(ex(ExprKind::Int(1)))]),
+                    ex(ExprKind::Int(0)),
+                )),
+            ),
+        );
+        let err = Vm::run_entry_quiet(&p_eff001, &mut host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "EFF001");
+
+        // 2. EFF002: calling one-shot resume twice (never swallowed by !?)
+        let p_eff002 = make_eff_prog(
+            vec![],
+            blk(
+                vec![],
+                Some(bin(
+                    BinOp::ErrFallback,
+                    ex(ExprKind::Handle {
+                        body: blk(
+                            vec![],
+                            Some(eff_call("Ping", "send", vec![pos_arg(ex(ExprKind::Int(1)))])),
+                        ),
+                        clauses: vec![HandleClause {
+                            effect: "Ping".into(),
+                            op: "send".into(),
+                            params: vec!["v".into()],
+                            resume: "k".into(),
+                            body: ex(ExprKind::Block(blk(
+                                vec![Stmt::Expr(call_expr(
+                                    ex(ExprKind::Ident("k".into())),
+                                    vec![pos_arg(ex(ExprKind::Int(10)))],
+                                ))],
+                                Some(call_expr(
+                                    ex(ExprKind::Ident("k".into())),
+                                    vec![pos_arg(ex(ExprKind::Int(20)))],
+                                )),
+                            ))),
+                            span: sp,
+                        }],
+                    }),
+                    ex(ExprKind::Int(0)),
+                )),
+            ),
+        );
+        let err = Vm::run_entry_quiet(&p_eff002, &mut host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "EFF002");
+
+        // 3. EFF003: resuming expired continuation after handle exited (never swallowed by !?)
+        let p_expired = make_eff_prog(
+            vec![],
+            blk(
+                vec![Stmt::Let {
+                    name: "escaped".into(),
+                    mutable: false,
+                    ty: None,
+                    value: ex(ExprKind::Handle {
+                        body: blk(
+                            vec![],
+                            Some(eff_call("Ping", "send", vec![pos_arg(ex(ExprKind::Int(1)))])),
+                        ),
+                        clauses: vec![HandleClause {
+                            effect: "Ping".into(),
+                            op: "send".into(),
+                            params: vec!["v".into()],
+                            resume: "k".into(),
+                            body: ex(ExprKind::Ident("k".into())),
+                            span: sp,
+                        }],
+                    }),
+                    span: sp,
+                }],
+                Some(bin(
+                    BinOp::ErrFallback,
+                    call_expr(
+                        ex(ExprKind::Ident("escaped".into())),
+                        vec![pos_arg(ex(ExprKind::Int(99)))],
+                    ),
+                    ex(ExprKind::Int(0)),
+                )),
+            ),
+        );
+        let err = Vm::run_entry_quiet(&p_expired, &mut host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "EFF003");
+
+        // 4. EFF003: nested continuation leaked via Outer.abort(k_in) when outer handle aborts -> expired!
+        let p_nested_aborted = make_eff_prog(
+            vec![],
+            blk(
+                vec![
+                    Stmt::Let {
+                        name: "leaked".into(),
+                        mutable: true,
+                        ty: None,
+                        value: ex(ExprKind::None),
+                        span: sp,
+                    },
+                    Stmt::Expr(ex(ExprKind::Handle {
+                        body: blk(
+                            vec![],
+                            Some(ex(ExprKind::Handle {
+                                body: blk(
+                                    vec![],
+                                    Some(eff_call("Ping", "send", vec![pos_arg(ex(ExprKind::Int(1)))])),
+                                ),
+                                clauses: vec![HandleClause {
+                                    effect: "Ping".into(),
+                                    op: "send".into(),
+                                    params: vec!["v".into()],
+                                    resume: "k_in".into(),
+                                    body: eff_call(
+                                        "Outer",
+                                        "abort",
+                                        vec![pos_arg(ex(ExprKind::Ident("k_in".into())))],
+                                    ),
+                                    span: sp,
+                                }],
+                            })),
+                        ),
+                        clauses: vec![HandleClause {
+                            effect: "Outer".into(),
+                            op: "abort".into(),
+                            params: vec!["payload".into()],
+                            resume: "_k_out".into(),
+                            body: ex(ExprKind::Block(blk(
+                                vec![Stmt::Assign {
+                                    name: "leaked".into(),
+                                    path: vec![],
+                                    value: ex(ExprKind::Ident("payload".into())),
+                                    span: sp,
+                                }],
+                                Some(ex(ExprKind::Str("aborted".into()))),
+                            ))),
+                            span: sp,
+                        }],
+                    })),
+                ],
+                Some(call_expr(
+                    ex(ExprKind::Ident("leaked".into())),
+                    vec![pos_arg(ex(ExprKind::Int(7)))],
+                )),
+            ),
+        );
+        let err = Vm::run_entry_quiet(&p_nested_aborted, &mut host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "EFF003");
+
+        // 4b. MUT001: handle body cannot directly mutate an outer `let mut` (C99 Fiber isomorphism)
+        let p_body_mut = make_eff_prog(
+            vec![],
+            blk(
+                vec![
+                    Stmt::Let {
+                        name: "x".into(),
+                        mutable: true,
+                        ty: None,
+                        value: ex(ExprKind::Int(0)),
+                        span: sp,
+                    },
+                    Stmt::Expr(ex(ExprKind::Handle {
+                        body: blk(
+                            vec![Stmt::Assign {
+                                name: "x".into(),
+                                path: vec![],
+                                value: ex(ExprKind::Int(1)),
+                                span: sp,
+                            }],
+                            Some(ex(ExprKind::Int(0))),
+                        ),
+                        clauses: vec![],
+                    })),
+                ],
+                Some(ex(ExprKind::Ident("x".into()))),
+            ),
+        );
+        let err = Vm::run_entry_quiet(&p_body_mut, &mut host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "MUT001");
+
+        // 5. EFF003: returning Value::Cont across cell boundary (finalize_unit) & cell input (bind_inputs)
+        let p_escape_out = make_eff_prog(
+            vec![],
+            blk(
+                vec![],
+                Some(ex(ExprKind::Handle {
+                    body: blk(
+                        vec![],
+                        Some(eff_call("Ping", "send", vec![pos_arg(ex(ExprKind::Int(1)))])),
+                    ),
+                    clauses: vec![HandleClause {
+                        effect: "Ping".into(),
+                        op: "send".into(),
+                        params: vec!["v".into()],
+                        resume: "k".into(),
+                        body: ex(ExprKind::Ident("k".into())),
+                        span: sp,
+                    }],
+                })),
+            ),
+        );
+        let err = Vm::run_entry_quiet(&p_escape_out, &mut host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "EFF003");
+
+        let p_escape_in = make_eff_prog(
+            vec![FieldSpec {
+                name: "x".into(),
+                ty: TypeExpr::Any,
+                default: None,
+                span: sp,
+            }],
+            blk(vec![], Some(ex(ExprKind::Int(1)))),
+        );
+        let fake_cont = Value::Cont(Rc::new(ContData {
+            handler_id: 99,
+            handler_desc_id: 0,
+            ret_ty: None,
+            used: std::cell::Cell::new(false),
+            state: std::cell::RefCell::new(None),
+        }));
+        let err = Vm::run_entry_quiet(
+            &p_escape_in,
+            &mut host,
+            BTreeMap::from([("x".into(), fake_cont)]),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "EFF003");
+
+        // 6. EFF003: performing outer-handled effect across builtin `map` callback
+        let p_hof_cross = make_eff_prog(
+            vec![],
+            blk(
+                vec![],
+                Some(ex(ExprKind::Handle {
+                    body: blk(
+                        vec![],
+                        Some(call_expr(
+                            ex(ExprKind::Ident("map".into())),
+                            vec![
+                                named_arg("items", ex(ExprKind::List(vec![ex(ExprKind::Int(1))]))),
+                                named_arg(
+                                    "fn",
+                                    ex(ExprKind::Lambda {
+                                        params: vec!["x".into()],
+                                        body: Box::new(eff_call(
+                                            "Ping",
+                                            "send",
+                                            vec![pos_arg(ex(ExprKind::Ident("x".into())))],
+                                        )),
+                                    }),
+                                ),
+                            ],
+                        )),
+                    ),
+                    clauses: vec![HandleClause {
+                        effect: "Ping".into(),
+                        op: "send".into(),
+                        params: vec!["v".into()],
+                        resume: "k".into(),
+                        body: call_expr(
+                            ex(ExprKind::Ident("k".into())),
+                            vec![pos_arg(ex(ExprKind::Ident("v".into())))],
+                        ),
+                        span: sp,
+                    }],
+                })),
+            ),
+        );
+        let err = Vm::run_entry_quiet(&p_hof_cross, &mut host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "EFF003");
+
+        // 6b. `handle` INSIDE a `map` callback works normally!
+        let p_hof_local = make_eff_prog(
+            vec![],
+            blk(
+                vec![],
+                Some(call_expr(
+                    ex(ExprKind::Ident("map".into())),
+                    vec![
+                        named_arg(
+                            "items",
+                            ex(ExprKind::List(vec![ex(ExprKind::Int(2)), ex(ExprKind::Int(5))])),
+                        ),
+                        named_arg(
+                            "fn",
+                            ex(ExprKind::Lambda {
+                                params: vec!["x".into()],
+                                body: Box::new(ex(ExprKind::Handle {
+                                    body: blk(
+                                        vec![],
+                                        Some(eff_call(
+                                            "Ping",
+                                            "send",
+                                            vec![pos_arg(ex(ExprKind::Ident("x".into())))],
+                                        )),
+                                    ),
+                                    clauses: vec![HandleClause {
+                                        effect: "Ping".into(),
+                                        op: "send".into(),
+                                        params: vec!["v".into()],
+                                        resume: "k".into(),
+                                        body: call_expr(
+                                            ex(ExprKind::Ident("k".into())),
+                                            vec![pos_arg(bin(
+                                                BinOp::Mul,
+                                                ex(ExprKind::Ident("v".into())),
+                                                ex(ExprKind::Int(10)),
+                                            ))],
+                                        ),
+                                        span: sp,
+                                    }],
+                                })),
+                            }),
+                        ),
+                    ],
+                )),
+            ),
+        );
+        let out = Vm::run_entry_quiet(&p_hof_local, &mut host, BTreeMap::new()).unwrap();
+        assert_eq!(out.to_json(), serde_json::json!([20, 50]));
+
+        // 7. VM002: calling continuation with 0 arguments
+        let p_bad_arity = make_eff_prog(
+            vec![],
+            blk(
+                vec![],
+                Some(ex(ExprKind::Handle {
+                    body: blk(
+                        vec![],
+                        Some(eff_call("Ping", "send", vec![pos_arg(ex(ExprKind::Int(1)))])),
+                    ),
+                    clauses: vec![HandleClause {
+                        effect: "Ping".into(),
+                        op: "send".into(),
+                        params: vec!["v".into()],
+                        resume: "k".into(),
+                        body: call_expr(ex(ExprKind::Ident("k".into())), vec![]),
+                        span: sp,
+                    }],
+                })),
+            ),
+        );
+        let err = Vm::run_entry_quiet(&p_bad_arity, &mut host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "VM002");
+
+        // 8. Hard fault penetration: DIV001 inside handle body penetrates out unswallowed
+        let p_hard = make_eff_prog(
+            vec![],
+            blk(
+                vec![],
+                Some(bin(
+                    BinOp::ErrFallback,
+                    ex(ExprKind::Handle {
+                        body: blk(
+                            vec![],
+                            Some(bin(BinOp::Div, ex(ExprKind::Int(1)), ex(ExprKind::Int(0)))),
+                        ),
+                        clauses: vec![HandleClause {
+                            effect: "Ping".into(),
+                            op: "send".into(),
+                            params: vec!["v".into()],
+                            resume: "k".into(),
+                            body: ex(ExprKind::Int(0)),
+                            span: sp,
+                        }],
+                    }),
+                    ex(ExprKind::Int(99)),
+                )),
+            ),
+        );
+        let err = Vm::run_entry_quiet(&p_hard, &mut host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "DIV001");
     }
 }

@@ -143,6 +143,9 @@ fn module_has_symbol(m: any, sym: str) -> bool {
   for t in m.types {
     if t.name == sym { ret true }
   }
+  for e in (m["effects"] ?? []) {
+    if e.name == sym { ret true }
+  }
   for f in m.fns {
     if f.name == sym { ret true }
   }
