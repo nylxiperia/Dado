@@ -1,0 +1,4232 @@
+// Pure Dado CLI Shell — Top-Level `wire dado_cli` + Minimal-Privilege Cells
+// Implements all 19 Dado CLI subcommands + standalone bundled executable runner.
+
+use "./host_extern.dado" {
+  dcli_read_stdin, dcli_write_stdout, dcli_write_stderr, dcli_realpath,
+  dcli_temp_dir, dcli_pch_cache_dir, dcli_pid, dcli_atomic_write, dcli_hard_link,
+  dcli_embedded_rt_h, dcli_embedded_extern_h, dcli_type_tag,
+  dcli_sidecar_open, dcli_sidecar_rpc, dcli_sidecar_close,
+  dcli_gzip_compress, dcli_gzip_decompress
+}
+use "./manifest.dado" {
+  strip_win_verbatim_prefix, is_abs_path, is_win_style_path, norm_path, resolve_path,
+  path_cmp_key, norm_ast_key_for_dedup, path_starts_with, has_bad_rel_components,
+  relative_or_normalized, is_valid_pkg_alias, is_valid_link_lib,
+  default_manifest, parse_manifest_toml, serialize_manifest_toml,
+  builtin_packs_list, validate_sidecar_manifest_json,
+  build_extra_packs_map, build_interp_sidecars_map, build_doc_response, top_level_usage_json,
+  find_extern_fns, find_used_external_packs, format_diags, compact_repairs,
+  truncate_output_json, clean_fault_obj,
+  entry_signature, synthesize_schema, parse_pos_int, split_dado_and_tool_flags,
+  scan_tool_args, bind_scanned_tool_args
+}
+use "./builder.dado" {
+  parse_build_args, parse_bootstrap_args, native_cc_base_flags, parse_cc_info,
+  compute_pch_cache_key, build_full_c, build_native_linker_args,
+  pack_bundle_payload, encode_bundle_trailer, has_bundle_magic, check_bundle_trailer,
+  reconstruct_module_deps_from_map, validate_bundle_payload_json,
+  sha256_hex, determine_bootstrap_base_prefix, canonicalize_bootstrap_ast,
+  format_embedded_rt_c, check_c_no_host_path_leak
+}
+use "../cells/lexer.dado" { lex_source }
+use "../cells/parser.dado" { parse_tokens }
+use "../cells/checker.dado" { check_program }
+use "../cells/formatter.dado" { format_module }
+use "../cells/query.dado" { query_code }
+use "../cells/refactor.dado" { refactor_code }
+use "../cells/codegen_c.dado" { emit_c_program }
+use "../cells/interp_val.dado" {
+  IVal, iv_none, iv_bool, iv_int, iv_float, iv_str, iv_path, iv_bytes,
+  iv_list, iv_rec, iv_ok, iv_err,
+  ival_to_json, ival_compact_summary, json_to_ival
+}
+use "../cells/interp_ops.dado" { mock_store_from_ival }
+use "../cells/interp_step.dado" {
+  vm_default_config, vm_build_program, vm_init_unit, vm_init_fn,
+  vm_step_until_io, vm_resume_host, vm_get_report
+}
+
+type CliRes = { exit_code: int, stdout: str, stderr: str }
+type DfsFrame = enum(Enter(str) | Exit({ path: str, deps: list<any> }))
+
+// ============================================================================
+// 1. Pure Formatting & Argument Parsing Helpers
+// ============================================================================
+
+fn json_line(v: any) -> str {
+  (data.to_json(value: v, pretty: false) !? "{}") + "\n"
+}
+
+fn cli_json(code: int, v: any) -> CliRes {
+  { exit_code: code, stdout: json_line(v), stderr: "" }
+}
+
+fn cli_err(exit_code: int, code: str, msg: str) -> CliRes {
+  cli_json(exit_code, { ok: false, code: code, msg: msg })
+}
+
+fn list_slice_from(xs: list<str>, start: int) -> list<str> {
+  if start >= xs.len { ret [] }
+  xs[start..xs.len]
+}
+
+fn parse_ide_args(rest: list<str>) -> any {
+  let mut pos: list<str> = []
+  let mut passthrough = false
+  for a in rest {
+    if passthrough {
+      pos.push(a)
+      continue
+    }
+    if a == "--" {
+      passthrough = true
+      continue
+    }
+    if txt.starts_with(text: a, prefix: "--") {
+      ret { ok: false, pos: [], err: f"unknown flag '{a}'" }
+    }
+    pos.push(a)
+  }
+  { ok: true, pos: pos, err: "" }
+}
+
+fn module_has_symbol(m: any, sym: str) -> bool {
+  for t in m.types ?? [] { if str(t.name) == sym { ret true } }
+  for e in m["effects"] ?? [] { if str(e.name) == sym { ret true } }
+  for f in m.fns ?? [] { if str(f.name) == sym { ret true } }
+  for c in m.cells ?? [] { if str(c.name) == sym { ret true } }
+  for w in m.wires ?? [] { if str(w.name) == sym { ret true } }
+  false
+}
+
+fn is_lenient_ide_action(action: str?) -> bool {
+  let a = action ?? ""
+  (((a == "def") || (a == "refs")) || (a == "inspect")) || ((a == "rename") || (a == "swap"))
+}
+
+fn is_refactor_ide_action(action: str?) -> bool {
+  let a = action ?? ""
+  (a == "rename") || (a == "swap")
+}
+
+fn has_dup_diag(diags: list<any>) -> bool {
+  for d in diags {
+    if str(d["code"] ?? "") == "DUP001" { ret true }
+  }
+  false
+}
+
+fn resolve_pkg_candidates_pure(spec: str, pkg_roots: any) -> any {
+  let rest = txt.slice(text: spec, start: 1)
+  let slash = txt.index_of(text: rest, sub: "/")
+  let pkg_name = if slash >= 0 { txt.slice(text: rest, start: 0, end: slash) } else { rest }
+  let sub = if slash >= 0 { txt.slice(text: rest, start: slash + 1) } else { "" }
+
+  if (pkg_roots == none) || (pkg_roots[pkg_name] == none) {
+    ret { ok: false, candidates: [], err: f"unknown package '@{pkg_name}' (add it to dado.toml via 'dado add')" }
+  }
+  let info = pkg_roots[pkg_name]
+  let root = norm_path(str(info.root))
+  let is_file: bool = info["is_file"] ?? false
+  if is_file {
+    if sub != "" {
+      ret { ok: false, candidates: [], err: f"package '@{pkg_name}' points to a single file; import it as '@{pkg_name}'" }
+    }
+    ret { ok: true, candidates: [root], err: "" }
+  }
+  if sub != "" {
+    if has_bad_rel_components(sub) {
+      ret { ok: false, candidates: [], err: f"package import '{spec}' cannot traverse outside package root" }
+    }
+    let joined = norm_path(path.join(base: root, child: sub))
+    if path.ext(joined) == "" {
+      ret { ok: true, candidates: [joined, joined + ".dado"], err: "" }
+    }
+    ret { ok: true, candidates: [joined], err: "" }
+  }
+  if info["entry"] != none {
+    let entry_s = str(info["entry"])
+    if has_bad_rel_components(entry_s) {
+      ret { ok: false, candidates: [], err: f"package '@{pkg_name}' entry '{entry_s}' cannot escape package root" }
+    }
+    ret { ok: true, candidates: [norm_path(path.join(base: root, child: entry_s))], err: "" }
+  }
+  {
+    ok: true,
+    candidates: [
+      norm_path(path.join(base: root, child: "mod.dado")),
+      norm_path(path.join(base: root, child: "lib.dado")),
+      norm_path(path.join(base: root, child: "main.dado"))
+    ],
+    err: ""
+  }
+}
+
+fn reconstruct_ast_deps_with_pkgs(mods_map: any, pkg_roots: any, is_win: bool) -> any {
+  let mut cmp_to_key: map<str, str> = {}
+  for mk in keys(mods_map) {
+    cmp_to_key[path_cmp_key(mk, is_win)] = mk
+  }
+  let mut module_deps: map<str, list<any>> = {}
+  for mk in keys(mods_map) {
+    let m = mods_map[mk]
+    let mdir = path.dir(mk)
+    let base_dir = if mdir == "" { "." } else { mdir }
+    let mut deps: list<any> = []
+    for u in m.uses ?? [] {
+      let up = str(u.path)
+      let mut target = ""
+      if txt.starts_with(text: up, prefix: "@") {
+        let rc = resolve_pkg_candidates_pure(up, pkg_roots)
+        if rc.ok {
+          for cand in rc.candidates {
+            let hit = cmp_to_key[path_cmp_key(cand, is_win)]
+            if hit != none {
+              target = str(hit)
+              break
+            }
+          }
+        }
+      } else if txt.starts_with(text: up, prefix: "./m") && (mods_map[txt.slice(text: up, start: 1)] != none) {
+        target = txt.slice(text: up, start: 1)
+      } else {
+        let joined = norm_path(path.join(base: base_dir, child: up))
+        let hit_j = cmp_to_key[path_cmp_key(joined, is_win)]
+        if hit_j != none {
+          target = str(hit_j)
+        } else {
+          let hit_u = cmp_to_key[path_cmp_key(up, is_win)]
+          if hit_u != none {
+            target = str(hit_u)
+          } else if txt.starts_with(text: up, prefix: "./") {
+            let hit_s = cmp_to_key[path_cmp_key(txt.slice(text: up, start: 2), is_win)]
+            if hit_s != none { target = str(hit_s) }
+          }
+        }
+      }
+      let sp = u["span"] ?? {}
+      deps.push({
+        target: target,
+        spec: up,
+        names: u.names ?? [],
+        line: sp["line"] ?? 1,
+        col: sp["col"] ?? 1,
+        offset: sp["offset"] ?? 0,
+        len: sp["len"] ?? 0
+      })
+    }
+    module_deps[mk] = deps
+  }
+  module_deps
+}
+
+fn find_wire_file_in_mods(entry: str, modules: any, module_deps: any, wire_name: str) -> str? {
+  let em = modules[entry]
+  if em != none {
+    for w in em.wires ?? [] { if str(w.name) == wire_name { ret entry } }
+  }
+  if (module_deps != none) && (module_deps[entry] != none) {
+    for dep in module_deps[entry] {
+      for nm in dep.names ?? [] {
+        if str(nm) == wire_name {
+          let dm = modules[str(dep.target)]
+          if dm != none {
+            for w in dm.wires ?? [] { if str(w.name) == wire_name { ret str(dep.target) } }
+          }
+        }
+      }
+    }
+  }
+  for mk in keys(modules) |> sort_by(by: k => k) {
+    let m = modules[mk]
+    for w in m.wires ?? [] { if str(w.name) == wire_name { ret mk } }
+  }
+  none
+}
+
+fn resolve_target_unit_prog(prog: any, unit_name: str) -> any {
+  let entry_sc = prog.idx.scopes[prog.entry]
+  if entry_sc != none {
+    if (entry_sc.cells[unit_name] != none) || (entry_sc.wires[unit_name] != none) {
+      ret { found: true, prog: prog }
+    }
+  }
+  let mut hits: list<str> = []
+  for mk in prog.idx.mod_keys {
+    let m = prog.modules[mk]
+    let mut has = false
+    for c in m.cells ?? [] { if str(c.name) == unit_name { has = true } }
+    for w in m.wires ?? [] { if str(w.name) == unit_name { has = true } }
+    if has { hits.push(mk) }
+  }
+  if hits.len == 1 {
+    ret { found: true, prog: { ...prog, entry: hits[0] } }
+  }
+  { found: false, prog: prog }
+}
+
+fn resolve_target_fn_prog(prog: any, fn_name: str) -> any {
+  let entry_sc = prog.idx.scopes[prog.entry]
+  if (entry_sc != none) && (entry_sc.fns[fn_name] != none) {
+    ret { found: true, prog: prog }
+  }
+  let mut hits: list<str> = []
+  for mk in prog.idx.mod_keys {
+    let m = prog.modules[mk]
+    for f in m.fns ?? [] {
+      if str(f.name) == fn_name {
+        hits.push(mk)
+        break
+      }
+    }
+  }
+  if hits.len == 1 {
+    ret { found: true, prog: { ...prog, entry: hits[0] } }
+  }
+  { found: false, prog: prog }
+}
+
+fn ival_to_host_json_val(v: IVal) -> any {
+  let jr = ival_to_json(v, false)
+  if !jr.ok { ret none }
+  match data.from_json(str(jr.val)) {
+    ok(hv) => hv,
+    err(_) => none
+  }
+}
+
+fn mk_profile_report(compile_ms: int, exec_ms: int, total_steps: int, pdata: any) -> any {
+  let cow_list: int = if pdata != none { pdata["cow_list_clones"] ?? 0 } else { 0 }
+  let cow_rec: int = if pdata != none { pdata["cow_record_clones"] ?? 0 } else { 0 }
+  let exec_f = float(exec_ms) !? 0.0
+  let denom_f = if total_steps > 0 { float(total_steps) !? 1.0 } else { 1.0 }
+
+  let mut raw_fns: list<any> = []
+  if (pdata != none) && (pdata["fns"] != none) {
+    let fmap: map<str, any> = pdata["fns"]
+    for fk in keys(fmap) {
+      let fe = fmap[fk]
+      let c: int = fe["calls"] ?? 0
+      if c > 0 {
+        raw_fns.push(fe)
+      }
+    }
+  }
+  // Insertion sort: self_steps desc, total_steps desc, calls desc, name asc
+  let mut i = 1
+  while i < raw_fns.len {
+    let cur = raw_fns[i]
+    let cs: int = cur["self_steps"] ?? 0
+    let ct: int = cur["total_steps"] ?? 0
+    let cc: int = cur["calls"] ?? 0
+    let cn = str(cur["name"] ?? "")
+    let mut j = i - 1
+    while j >= 0 {
+      let prev = raw_fns[j]
+      let ps: int = prev["self_steps"] ?? 0
+      let pt: int = prev["total_steps"] ?? 0
+      let pc: int = prev["calls"] ?? 0
+      let pn = str(prev["name"] ?? "")
+      let swap = if cs != ps { cs > ps }
+        else if ct != pt { ct > pt }
+        else if cc != pc { cc > pc }
+        else { cn < pn }
+      if !swap { break }
+      raw_fns[j + 1] = prev
+      j = j - 1
+    }
+    raw_fns[j + 1] = cur
+    i = i + 1
+  }
+  let mut top_fns: list<any> = []
+  let fn_lim = if raw_fns.len < 20 { raw_fns.len } else { 20 }
+  let mut fi = 0
+  while fi < fn_lim {
+    let fe = raw_fns[fi]
+    let ss_f = float(fe["self_steps"] ?? 0) !? 0.0
+    let ts_f = float(fe["total_steps"] ?? 0) !? 0.0
+    top_fns.push({
+      name: str(fe["name"] ?? ""),
+      kind: str(fe["kind"] ?? "fn"),
+      calls: fe["calls"] ?? 0,
+      self_ms: (exec_f * ss_f) / denom_f,
+      total_ms: (exec_f * ts_f) / denom_f
+    })
+    fi = fi + 1
+  }
+
+  let mut raw_ops: list<any> = []
+  if (pdata != none) && (pdata["ops"] != none) {
+    let omap: map<str, int> = pdata["ops"]
+    for ok in keys(omap) {
+      let oc: int = omap[ok]
+      if oc > 0 {
+        raw_ops.push({ op: ok, calls: oc })
+      }
+    }
+  }
+  // Insertion sort: calls desc, op asc
+  let mut oi = 1
+  while oi < raw_ops.len {
+    let cur = raw_ops[oi]
+    let cc: int = cur.calls
+    let co = str(cur.op)
+    let mut oj = oi - 1
+    while oj >= 0 {
+      let prev = raw_ops[oj]
+      let pc: int = prev.calls
+      let po = str(prev.op)
+      let swap = if cc != pc { cc > pc } else { co < po }
+      if !swap { break }
+      raw_ops[oj + 1] = prev
+      oj = oj - 1
+    }
+    raw_ops[oj + 1] = cur
+    oi = oi + 1
+  }
+  let mut top_ops: list<any> = []
+  let op_lim = if raw_ops.len < 20 { raw_ops.len } else { 20 }
+  let mut ok_i = 0
+  while ok_i < op_lim {
+    let oe = raw_ops[ok_i]
+    top_ops.push({
+      op: str(oe.op),
+      calls: oe.calls,
+      total_ms: 0.0
+    })
+    ok_i = ok_i + 1
+  }
+
+  {
+    compile_ms: float(compile_ms) !? 0.0,
+    exec_ms: exec_f,
+    total_steps: total_steps,
+    cow_list_clones: cow_list,
+    cow_record_clones: cow_rec,
+    top_fns: top_fns,
+    top_ops: top_ops
+  }
+}
+
+fn escape_init_name(name: str) -> str {
+  let chs = txt.chars(name)
+  let mut out: list<str> = []
+  for ch in chs {
+    let c = txt.char_code(ch)
+    if ch == "\\" { out.push("\\\\") }
+    else if ch == "\"" { out.push("\\\"") }
+    else if ch == "{" { out.push("{{") }
+    else if ch == "}" { out.push("}}") }
+    else if ch == "\n" { out.push("\\n") }
+    else if ch == "\r" { out.push("\\r") }
+    else if ch == "\t" { out.push("\\t") }
+    else if c < 32 { continue }
+    else { out.push(ch) }
+  }
+  txt.join(items: out, sep: "")
+}
+
+// ============================================================================
+// 2. Top-Level Entrypoint `wire dado_cli` (MUST BE FIRST WIRE IN MODULE!)
+// ============================================================================
+
+wire dado_cli {
+  in  { argv: list<str>, exe_path: str }
+  out { exit_code: int, stdout: str, stderr: str }
+
+  // Step 0: Detect standalone bundled executable before parsing SDK subcommands
+  let det = cell_detect_bundle(exe_path: exe_path)?
+  if det.status == "corrupt" {
+    ret cli_err(1, "BUNDLE_CORRUPT", det.msg)
+  }
+  if det.status == "bundle" {
+    let env_info = cell_readonly_io(op: "env_info", payload: {})?
+    let sp = split_dado_and_tool_flags(argv, true)
+    if !sp.ok {
+      ret cli_err(2, "CLI_ARG", sp.err)
+    }
+    let bp = det.payload
+    ret execute_program_wire(
+      entry: str(bp.entry),
+      modules: bp.modules,
+      module_deps: bp.module_deps,
+      repairs: [],
+      sidecars: [],
+      flags: sp.flags,
+      tool_args: sp.tool_args,
+      compile_ms: 0,
+      profile_env: env_info.result.profile_env
+    )?
+  }
+
+  // Step 1: Usage / Help / Version
+  if ((argv.len == 0) || (argv[0] == "--help")) || (argv[0] == "-h") {
+    ret { exit_code: 0, stdout: top_level_usage_json() + "\n", stderr: "" }
+  }
+  if (argv[0] == "--version") || (argv[0] == "-V") {
+    ret { exit_code: 0, stdout: "dado 0.16.0 (Zero-Rust pure self-hosted)\n", stderr: "" }
+  }
+
+  let cmd = argv[0]
+  let rest = list_slice_from(argv, 1)
+  let env_info = cell_readonly_io(op: "env_info", payload: {})?
+  let cwd = str(env_info.result.cwd)
+  let is_win: bool = env_info.result.is_win
+  let profile_env: bool = env_info.result.profile_env
+
+  // --------------------------------------------------------------------------
+  // Command: `doc [pack]`
+  // --------------------------------------------------------------------------
+  if cmd == "doc" {
+    let filter: str? = if rest.len > 0 { rest[0] } else { none }
+    let disc = cell_readonly_io(op: "discover_manifest", payload: { start_dir: cwd, is_win: is_win })?
+    let mut sidecars: list<any> = []
+    if disc.ok && (keys(disc.result.manifest.capabilities ?? {}).len > 0) {
+      let sp = cell_probe_sidecars(op: "probe_all", payload: { manifest_dir: disc.result.manifest_dir, capabilities: disc.result.manifest.capabilities })?
+      if sp.ok { sidecars = sp.result }
+    }
+    ret cli_json(0, build_doc_response(filter, sidecars))
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `list [dir]`
+  // --------------------------------------------------------------------------
+  if cmd == "list" {
+    let dir = if rest.len > 0 { rest[0] } else { cwd }
+    let disc = cell_readonly_io(op: "discover_manifest", payload: { start_dir: dir, is_win: is_win })?
+    if !disc.ok { ret cli_err(1, "PRJ_ERR", disc.err) }
+    let ctx = disc.result
+    let mut sidecars: list<any> = []
+    if keys(ctx.manifest.capabilities ?? {}).len > 0 {
+      let sp = cell_probe_sidecars(op: "probe_all", payload: { manifest_dir: ctx.manifest_dir, capabilities: ctx.manifest.capabilities })?
+      if !sp.ok { ret cli_err(1, "PRJ_ERR", sp.err) }
+      sidecars = sp.result
+    }
+    let mut pkgs: list<any> = []
+    for k in keys(ctx.manifest.packages ?? {}) |> sort_by(by: x => x) {
+      let pk = ctx.manifest.packages[k]
+      pkgs.push({ name: k, import: "@" + k, path: pk.path, entry: pk.entry })
+    }
+    let mut caps: list<any> = []
+    for s in sidecars {
+      let mut onames: list<str> = []
+      for o in s.ops { onames.push(str(o.op)) }
+      caps.push({ pack: s.pack, sidecar: s.bin, ops: onames })
+    }
+    ret cli_json(0, {
+      ok: true,
+      manifest: ctx.manifest_path,
+      builtin_packs: builtin_packs_list(),
+      packages: pkgs,
+      capabilities: caps
+    })
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `init [project_name]`
+  // --------------------------------------------------------------------------
+  if cmd == "init" {
+    let proj_name = if rest.len > 0 { rest[0] } else {
+      let bn = path.name(cwd)
+      if bn == "" { "dado-app" } else { bn }
+    }
+    let safe_name = escape_init_name(proj_name)
+    let starter = f"cell main {{\n  in  {{ name: str = \"world\" }}\n  out {{ message: str }}\n  run {{\n    {{ message: f\"hello {{name}} from {safe_name}\" }}\n  }}\n}}\n"
+    let man_toml = serialize_manifest_toml(default_manifest(proj_name, "main.dado"))
+    let er = cell_edit_cmd(op: "init", payload: { cwd: cwd, name: proj_name, manifest_toml: man_toml, starter_src: starter })?
+    if !er.ok { ret cli_err(1, er.code, er.err) }
+    ret cli_json(0, er.result)
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `add <path> [--name <alias>] [--sidecar] [--timeout-ms <ms>] [--entry <file>] [--arg <val>...]`
+  // --------------------------------------------------------------------------
+  if cmd == "add" {
+    if rest.len == 0 {
+      ret cli_err(2, "CLI_ARG", "usage: dado add <path> [--name <alias>] [--sidecar] [--timeout-ms <ms>] [--entry <file>] [--arg <val>...]")
+    }
+    let target_raw = rest[0]
+    let mut alias_opt: str? = none
+    let mut force_sidecar = false
+    let mut entry_opt: str? = none
+    let mut sidecar_args: list<str> = []
+    let mut timeout_ms_opt: int? = none
+    let mut i = 1
+    while i < rest.len {
+      let a = rest[i]
+      if (a == "--name") && ((i + 1) < rest.len) {
+        i = i + 1
+        alias_opt = rest[i]
+      } else if txt.starts_with(text: a, prefix: "--name=") {
+        alias_opt = txt.slice(text: a, start: 7)
+      } else if a == "--sidecar" {
+        force_sidecar = true
+      } else if (a == "--timeout-ms") && ((i + 1) < rest.len) {
+        i = i + 1
+        let pv = parse_pos_int(rest[i])
+        if (pv == none) || (((pv ?? 0) < 1000) || ((pv ?? 0) > 600000)) {
+          ret cli_err(2, "CLI_ARG", "'--timeout-ms' must be 1000..=600000")
+        }
+        timeout_ms_opt = pv
+      } else if txt.starts_with(text: a, prefix: "--timeout-ms=") {
+        let vs = txt.slice(text: a, start: 13)
+        let pv = parse_pos_int(vs)
+        if (pv == none) || (((pv ?? 0) < 1000) || ((pv ?? 0) > 600000)) {
+          ret cli_err(2, "CLI_ARG", "'--timeout-ms' must be 1000..=600000")
+        }
+        timeout_ms_opt = pv
+      } else if (a == "--entry") && ((i + 1) < rest.len) {
+        i = i + 1
+        entry_opt = rest[i]
+      } else if txt.starts_with(text: a, prefix: "--entry=") {
+        entry_opt = txt.slice(text: a, start: 8)
+      } else if (a == "--arg") && ((i + 1) < rest.len) {
+        i = i + 1
+        sidecar_args.push(rest[i])
+      } else if txt.starts_with(text: a, prefix: "--arg=") {
+        sidecar_args.push(txt.slice(text: a, start: 6))
+      } else {
+        ret cli_err(2, "CLI_ARG", f"unknown flag '{a}' for dado add")
+      }
+      i = i + 1
+    }
+
+    let prep = cell_readonly_io(op: "prepare_add", payload: { cwd: cwd, target_raw: target_raw, is_win: is_win })?
+    if !prep.ok { ret cli_err(1, prep.code, prep.err) }
+    let info = prep.result
+    let is_dado_file: bool = info.is_file && (txt.lower(path.ext(str(info.target_path))) == "dado")
+    let treat_as_sidecar = force_sidecar || (info.is_file && !is_dado_file)
+
+    if treat_as_sidecar {
+      let prb = cell_probe_sidecars(op: "probe_one", payload: {
+        bin: info.target_path,
+        args: sidecar_args,
+        cwd: info.manifest_dir,
+        expected_pack: alias_opt
+      })?
+      if !prb.ok { ret cli_err(1, "SIDECAR_INVALID", prb.err) }
+      let sm = prb.result
+      let pack_name = str(sm.pack)
+      let mut man = info.manifest
+      if (man.packages ?? {})[pack_name] != none {
+        ret cli_err(1, "ADD_COLLISION", f"name '{pack_name}' is already used by a package")
+      }
+      let mut caps_m: map<str, any> = { ...(man.capabilities ?? {}) }
+      caps_m[pack_name] = { sidecar: str(info.stored_path), args: sidecar_args, timeout_ms: timeout_ms_opt }
+      man = { ...man, capabilities: caps_m }
+      let wr = cell_edit_cmd(op: "write_text", payload: { path: info.manifest_path, text: serialize_manifest_toml(man) })?
+      if !wr.ok { ret cli_err(1, "PRJ_IO", wr.err) }
+      let mut op_names: list<str> = []
+      for s in sm.ops { op_names.push(f"{pack_name}.{s.op}") }
+      ret cli_json(0, {
+        ok: true,
+        op: "add",
+        kind: "capability",
+        pack: pack_name,
+        sidecar: info.stored_path,
+        ops: op_names,
+        manifest: info.manifest_path
+      })
+    }
+
+    // Reusable `.dado` package
+    if info.is_dir && (!info.has_dado && (entry_opt == none)) {
+      ret cli_err(1, "ADD_EMPTY", f"directory '{target_raw}' contains no .dado files (pass --entry if nested)")
+    }
+    let alias = if alias_opt != none {
+      str(alias_opt)
+    } else {
+      let st = path.stem(str(info.target_path))
+      let raw_a = if st != "" { st } else { path.name(str(info.target_path)) }
+      let norm_a = txt.replace(text: txt.lower(raw_a), from: " ", to: "_")
+      if norm_a == "" { "pkg" } else { norm_a }
+    }
+    if !is_valid_pkg_alias(alias) {
+      ret cli_err(2, "ADD_ALIAS", f"invalid package alias '{alias}' (use lowercase letters, digits, '_', '-')")
+    }
+    let mut man = info.manifest
+    if (man.capabilities ?? {})[alias] != none {
+      ret cli_err(1, "ADD_COLLISION", f"name '{alias}' is already used by a capability pack")
+    }
+    let mut pkgs_m: map<str, any> = { ...(man.packages ?? {}) }
+    pkgs_m[alias] = { path: str(info.stored_path), entry: entry_opt }
+    man = { ...man, packages: pkgs_m }
+    let wr = cell_edit_cmd(op: "write_text", payload: { path: info.manifest_path, text: serialize_manifest_toml(man) })?
+    if !wr.ok { ret cli_err(1, "PRJ_IO", wr.err) }
+    ret cli_json(0, {
+      ok: true,
+      op: "add",
+      kind: "package",
+      name: alias,
+      import: "@" + alias,
+      path: info.stored_path,
+      manifest: info.manifest_path
+    })
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `remove <alias>`
+  // --------------------------------------------------------------------------
+  if cmd == "remove" {
+    if rest.len == 0 {
+      ret cli_err(2, "CLI_ARG", "usage: dado remove <alias>")
+    }
+    let alias = rest[0]
+    let disc = cell_readonly_io(op: "discover_manifest", payload: { start_dir: cwd, is_win: is_win })?
+    if !disc.ok { ret cli_err(1, "PRJ_ERR", disc.err) }
+    let ctx = disc.result
+    if ctx.manifest_path == none {
+      ret cli_err(1, "PRJ_NOT_FOUND", "no dado.toml found")
+    }
+    let mut man = ctx.manifest
+    let mut removed_kind = ""
+    let mut pkgs_m: map<str, any> = { ...(man.packages ?? {}) }
+    let mut caps_m: map<str, any> = { ...(man.capabilities ?? {}) }
+    if pkgs_m[alias] != none {
+      let _ = pkgs_m.remove(alias)
+      man = { ...man, packages: pkgs_m }
+      removed_kind = "package"
+    } else if caps_m[alias] != none {
+      let _ = caps_m.remove(alias)
+      man = { ...man, capabilities: caps_m }
+      removed_kind = "capability"
+    } else {
+      ret cli_err(1, "REM_NOT_FOUND", f"'{alias}' not found in dado.toml")
+    }
+    let wr = cell_edit_cmd(op: "write_text", payload: { path: str(ctx.manifest_path), text: serialize_manifest_toml(man) })?
+    if !wr.ok { ret cli_err(1, "PRJ_IO", wr.err) }
+    ret cli_json(0, {
+      ok: true,
+      op: "remove",
+      kind: removed_kind,
+      name: alias,
+      manifest: ctx.manifest_path
+    })
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `check <file.dado>`
+  // --------------------------------------------------------------------------
+  if cmd == "check" {
+    if rest.len == 0 { ret cli_err(2, "CLI_ARG", "missing <file.dado>") }
+    if rest.len > 1 { ret cli_err(2, "CLI_ARG", f"unknown flag '{rest[1]}' for dado check") }
+    let ld = load_project_wire(file: rest[0], want_formatted: false, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+    if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+    let diags = format_diags(ld.diags, ld.clean_file)
+    let ok = diags.len == 0
+    let caps = ld.effective_caps
+    ret cli_json(if ok { 0 } else { 1 }, {
+      ok: ok,
+      frontend: "selfhost",
+      caps: caps,
+      repairs: compact_repairs(ld.repairs),
+      diagnostics: diags
+    })
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `fix <file.dado>`
+  // --------------------------------------------------------------------------
+  if cmd == "fix" {
+    if rest.len == 0 { ret cli_err(2, "CLI_ARG", "usage: dado fix <file.dado>") }
+    if rest.len > 1 { ret cli_err(2, "CLI_ARG", f"unknown flag '{rest[1]}' for dado fix") }
+    let ld = load_project_wire(file: rest[0], want_formatted: true, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+    if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+    let diags = format_diags(ld.diags, ld.clean_file)
+    if diags.len > 0 {
+      ret cli_json(1, { ok: false, diagnostics: diags })
+    }
+    let wr = cell_edit_cmd(op: "apply_fix", payload: {
+      modules: ld.modules,
+      formatted_modules: ld.formatted_modules,
+      canon_pkg_roots: ld.canon_pkg_roots,
+      is_win: is_win
+    })?
+    if !wr.ok { ret cli_err(1, wr.code, wr.err) }
+    ret cli_json(0, {
+      ok: true,
+      frontend: "selfhost",
+      fixed_files: wr.result.fixed_files,
+      skipped_package_files: wr.result.skipped_package_files,
+      repairs: compact_repairs(ld.repairs)
+    })
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `ast <file.dado> [--entry-only]`
+  // --------------------------------------------------------------------------
+  if cmd == "ast" {
+    if rest.len == 0 { ret cli_err(2, "CLI_ARG", "usage: dado ast <file.dado> [--entry-only]") }
+    let mut entry_only = false
+    for fl in list_slice_from(rest, 1) {
+      if fl == "--entry-only" { entry_only = true }
+      else { ret cli_err(2, "CLI_ARG", f"unknown flag '{fl}' for dado ast") }
+    }
+    let ld = load_project_wire(file: rest[0], want_formatted: false, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+    if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+    let diags = format_diags(ld.diags, ld.clean_file)
+    if diags.len > 0 {
+      ret cli_json(1, { ok: false, diagnostics: diags })
+    }
+    if entry_only {
+      let em = ld.modules[ld.entry]
+      if em != none { ret cli_json(0, em) }
+    }
+    ret cli_json(0, {
+      ok: true,
+      frontend: "selfhost",
+      entry: ld.entry,
+      modules: ld.modules
+    })
+  }
+
+  // --------------------------------------------------------------------------
+  // Commands: `map`, `def`, `refs`, `inspect`
+  // --------------------------------------------------------------------------
+  if (((cmd == "map") || (cmd == "def")) || (cmd == "refs")) || (cmd == "inspect") {
+    let pa = parse_ide_args(rest)
+    if !pa.ok { ret cli_err(2, "CLI_ARG", pa.err) }
+    let pos: list<str> = pa.pos
+    if cmd == "map" {
+      if pos.len == 0 { ret cli_err(2, "CLI_ARG", "missing <file.dado>") }
+    } else if pos.len < 2 {
+      ret cli_err(2, "CLI_ARG", f"usage: dado {cmd} <file.dado> <symbol>")
+    }
+    let ireq: any = if cmd == "map" { { action: "map" } } else { { action: cmd, symbol: pos[1] } }
+    let ld = load_project_wire(file: pos[0], want_formatted: false, want_c: false, allow_repairs: true, ide_req: ireq, cwd: cwd, is_win: is_win)?
+    if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+    let diags = format_diags(ld.diags, ld.clean_file)
+    if diags.len > 0 { ret cli_json(1, { ok: false, diagnostics: diags }) }
+    let out = ld.ide_result
+    let ok = if (cmd == "def") || (cmd == "inspect") { out["ok"] ?? false } else { true }
+    ret cli_json(if ok { 0 } else { 1 }, out)
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `refactor rename|swap ...`
+  // --------------------------------------------------------------------------
+  if cmd == "refactor" {
+    if rest.len == 0 { ret cli_err(2, "CLI_ARG", "usage: dado refactor rename|swap ...") }
+    let sub = rest[0]
+    if sub == "rename" {
+      let mut pos: list<str> = []
+      let mut apply = false
+      let mut passthrough = false
+      for a in list_slice_from(rest, 1) {
+        if passthrough { pos.push(a) }
+        else if a == "--" { passthrough = true }
+        else if a == "--apply" { apply = true }
+        else if a == "--dry-run" { apply = false }
+        else if txt.starts_with(text: a, prefix: "--") {
+          ret cli_err(2, "CLI_ARG", f"unknown flag '{a}' for dado refactor rename")
+        } else { pos.push(a) }
+      }
+      if pos.len != 3 { ret cli_err(2, "CLI_ARG", "usage: dado refactor rename <file.dado> <old> <new> [--apply]") }
+      let ireq = { action: "rename", from: pos[1], to: pos[2], apply: apply }
+      let ld = load_project_wire(file: pos[0], want_formatted: false, want_c: false, allow_repairs: true, ide_req: ireq, cwd: cwd, is_win: is_win)?
+      if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+      let diags = format_diags(ld.diags, ld.clean_file)
+      if diags.len > 0 { ret cli_json(1, { ok: false, diagnostics: diags }) }
+      let mut res_obj: map<str, any> = { ...ld.ide_result }
+      let upd_files = res_obj["updated_files"]
+      let _ = res_obj.remove("updated_files")
+      let ok: bool = res_obj["ok"] ?? false
+      if ok && apply {
+        let wr = cell_edit_cmd(op: "apply_refactor", payload: {
+          updated_files: upd_files,
+          loaded_files: ld.loaded_files,
+          canon_pkg_roots: ld.canon_pkg_roots,
+          code_prefix: "REF",
+          is_win: is_win
+        })?
+        if !wr.ok { ret cli_err(1, wr.code, wr.err) }
+      }
+      ret cli_json(if ok { 0 } else { 1 }, res_obj)
+    }
+    if sub == "swap" {
+      let mut pos: list<str> = []
+      let mut apply = false
+      let mut use_path: str? = none
+      let mut passthrough = false
+      let mut i = 1
+      while i < rest.len {
+        let a = rest[i]
+        if passthrough { pos.push(a) }
+        else if a == "--" { passthrough = true }
+        else if a == "--apply" { apply = true }
+        else if a == "--dry-run" { apply = false }
+        else if a == "--use-path" {
+          if (i + 1) >= rest.len { ret cli_err(2, "CLI_ARG", "missing value for '--use-path'") }
+          i = i + 1
+          use_path = rest[i]
+        } else if txt.starts_with(text: a, prefix: "--use-path=") {
+          use_path = txt.slice(text: a, start: 11)
+        } else if txt.starts_with(text: a, prefix: "--") {
+          ret cli_err(2, "CLI_ARG", f"unknown flag '{a}' for dado refactor swap")
+        } else { pos.push(a) }
+        i = i + 1
+      }
+      if pos.len != 4 { ret cli_err(2, "CLI_ARG", "usage: dado refactor swap <file.dado> <wire> <old_cell> <new_cell> [--use-path <p>] [--apply]") }
+      let mut ireq: map<str, any> = { action: "swap", wire: pos[1], old_cell: pos[2], new_cell: pos[3], apply: apply }
+      if use_path != none { ireq["use_path"] = str(use_path) }
+      let ld = load_project_wire(file: pos[0], want_formatted: false, want_c: false, allow_repairs: true, ide_req: ireq, cwd: cwd, is_win: is_win)?
+      if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+      let diags = format_diags(ld.diags, ld.clean_file)
+      if diags.len > 0 { ret cli_json(1, { ok: false, diagnostics: diags }) }
+      let mut res_obj: map<str, any> = { ...ld.ide_result }
+      let upd_files = res_obj["updated_files"]
+      let _ = res_obj.remove("updated_files")
+      let ok: bool = res_obj["ok"] ?? false
+      if ok && apply {
+        let wr = cell_edit_cmd(op: "apply_refactor", payload: {
+          updated_files: upd_files,
+          loaded_files: ld.loaded_files,
+          canon_pkg_roots: ld.canon_pkg_roots,
+          code_prefix: "SWP",
+          is_win: is_win
+        })?
+        if !wr.ok { ret cli_err(1, wr.code, wr.err) }
+      }
+      ret cli_json(if ok { 0 } else { 1 }, res_obj)
+    }
+    ret cli_err(2, "CLI_ARG", f"unknown refactor op '{sub}'; expected 'rename' or 'swap'")
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `run <file.dado> ...`
+  // --------------------------------------------------------------------------
+  if cmd == "run" {
+    let sp = split_dado_and_tool_flags(rest, false)
+    if !sp.ok { ret cli_err(2, "CLI_ARG", sp.err) }
+    let t0 = cell_build_cmd(op: "now_ms", payload: {})?
+    let ld = load_project_wire(file: sp.file, want_formatted: false, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+    let t1 = cell_build_cmd(op: "now_ms", payload: {})?
+    if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+    let diags = format_diags(ld.diags, ld.clean_file)
+    if diags.len > 0 {
+      ret cli_json(1, {
+        ok: false,
+        code: str(diags[0].code),
+        repairs: compact_repairs(ld.repairs),
+        diagnostics: diags
+      })
+    }
+    ret execute_program_wire(
+      entry: ld.entry,
+      modules: ld.modules,
+      module_deps: ld.module_deps,
+      repairs: ld.repairs,
+      sidecars: ld.sidecars,
+      flags: sp.flags,
+      tool_args: sp.tool_args,
+      compile_ms: (t1.result.ms ?? 0) - (t0.result.ms ?? 0),
+      profile_env: profile_env
+    )?
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `run-ast <ast.json> ...`
+  // --------------------------------------------------------------------------
+  if cmd == "run-ast" {
+    let sp = split_dado_and_tool_flags(rest, false)
+    if !sp.ok { ret cli_err(2, "CLI_ARG", sp.err) }
+    let rd = cell_readonly_io(op: "read_text", payload: { path: sp.file })?
+    if !rd.ok { ret cli_err(1, "AST_IO", f"cannot read '{sp.file}': {rd.err}") }
+    let parsed = match data.from_json(str(rd.result.text)) {
+      ok(v) => v,
+      err(e) => { ret cli_err(1, "AST_JSON", str(e.detail ?? "invalid JSON")) }
+    }
+    let disc = cell_readonly_io(op: "discover_for_file", payload: { file: sp.file, cwd: cwd, is_win: is_win })?
+    if !disc.ok { ret cli_err(1, "PRJ_ERR", disc.err) }
+    let ctx = disc.result
+    let mut sidecars: list<any> = []
+    if keys(ctx.manifest.capabilities ?? {}).len > 0 {
+      let spr = cell_probe_sidecars(op: "probe_all", payload: { manifest_dir: ctx.manifest_dir, capabilities: ctx.manifest.capabilities })?
+      if !spr.ok { ret cli_err(1, "PRJ_ERR", spr.err) }
+      sidecars = spr.result
+    }
+    let extra_packs = build_extra_packs_map(sidecars)
+
+    let mut entry_key = ""
+    let mut mods_map: map<str, any> = {}
+    if (parsed["modules"] != none) || (parsed["entry"] != none) {
+      let entry_s = if parsed["entry"] != none { str(parsed["entry"]) } else { "" }
+      if entry_s == "" { ret cli_err(1, "AST_SCHEMA", "'entry' must be a non-empty string") }
+      if parsed["modules"] == none { ret cli_err(1, "AST_SCHEMA", "missing 'modules' object in AST") }
+      let raw_mods = parsed["modules"]
+      let mut seen_slash: map<str, bool> = {}
+      let mut seen_cmp: map<str, str> = {}
+      for mk in keys(raw_mods) {
+        let nk = norm_ast_key_for_dedup(mk, is_win)
+        let sk = str(nk.slash)
+        let ck = str(nk.cmp)
+        if (seen_slash[sk] ?? false) || (seen_cmp[ck] != none) {
+          ret cli_err(1, "AST_SCHEMA", f"duplicate normalized module key '{mk}'")
+        }
+        seen_slash[sk] = true
+        seen_cmp[ck] = sk
+        let m0 = raw_mods[mk]
+        let mf = if (m0["file"] == none) || (str(m0["file"]) == "") { sk } else { str(m0["file"]) }
+        mods_map[sk] = { ...m0, file: mf }
+      }
+      let enk = norm_ast_key_for_dedup(entry_s, is_win)
+      let matched = seen_cmp[str(enk.cmp)]
+      if matched == none {
+        ret cli_err(1, "AST_SCHEMA", f"entry module '{entry_s}' not found in 'modules'")
+      }
+      entry_key = str(matched)
+    } else {
+      if ((parsed["fns"] == none) && (parsed["cells"] == none)) && (parsed["wires"] == none) {
+        ret cli_err(1, "AST_SCHEMA", "invalid Module AST JSON")
+      }
+      let mf = if (parsed["file"] != none) && (str(parsed["file"]) != "") { str(parsed["file"]) } else { sp.file }
+      entry_key = strip_win_verbatim_prefix(mf)
+      mods_map[entry_key] = { ...parsed, file: entry_key }
+    }
+
+    let mut pkg_roots_use = ctx.pkg_roots
+    if (ctx.manifest_path == none) && (entry_key != sp.file) {
+      let disc2 = cell_readonly_io(op: "discover_for_file", payload: { file: entry_key, cwd: cwd, is_win: is_win })?
+      if disc2.ok && (disc2.result.manifest_path != none) {
+        pkg_roots_use = disc2.result.pkg_roots
+      }
+    }
+
+    let module_deps = reconstruct_ast_deps_with_pkgs(mods_map, pkg_roots_use, is_win)
+    let mut missing_diags: list<any> = []
+    for mk in keys(module_deps) {
+      for dep in module_deps[mk] {
+        if mods_map[str(dep.target)] == none {
+          missing_diags.push({
+            code: "MOD002",
+            file: mk,
+            line: dep.line,
+            col: dep.col,
+            msg: f"cannot resolve module import '{dep.spec}' in AST"
+          })
+        }
+      }
+    }
+    if missing_diags.len > 0 {
+      let fdiags = format_diags(missing_diags, entry_key)
+      ret cli_json(1, { ok: false, code: str(fdiags[0].code), repairs: [], diagnostics: fdiags })
+    }
+
+    let ck = check_program(modules: mods_map, module_deps: module_deps, extra_packs: extra_packs, allow_repairs: false)?
+    if !ck.ok {
+      let fdiags = format_diags(ck.diags, entry_key)
+      ret cli_json(1, { ok: false, code: str(fdiags[0].code), repairs: [], diagnostics: fdiags })
+    }
+    ret execute_program_wire(
+      entry: entry_key,
+      modules: ck.modules,
+      module_deps: module_deps,
+      repairs: [],
+      sidecars: sidecars,
+      flags: sp.flags,
+      tool_args: sp.tool_args,
+      compile_ms: 0,
+      profile_env: profile_env
+    )?
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `trace <file.dado> [--cell <name>] [--line <N>] [--watch a,b] [--max-steps <K>] [-- --arg val...]`
+  // --------------------------------------------------------------------------
+  if cmd == "trace" {
+    if rest.len == 0 {
+      ret cli_err(2, "CLI_ARG", "usage: dado trace <file.dado> [--cell <name>] [--line <N>] [--watch a,b] [--max-steps <K>] [-- --arg val...]")
+    }
+    let file = rest[0]
+    let mut t_cell: str? = none
+    let mut t_line: int? = none
+    let mut t_watch: map<str, bool> = {}
+    let mut t_max_events = 50
+    let mut tool_args: list<str> = []
+    let mut passthrough = false
+    let mut i = 1
+    while i < rest.len {
+      let a = rest[i]
+      if passthrough {
+        tool_args.push(a)
+        i = i + 1
+        continue
+      }
+      if a == "--" {
+        passthrough = true
+        i = i + 1
+        continue
+      }
+      if a == "--cell" {
+        if (i + 1) >= rest.len { ret cli_err(2, "CLI_ARG", "missing value for '--cell'") }
+        i = i + 1
+        t_cell = rest[i]
+      } else if txt.starts_with(text: a, prefix: "--cell=") {
+        t_cell = txt.slice(text: a, start: 7)
+      } else if a == "--line" {
+        if (i + 1) >= rest.len { ret cli_err(2, "CLI_ARG", "missing value for '--line'") }
+        i = i + 1
+        let pv = parse_pos_int(rest[i])
+        if pv == none { ret cli_err(2, "CLI_ARG", f"invalid '--line' value '{rest[i]}'") }
+        t_line = pv
+      } else if txt.starts_with(text: a, prefix: "--line=") {
+        let vs = txt.slice(text: a, start: 7)
+        let pv = parse_pos_int(vs)
+        if pv == none { ret cli_err(2, "CLI_ARG", f"invalid '--line' value '{vs}'") }
+        t_line = pv
+      } else if a == "--max-steps" {
+        if (i + 1) >= rest.len { ret cli_err(2, "CLI_ARG", "missing value for '--max-steps'") }
+        i = i + 1
+        let pv = parse_pos_int(rest[i])
+        if pv == none { ret cli_err(2, "CLI_ARG", f"invalid '--max-steps' value '{rest[i]}'") }
+        let n = pv ?? 50
+        t_max_events = if n > 200 { 200 } else { n }
+      } else if txt.starts_with(text: a, prefix: "--max-steps=") {
+        let vs = txt.slice(text: a, start: 12)
+        let pv = parse_pos_int(vs)
+        if pv == none { ret cli_err(2, "CLI_ARG", f"invalid '--max-steps' value '{vs}'") }
+        let n = pv ?? 50
+        t_max_events = if n > 200 { 200 } else { n }
+      } else if a == "--watch" {
+        if (i + 1) >= rest.len { ret cli_err(2, "CLI_ARG", "missing value for '--watch'") }
+        i = i + 1
+        t_watch = {}
+        for w in txt.split(text: rest[i], sep: ",") {
+          if w != "" { t_watch[w] = true }
+        }
+      } else if txt.starts_with(text: a, prefix: "--watch=") {
+        t_watch = {}
+        for w in txt.split(text: txt.slice(text: a, start: 8), sep: ",") {
+          if w != "" { t_watch[w] = true }
+        }
+      } else if (a == "--write-fix") || txt.starts_with(text: a, prefix: "--write-fix=") {
+        ret cli_err(2, "CLI_ARG", "'--write-fix' has been removed; use 'dado fix' to write formatted files to disk")
+      } else if (a == "--frontend") || txt.starts_with(text: a, prefix: "--frontend=") {
+        ret cli_err(2, "CLI_ARG", "'--frontend' has been removed in v0.6.0 (Dado uses the unified self-hosted frontend)")
+      } else {
+        tool_args.push(a)
+      }
+      i = i + 1
+    }
+
+    let ld = load_project_wire(file: file, want_formatted: false, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+    if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+    let diags = format_diags(ld.diags, ld.clean_file)
+    if diags.len > 0 { ret cli_json(1, { ok: false, diagnostics: diags }) }
+
+    let prog = vm_build_program(ld.entry, ld.modules, ld.module_deps)
+    if t_cell != none {
+      let tc = str(t_cell)
+      let ur = resolve_target_unit_prog(prog, tc)
+      if (tc == "") || !ur.found {
+        ret cli_err(2, "IDE_NOT_FOUND", f"unknown cell/wire '{tc}' for --cell")
+      }
+    }
+    let sig = entry_signature(prog)
+    if sig == none { ret cli_err(1, "RUN002", "no entry cell/wire") }
+
+    let scanned = scan_tool_args(tool_args, sig.inputs, prog.idx.canon_types)
+    if !scanned.ok { ret cli_err(2, "IN_ARG", scanned.err) }
+
+    let trace_cfg = { cell: t_cell, line: t_line, watch: t_watch, max_events: t_max_events }
+    let run_r = cell_interp_cmd(
+      mode: "trace",
+      prog: prog,
+      target_name: "",
+      scanned_args: scanned,
+      raw_in_arg: "",
+      raw_expect_arg: none,
+      raw_cases_arg: none,
+      mock_file: none,
+      sidecars: ld.sidecars,
+      trace_cfg: trace_cfg,
+      want_profile: profile_env,
+      sandbox_ast_path: none,
+      canon_pkg_roots: {}
+    )?
+    if !run_r.ok {
+      if run_r.fault != none {
+        ret {
+          exit_code: 1,
+          stdout: json_line({
+            ok: false,
+            fault: clean_fault_obj(run_r.fault),
+            events: run_r.trace_events,
+            truncated: run_r.trace_truncated
+          }),
+          stderr: run_r.stderr
+        }
+      }
+      ret cli_err(run_r.exit_code, run_r.code, run_r.err)
+    }
+    ret {
+      exit_code: 0,
+      stdout: json_line({
+        ok: true,
+        mode: "trace",
+        out: run_r.out_summary,
+        events: run_r.trace_events,
+        truncated: run_r.trace_truncated
+      }),
+      stderr: run_r.stderr
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `test <file.dado> ...`
+  // --------------------------------------------------------------------------
+  if cmd == "test" {
+    if rest.len < 2 {
+      ret cli_err(2, "CLI_ARG", "usage: dado test <file.dado> <cell>|--cell <cell> --in '<json>' [--mock-cap <file.json>] | dado test <file.dado> --fn <fn> [--args|--in '<json>'] [--expect '<json>'] [--cases <file.json>]")
+    }
+    let file = rest[0]
+    let mut cell_name_opt: str? = none
+    let mut fn_name_opt: str? = none
+    let mut in_json = "{}"
+    let mut expect_json_opt: str? = none
+    let mut cases_arg_opt: str? = none
+    let mut mock_file: str? = none
+    let mut i = 1
+    if !txt.starts_with(text: rest[1], prefix: "-") {
+      cell_name_opt = rest[1]
+      i = 2
+    }
+    while i < rest.len {
+      let a = rest[i]
+      if (a == "--fn") && ((i + 1) < rest.len) {
+        i = i + 1
+        fn_name_opt = rest[i]
+      } else if txt.starts_with(text: a, prefix: "--fn=") { fn_name_opt = txt.slice(text: a, start: 5) }
+      else if (a == "--cell") && ((i + 1) < rest.len) {
+        i = i + 1
+        cell_name_opt = rest[i]
+      } else if txt.starts_with(text: a, prefix: "--cell=") { cell_name_opt = txt.slice(text: a, start: 7) }
+      else if ((a == "--in") || (a == "--args")) && ((i + 1) < rest.len) {
+        i = i + 1
+        in_json = rest[i]
+      } else if txt.starts_with(text: a, prefix: "--in=") { in_json = txt.slice(text: a, start: 5) }
+      else if txt.starts_with(text: a, prefix: "--args=") { in_json = txt.slice(text: a, start: 7) }
+      else if (a == "--expect") && ((i + 1) < rest.len) {
+        i = i + 1
+        expect_json_opt = rest[i]
+      } else if txt.starts_with(text: a, prefix: "--expect=") { expect_json_opt = txt.slice(text: a, start: 9) }
+      else if (a == "--cases") && ((i + 1) < rest.len) {
+        i = i + 1
+        cases_arg_opt = rest[i]
+      } else if txt.starts_with(text: a, prefix: "--cases=") { cases_arg_opt = txt.slice(text: a, start: 8) }
+      else if (a == "--mock-cap") && ((i + 1) < rest.len) {
+        i = i + 1
+        mock_file = rest[i]
+      }
+      else if txt.starts_with(text: a, prefix: "--mock-cap=") { mock_file = txt.slice(text: a, start: 11) }
+      else {
+        ret cli_err(2, "CLI_ARG", f"unknown or incomplete flag '{a}' for dado test")
+      }
+      i = i + 1
+    }
+    if (fn_name_opt != none) && (cell_name_opt != none) {
+      ret cli_err(2, "CLI_ARG", "cannot combine '--fn' with a cell/wire target")
+    }
+
+    let ld = load_project_wire(file: file, want_formatted: false, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+    if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+    let diags = format_diags(ld.diags, ld.clean_file)
+    if diags.len > 0 { ret cli_json(1, { ok: false, diagnostics: diags }) }
+
+    let prog0 = vm_build_program(ld.entry, ld.modules, ld.module_deps)
+
+    if fn_name_opt != none {
+      let fn_name = str(fn_name_opt)
+      let fr = resolve_target_fn_prog(prog0, fn_name)
+      if !fr.found {
+        ret cli_err(1, "TEST_NOT_FOUND", f"pure fn '{fn_name}' not found or ambiguous across modules")
+      }
+      let run_r = cell_interp_cmd(
+        mode: "test_fn",
+        prog: fr.prog,
+        target_name: fn_name,
+        scanned_args: none,
+        raw_in_arg: in_json,
+        raw_expect_arg: expect_json_opt,
+        raw_cases_arg: cases_arg_opt,
+        mock_file: none,
+        sidecars: ld.sidecars,
+        trace_cfg: none,
+        want_profile: profile_env,
+        sandbox_ast_path: none,
+        canon_pkg_roots: {}
+      )?
+      if !run_r.ok {
+        if run_r.out_val != none {
+          ret { exit_code: 1, stdout: json_line(run_r.out_val), stderr: run_r.stderr }
+        }
+        ret cli_err(run_r.exit_code, run_r.code, run_r.err)
+      }
+      ret { exit_code: 0, stdout: json_line(run_r.out_val), stderr: run_r.stderr }
+    }
+
+    // Cell / Wire test mode
+    let target_cell = if cell_name_opt != none {
+      str(cell_name_opt)
+    } else {
+      let sig = entry_signature(prog0)
+      if sig == none { ret cli_err(2, "RUN002", "no cell, wire, or --fn target specified") }
+      str(sig.name)
+    }
+    let ur = resolve_target_unit_prog(prog0, target_cell)
+    let use_prog = if ur.found { ur.prog } else { prog0 }
+    let run_r = cell_interp_cmd(
+      mode: "test_cell",
+      prog: use_prog,
+      target_name: target_cell,
+      scanned_args: none,
+      raw_in_arg: in_json,
+      raw_expect_arg: none,
+      raw_cases_arg: none,
+      mock_file: mock_file,
+      sidecars: ld.sidecars,
+      trace_cfg: none,
+      want_profile: profile_env,
+      sandbox_ast_path: none,
+      canon_pkg_roots: {}
+    )?
+    if !run_r.ok {
+      if run_r.fault != none {
+        ret { exit_code: 1, stdout: json_line(clean_fault_obj(run_r.fault)), stderr: run_r.stderr }
+      }
+      ret cli_err(run_r.exit_code, run_r.code, run_r.err)
+    }
+    ret {
+      exit_code: 0,
+      stdout: json_line({
+        ok: true,
+        cell: target_cell,
+        out: run_r.out_val,
+        captured_ops: run_r.captured_ops
+      }),
+      stderr: run_r.stderr
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `build <file.dado> [-o <out>] [--native] [--emit-c <out.c>] [--cc <cc>]`
+  // --------------------------------------------------------------------------
+  if cmd == "build" {
+    let ba = parse_build_args(rest)
+    if !ba.ok { ret cli_err(2, "CLI_ARG", ba.err) }
+    let t0 = cell_build_cmd(op: "now_ms", payload: {})?
+    let want_c = ba.native_mode || (ba.emit_c_path != none)
+    let ld = load_project_wire(file: ba.entry, want_formatted: false, want_c: want_c, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+    let t1 = cell_build_cmd(op: "now_ms", payload: {})?
+    let codegen_ms = (t1.result.ms ?? 0) - (t0.result.ms ?? 0)
+    if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+    let diags = format_diags(ld.diags, ld.clean_file)
+    if diags.len > 0 {
+      ret cli_json(1, { ok: false, code: "BLD001", diagnostics: diags })
+    }
+
+    let mut sidecar_packs: list<str> = []
+    for s in ld.sidecars { sidecar_packs.push(str(s.pack)) }
+    let used_ext = find_used_external_packs(ld.modules, ld.effective_caps, sidecar_packs)
+    if used_ext.len > 0 {
+      let joined = txt.join(items: used_ext, sep: ", ")
+      ret cli_json(1, {
+        ok: false,
+        code: "BLD002",
+        msg: f"program uses external sidecar pack(s) [{joined}] which cannot be embedded in a standalone binary; run via 'dado run'",
+        external_packs: used_ext
+      })
+    }
+
+    let prog = vm_build_program(ld.entry, ld.modules, ld.module_deps)
+    let sig = entry_signature(prog)
+    if sig == none { ret cli_err(1, "BLD002", "no entry cell or wire found to build") }
+
+    let ext_fns = find_extern_fns(ld.modules)
+    if !want_c && (ext_fns.len > 0) {
+      let mut syms: list<str> = []
+      for ef in ext_fns { syms.push(str(ef.symbol)) }
+      ret cli_json(1, {
+        ok: false,
+        code: "BLD002",
+        msg: "extern declarations require native compilation ('dado build --native')",
+        extern_symbols: syms
+      })
+    }
+
+    if want_c {
+      for ef in ext_fns {
+        if str(ef.abi) != "c" {
+          ret cli_json(1, {
+            ok: false,
+            code: "BLD005",
+            msg: f"extern fn '{ef.name}' declares unsupported ABI '{ef.abi}' for native C99 build (expected 'c')",
+            abi: ef.abi,
+            symbol: ef.symbol
+          })
+        }
+      }
+      if ld.c_source == none {
+        ret cli_err(1, "BLD003", "selfhost C99 backend did not produce C source")
+      }
+      let ext_in = cell_readonly_io(op: "collect_extern_inputs", payload: {
+        manifest_dir: ld.manifest_dir,
+        manifest: ld.manifest,
+        loaded_files: keys(ld.modules),
+        is_win: is_win
+      })?
+      if !ext_in.ok { ret cli_err(1, "BLD003", ext_in.err) }
+      let ext_build = ext_in.result
+      let has_extern_units = (ext_fns.len > 0) || ((ext_build.c_sources ?? []).len > 0)
+
+      let br = cell_build_cmd(op: "build_native_or_emit_c", payload: {
+        c_body: str(ld.c_source),
+        native_mode: ba.native_mode,
+        emit_c_path: ba.emit_c_path,
+        out_path: ba.out_path,
+        cc_override: ba.cc_override,
+        has_extern_units: has_extern_units,
+        extern_build: ext_build,
+        sig_name: sig.name,
+        sig_kind: sig.kind,
+        module_count: keys(ld.modules).len,
+        caps: ld.effective_caps,
+        repairs: compact_repairs(ld.repairs),
+        codegen_ms: codegen_ms,
+        started_ms: t0.result.ms ?? 0,
+        is_win: is_win
+      })?
+      if !br.ok {
+        if br.result != none { ret cli_json(1, br.result) }
+        ret cli_err(1, br.code, br.err)
+      }
+      ret cli_json(0, br.result)
+    }
+
+    // Default standalone bundle mode
+    let packed = pack_bundle_payload(ld.entry, ld.modules, ld.module_deps)
+    if !packed.ok { ret cli_err(1, "BLD_PACK", packed.err) }
+    let target_out = if ba.out_path != none {
+      str(ba.out_path)
+    } else if is_win {
+      f"{sig.name}.exe"
+    } else {
+      str(sig.name)
+    }
+    let br = cell_build_cmd(op: "build_bundle", payload: {
+      exe_path: exe_path,
+      out_path: target_out,
+      payload: packed.payload,
+      sig_name: sig.name,
+      sig_kind: sig.kind,
+      caps: ld.effective_caps,
+      repairs: compact_repairs(ld.repairs),
+      started_ms: t0.result.ms ?? 0,
+      is_win: is_win
+    })?
+    if !br.ok { ret cli_err(1, br.code, br.err) }
+    ret cli_json(0, br.result)
+  }
+
+  // --------------------------------------------------------------------------
+  // Command: `bootstrap [entry_file] [-o <out.c.gz>] [--runtime-dir <dir>] [--cc <compiler>]`
+  // --------------------------------------------------------------------------
+  if cmd == "bootstrap" {
+    let ba = parse_bootstrap_args(rest)
+    if !ba.ok { ret cli_err(2, "CLI_ARG", ba.err) }
+
+    // Internal Stage 2/3 compiler invocation mode (used by native self-hosted CLI bootstrap)
+    if ba.stage_emit {
+      let ld = load_project_wire(file: ba.entry, want_formatted: false, want_c: true, allow_repairs: false, ide_req: none, cwd: cwd, is_win: is_win)?
+      if !ld.ctx_ok {
+        ret cli_json(0, { ok: false, diags: [{ code: "PRJ_ERR", file: ba.entry, msg: ld.ctx_err }] })
+      }
+      if ld.diags.len > 0 {
+        ret cli_json(0, { ok: false, diags: ld.diags })
+      }
+      if ld.c_source == none {
+        ret cli_json(0, { ok: false, diags: [{ code: "BOOT_STAGE", file: ba.entry, msg: "stage compiler did not emit C99 source" }] })
+      }
+      let ca = canonicalize_bootstrap_ast(ld.entry, ld.modules, ba.base_prefix, is_win)
+      if !ca.ok {
+        ret cli_json(0, { ok: false, diags: [{ code: "BOOT_PATH", file: ba.entry, msg: ca.err }] })
+      }
+      let ca_deps = reconstruct_module_deps_from_map(ca.ast.modules)
+      let cg = emit_c_program(entry: str(ca.ast.entry), modules: ca.ast.modules, module_deps: ca_deps, extra_packs: none)?
+      if !cg.ok {
+        ret cli_json(0, { ok: false, diags: cg.diags })
+      }
+      let canon_c = txt.replace(text: cg.c_source, from: "\r\n", to: "\n")
+      let wr = cell_build_cmd(op: "write_stage_files", payload: {
+        out_ast: ba.out_ast,
+        ast_json: ca.canonical_json,
+        out_c: ba.out_c,
+        raw_c: str(ld.c_source),
+        out_canon_c: ba.out_canon_c,
+        canon_c: canon_c
+      })?
+      if !wr.ok {
+        ret cli_json(0, { ok: false, diags: [{ code: "BOOT_IO", file: ba.entry, msg: wr.err }] })
+      }
+      ret cli_json(0, {
+        ok: true,
+        token_count: ld.token_count,
+        loaded_files: ld.loaded_files
+      })
+    }
+
+    let ex_chk = cell_readonly_io(op: "file_exists_raw", payload: { path: ba.entry })?
+    if !ex_chk.result.exists {
+      ret cli_err(1, "MOD002", f"cannot read entry file '{ba.entry}'")
+    }
+
+    // Stage 1: native in-process compile of selfhost entry (allow_repairs: false)
+    let s1 = load_project_wire(file: ba.entry, want_formatted: false, want_c: true, allow_repairs: false, ide_req: none, cwd: cwd, is_win: is_win)?
+    if !s1.ctx_ok { ret cli_err(1, "PRJ_ERR", s1.ctx_err) }
+    let s1_diags = format_diags(s1.diags, s1.clean_file)
+    if s1_diags.len > 0 {
+      ret cli_json(1, { ok: false, code: "BOOT_STAGE1", diagnostics: s1_diags })
+    }
+    let base_prefix = determine_bootstrap_base_prefix(ba.entry, s1.clean_file, cwd, is_win)
+    let c1 = canonicalize_bootstrap_ast(s1.entry, s1.modules, base_prefix, is_win)
+    if !c1.ok { ret cli_err(1, "BOOT_PATH", c1.err) }
+    if s1.c_source == none {
+      ret cli_err(1, "BOOT_STAGE1", "Stage 1 compiler did not emit C99 source")
+    }
+    let c1_deps = reconstruct_module_deps_from_map(c1.ast.modules)
+    let cg1 = emit_c_program(entry: str(c1.ast.entry), modules: c1.ast.modules, module_deps: c1_deps, extra_packs: none)?
+    if !cg1.ok {
+      ret cli_json(1, { ok: false, code: "BOOT_EMIT_C", diagnostics: format_diags(cg1.diags, str(c1.ast.entry)) })
+    }
+    let s1_canon_c = txt.replace(text: cg1.c_source, from: "\r\n", to: "\n")
+    let is_cli_entry = find_extern_fns(s1.modules).len > 0
+
+    // Stage 2: compile Stage 1 C source to a native Stage 1 binary and run it on entry_file
+    let s2_run = cell_build_cmd(op: "run_native_bootstrap_stage", payload: {
+      c_body: str(s1.c_source),
+      clean_entry: s1.clean_file,
+      cwd: cwd,
+      is_win: is_win,
+      is_cli_entry: is_cli_entry,
+      base_prefix: base_prefix,
+      runtime_dir: ba.runtime_dir,
+      cc_override: ba.cc_override,
+      canon_pkg_roots: s1.canon_pkg_roots
+    })?
+    if !s2_run.ok {
+      if s2_run.code == "MOD004" { ret cli_err(1, "MOD004", s2_run.err) }
+      ret cli_err(1, "BOOT_STAGE2", s2_run.err)
+    }
+    let s2_out = s2_run.result.out_val
+    if !(s2_out["ok"] ?? false) {
+      let d2 = format_diags(s2_out["diags"] ?? [], s1.clean_file)
+      ret cli_json(1, { ok: false, code: "BOOT_STAGE2", diagnostics: d2 })
+    }
+    let s2_ast_raw = str(s2_run.result.ast_json ?? "")
+    if s2_ast_raw == "" {
+      ret cli_err(1, "BOOT_STAGE2", "Stage 2 compiler did not emit AST JSON")
+    }
+    let s2_parsed = match data.from_json(s2_ast_raw) {
+      ok(v) => v,
+      err(e) => { ret cli_err(1, "BOOT_STAGE2", f"invalid Stage 2 AST JSON: {e.detail}") }
+    }
+    let c2 = if is_cli_entry {
+      { ok: true, ast: s2_parsed, canonical_json: s2_ast_raw, err: "" }
+    } else {
+      canonicalize_bootstrap_ast(str(s2_parsed.entry), s2_parsed.modules, base_prefix, is_win)
+    }
+    if !c2.ok { ret cli_err(1, "BOOT_PATH", c2.err) }
+    let s2_canon_c = if is_cli_entry {
+      str(s2_run.result.canon_c ?? "")
+    } else {
+      let c2_deps = reconstruct_module_deps_from_map(c2.ast.modules)
+      let cg2 = emit_c_program(entry: str(c2.ast.entry), modules: c2.ast.modules, module_deps: c2_deps, extra_packs: none)?
+      if !cg2.ok {
+        ret cli_json(1, { ok: false, code: "BOOT_EMIT_C", diagnostics: format_diags(cg2.diags, str(c2.ast.entry)) })
+      }
+      txt.replace(text: cg2.c_source, from: "\r\n", to: "\n")
+    }
+    if s2_canon_c == "" {
+      ret cli_err(1, "BOOT_STAGE2", "Stage 2 compiler did not emit canonical C99 source")
+    }
+
+    let mut final_ast = c2.ast
+    let mut final_canon_c = s2_canon_c
+    let mut stages = 2
+    let mut tokens: int = s2_out["token_count"] ?? s1.token_count
+
+    if (c1.canonical_json != c2.canonical_json) || (s1_canon_c != s2_canon_c) {
+      // Evolution path: compile Stage 2 C source to native Stage 2 compiler and verify Stage 2 == Stage 3
+      let s2_raw_c = if is_cli_entry {
+        str(s2_run.result.raw_c ?? "")
+      } else {
+        str(s2_out["c_source"] ?? "")
+      }
+      if s2_raw_c == "" {
+        ret cli_err(1, "BOOT_STAGE2", "Stage 2 compiler did not emit C99 source for Stage 3")
+      }
+      let s3_run = cell_build_cmd(op: "run_native_bootstrap_stage", payload: {
+        c_body: s2_raw_c,
+        clean_entry: s1.clean_file,
+        cwd: cwd,
+        is_win: is_win,
+        is_cli_entry: is_cli_entry,
+        base_prefix: base_prefix,
+        runtime_dir: ba.runtime_dir,
+        cc_override: ba.cc_override,
+        canon_pkg_roots: s1.canon_pkg_roots
+      })?
+      if !s3_run.ok {
+        if s3_run.code == "MOD004" { ret cli_err(1, "MOD004", s3_run.err) }
+        ret cli_err(1, "BOOT_STAGE3", s3_run.err)
+      }
+      let s3_out = s3_run.result.out_val
+      if !(s3_out["ok"] ?? false) {
+        let d3 = format_diags(s3_out["diags"] ?? [], s1.clean_file)
+        ret cli_json(1, { ok: false, code: "BOOT_STAGE3", diagnostics: d3 })
+      }
+      let s3_ast_raw = str(s3_run.result.ast_json ?? "")
+      let s3_parsed = match data.from_json(s3_ast_raw) {
+        ok(v) => v,
+        err(e) => { ret cli_err(1, "BOOT_STAGE3", f"invalid Stage 3 AST JSON: {e.detail}") }
+      }
+      let c3 = if is_cli_entry {
+        { ok: true, ast: s3_parsed, canonical_json: s3_ast_raw, err: "" }
+      } else {
+        canonicalize_bootstrap_ast(str(s3_parsed.entry), s3_parsed.modules, base_prefix, is_win)
+      }
+      if !c3.ok { ret cli_err(1, "BOOT_PATH", c3.err) }
+      let s3_canon_c = if is_cli_entry {
+        str(s3_run.result.canon_c ?? "")
+      } else {
+        let c3_deps = reconstruct_module_deps_from_map(c3.ast.modules)
+        let cg3 = emit_c_program(entry: str(c3.ast.entry), modules: c3.ast.modules, module_deps: c3_deps, extra_packs: none)?
+        if !cg3.ok {
+          ret cli_json(1, { ok: false, code: "BOOT_EMIT_C", diagnostics: format_diags(cg3.diags, str(c3.ast.entry)) })
+        }
+        txt.replace(text: cg3.c_source, from: "\r\n", to: "\n")
+      }
+      if (c2.canonical_json != c3.canonical_json) || (s2_canon_c != s3_canon_c) {
+        ret cli_json(1, {
+          ok: false,
+          code: "BOOT_FIXED_POINT",
+          fixed_point: false,
+          stages: 3,
+          stage1_c_sha256: sha256_hex(bytes.from_str(s1_canon_c)),
+          stage2_c_sha256: sha256_hex(bytes.from_str(s2_canon_c)),
+          stage3_c_sha256: sha256_hex(bytes.from_str(s3_canon_c)),
+          msg: "Stage 2 and Stage 3 bootstrap outputs diverged (fixed point failed)"
+        })
+      }
+      final_ast = c3.ast
+      final_canon_c = s3_canon_c
+      stages = 3
+      tokens = s3_out["token_count"] ?? tokens
+    }
+
+    if !check_c_no_host_path_leak(final_canon_c, base_prefix, is_win) || !check_c_no_host_path_leak(final_canon_c, cwd, is_win) {
+      ret cli_err(1, "BOOT_PATH", "generated bootstrap C source unexpectedly contains host path prefix")
+    }
+
+    let c_raw_bytes = bytes.from_str(final_canon_c)
+    let c_sha = sha256_hex(c_raw_bytes)
+    let c_out_path = ba.out_path
+
+    let bw = cell_build_cmd(op: "write_bootstrap_gz", payload: {
+      c_source: final_canon_c,
+      c_out_path: c_out_path
+    })?
+    if !bw.ok { ret cli_err(1, "BOOT_IO", bw.err) }
+    ret cli_json(0, {
+      ok: true,
+      op: "bootstrap",
+      stages: stages,
+      fixed_point: true,
+      entry: final_ast.entry,
+      modules: keys(final_ast.modules).len,
+      tokens: tokens,
+      c_bytes: c_raw_bytes.len,
+      c_gz_bytes: bw.result.c_gz_bytes,
+      c_sha256: c_sha,
+      c_output: c_out_path
+    })
+  }
+
+  // Unknown subcommand -> exit 2
+  cli_json(2, {
+    ok: false,
+    code: "CLI_CMD",
+    msg: f"unknown subcommand '{cmd}'",
+    commands: [
+      "run", "ast", "run-ast", "build", "bootstrap", "check", "fix", "init", "add", "remove", "list",
+      "map", "def", "refs", "inspect", "trace", "refactor", "test", "doc"
+    ]
+  })
+}
+
+// ============================================================================
+// 3. Helper Wire: `load_project_wire` (Manifest Discovery + Selfhost Compile)
+// ============================================================================
+
+wire load_project_wire {
+  in  {
+    file: str,
+    want_formatted: bool,
+    want_c: bool,
+    allow_repairs: bool,
+    ide_req: any?,
+    cwd: str,
+    is_win: bool
+  }
+  out {
+    ctx_ok: bool,
+    ctx_err: str,
+    ok: bool,
+    entry: str,
+    clean_file: str,
+    modules: any,
+    module_deps: any,
+    diags: list<any>,
+    repairs: list<any>,
+    effective_caps: list<str>,
+    formatted_modules: any,
+    ide_result: any,
+    loaded_files: list<str>,
+    c_source: str?,
+    token_count: int,
+    manifest: any,
+    manifest_dir: str,
+    canon_pkg_roots: map<str, str>,
+    sidecars: list<any>
+  }
+
+  let disc = cell_readonly_io(op: "discover_for_file", payload: { file: file, cwd: cwd, is_win: is_win })?
+  if !disc.ok {
+    ret {
+      ctx_ok: false, ctx_err: disc.err, ok: false, entry: file, clean_file: file,
+      modules: {}, module_deps: {}, diags: [], repairs: [], effective_caps: [],
+      formatted_modules: none, ide_result: none, loaded_files: [], c_source: none, token_count: 0,
+      manifest: none, manifest_dir: cwd, canon_pkg_roots: {}, sidecars: []
+    }
+  }
+  let ctx = disc.result
+  if !ctx.entry_exists {
+    ret {
+      ctx_ok: true, ctx_err: "", ok: false, entry: file, clean_file: file,
+      modules: {}, module_deps: {},
+      diags: [{ code: "MOD002", file: file, line: 1, col: 1, msg: f"cannot read module '{file}': file does not exist" }],
+      repairs: [], effective_caps: [], formatted_modules: none, ide_result: none,
+      loaded_files: [], c_source: none, token_count: 0,
+      manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: ctx.canon_pkg_roots, sidecars: []
+    }
+  }
+
+  let mut sidecars: list<any> = []
+  if keys(ctx.manifest.capabilities ?? {}).len > 0 {
+    let spr = cell_probe_sidecars(op: "probe_all", payload: { manifest_dir: ctx.manifest_dir, capabilities: ctx.manifest.capabilities })?
+    if !spr.ok {
+      ret {
+        ctx_ok: false, ctx_err: spr.err, ok: false, entry: ctx.clean_file, clean_file: ctx.clean_file,
+        modules: {}, module_deps: {}, diags: [], repairs: [], effective_caps: [],
+        formatted_modules: none, ide_result: none, loaded_files: [], c_source: none, token_count: 0,
+        manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: ctx.canon_pkg_roots, sidecars: []
+      }
+    }
+    sidecars = spr.result
+  }
+  let extra_packs = build_extra_packs_map(sidecars)
+  let pkg_roots = ctx.pkg_roots
+  let canon_pkg_roots: map<str, str> = ctx.canon_pkg_roots
+  let entry_norm = norm_path(str(ctx.clean_file))
+  let ci_paths = is_win || is_win_style_path(entry_norm)
+
+  let ide_action: str? = match ide_req {
+    some(r) => if r["action"] != none { str(r["action"]) } else { none },
+    none => none
+  }
+  let ide_symbol: str? = match ide_req {
+    some(r) => if r["symbol"] != none { str(r["symbol"]) } else { none },
+    none => none
+  }
+
+  // Iterative DFS loader enforcing MOD001/MOD002/MOD003/MOD004
+  let mut frames: list<DfsFrame> = [DfsFrame.Enter(entry_norm)]
+  let mut visiting: map<str, bool> = {}
+  let mut visited: map<str, bool> = {}
+  let mut key_to_path: map<str, str> = {}
+  let mut modules: map<str, any> = {}
+  let mut module_deps: map<str, list<any>> = {}
+  let mut loaded_files: list<str> = []
+  let mut diags: list<any> = []
+  let mut repairs: list<any> = []
+  let mut total_tokens = 0
+  let mut mod004_abort: str? = none
+
+  while frames.len > 0 {
+    let frame = frames.pop() ?? DfsFrame.Exit({ path: "", deps: [] })
+    match frame {
+      DfsFrame.Exit(ex) => {
+        let cur = ex.path
+        let cur_key = path_cmp_key(cur, ci_paths)
+        let mut resolved_deps: list<any> = []
+        for dep in ex.deps {
+          let dep_key = path_cmp_key(str(dep.target), ci_paths)
+          let dep_canon = key_to_path[dep_key] ?? str(dep.target)
+          resolved_deps.push({ ...dep, target: dep_canon })
+          let dep_mod = modules[dep_canon]
+          if dep_mod != none {
+            for sym in dep.names ?? [] {
+              if !module_has_symbol(dep_mod, str(sym)) {
+                diags.push({
+                  code: "MOD003", file: cur, line: dep.line, col: dep.col,
+                  offset: dep.offset, len: dep.len,
+                  msg: f"symbol '{sym}' not found in '{dep.spec}'"
+                })
+              }
+            }
+          }
+        }
+        module_deps[cur] = resolved_deps
+        let _ = visiting.remove(cur_key)
+        visited[cur_key] = true
+      },
+      DfsFrame.Enter(cur) => {
+        let cur_key = path_cmp_key(cur, ci_paths)
+        if visited[cur_key] ?? false { continue }
+        if visiting[cur_key] ?? false {
+          diags.push({ code: "MOD001", file: cur, line: 1, col: 1, msg: "cyclic module import detected" })
+          continue
+        }
+        visiting[cur_key] = true
+        key_to_path[cur_key] = cur
+        loaded_files.push(cur)
+
+        let rd = cell_readonly_io(op: "read_checked", payload: {
+          path: cur, canon_pkg_roots: canon_pkg_roots, is_win: is_win
+        })?
+        if !rd.ok {
+          if rd.code == "MOD004" {
+            mod004_abort = rd.err
+            break
+          }
+          diags.push({ code: "MOD002", file: cur, line: 1, col: 1, msg: f"cannot read module '{cur}': {rd.err}" })
+          let _ = visiting.remove(cur_key)
+          continue
+        }
+
+        let lx = lex_source(file: cur, src: str(rd.result.src), allow_repairs: allow_repairs)?
+        total_tokens = total_tokens + lx.tokens.len
+        for d in lx.diags { diags.push(d) }
+        for rp in lx.repairs { repairs.push(rp) }
+
+        let pr = parse_tokens(file: cur, tokens: lx.tokens, allow_repairs: allow_repairs)?
+        for d in pr.diags { diags.push(d) }
+        for rp in pr.repairs { repairs.push(rp) }
+        modules[cur] = pr.module_ast
+
+        let cur_dir = path.dir(cur)
+        let mut deps: list<any> = []
+        for u in pr.module_ast.uses ?? [] {
+          let sp = u["span"] ?? {}
+          let uline = sp["line"] ?? 1
+          let ucol = sp["col"] ?? 1
+          let uoff = sp["offset"] ?? 0
+          let ulen = sp["len"] ?? 0
+          if txt.starts_with(text: str(u.path), prefix: "@") {
+            let rc = resolve_pkg_candidates_pure(str(u.path), pkg_roots)
+            if !rc.ok {
+              diags.push({ code: "MOD004", file: cur, line: uline, col: ucol, offset: uoff, len: ulen, msg: rc.err })
+              continue
+            }
+            let mut chosen = ""
+            for cand in rc.candidates {
+              loaded_files.push(cand)
+              let ex = cell_readonly_io(op: "exists_checked", payload: {
+                path: cand, canon_pkg_roots: canon_pkg_roots, is_win: is_win
+              })?
+              if !ex.ok && (ex.code == "MOD004") {
+                mod004_abort = ex.err
+                break
+              }
+              if ex.ok && ex.result.exists {
+                chosen = cand
+                break
+              }
+            }
+            if mod004_abort != none { break }
+            if chosen == "" {
+              diags.push({ code: "MOD004", file: cur, line: uline, col: ucol, offset: uoff, len: ulen, msg: f"cannot resolve package module '{u.path}'" })
+              continue
+            }
+            deps.push({ target: chosen, spec: u.path, names: u.names, line: uline, col: ucol, offset: uoff, len: ulen })
+          } else {
+            let base_dir = if cur_dir == "" { "." } else { cur_dir }
+            let target = resolve_path(base_dir, str(u.path))
+            let mut pkg_escape_err: str? = none
+            for alias in keys(canon_pkg_roots) {
+              let root_c = canon_pkg_roots[alias]
+              if path_starts_with(cur, root_c, ci_paths) {
+                if !path_starts_with(target, root_c, ci_paths) {
+                  pkg_escape_err = f"package module import '{u.path}' escapes package root '@{alias}'"
+                  break
+                }
+                let ex = cell_readonly_io(op: "exists_checked", payload: {
+                  path: target, canon_pkg_roots: canon_pkg_roots, is_win: is_win
+                })?
+                if !ex.ok && (ex.code == "MOD004") {
+                  pkg_escape_err = ex.err
+                  break
+                }
+              }
+            }
+            if pkg_escape_err != none {
+              diags.push({ code: "MOD004", file: cur, line: uline, col: ucol, offset: uoff, len: ulen, msg: str(pkg_escape_err) })
+              continue
+            }
+            deps.push({ target: target, spec: u.path, names: u.names, line: uline, col: ucol, offset: uoff, len: ulen })
+          }
+        }
+        if mod004_abort != none { break }
+        frames.push(DfsFrame.Exit({ path: cur, deps: deps }))
+        let mut di = deps.len - 1
+        while di >= 0 {
+          frames.push(DfsFrame.Enter(str(deps[di].target)))
+          di = di - 1
+        }
+      }
+    }
+  }
+
+  if mod004_abort != none {
+    ret {
+      ctx_ok: true, ctx_err: "", ok: false, entry: entry_norm, clean_file: entry_norm,
+      modules: {}, module_deps: {},
+      diags: [{ code: "MOD004", file: entry_norm, line: 1, col: 1, msg: str(mod004_abort) }],
+      repairs: [], effective_caps: [], formatted_modules: none, ide_result: none,
+      loaded_files: loaded_files, c_source: none, token_count: total_tokens,
+      manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars
+    }
+  }
+
+  if diags.len > 0 {
+    ret {
+      ctx_ok: true, ctx_err: "", ok: false, entry: entry_norm, clean_file: entry_norm,
+      modules: modules, module_deps: module_deps, diags: diags, repairs: repairs,
+      effective_caps: [], formatted_modules: none, ide_result: none,
+      loaded_files: loaded_files, c_source: none, token_count: total_tokens,
+      manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars
+    }
+  }
+
+  let ck = check_program(modules: modules, module_deps: module_deps, extra_packs: extra_packs, allow_repairs: allow_repairs)?
+  for rp in ck.repairs { repairs.push(rp) }
+  let final_modules = ck.modules
+  let eff_caps: list<str> = (ck.summary["caps"] ?? []) |> sort_by(by: c => c)
+  let lenient_ok = (!ck.ok && is_lenient_ide_action(ide_action)) && !has_dup_diag(ck.diags)
+  if !ck.ok && !lenient_ok {
+    ret {
+      ctx_ok: true, ctx_err: "", ok: false, entry: entry_norm, clean_file: entry_norm,
+      modules: final_modules, module_deps: module_deps, diags: ck.diags, repairs: repairs,
+      effective_caps: eff_caps, formatted_modules: none, ide_result: none,
+      loaded_files: loaded_files, c_source: none, token_count: total_tokens,
+      manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars
+    }
+  }
+
+  let mut formatted_modules: any = none
+  if !lenient_ok && want_formatted {
+    let mut fms: map<str, str> = {}
+    for mk in keys(final_modules) {
+      let fm = format_module(module_ast: final_modules[mk])?
+      fms[mk] = fm.source
+    }
+    formatted_modules = fms
+  }
+
+  let mut ide_result: any = none
+  if ide_action != none {
+    let mut new_cell_mod: any = none
+    let req_obj: any = ide_req ?? {}
+    if (ide_action == "swap") && (req_obj["use_path"] != none) {
+      let rel = str(req_obj["use_path"])
+      let wire_nm = str(req_obj["wire"] ?? "")
+      let wp_opt = find_wire_file_in_mods(entry_norm, final_modules, module_deps, wire_nm)
+      if wp_opt != none {
+        let wp = str(wp_opt)
+        let mut target_path = ""
+        let mut resolve_err: str? = none
+        if txt.starts_with(text: rel, prefix: "@") {
+          let rc = resolve_pkg_candidates_pure(rel, pkg_roots)
+          if !rc.ok { resolve_err = rc.err }
+          else {
+            for cand in rc.candidates {
+              loaded_files.push(cand)
+              let ex = cell_readonly_io(op: "exists_checked", payload: {
+                path: cand, canon_pkg_roots: canon_pkg_roots, is_win: is_win
+              })?
+              if !ex.ok && (ex.code == "MOD004") {
+                resolve_err = ex.err
+                break
+              }
+              if ex.ok && ex.result.exists {
+                target_path = cand
+                break
+              }
+            }
+            if (resolve_err == none) && (target_path == "") {
+              resolve_err = f"cannot resolve package module '{rel}'"
+            }
+          }
+        } else {
+          let wdir = path.dir(wp)
+          let base_dir = if wdir == "" { "." } else { wdir }
+          target_path = resolve_path(base_dir, rel)
+          for alias in keys(canon_pkg_roots) {
+            let root_c = canon_pkg_roots[alias]
+            if path_starts_with(wp, root_c, ci_paths) && !path_starts_with(target_path, root_c, ci_paths) {
+              resolve_err = f"package module import '{rel}' escapes package root '@{alias}'"
+              break
+            }
+          }
+          if resolve_err == none {
+            loaded_files.push(target_path)
+          }
+        }
+        if resolve_err != none {
+          new_cell_mod = { ok: false, msg: str(resolve_err), diagnostics: none }
+        } else {
+          let rd_sub = cell_readonly_io(op: "read_checked", payload: {
+            path: target_path, canon_pkg_roots: canon_pkg_roots, is_win: is_win
+          })?
+          if !rd_sub.ok {
+            new_cell_mod = {
+              ok: false,
+              msg: f"replacement module '{rel}' has syntax/load errors",
+              diagnostics: [{ code: rd_sub.code, file: target_path, msg: f"cannot read module '{target_path}': {rd_sub.err}" }]
+            }
+          } else {
+            let mut sub_diags: list<any> = []
+            let lx_sub = lex_source(file: target_path, src: str(rd_sub.result.src), allow_repairs: allow_repairs)?
+            for d in lx_sub.diags { sub_diags.push(d) }
+            let pr_sub = parse_tokens(file: target_path, tokens: lx_sub.tokens, allow_repairs: allow_repairs)?
+            for d in pr_sub.diags { sub_diags.push(d) }
+            if sub_diags.len > 0 {
+              new_cell_mod = { ok: false, msg: f"replacement module '{rel}' has syntax/load errors", diagnostics: sub_diags }
+            } else {
+              new_cell_mod = { ok: true, module: pr_sub.module_ast }
+            }
+          }
+        }
+      }
+    }
+
+    if is_refactor_ide_action(ide_action) {
+      let rf = refactor_code(
+        action: ide_action ?? "",
+        entry: entry_norm,
+        modules: final_modules,
+        module_deps: module_deps,
+        ide_req: ide_req,
+        new_cell_mod: new_cell_mod
+      )?
+      if rf.updated_modules != none {
+        let um: any = rf.updated_modules ?? {}
+        let mut upd_files: map<str, str> = {}
+        for mk in keys(um) {
+          let fm = format_module(module_ast: um[mk])?
+          upd_files[mk] = fm.source
+        }
+        ide_result = { ...rf.result, updated_files: upd_files }
+      } else {
+        ide_result = rf.result
+      }
+    } else {
+      let iq = query_code(
+        action: ide_action ?? "",
+        symbol: ide_symbol,
+        entry: entry_norm,
+        modules: final_modules,
+        module_deps: module_deps,
+        extra_packs: extra_packs
+      )?
+      ide_result = iq.result
+    }
+  }
+
+  let mut c_source: str? = none
+  if !lenient_ok && want_c {
+    let cg = emit_c_program(entry: entry_norm, modules: final_modules, module_deps: module_deps, extra_packs: extra_packs)?
+    if !cg.ok {
+      ret {
+        ctx_ok: true, ctx_err: "", ok: false, entry: entry_norm, clean_file: entry_norm,
+        modules: final_modules, module_deps: module_deps, diags: cg.diags, repairs: repairs,
+        effective_caps: eff_caps, formatted_modules: formatted_modules, ide_result: ide_result,
+        loaded_files: loaded_files, c_source: none, token_count: total_tokens,
+        manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars
+      }
+    }
+    c_source = cg.c_source
+  }
+
+  {
+    ctx_ok: true, ctx_err: "", ok: true, entry: entry_norm, clean_file: entry_norm,
+    modules: final_modules, module_deps: module_deps, diags: [], repairs: repairs,
+    effective_caps: eff_caps, formatted_modules: formatted_modules, ide_result: ide_result,
+    loaded_files: loaded_files, c_source: c_source, token_count: total_tokens,
+    manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars
+  }
+}
+
+// ============================================================================
+// 4. Helper Wire: `execute_program_wire` (Shared by `run`, `run-ast`, Bundle)
+// ============================================================================
+
+wire execute_program_wire {
+  in  {
+    entry: str,
+    modules: any,
+    module_deps: any,
+    repairs: list<any>,
+    sidecars: list<any>,
+    flags: any,
+    tool_args: list<str>,
+    compile_ms: int,
+    profile_env: bool
+  }
+  out { exit_code: int, stdout: str, stderr: str }
+
+  let prog = vm_build_program(entry, modules, module_deps)
+  let sig = entry_signature(prog)
+  if sig == none {
+    ret cli_err(1, "RUN002", "no entry cell/wire")
+  }
+  let max_chars: int? = flags["max_chars"]
+  if (flags.schema ?? false) || (flags.help ?? false) {
+    let raw = data.to_json(value: synthesize_schema(sig, prog.idx.canon_types), pretty: false) !? "{}"
+    ret { exit_code: 0, stdout: truncate_output_json(raw, max_chars) + "\n", stderr: "" }
+  }
+
+  let scanned = scan_tool_args(tool_args, sig.inputs, prog.idx.canon_types)
+  if !scanned.ok {
+    ret cli_json(2, {
+      ok: false,
+      code: "IN_ARG",
+      msg: scanned.err,
+      schema: synthesize_schema(sig, prog.idx.canon_types)
+    })
+  }
+
+  let want_prof = (flags.profile ?? false) || profile_env
+  let run_r = cell_interp_cmd(
+    mode: "run",
+    prog: prog,
+    target_name: "",
+    scanned_args: scanned,
+    raw_in_arg: "",
+    raw_expect_arg: none,
+    raw_cases_arg: none,
+    mock_file: none,
+    sidecars: sidecars,
+    trace_cfg: none,
+    want_profile: want_prof,
+    sandbox_ast_path: none,
+    canon_pkg_roots: {}
+  )?
+
+  let mut stderr_out = ""
+  let prof_obj = if want_prof {
+    mk_profile_report(compile_ms, run_r.exec_ms, run_r.steps, run_r.profile_data)
+  } else {
+    none
+  }
+  if profile_env && (prof_obj != none) {
+    stderr_out = json_line({ profile: prof_obj })
+  }
+
+  if !run_r.ok {
+    if run_r.fault != none {
+      let mut fv: map<str, any> = clean_fault_obj(run_r.fault)
+      if (flags.profile ?? false) && (prof_obj != none) {
+        fv["profile"] = prof_obj
+      }
+      let raw = data.to_json(value: fv, pretty: false) !? "{}"
+      ret { exit_code: 1, stdout: truncate_output_json(raw, max_chars) + "\n", stderr: stderr_out }
+    }
+    if run_r.code == "IN_ARG" {
+      ret cli_json(2, {
+        ok: false,
+        code: "IN_ARG",
+        msg: run_r.err,
+        schema: synthesize_schema(sig, prog.idx.canon_types)
+      })
+    }
+    ret cli_err(run_r.exit_code, run_r.code, run_r.err)
+  }
+
+  let mut out: map<str, any> = { ok: true, mode: "run", out: run_r.out_val }
+  let creps = compact_repairs(repairs)
+  if creps.len > 0 { out["repairs"] = creps }
+  if keys(run_r.ops_counts ?? {}).len > 0 { out["ops"] = run_r.ops_counts }
+  if (flags.profile ?? false) && (prof_obj != none) { out["profile"] = prof_obj }
+  let raw = data.to_json(value: out, pretty: false) !? "{}"
+  { exit_code: 0, stdout: truncate_output_json(raw, max_chars) + "\n", stderr: stderr_out }
+}
+
+// ============================================================================
+// 5. Minimal-Privilege Cells
+// ============================================================================
+
+cell cell_detect_bundle {
+  cap fs.read, cli.host
+  in  { exe_path: str }
+  out { status: str, payload: any, msg: str }
+  run {
+    let raw_b = match fs.read_bytes(path: exe_path) {
+      ok(b) => b,
+      err(_) => { ret { status: "none", payload: none, msg: "" } }
+    }
+    let chk = check_bundle_trailer(raw_b)
+    if chk.kind == "none" {
+      ret { status: "none", payload: none, msg: "" }
+    }
+    if chk.kind == "corrupt" {
+      ret { status: "corrupt", payload: none, msg: chk.msg }
+    }
+    let dec = match dcli_gzip_decompress(chk.gz_payload, 67108864) {
+      ok(b) => b,
+      err(e) => { ret { status: "corrupt", payload: none, msg: f"invalid compressed bundle: {e.detail}" } }
+    }
+    let jstr = match bytes.to_str(dec) {
+      ok(s) => s,
+      err(e) => { ret { status: "corrupt", payload: none, msg: f"invalid UTF-8 bundle JSON: {e.detail}" } }
+    }
+    let vp = validate_bundle_payload_json(jstr)
+    if !vp.ok {
+      ret { status: "corrupt", payload: none, msg: vp.err }
+    }
+    { status: "bundle", payload: vp.payload, msg: "" }
+  }
+}
+
+cell cell_readonly_io {
+  cap fs.read, env.read, cli.host
+  in  { op: str, payload: any }
+  out { ok: bool, code: str, err: str, result: any }
+  run {
+    if op == "env_info" {
+      let os_s = env.os()
+      let is_win = os_s == "windows"
+      let cwd_raw = str(env.cwd())
+      let cwd_clean = match dcli_realpath(cwd_raw) {
+        ok(rp) => strip_win_verbatim_prefix(rp),
+        err(_) => strip_win_verbatim_prefix(cwd_raw)
+      }
+      let p_env = env.get("DADO_PROFILE") ?? ""
+      let pf_env = env.get("DADO_PROFILE_FRONTEND") ?? ""
+      ret {
+        ok: true, code: "", err: "",
+        result: {
+          cwd: cwd_clean,
+          os: os_s,
+          is_win: is_win,
+          profile_env: (p_env == "1") || (p_env == "stderr"),
+          profile_frontend_env: (pf_env == "1") || (pf_env == "stderr")
+        }
+      }
+    }
+
+    if op == "file_exists_raw" {
+      let p = str(payload.path)
+      let st = fs.stat(path: p) !? { exists: false, is_dir: false, size: 0 }
+      ret { ok: true, code: "", err: "", result: { exists: st.exists && !st.is_dir } }
+    }
+
+    if op == "read_text" {
+      let p = str(payload.path)
+      match fs.read(path: p) {
+        ok(s) => { ret { ok: true, code: "", err: "", result: { text: s } } },
+        err(e) => { ret { ok: false, code: "IO_ERR", err: str(e.detail ?? "read failed"), result: none } }
+      }
+    }
+
+    if (op == "read_checked") || (op == "exists_checked") {
+      let p = str(payload.path)
+      let is_win: bool = payload.is_win ?? false
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+      // Check @pkg symlink containment BEFORE reading!
+      for alias in keys(c_roots) {
+        let root_c = c_roots[alias]
+        if path_starts_with(p, root_c, is_win) {
+          if fs.exists(path: p) {
+            match dcli_realpath(p) {
+              ok(real_p) => {
+                if !path_starts_with(real_p, root_c, is_win) {
+                  ret { ok: false, code: "MOD004", err: f"package import '{p}' escapes package root via symlink", result: none }
+                }
+              },
+              err(e) => {
+                ret { ok: false, code: "MOD004", err: f"cannot resolve package path '{p}': {e.detail}", result: none }
+              }
+            }
+          }
+        }
+      }
+      if op == "exists_checked" {
+        let st = fs.stat(path: p) !? { exists: false, is_dir: false, size: 0 }
+        ret { ok: true, code: "", err: "", result: { exists: st.exists && !st.is_dir } }
+      }
+      match fs.read(path: p) {
+        ok(s) => { ret { ok: true, code: "", err: "", result: { src: s } } },
+        err(e) => { ret { ok: false, code: "MOD002", err: str(e.detail ?? "cannot read file"), result: none } }
+      }
+    }
+
+    if (op == "discover_manifest") || (op == "discover_for_file") {
+      let is_win: bool = payload.is_win ?? false
+      let mut start_dir = ""
+      let mut clean_file = ""
+      let mut entry_exists = true
+      if op == "discover_for_file" {
+        let fraw = str(payload.file)
+        let cwd_s = str(payload.cwd)
+        let st = fs.stat(path: fraw) !? { exists: false, is_dir: false, size: 0 }
+        entry_exists = st.exists && !st.is_dir
+        let abs_f = match dcli_realpath(fraw) {
+          ok(rp) => strip_win_verbatim_prefix(rp),
+          err(_) => resolve_path(cwd_s, fraw)
+        }
+        clean_file = abs_f
+        start_dir = if st.exists && st.is_dir { abs_f } else {
+          let pd = path.dir(abs_f)
+          if pd == "" { cwd_s } else { pd }
+        }
+      } else {
+        let sraw = str(payload.start_dir)
+        start_dir = match dcli_realpath(sraw) {
+          ok(rp) => strip_win_verbatim_prefix(rp),
+          err(_) => norm_path(sraw)
+        }
+      }
+
+      let mut cur = start_dir
+      let mut man_path: str? = none
+      let mut man_dir = start_dir
+      let mut hops = 0
+      while (cur != "") && (hops < 64) {
+        let cand = norm_path(path.join(base: cur, child: "dado.toml"))
+        let st = fs.stat(path: cand) !? { exists: false, is_dir: false, size: 0 }
+        if st.exists && !st.is_dir {
+          man_path = cand
+          man_dir = cur
+          break
+        }
+        let parent = path.dir(cur)
+        if (parent == "") || (parent == cur) { break }
+        cur = parent
+        hops = hops + 1
+      }
+
+      let mut manifest = default_manifest("", none)
+      if man_path != none {
+        let mp = str(man_path)
+        let raw_toml = match fs.read(path: mp) {
+          ok(s) => s,
+          err(e) => { ret { ok: false, code: "PRJ_ERR", err: f"cannot read '{mp}': {e.detail}", result: none } }
+        }
+        let pm = parse_manifest_toml(raw_toml, mp)
+        if !pm.ok {
+          ret { ok: false, code: "PRJ_ERR", err: pm.err, result: none }
+        }
+        manifest = pm.manifest
+      }
+
+      let mut pkg_roots: map<str, any> = {}
+      let mut canon_pkg_roots: map<str, str> = {}
+      for alias in keys(manifest.packages ?? {}) {
+        let pk = manifest.packages[alias]
+        let raw_root = resolve_path(man_dir, str(pk.path))
+        let canon = match dcli_realpath(raw_root) {
+          ok(rp) => strip_win_verbatim_prefix(rp),
+          err(e) => { ret { ok: false, code: "PRJ_ERR", err: f"package '@{alias}' root '{raw_root}' not found: {e.detail}", result: none } }
+        }
+        let st = fs.stat(path: canon) !? { exists: false, is_dir: false, size: 0 }
+        pkg_roots[alias] = { root: canon, is_file: st.exists && !st.is_dir, entry: pk.entry }
+        canon_pkg_roots[alias] = canon
+      }
+
+      ret {
+        ok: true, code: "", err: "",
+        result: {
+          manifest_path: man_path,
+          manifest_dir: man_dir,
+          manifest: manifest,
+          pkg_roots: pkg_roots,
+          canon_pkg_roots: canon_pkg_roots,
+          clean_file: clean_file,
+          entry_exists: entry_exists
+        }
+      }
+    }
+
+    if op == "prepare_add" {
+      let cwd_s = str(payload.cwd)
+      let target_raw = str(payload.target_raw)
+      let is_win: bool = payload.is_win ?? false
+      // Find existing dado.toml upwards or prepare new one in cwd
+      let mut cur = cwd_s
+      let mut man_path = norm_path(path.join(base: cwd_s, child: "dado.toml"))
+      let mut man_dir = cwd_s
+      let mut manifest = default_manifest(if path.name(cwd_s) == "" { "dado-app" } else { path.name(cwd_s) }, none)
+      let mut hops = 0
+      while (cur != "") && (hops < 64) {
+        let cand = norm_path(path.join(base: cur, child: "dado.toml"))
+        let st = fs.stat(path: cand) !? { exists: false, is_dir: false, size: 0 }
+        if st.exists && !st.is_dir {
+          let raw_t = match fs.read(path: cand) {
+            ok(s) => s,
+            err(e) => { ret { ok: false, code: "PRJ_ERR", err: str(e.detail ?? "read failed"), result: none } }
+          }
+          let pm = parse_manifest_toml(raw_t, cand)
+          if !pm.ok { ret { ok: false, code: "PRJ_ERR", err: pm.err, result: none } }
+          man_path = cand
+          man_dir = cur
+          manifest = pm.manifest
+          break
+        }
+        let parent = path.dir(cur)
+        if (parent == "") || (parent == cur) { break }
+        cur = parent
+        hops = hops + 1
+      }
+
+      let target_path = resolve_path(cwd_s, target_raw)
+      let tst = fs.stat(path: target_path) !? { exists: false, is_dir: false, size: 0 }
+      if !tst.exists {
+        ret { ok: false, code: "ADD_NOT_FOUND", err: f"target '{target_raw}' does not exist", result: none }
+      }
+      let canon_base = match dcli_realpath(man_dir) { ok(r) => strip_win_verbatim_prefix(r), err(_) => man_dir }
+      let canon_target = match dcli_realpath(target_path) { ok(r) => strip_win_verbatim_prefix(r), err(_) => target_path }
+      let stored_path = relative_or_normalized(canon_base, canon_target, target_path, is_win)
+      let mut has_dado = false
+      if tst.is_dir {
+        let found = fs.find(dir: target_path, glob: "*.dado") !? []
+        for fp in found {
+          let pd = norm_path(path.dir(str(fp)))
+          if path_cmp_key(pd, is_win) == path_cmp_key(target_path, is_win) {
+            has_dado = true
+            break
+          }
+        }
+      }
+      ret {
+        ok: true, code: "", err: "",
+        result: {
+          manifest_path: man_path,
+          manifest_dir: man_dir,
+          manifest: manifest,
+          target_path: target_path,
+          stored_path: stored_path,
+          is_file: !tst.is_dir,
+          is_dir: tst.is_dir,
+          has_dado: has_dado
+        }
+      }
+    }
+
+    if op == "collect_extern_inputs" {
+      let man_dir = str(payload.manifest_dir)
+      let manifest = payload.manifest
+      let loaded_files: list<str> = payload.loaded_files ?? []
+      let is_win: bool = payload.is_win ?? false
+
+      let mut to_collect: list<any> = []
+      let ec = manifest["extern_cfg"]
+      if ec != none {
+        if (((ec.c_sources ?? []).len > 0) || ((ec.include_dirs ?? []).len > 0)) || ((ec.link_libs ?? []).len > 0) {
+          to_collect.push({ root: man_dir, cfg: ec })
+        }
+      }
+
+      // Also inspect loaded @pkg manifests for [extern]
+      let pkgs = manifest.packages ?? {}
+      if (keys(pkgs).len > 0) && (loaded_files.len > 0) {
+        let mut canon_loaded: list<str> = []
+        for lf in loaded_files {
+          let cl = match dcli_realpath(lf) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(lf) }
+          canon_loaded.push(cl)
+        }
+        for alias in keys(pkgs) |> sort_by(by: k => k) {
+          let pk = pkgs[alias]
+          let raw_r = resolve_path(man_dir, str(pk.path))
+          let cr = match dcli_realpath(raw_r) { ok(r) => strip_win_verbatim_prefix(r), err(_) => "" }
+          if cr == "" { continue }
+          let rst = fs.stat(path: cr) !? { exists: false, is_dir: false, size: 0 }
+          if !rst.is_dir { continue }
+          let mut used = false
+          for cl in canon_loaded {
+            if path_starts_with(cl, cr, is_win) {
+              used = true
+              break
+            }
+          }
+          if !used { continue }
+          let pman_p = norm_path(path.join(base: cr, child: "dado.toml"))
+          let pmst = fs.stat(path: pman_p) !? { exists: false, is_dir: false, size: 0 }
+          if !pmst.exists || pmst.is_dir { continue }
+          let raw_t = match fs.read(path: pman_p) {
+            ok(s) => s,
+            err(e) => { ret { ok: false, code: "BLD003", err: f"cannot read package '@{alias}' manifest '{pman_p}': {e.detail}", result: none } }
+          }
+          let pm = parse_manifest_toml(raw_t, pman_p)
+          if !pm.ok { ret { ok: false, code: "BLD003", err: pm.err, result: none } }
+          let pec = pm.manifest.extern_cfg
+          if (((pec.c_sources ?? []).len > 0) || ((pec.include_dirs ?? []).len > 0)) || ((pec.link_libs ?? []).len > 0) {
+            to_collect.push({ root: cr, cfg: pec })
+          }
+        }
+      }
+
+      let mut out_srcs: list<str> = []
+      let mut seen_srcs: map<str, bool> = {}
+      let mut out_incs: list<str> = []
+      let mut seen_incs: map<str, bool> = {}
+      let mut out_libs: list<str> = []
+      let mut seen_libs: map<str, bool> = {}
+
+      for item in to_collect {
+        let canon_root = match dcli_realpath(str(item.root)) {
+          ok(r) => strip_win_verbatim_prefix(r),
+          err(e) => { ret { ok: false, code: "BLD003", err: f"cannot canonicalize [extern] manifest root '{item.root}': {e.detail}", result: none } }
+        }
+        for raw_src in item.cfg.c_sources ?? [] {
+          let rs = str(raw_src)
+          if has_bad_rel_components(rs) {
+            ret { ok: false, code: "BLD003", err: f"[extern] c_sources path '{rs}' must be relative and contained inside manifest root", result: none }
+          }
+          let joined = norm_path(path.join(base: canon_root, child: rs))
+          let cs = match dcli_realpath(joined) {
+            ok(r) => strip_win_verbatim_prefix(r),
+            err(e) => { ret { ok: false, code: "BLD003", err: f"[extern] c_sources path '{rs}' not found under '{canon_root}': {e.detail}", result: none } }
+          }
+          if !path_starts_with(cs, canon_root, is_win) {
+            ret { ok: false, code: "BLD003", err: f"[extern] c_sources path '{rs}' escapes manifest root '{canon_root}'", result: none }
+          }
+          let st = fs.stat(path: cs) !? { exists: false, is_dir: false, size: 0 }
+          if !st.exists || st.is_dir {
+            ret { ok: false, code: "BLD003", err: f"[extern] c_sources path '{rs}' is not a file", result: none }
+          }
+          if !(seen_srcs[cs] ?? false) {
+            seen_srcs[cs] = true
+            out_srcs.push(cs)
+          }
+        }
+        for raw_inc in item.cfg.include_dirs ?? [] {
+          let ri = str(raw_inc)
+          if has_bad_rel_components(ri) {
+            ret { ok: false, code: "BLD003", err: f"[extern] include_dirs path '{ri}' must be relative and contained inside manifest root", result: none }
+          }
+          let joined = norm_path(path.join(base: canon_root, child: ri))
+          let ci = match dcli_realpath(joined) {
+            ok(r) => strip_win_verbatim_prefix(r),
+            err(e) => { ret { ok: false, code: "BLD003", err: f"[extern] include_dirs path '{ri}' not found under '{canon_root}': {e.detail}", result: none } }
+          }
+          if !path_starts_with(ci, canon_root, is_win) {
+            ret { ok: false, code: "BLD003", err: f"[extern] include_dirs path '{ri}' escapes manifest root '{canon_root}'", result: none }
+          }
+          let st = fs.stat(path: ci) !? { exists: false, is_dir: false, size: 0 }
+          if !st.exists || !st.is_dir {
+            ret { ok: false, code: "BLD003", err: f"[extern] include_dirs path '{ri}' is not a directory", result: none }
+          }
+          if !(seen_incs[ci] ?? false) {
+            seen_incs[ci] = true
+            out_incs.push(ci)
+          }
+        }
+        for lib in item.cfg.link_libs ?? [] {
+          let ls = str(lib)
+          if !is_valid_link_lib(ls) {
+            ret { ok: false, code: "BLD003", err: f"invalid [extern] link_libs entry '{ls}': must be non-empty, not start with '-', and contain only [A-Za-z0-9_.-]", result: none }
+          }
+          if !(seen_libs[ls] ?? false) {
+            seen_libs[ls] = true
+            out_libs.push(ls)
+          }
+        }
+      }
+      ret { ok: true, code: "", err: "", result: { c_sources: out_srcs, include_dirs: out_incs, link_libs: out_libs } }
+    }
+
+    { ok: false, code: "CLI_INTERNAL", err: f"unknown readonly op '{op}'", result: none }
+  }
+}
+
+cell cell_probe_sidecars {
+  cap fs.read, env.read, exec, cli.host
+  in  { op: str, payload: any }
+  out { ok: bool, err: str, result: any }
+  run {
+    if op == "probe_one" {
+      let bin = str(payload.bin)
+      let base_args: list<str> = payload.args ?? []
+      let mut full_args: list<str> = []
+      for a in base_args { full_args.push(a) }
+      full_args.push("--dado-manifest")
+      let cwd_p: path? = if payload["cwd"] != none { str(payload.cwd) } else { none }
+      let er = exec.run(bin: bin, args: full_args, cwd: cwd_p, timeout_ms: 5000)
+      let out = match er {
+        ok(v) => v,
+        err(e) => { ret { ok: false, err: f"failed to spawn sidecar '{bin}': {e.detail}", result: none } }
+      }
+      if out.code != 0 {
+        ret { ok: false, err: f"sidecar '{bin}' --dado-manifest exited with {out.code}: {txt.trim(out.stderr)}", result: none }
+      }
+      let exp: str? = if payload["expected_pack"] != none { str(payload.expected_pack) } else { none }
+      let vr = validate_sidecar_manifest_json(out.stdout, exp)
+      if !vr.ok { ret { ok: false, err: vr.err, result: none } }
+      ret { ok: true, err: "", result: { pack: vr.manifest.pack, ops: vr.ops, bin: bin, args: base_args, cwd: payload["cwd"] } }
+    }
+
+    if op == "probe_all" {
+      let man_dir = str(payload.manifest_dir)
+      let caps = payload.capabilities ?? {}
+      let mut loaded: list<any> = []
+      for alias in keys(caps) |> sort_by(by: k => k) {
+        let cfg = caps[alias]
+        let bin = resolve_path(man_dir, str(cfg.sidecar))
+        let base_args: list<str> = cfg.args ?? []
+        let mut full_args: list<str> = []
+        for a in base_args { full_args.push(a) }
+        full_args.push("--dado-manifest")
+        let er = exec.run(bin: bin, args: full_args, cwd: man_dir, timeout_ms: 5000)
+        let out = match er {
+          ok(v) => v,
+          err(e) => { ret { ok: false, err: f"failed to spawn sidecar '{bin}': {e.detail}", result: none } }
+        }
+        if out.code != 0 {
+          ret { ok: false, err: f"sidecar '{bin}' --dado-manifest exited with {out.code}: {txt.trim(out.stderr)}", result: none }
+        }
+        let vr = validate_sidecar_manifest_json(out.stdout, alias)
+        if !vr.ok { ret { ok: false, err: vr.err, result: none } }
+        loaded.push({
+          alias: alias,
+          pack: vr.manifest.pack,
+          bin: bin,
+          args: base_args,
+          cwd: man_dir,
+          timeout_ms: cfg["timeout_ms"],
+          ops: vr.ops
+        })
+      }
+      ret { ok: true, err: "", result: loaded }
+    }
+
+    { ok: false, err: f"unknown sidecar probe op '{op}'", result: none }
+  }
+}
+
+cell cell_edit_cmd {
+  cap fs.read, fs.write, env.read, cli.host
+  in  { op: str, payload: any }
+  out { ok: bool, code: str, err: str, result: any }
+  run {
+    if op == "write_text" {
+      let p = str(payload.path)
+      let text = str(payload.text)
+      match fs.write(path: p, text: text) {
+        ok(_) => { ret { ok: true, code: "", err: "", result: {} } },
+        err(e) => { ret { ok: false, code: "PRJ_IO", err: str(e.detail ?? "write failed"), result: none } }
+      }
+    }
+
+    if op == "init" {
+      let cwd_s = str(payload.cwd)
+      let man_p = norm_path(path.join(base: cwd_s, child: "dado.toml"))
+      if fs.exists(path: man_p) {
+        ret { ok: false, code: "PRJ_EXISTS", err: "dado.toml already exists in current directory", result: none }
+      }
+      match fs.write(path: man_p, text: str(payload.manifest_toml)) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "PRJ_IO", err: str(e.detail ?? "write failed"), result: none } }
+      }
+      let main_p = norm_path(path.join(base: cwd_s, child: "main.dado"))
+      let mut created_main = false
+      if !fs.exists(path: main_p) {
+        match fs.write(path: main_p, text: str(payload.starter_src)) {
+          ok(_) => { created_main = true },
+          err(_) => {}
+        }
+      }
+      ret {
+        ok: true, code: "", err: "",
+        result: {
+          ok: true,
+          op: "init",
+          name: payload.name,
+          manifest: man_p,
+          created_main: created_main
+        }
+      }
+    }
+
+    if op == "apply_fix" {
+      let modules = payload.modules ?? {}
+      let fmts = payload.formatted_modules ?? {}
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+      let is_win: bool = payload.is_win ?? false
+      let mut fmt_norm: map<str, str> = {}
+      for fk in keys(fmts) {
+        fmt_norm[path_cmp_key(fk, is_win)] = str(fmts[fk])
+      }
+      let mut written: list<str> = []
+      let mut skipped: list<str> = []
+      for mk in keys(modules) |> sort_by(by: k => k) {
+        let canon_p = match dcli_realpath(mk) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(mk) }
+        let mut is_pkg = false
+        for alias in keys(c_roots) {
+          if path_starts_with(canon_p, c_roots[alias], is_win) {
+            is_pkg = true
+            break
+          }
+        }
+        if is_pkg {
+          skipped.push(mk)
+          continue
+        }
+        let src_opt = fmts[mk] ?? fmt_norm[path_cmp_key(mk, is_win)]
+        if src_opt == none {
+          ret { ok: false, code: "FIX_FMT", err: f"selfhost formatter did not emit source for '{mk}'", result: none }
+        }
+        match fs.write(path: mk, text: str(src_opt)) {
+          ok(_) => { written.push(mk) },
+          err(e) => { ret { ok: false, code: "FIX_IO", err: str(e.detail ?? "write failed"), result: none } }
+        }
+      }
+      ret { ok: true, code: "", err: "", result: { fixed_files: written, skipped_package_files: skipped } }
+    }
+
+    if op == "apply_refactor" {
+      let upd = payload.updated_files
+      if upd == none { ret { ok: true, code: "", err: "", result: {} } }
+      let loaded_files: list<str> = payload.loaded_files ?? []
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+      let pfx = str(payload.code_prefix ?? "REF")
+      let is_win: bool = payload.is_win ?? false
+      let mut loaded_set: map<str, bool> = {}
+      for lf in loaded_files { loaded_set[path_cmp_key(lf, is_win)] = true }
+      let mut writes: list<any> = []
+      for raw_p in keys(upd) {
+        let canon_p = match dcli_realpath(raw_p) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(raw_p) }
+        for alias in keys(c_roots) {
+          if path_starts_with(canon_p, c_roots[alias], is_win) {
+            ret { ok: false, code: f"{pfx}_PKG", err: f"refusing to modify read-only @pkg module '{raw_p}'", result: none }
+          }
+        }
+        if !(loaded_set[path_cmp_key(raw_p, is_win)] ?? false) {
+          ret { ok: false, code: f"{pfx}_IO", err: f"refusing to write path '{raw_p}' outside loaded program", result: none }
+        }
+        writes.push({ path: raw_p, src: str(upd[raw_p]) })
+      }
+      for w in writes {
+        match fs.write(path: str(w.path), text: str(w.src)) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: f"{pfx}_IO", err: f"failed to write {w.path}: {e.detail}", result: none } }
+        }
+      }
+      ret { ok: true, code: "", err: "", result: {} }
+    }
+
+    { ok: false, code: "CLI_INTERNAL", err: f"unknown edit op '{op}'", result: none }
+  }
+}
+
+cell cell_build_cmd {
+  cap fs.read, fs.write, fs.del, env.read, time, exec, cli.host
+  in  { op: str, payload: any }
+  out { ok: bool, code: str, err: str, result: any }
+  run {
+    if op == "now_ms" {
+      ret { ok: true, code: "", err: "", result: { ms: time.unix_ms() } }
+    }
+
+    if op == "write_stage_files" {
+      let p_ast = str(payload.out_ast ?? "")
+      let p_c = str(payload.out_c ?? "")
+      let p_cc = str(payload.out_canon_c ?? "")
+      if p_ast != "" {
+        match fs.write(path: p_ast, text: str(payload.ast_json ?? "")) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BOOT_IO", err: f"cannot write stage AST '{p_ast}': {e.detail}", result: none } }
+        }
+      }
+      if p_c != "" {
+        match fs.write(path: p_c, text: str(payload.raw_c ?? "")) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BOOT_IO", err: f"cannot write stage C '{p_c}': {e.detail}", result: none } }
+        }
+      }
+      if p_cc != "" {
+        match fs.write(path: p_cc, text: str(payload.canon_c ?? "")) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BOOT_IO", err: f"cannot write stage canonical C '{p_cc}': {e.detail}", result: none } }
+        }
+      }
+      ret { ok: true, code: "", err: "", result: {} }
+    }
+
+    if op == "run_native_bootstrap_stage" {
+      let rt_h = dcli_embedded_rt_h()
+      let c_body = str(payload.c_body)
+      let clean_entry = str(payload.clean_entry)
+      let cwd_str = str(payload.cwd ?? "")
+      let is_win: bool = payload.is_win ?? false
+      let is_cli_entry: bool = payload.is_cli_entry ?? false
+      let base_prefix = str(payload.base_prefix ?? "")
+      let explicit_rt_dir: str? = payload["runtime_dir"]
+      let cc_override: str? = payload["cc_override"]
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+
+      let mut compiler: any = none
+      if cc_override != none {
+        let cc = str(cc_override)
+        match exec.run(bin: cc, args: ["--version"], timeout_ms: 15000) {
+          ok(o) => {
+            if o.code == 0 { compiler = parse_cc_info(cc, o.stdout, o.stderr) }
+          },
+          err(_) => {}
+        }
+        if compiler == none {
+          ret { ok: false, code: "BOOT_CC", err: f"specified C compiler '{cc}' is not available or failed '--version'", result: none }
+        }
+      } else {
+        for cand in ["clang", "gcc", "cc"] {
+          match exec.run(bin: cand, args: ["--version"], timeout_ms: 15000) {
+            ok(o) => {
+              if o.code == 0 {
+                compiler = parse_cc_info(cand, o.stdout, o.stderr)
+                break
+              }
+            },
+            err(_) => {}
+          }
+        }
+        if compiler == none {
+          ret { ok: false, code: "BOOT_CC", err: "no C99 compiler found for native bootstrap stage", result: none }
+        }
+      }
+
+      let mut runtime_dir = ""
+      if is_cli_entry {
+        if explicit_rt_dir != none {
+          let rd = norm_path(str(explicit_rt_dir))
+          if fs.exists(path: norm_path(path.join(base: rd, child: "cli_host.c"))) {
+            runtime_dir = rd
+          } else {
+            ret { ok: false, code: "BOOT_RT", err: f"runtime_c/cli_host.c not found in specified runtime dir '{rd}'", result: none }
+          }
+        } else {
+          let search_starts = [path.dir(clean_entry), cwd_str]
+          for st in search_starts {
+            if runtime_dir != "" { break }
+            let mut cur = norm_path(st)
+            let mut depth = 0
+            while (cur != "") && (depth < 8) {
+              let cand_rt = norm_path(path.join(base: cur, child: "runtime_c"))
+              if fs.exists(path: norm_path(path.join(base: cand_rt, child: "cli_host.c"))) {
+                runtime_dir = cand_rt
+                break
+              }
+              let par = path.dir(cur)
+              if (par == "") || (par == cur) { break }
+              cur = par
+              depth = depth + 1
+            }
+          }
+          if runtime_dir == "" {
+            ret { ok: false, code: "BOOT_RT", err: "cannot locate repository runtime_c/cli_host.c for CLI bootstrap (pass --runtime-dir <dir>)", result: none }
+          }
+        }
+      }
+
+      let tmp_root = strip_win_verbatim_prefix(dcli_temp_dir())
+      let pid = dcli_pid()
+      let ts = time.unix_ms()
+      let tmp_dir = norm_path(path.join(base: tmp_root, child: f"dado_boot_{pid}_{ts}"))
+      match fs.mkdir(path: tmp_dir) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BOOT_IO", err: f"cannot create temp bootstrap dir: {e.detail}", result: none } }
+      }
+      let stage_bin = norm_path(path.join(base: tmp_dir, child: if is_win { "stage_cc.exe" } else { "stage_cc" }))
+      let ast_out = norm_path(path.join(base: tmp_dir, child: "stage_out.ast.json"))
+      let raw_c_out = norm_path(path.join(base: tmp_dir, child: "stage_out.raw.c"))
+      let canon_c_out = norm_path(path.join(base: tmp_dir, child: "stage_out.canon.c"))
+      let common_flags = native_cc_base_flags()
+      let link_args = build_native_linker_args(compiler, [], is_win)
+
+      let mut cc_out: any = none
+      if is_cli_entry {
+        let tmp_c = norm_path(path.join(base: tmp_dir, child: "stage_cli.c"))
+        let emb_c = norm_path(path.join(base: tmp_dir, child: "embedded_rt.c"))
+        let cli_host_c = norm_path(path.join(base: runtime_dir, child: "cli_host.c"))
+        let extern_h = dcli_embedded_extern_h()
+        match fs.write(path: tmp_c, text: build_full_c(rt_h, c_body, true)) {
+          ok(_) => {},
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BOOT_IO", err: f"cannot write temp stage CLI C source: {e.detail}", result: none }
+          }
+        }
+        match fs.write(path: emb_c, text: format_embedded_rt_c(rt_h, extern_h)) {
+          ok(_) => {},
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BOOT_IO", err: f"cannot write temp embedded_rt.c: {e.detail}", result: none }
+          }
+        }
+        let mut cargs: list<str> = []
+        for fl in common_flags { cargs.push(fl) }
+        cargs.push("-DDADO_CLI_RAW_MAIN=1")
+        cargs.push("-DDADO_ENABLE_EXTERN=1")
+        cargs.push("-I")
+        cargs.push(runtime_dir)
+        cargs.push("-o")
+        cargs.push(stage_bin)
+        cargs.push(tmp_c)
+        cargs.push(cli_host_c)
+        cargs.push(emb_c)
+        for la in link_args { cargs.push(la) }
+        cc_out = match exec.run(bin: str(compiler.path), args: cargs, timeout_ms: 180000) {
+          ok(o) => o,
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BOOT_CC", err: f"failed to compile stage CLI binary: {e.detail}", result: none }
+          }
+        }
+      } else {
+        if compiler.is_clang {
+          let mut env_vars: map<str, str> = {}
+          for en in ["CPATH", "C_INCLUDE_PATH", "INCLUDE", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
+            let ev = env.get(en)
+            if ev != none { env_vars[en] = str(ev) }
+          }
+          let pch_key = compute_pch_cache_key(compiler, common_flags, env_vars, rt_h)
+          let cache_dir = strip_win_verbatim_prefix(dcli_pch_cache_dir())
+          let hdr_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.h"))
+          let pch_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.pch"))
+          if fs.exists(path: pch_path) && fs.exists(path: hdr_path) {
+            let tmp_body = norm_path(path.join(base: tmp_dir, child: "stage_body.c"))
+            let wr_ok = match fs.write(path: tmp_body, text: c_body) { ok(_) => true, err(_) => false }
+            if wr_ok {
+              let mut pargs: list<str> = []
+              for fl in common_flags { pargs.push(fl) }
+              pargs.push("-include-pch")
+              pargs.push(pch_path)
+              pargs.push("-o")
+              pargs.push(stage_bin)
+              pargs.push(tmp_body)
+              for la in link_args { pargs.push(la) }
+              match exec.run(bin: str(compiler.path), args: pargs, timeout_ms: 180000) {
+                ok(o) => { if o.code == 0 { cc_out = o } },
+                err(_) => {}
+              }
+            }
+          }
+        }
+        if cc_out == none {
+          let tmp_c = norm_path(path.join(base: tmp_dir, child: "stage.c"))
+          match fs.write(path: tmp_c, text: build_full_c(rt_h, c_body, false)) {
+            ok(_) => {},
+            err(e) => {
+              let _ = fs.del(path: tmp_dir)
+              ret { ok: false, code: "BOOT_IO", err: f"cannot write temp stage C source: {e.detail}", result: none }
+            }
+          }
+          let mut cargs: list<str> = []
+          for fl in common_flags { cargs.push(fl) }
+          cargs.push("-o")
+          cargs.push(stage_bin)
+          cargs.push(tmp_c)
+          for la in link_args { cargs.push(la) }
+          cc_out = match exec.run(bin: str(compiler.path), args: cargs, timeout_ms: 180000) {
+            ok(o) => o,
+            err(e) => {
+              let _ = fs.del(path: tmp_dir)
+              ret { ok: false, code: "BOOT_CC", err: f"failed to compile stage binary: {e.detail}", result: none }
+            }
+          }
+        }
+      }
+      if cc_out.code != 0 {
+        let _ = fs.del(path: tmp_dir)
+        ret { ok: false, code: "BOOT_CC", err: f"stage C compiler failed: {cc_out.stderr}", result: none }
+      }
+
+      let run_args: list<str> = if is_cli_entry {
+        [
+          "bootstrap", "--stage-emit", clean_entry,
+          "--out-ast", ast_out,
+          "--out-c", raw_c_out,
+          "--out-canon-c", canon_c_out,
+          "--base-prefix", base_prefix
+        ]
+      } else {
+        [
+          "--file", clean_entry,
+          "--out_ast", ast_out,
+          "--single_file", "false",
+          "--format_out", "false",
+          "--allow_repairs", "false",
+          "--case_insensitive", if is_win { "true" } else { "false" },
+          "--emit_c", "true"
+        ]
+      }
+      let ro = match exec.run(bin: stage_bin, args: run_args, timeout_ms: 180000) {
+        ok(o) => o,
+        err(e) => {
+          let _ = fs.del(path: tmp_dir)
+          ret { ok: false, code: "BOOT_RUN", err: f"stage binary execution failed: {e.detail}", result: none }
+        }
+      }
+      let ast_str = if fs.exists(path: ast_out) {
+        fs.read(path: ast_out) !? ""
+      } else {
+        ""
+      }
+      let raw_c_str = if is_cli_entry && fs.exists(path: raw_c_out) {
+        fs.read(path: raw_c_out) !? ""
+      } else {
+        ""
+      }
+      let canon_c_str = if is_cli_entry && fs.exists(path: canon_c_out) {
+        fs.read(path: canon_c_out) !? ""
+      } else {
+        ""
+      }
+      let _ = fs.del(path: tmp_dir)
+      if ro.code != 0 {
+        ret { ok: false, code: "BOOT_RUN", err: f"stage binary exited {ro.code}: {ro.stdout} {ro.stderr}", result: none }
+      }
+      let parsed_out = match data.from_json(ro.stdout) {
+        ok(v) => v,
+        err(e) => { ret { ok: false, code: "BOOT_JSON", err: f"invalid stage output JSON: {e.detail}", result: none } }
+      }
+      let out_val = if parsed_out["out"] != none { parsed_out["out"] } else { parsed_out }
+      for lf in out_val["loaded_files"] ?? [] {
+        let p = str(lf)
+        for alias in keys(c_roots) {
+          let rc = c_roots[alias]
+          if path_starts_with(p, rc, is_win) && fs.exists(path: p) {
+            match dcli_realpath(p) {
+              ok(rp) => {
+                if !path_starts_with(rp, rc, is_win) {
+                  ret { ok: false, code: "MOD004", err: f"package import '{p}' escapes package root via symlink", result: none }
+                }
+              },
+              err(e) => { ret { ok: false, code: "MOD004", err: f"cannot resolve package path '{p}': {e.detail}", result: none } }
+            }
+          }
+        }
+      }
+      ret { ok: true, code: "", err: "", result: { out_val: out_val, ast_json: ast_str, raw_c: raw_c_str, canon_c: canon_c_str } }
+    }
+
+    if op == "write_bootstrap_gz" {
+      let c_bytes = bytes.from_str(str(payload.c_source))
+      let gz_c = match dcli_gzip_compress(c_bytes) {
+        ok(b) => b,
+        err(e) => { ret { ok: false, code: "BOOT_IO", err: f"gzip compression failed for bootstrap C: {e.detail}", result: none } }
+      }
+      let c_out_p = str(payload.c_out_path)
+      let p2 = path.dir(c_out_p)
+      if p2 != "" { let _ = fs.mkdir(path: p2) }
+      match dcli_atomic_write(c_out_p, gz_c, false) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BOOT_IO", err: str(e.detail ?? "atomic write failed"), result: none } }
+      }
+      ret { ok: true, code: "", err: "", result: { c_gz_bytes: gz_c.len } }
+    }
+
+    if op == "build_bundle" {
+      let exe_path = str(payload.exe_path)
+      let out_path = str(payload.out_path)
+      let is_win: bool = payload.is_win ?? false
+      let started_ms: int = payload.started_ms ?? time.unix_ms()
+
+      let canon_exe = match dcli_realpath(exe_path) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(exe_path) }
+      let out_parent = path.dir(out_path)
+      if out_parent != "" {
+        match fs.mkdir(path: out_parent) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot create output directory '{out_parent}': {e.detail}", result: none } }
+        }
+      }
+      let canon_out = match dcli_realpath(out_path) {
+        ok(r) => strip_win_verbatim_prefix(r),
+        err(_) => {
+          let par = if out_parent == "" { "." } else { out_parent }
+          let cp = match dcli_realpath(par) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(par) }
+          norm_path(path.join(base: cp, child: path.name(out_path)))
+        }
+      }
+      if path_cmp_key(canon_out, is_win) == path_cmp_key(canon_exe, is_win) {
+        ret { ok: false, code: "BLD_IO", err: "refusing to overwrite the running dado binary itself; choose a different -o path", result: none }
+      }
+
+      let stub_bytes = match fs.read_bytes(path: exe_path) {
+        ok(b) => b,
+        err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot read dado binary: {e.detail}", result: none } }
+      }
+      if has_bundle_magic(stub_bytes) {
+        ret { ok: false, code: "BLD_IO", err: "cannot invoke 'dado build' from an already-bundled standalone binary", result: none }
+      }
+
+      let json_str = match data.to_json(value: payload.payload, pretty: false) {
+        ok(s) => s,
+        err(e) => { ret { ok: false, code: "BLD_IO", err: f"failed to serialize bundle: {e.detail}", result: none } }
+      }
+      let json_bytes = bytes.from_str(json_str)
+      if json_bytes.len > 67108864 {
+        ret { ok: false, code: "BLD_IO", err: f"bundle AST JSON exceeds uncompressed size limit ({json_bytes.len} > 67108864 bytes)", result: none }
+      }
+      let gz_bytes = match dcli_gzip_compress(json_bytes) {
+        ok(b) => b,
+        err(e) => { ret { ok: false, code: "BLD_IO", err: f"failed to compress bundle: {e.detail}", result: none } }
+      }
+      let tr = encode_bundle_trailer(gz_bytes)
+      if !tr.ok { ret { ok: false, code: "BLD_IO", err: tr.err, result: none } }
+      let full_bin = bytes.concat([stub_bytes, gz_bytes, tr.trailer])
+      match dcli_atomic_write(out_path, full_bin, true) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BLD_IO", err: str(e.detail ?? "atomic write failed"), result: none } }
+      }
+      let mut resp: map<str, any> = {
+        ok: true,
+        op: "build",
+        frontend: "selfhost",
+        tool: payload.sig_name,
+        kind: payload.sig_kind,
+        output: out_path,
+        modules: keys(payload.payload.modules).len,
+        size_bytes: full_bin.len,
+        caps: payload.caps,
+        build_ms: time.unix_ms() - started_ms
+      }
+      if (payload.repairs ?? []).len > 0 { resp["repairs"] = payload.repairs }
+      ret { ok: true, code: "", err: "", result: resp }
+    }
+
+    if op == "build_native_or_emit_c" {
+      let rt_h = dcli_embedded_rt_h()
+      let c_body = str(payload.c_body)
+      let has_ext: bool = payload.has_extern_units ?? false
+      let native_mode: bool = payload.native_mode ?? false
+      let emit_c_path: str? = payload["emit_c_path"]
+      let started_ms: int = payload.started_ms ?? time.unix_ms()
+      let codegen_ms: int = payload.codegen_ms ?? 0
+      let is_win: bool = payload.is_win ?? false
+
+      if emit_c_path != none {
+        let ep = str(emit_c_path)
+        let full_c = build_full_c(rt_h, c_body, has_ext)
+        let full_b = bytes.from_str(full_c)
+        let epar = path.dir(ep)
+        if epar != "" { let _ = fs.mkdir(path: epar) }
+        match dcli_atomic_write(ep, full_b, false) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: str(e.detail ?? "emit-c write failed"), result: none } }
+        }
+        if !native_mode {
+          let mut resp: map<str, any> = {
+            ok: true,
+            op: "build",
+            mode: "emit-c",
+            frontend: "selfhost",
+            tool: payload.sig_name,
+            kind: payload.sig_kind,
+            c_output: ep,
+            modules: payload.module_count,
+            c_bytes: full_b.len,
+            caps: payload.caps,
+            codegen_ms: codegen_ms,
+            build_ms: time.unix_ms() - started_ms
+          }
+          if (payload.repairs ?? []).len > 0 { resp["repairs"] = payload.repairs }
+          ret { ok: true, code: "", err: "", result: resp }
+        }
+      }
+
+      // Detect C compiler (single probe per candidate)
+      let cc_override: str? = payload["cc_override"]
+      let mut compiler: any = none
+      if cc_override != none {
+        let cc = str(cc_override)
+        match exec.run(bin: cc, args: ["--version"], timeout_ms: 15000) {
+          ok(o) => {
+            if o.code == 0 { compiler = parse_cc_info(cc, o.stdout, o.stderr) }
+          },
+          err(_) => {}
+        }
+        if compiler == none {
+          ret { ok: false, code: "BLD003", err: f"specified C compiler '{cc}' is not available or failed '--version'", result: none }
+        }
+      } else {
+        for cand in ["clang", "gcc", "cc"] {
+          match exec.run(bin: cand, args: ["--version"], timeout_ms: 15000) {
+            ok(o) => {
+              if o.code == 0 {
+                compiler = parse_cc_info(cand, o.stdout, o.stderr)
+                break
+              }
+            },
+            err(_) => {}
+          }
+        }
+        if compiler == none {
+          ret { ok: false, code: "BLD003", err: "no C99 compiler found (tried clang, gcc, cc); install clang or gcc, or pass --cc <compiler>", result: none }
+        }
+      }
+
+      let target_path = if payload["out_path"] != none {
+        str(payload.out_path)
+      } else if is_win {
+        f"{payload.sig_name}.exe"
+      } else {
+        str(payload.sig_name)
+      }
+      let tpar = path.dir(target_path)
+      if tpar != "" {
+        match fs.mkdir(path: tpar) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot create output directory '{tpar}': {e.detail}", result: none } }
+        }
+      }
+
+      let tmp_root = strip_win_verbatim_prefix(dcli_temp_dir())
+      let pid = dcli_pid()
+      let ts = time.unix_ms()
+      let tmp_dir = norm_path(path.join(base: tmp_root, child: f"dado_native_{pid}_{ts}"))
+      match fs.mkdir(path: tmp_dir) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot create temp build dir: {e.detail}", result: none } }
+      }
+
+      if has_ext {
+        let ext_h_p = norm_path(path.join(base: tmp_dir, child: "dado_extern.h"))
+        match fs.write(path: ext_h_p, text: dcli_embedded_extern_h()) {
+          ok(_) => {},
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BLD_IO", err: f"cannot write temp dado_extern.h: {e.detail}", result: none }
+          }
+        }
+      }
+
+      let tmp_bin = norm_path(path.join(base: tmp_dir, child: if is_win { "prog.exe" } else { "prog" }))
+      let cc_t0 = time.unix_ms()
+      let mut common_flags = native_cc_base_flags()
+      if has_ext { common_flags.push("-DDADO_ENABLE_EXTERN=1") }
+
+      let ext_build = payload.extern_build ?? { c_sources: [], include_dirs: [], link_libs: [] }
+      let ext_srcs: list<str> = ext_build.c_sources ?? []
+      let ext_incs: list<str> = ext_build.include_dirs ?? []
+      let ext_libs: list<str> = ext_build.link_libs ?? []
+      let link_args = build_native_linker_args(compiler, ext_libs, is_win)
+
+      // Clang PCH fast path with atomic hard-link publish & fallback self-heal
+      let mut pch_used: str? = none
+      let mut cc_out: any = none
+      if compiler.is_clang {
+        let mut env_vars: map<str, str> = {}
+        for en in ["CPATH", "C_INCLUDE_PATH", "INCLUDE", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
+          let ev = env.get(en)
+          if ev != none { env_vars[en] = str(ev) }
+        }
+        let pch_key = compute_pch_cache_key(compiler, common_flags, env_vars, rt_h)
+        let cache_dir = strip_win_verbatim_prefix(dcli_pch_cache_dir())
+        let hdr_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.h"))
+        let pch_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.pch"))
+        let mut pch_ready = fs.exists(path: pch_path) && fs.exists(path: hdr_path)
+        if !fs.exists(path: hdr_path) && fs.exists(path: pch_path) {
+          let _ = fs.del(path: pch_path)
+        }
+        if !pch_ready {
+          if !fs.exists(path: hdr_path) {
+            let hdr_tmp = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}_{pid}_{ts}.h.tmp"))
+            match fs.write(path: hdr_tmp, text: rt_h) {
+              ok(_) => {
+                let hl = dcli_hard_link(hdr_tmp, hdr_path)
+                match hl {
+                  ok(_) => { let _ = fs.del(path: hdr_tmp) },
+                  err(_) => {
+                    if !fs.exists(path: hdr_path) { let _ = fs.move(from: hdr_tmp, to: hdr_path) }
+                    else { let _ = fs.del(path: hdr_tmp) }
+                  }
+                }
+              },
+              err(_) => { let _ = fs.del(path: hdr_tmp) }
+            }
+          }
+          if fs.exists(path: hdr_path) {
+            let pch_tmp = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}_{pid}_{ts}.pch.tmp"))
+            let mut pargs: list<str> = []
+            for fl in common_flags { pargs.push(fl) }
+            pargs.push("-x")
+            pargs.push("c-header")
+            pargs.push(hdr_path)
+            pargs.push("-o")
+            pargs.push(pch_tmp)
+            match exec.run(bin: str(compiler.path), args: pargs, timeout_ms: 120000) {
+              ok(po) => {
+                if po.code == 0 {
+                  let hl = dcli_hard_link(pch_tmp, pch_path)
+                  match hl {
+                    ok(_) => { let _ = fs.del(path: pch_tmp) },
+                    err(_) => {
+                      if !fs.exists(path: pch_path) { let _ = fs.move(from: pch_tmp, to: pch_path) }
+                      else { let _ = fs.del(path: pch_tmp) }
+                    }
+                  }
+                  pch_ready = fs.exists(path: pch_path)
+                } else {
+                  let _ = fs.del(path: pch_tmp)
+                }
+              },
+              err(_) => { let _ = fs.del(path: pch_tmp) }
+            }
+          }
+        }
+
+        if pch_ready {
+          let tmp_body = norm_path(path.join(base: tmp_dir, child: "prog_body.c"))
+          let wr_ok = match fs.write(path: tmp_body, text: c_body) { ok(_) => true, err(_) => false }
+          if wr_ok {
+            if ext_srcs.len == 0 {
+              let mut args1: list<str> = []
+              for fl in common_flags { args1.push(fl) }
+              args1.push("-include-pch")
+              args1.push(pch_path)
+              if has_ext {
+                args1.push("-I")
+                args1.push(tmp_dir)
+              }
+              for inc in ext_incs {
+                args1.push("-I")
+                args1.push(inc)
+              }
+              args1.push("-o")
+              args1.push(tmp_bin)
+              args1.push(tmp_body)
+              for la in link_args { args1.push(la) }
+              match exec.run(bin: str(compiler.path), args: args1, timeout_ms: 180000) {
+                ok(o) => {
+                  if o.code == 0 { cc_out = o }
+                  else { pch_used = pch_path }
+                },
+                err(_) => { pch_used = pch_path }
+              }
+            } else {
+              let tmp_obj = norm_path(path.join(base: tmp_dir, child: if compiler.is_msvc_target { "prog.obj" } else { "prog.o" }))
+              let mut oargs: list<str> = []
+              for fl in common_flags { oargs.push(fl) }
+              oargs.push("-include-pch")
+              oargs.push(pch_path)
+              oargs.push("-c")
+              oargs.push("-o")
+              oargs.push(tmp_obj)
+              oargs.push(tmp_body)
+              match exec.run(bin: str(compiler.path), args: oargs, timeout_ms: 180000) {
+                ok(oo) => {
+                  if oo.code == 0 {
+                    let mut largs = native_cc_base_flags()
+                    if has_ext {
+                      largs.push("-I")
+                      largs.push(tmp_dir)
+                    }
+                    for inc in ext_incs {
+                      largs.push("-I")
+                      largs.push(inc)
+                    }
+                    largs.push("-o")
+                    largs.push(tmp_bin)
+                    largs.push(tmp_obj)
+                    for cs in ext_srcs { largs.push(cs) }
+                    for la in link_args { largs.push(la) }
+                    match exec.run(bin: str(compiler.path), args: largs, timeout_ms: 180000) {
+                      ok(lo) => {
+                        if lo.code == 0 { cc_out = lo }
+                        else { pch_used = pch_path }
+                      },
+                      err(_) => { pch_used = pch_path }
+                    }
+                  } else {
+                    pch_used = pch_path
+                  }
+                },
+                err(_) => { pch_used = pch_path }
+              }
+            }
+          }
+        }
+      }
+
+      // Non-PCH fallback (also heals stale PCH on success)
+      if cc_out == none {
+        let full_c_fb = build_full_c(rt_h, c_body, has_ext)
+        let tmp_c = norm_path(path.join(base: tmp_dir, child: "prog.c"))
+        match fs.write(path: tmp_c, text: full_c_fb) {
+          ok(_) => {},
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BLD_IO", err: f"cannot write temp C source: {e.detail}", result: none }
+          }
+        }
+        let mut args2: list<str> = []
+        for fl in common_flags { args2.push(fl) }
+        if has_ext {
+          args2.push("-I")
+          args2.push(tmp_dir)
+        }
+        for inc in ext_incs {
+          args2.push("-I")
+          args2.push(inc)
+        }
+        args2.push("-o")
+        args2.push(tmp_bin)
+        args2.push(tmp_c)
+        for cs in ext_srcs { args2.push(cs) }
+        for la in link_args { args2.push(la) }
+        cc_out = match exec.run(bin: str(compiler.path), args: args2, timeout_ms: 180000) {
+          ok(o) => o,
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BLD003", err: f"failed to invoke C compiler '{compiler.path}': {e.detail}", result: none }
+          }
+        }
+        if (cc_out.code == 0) && (pch_used != none) {
+          let _ = fs.del(path: str(pch_used))
+        }
+      }
+
+      let cc_ms = time.unix_ms() - cc_t0
+      if cc_out.code != 0 {
+        let _ = fs.del(path: tmp_dir)
+        ret {
+          ok: false, code: "BLD004", err: "C compiler failed to build native binary",
+          result: {
+            ok: false,
+            code: "BLD004",
+            compiler: compiler.path,
+            msg: "C compiler failed to build native binary",
+            stderr: cc_out.stderr,
+            stdout: cc_out.stdout
+          }
+        }
+      }
+
+      let bin_bytes = match fs.read_bytes(path: tmp_bin) {
+        ok(b) => b,
+        err(e) => {
+          let _ = fs.del(path: tmp_dir)
+          ret { ok: false, code: "BLD_IO", err: f"cannot read compiled native binary: {e.detail}", result: none }
+        }
+      }
+      let _ = fs.del(path: tmp_dir)
+      match dcli_atomic_write(target_path, bin_bytes, true) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BLD_IO", err: str(e.detail ?? "atomic write failed"), result: none } }
+      }
+
+      let mut resp: map<str, any> = {
+        ok: true,
+        op: "build",
+        mode: "native",
+        frontend: "selfhost",
+        compiler: compiler.path,
+        tool: payload.sig_name,
+        kind: payload.sig_kind,
+        output: target_path,
+        modules: payload.module_count,
+        size_bytes: bin_bytes.len,
+        caps: payload.caps,
+        codegen_ms: codegen_ms,
+        cc_ms: cc_ms,
+        build_ms: time.unix_ms() - started_ms
+      }
+      if emit_c_path != none { resp["c_output"] = str(emit_c_path) }
+      if (payload.repairs ?? []).len > 0 { resp["repairs"] = payload.repairs }
+      ret { ok: true, code: "", err: "", result: resp }
+    }
+
+    { ok: false, code: "CLI_INTERNAL", err: f"unknown build op '{op}'", result: none }
+  }
+}
+
+// ============================================================================
+// 6. Interpreter Host Runner Cell (`cell_interp_cmd`)
+//    Drives `interp_step.dado` NeedHost loop + real fs/env/time/exec + persistent
+//    `handle<SidecarProc>` pool (strictly contained inside this cell for ISO005).
+// ============================================================================
+
+cell cell_interp_cmd {
+  cap fs.read, fs.write, fs.del, env.read, time, exec, cli.host
+  in  {
+    mode: str,
+    prog: any,
+    target_name: str,
+    scanned_args: any?,
+    raw_in_arg: str,
+    raw_expect_arg: str?,
+    raw_cases_arg: str?,
+    mock_file: str?,
+    sidecars: list<any>,
+    trace_cfg: any?,
+    want_profile: bool,
+    sandbox_ast_path: str?,
+    canon_pkg_roots: map<str, str>
+  }
+  out {
+    ok: bool,
+    exit_code: int,
+    code: str,
+    err: str,
+    out_val: any,
+    out_summary: any,
+    fault: any,
+    ops_counts: map<str, int>,
+    captured_ops: list<any>,
+    trace_events: list<any>,
+    trace_truncated: int,
+    steps: int,
+    exec_ms: int,
+    stderr: str,
+    captured_ast_json: str,
+    profile_data: any
+  }
+  run {
+    let is_win = env.os() == "windows"
+    let sidecars_map = build_interp_sidecars_map(sidecars)
+
+    // Load stdin / @file inputs if needed
+    let mut stdin_cached: str? = none
+    let mut scanned_files: map<str, str> = {}
+    if scanned_args != none {
+      let sc: any = scanned_args
+      if sc.need_stdin {
+        match dcli_read_stdin() {
+          ok(s) => { stdin_cached = s },
+          err(e) => {
+            ret {
+              ok: false, exit_code: 2, code: "IN_ARG", err: f"failed to read stdin: {e.detail}",
+              out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+        }
+      }
+      for fp in sc.files ?? [] {
+        match fs.read(path: str(fp)) {
+          ok(s) => { scanned_files[str(fp)] = s },
+          err(e) => {
+            ret {
+              ok: false, exit_code: 2, code: "IN_ARG", err: f"failed to read '@{fp}': {e.detail}",
+              out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+        }
+      }
+    }
+
+    // Load mock store if --mock-cap provided
+    let mut mock_store: any = none
+    if mock_file != none {
+      let mf = str(mock_file)
+      let mraw = match fs.read(path: mf) {
+        ok(s) => s,
+        err(e) => {
+          ret {
+            ok: false, exit_code: 2, code: "MOCK_ERR", err: str(e.detail ?? "cannot read mock file"),
+            out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+          }
+        }
+      }
+      let mir = json_to_ival(mraw)
+      if !mir.ok {
+        ret {
+          ok: false, exit_code: 2, code: "MOCK_ERR", err: mir.msg,
+          out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+        }
+      }
+      let msr = mock_store_from_ival(mir.val)
+      if !msr.ok {
+        ret {
+          ok: false, exit_code: 2, code: "MOCK_ERR", err: msr.msg,
+          out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+        }
+      }
+      mock_store = msr.val
+    }
+
+    // ---- Special mode: `test_fn` (pure fn single or batch cases) ----
+    if mode == "test_fn" {
+      let batch_mode = raw_cases_arg != none
+      let mut cases: list<any> = []
+      if batch_mode {
+        let ca = str(raw_cases_arg)
+        let mut cstr = ca
+        if ca == "@-" {
+          cstr = match dcli_read_stdin() {
+            ok(s) => s,
+            err(e) => {
+              ret {
+                ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
+                out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              }
+            }
+          }
+        } else if txt.starts_with(text: ca, prefix: "@") {
+          let fp = txt.slice(text: ca, start: 1)
+          cstr = match fs.read(path: fp) {
+            ok(s) => s,
+            err(e) => {
+              ret {
+                ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '{fp}': {e.detail}",
+                out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              }
+            }
+          }
+        } else {
+          let st = fs.stat(path: ca) !? { exists: false, is_dir: false, size: 0 }
+          if st.exists && !st.is_dir {
+            cstr = match fs.read(path: ca) {
+              ok(s) => s,
+              err(e) => {
+                ret {
+                  ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '{ca}': {e.detail}",
+                  out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                }
+              }
+            }
+          }
+        }
+        let cir = json_to_ival(cstr)
+        if !cir.ok || (cir.val.t != "list") {
+          ret {
+            ok: false, exit_code: 2, code: "TEST_JSON",
+            err: if !cir.ok { cir.msg } else { "--cases must be a JSON array of test case objects" },
+            out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+          }
+        }
+        let items: list<IVal> = cir.val.v
+        let mut idx = 0
+        for it in items {
+          if it.t != "rec" {
+            ret {
+              ok: false, exit_code: 2, code: "TEST_JSON", err: f"case #{idx} must be a JSON object",
+              out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+          let im: map<str, IVal> = it.v
+          let cname = if (im["name"] != none) && (im["name"].t == "str") { str(im["name"].v) } else { f"case_{idx}" }
+          let args_iv: IVal = im["args"] ?? (im["in"] ?? iv_rec({}))
+          let exp_iv: any = im["expect"]
+          cases.push({ name: cname, args: args_iv, expect: exp_iv })
+          idx = idx + 1
+        }
+      } else {
+        let mut in_s = raw_in_arg
+        if raw_in_arg == "@-" {
+          in_s = match dcli_read_stdin() {
+            ok(s) => s,
+            err(e) => {
+              ret {
+                ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
+                out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              }
+            }
+          }
+        } else if txt.starts_with(text: raw_in_arg, prefix: "@") {
+          let fp = txt.slice(text: raw_in_arg, start: 1)
+          in_s = match fs.read(path: fp) {
+            ok(s) => s,
+            err(e) => {
+              ret {
+                ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '@{fp}': {e.detail}",
+                out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              }
+            }
+          }
+        }
+        let air = json_to_ival(in_s)
+        if !air.ok {
+          ret {
+            ok: false, exit_code: 2, code: "TEST_JSON", err: air.msg,
+            out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+          }
+        }
+        let mut exp_iv: any = none
+        if raw_expect_arg != none {
+          let ea = str(raw_expect_arg)
+          let mut es = ea
+          if ea == "@-" {
+            es = match dcli_read_stdin() {
+              ok(s) => s,
+              err(e) => {
+                ret {
+                  ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
+                  out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                }
+              }
+            }
+          } else if txt.starts_with(text: ea, prefix: "@") {
+            let fp = txt.slice(text: ea, start: 1)
+            es = match fs.read(path: fp) {
+              ok(s) => s,
+              err(e) => {
+                ret {
+                  ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '@{fp}': {e.detail}",
+                  out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                }
+              }
+            }
+          }
+          let eir = json_to_ival(es)
+          if !eir.ok {
+            ret {
+              ok: false, exit_code: 2, code: "TEST_JSON", err: f"invalid --expect JSON: {eir.msg}",
+              out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+          exp_iv = eir.val
+        }
+        cases.push({ name: target_name, args: air.val, expect: exp_iv })
+      }
+
+      let t0 = time.unix_ms()
+      let mut passed = 0
+      let mut failed = 0
+      let mut total_steps = 0
+      let mut reports: list<any> = []
+      let mut single_out: any = none
+      let mut has_single_out = false
+      let max_steps_env_fn = env.get("DADO_MAX_STEPS") ?? ""
+      let eff_max_steps_fn = if max_steps_env_fn != "" {
+        let pm = int(txt.trim(max_steps_env_fn)) !? 0
+        if pm > 0 { pm } else { 20000000 }
+      } else { 20000000 }
+      let cfg = { ...(vm_default_config()), max_steps: eff_max_steps_fn, mock_mode: true, sidecars: sidecars_map, profile: want_profile }
+      let mut last_pdata: any = none
+
+      for cs in cases {
+        let aiv: IVal = cs.args
+        let mut st = if aiv.t == "list" {
+          vm_init_fn(prog, target_name, aiv.v, none, cfg)
+        } else if aiv.t == "rec" {
+          vm_init_fn(prog, target_name, [], aiv.v, cfg)
+        } else {
+          vm_init_fn(prog, target_name, [aiv], none, cfg)
+        }
+        let step_r = vm_step_until_io(st)
+        let rep = vm_get_report(step_r.state)
+        total_steps = total_steps + rep.steps
+        last_pdata = rep.profile_data
+        if step_r.kind == "Done" {
+          let act_json_s = str((ival_to_json(step_r.value, false)).val ?? "null")
+          let act_hv = ival_to_host_json_val(step_r.value)
+          if cs.expect != none {
+            let exp_json_s = str((ival_to_json(cs.expect, false)).val ?? "null")
+            let exp_hv = ival_to_host_json_val(cs.expect)
+            if act_json_s == exp_json_s {
+              passed = passed + 1
+              if !batch_mode {
+              single_out = act_hv
+              has_single_out = true
+            }
+              reports.push({ name: cs.name, ok: true, out: act_hv })
+            } else {
+              failed = failed + 1
+              reports.push({ name: cs.name, ok: false, expected: exp_hv, actual: act_hv })
+            }
+          } else {
+            passed = passed + 1
+            if !batch_mode {
+              single_out = act_hv
+              has_single_out = true
+            }
+            reports.push({ name: cs.name, ok: true, out: act_hv })
+          }
+        } else {
+          failed = failed + 1
+          let flt = if step_r.kind == "Fault" { clean_fault_obj(step_r.fault) } else { { ok: false, code: "ISO003", msg: "pure fn attempted host I/O" } }
+          reports.push({ name: cs.name, ok: false, fault: flt })
+        }
+      }
+      let exec_ms = time.unix_ms() - t0
+      let all_ok = failed == 0
+      let mut resp: map<str, any> = {
+        ok: all_ok,
+        fn: target_name,
+        passed: passed,
+        failed: failed,
+        total: passed + failed,
+        cases: reports
+      }
+      if !batch_mode && has_single_out { resp["out"] = single_out }
+      let serr = if want_profile { json_line({ profile: mk_profile_report(0, exec_ms, total_steps, last_pdata) }) } else { "" }
+      ret {
+        ok: all_ok, exit_code: if all_ok { 0 } else { 1 }, code: "", err: "",
+        out_val: resp, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+        trace_events: [], trace_truncated: 0, steps: total_steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: "", profile_data: last_pdata
+      }
+    }
+
+    // ---- Prepare unit inputs for `run` / `trace` / `test_cell` / `bootstrap_stage` ----
+    let mut unit_inputs: map<str, IVal> = {}
+    if scanned_args != none {
+      let sc: any = scanned_args
+      let br = bind_scanned_tool_args(sc.items, prog.idx.canon_types, stdin_cached ?? "", scanned_files)
+      if !br.ok {
+        ret {
+          ok: false, exit_code: 2, code: "IN_ARG", err: br.err,
+          out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+        }
+      }
+      unit_inputs = br.inputs
+    } else {
+      let mut in_s = raw_in_arg
+      if raw_in_arg == "@-" {
+        in_s = match dcli_read_stdin() {
+          ok(s) => s,
+          err(e) => {
+            ret {
+              ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
+              out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+        }
+      } else if txt.starts_with(text: raw_in_arg, prefix: "@") {
+        let fp = txt.slice(text: raw_in_arg, start: 1)
+        in_s = match fs.read(path: fp) {
+          ok(s) => s,
+          err(e) => {
+            ret {
+              ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '@{fp}': {e.detail}",
+              out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+        }
+      }
+      let ir = json_to_ival(in_s)
+      if !ir.ok {
+        ret {
+          ok: false, exit_code: 2, code: "TEST_JSON", err: ir.msg,
+          out_val: none, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+        }
+      }
+      if ir.val.t == "rec" {
+        unit_inputs = ir.val.v
+      }
+    }
+
+    let is_mock = (mode == "test_cell") || (mode == "trace")
+    let is_sandbox = mode == "bootstrap_stage"
+    let default_max_steps = if is_sandbox { 200000000 } else { 20000000 }
+    let max_steps_env = env.get("DADO_MAX_STEPS") ?? ""
+    let eff_max_steps = if max_steps_env != "" {
+      let pm = int(txt.trim(max_steps_env)) !? 0
+      if pm > 0 { pm } else { default_max_steps }
+    } else {
+      default_max_steps
+    }
+    let cfg = {
+      ...(vm_default_config()),
+      max_steps: eff_max_steps,
+      mock_mode: is_mock,
+      mock_store: mock_store,
+      trace: trace_cfg,
+      sidecars: sidecars_map,
+      profile: want_profile
+    }
+
+    let t0 = time.unix_ms()
+    let mut step_res = vm_step_until_io(vm_init_unit(prog, target_name, unit_inputs, cfg))
+    let mut host_ops_counts: map<str, int> = {}
+    let mut captured_ast = ""
+    // Persistent sidecar handle pool strictly scoped inside this cell (ISO005 safe)
+    let mut sc_handles: map<str, handle<SidecarProc>> = {}
+    let mut sc_next_id: map<str, int> = {}
+
+    while step_res.kind == "NeedHost" {
+      let hop = str(step_res.op)
+      let pack = str(step_res.pack)
+      let op_name = str(step_res.op_name)
+      let args: map<str, IVal> = step_res.args ?? {}
+      let meta = step_res.meta ?? {}
+      let mut io_reply: any = { ok: false, hard: true, code: "HOST_ERR", msg: f"unsupported host op '{pack}.{op_name}'" }
+
+      if hop == "extern" {
+        let abi = str(meta.abi ?? "c")
+        let sym = str(meta.symbol ?? op_name)
+        let cap = str(meta.cap ?? "")
+        if is_sandbox {
+          io_reply = { ok: false, hard: true, code: "CAP001", msg: f"selfhost sandbox denies @extern symbol '{sym}'" }
+        } else {
+          io_reply = {
+            ok: false, hard: true, code: "EXT001",
+            msg: f"extern symbol '{sym}' (abi: '{abi}', cap: '{cap}') requires native compilation ('dado build --native') or 'dado test --mock-cap'"
+          }
+        }
+      } else if is_sandbox {
+        // Strict selfhost sandbox host for Stage 2/3 bootstrap execution
+        if (pack == "fs") && (((op_name == "read") || (op_name == "exists")) || (op_name == "stat")) {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let mut denied: str? = none
+          for alias in keys(canon_pkg_roots) {
+            let root_c = canon_pkg_roots[alias]
+            if path_starts_with(p, root_c, is_win) && fs.exists(path: p) {
+              match dcli_realpath(p) {
+                ok(rp) => {
+                  if !path_starts_with(rp, root_c, is_win) {
+                    denied = f"package import '{p}' escapes package root via symlink"
+                  }
+                },
+                err(e) => { denied = f"cannot resolve package path '{p}': {e.detail}" }
+              }
+            }
+          }
+          if denied != none {
+            io_reply = { ok: false, hard: true, code: "SELFHOST_MOD004", msg: str(denied) }
+          } else if op_name == "read" {
+            match fs.read(path: p) {
+              ok(s) => { io_reply = { ok: true, value: iv_str(s) } },
+              err(e) => { io_reply = { ok: true, value: iv_err("fs_read_err", iv_str(f"{p}: {e.detail}")) } }
+            }
+          } else if op_name == "exists" {
+            io_reply = { ok: true, value: iv_bool(fs.exists(path: p)) }
+          } else {
+            let st = fs.stat(path: p) !? { size: 0, is_dir: false, exists: false }
+            io_reply = { ok: true, value: iv_rec({ size: iv_int(st.size), is_dir: iv_bool(st.is_dir), exists: iv_bool(st.exists) }) }
+          }
+        } else if (pack == "fs") && (op_name == "write") {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let text = if args["text"] != none { str(args["text"].v) } else { "" }
+          if (sandbox_ast_path != none) && (p == str(sandbox_ast_path)) {
+            captured_ast = text
+            let blen = bytes.from_str(text).len
+            io_reply = { ok: true, value: iv_rec({ path: iv_path(p), bytes: iv_int(blen) }) }
+          } else {
+            io_reply = { ok: false, hard: true, code: "SELFHOST_SANDBOX", msg: f"selfhost frontend forbidden from writing '{p}'" }
+          }
+        } else if (pack == "fs") && ((op_name == "read_bytes") || (op_name == "write_bytes")) {
+          io_reply = { ok: false, hard: true, code: "CAP001", msg: f"selfhost sandbox denies '{pack}.{op_name}'" }
+        } else {
+          io_reply = { ok: false, hard: true, code: "SELFHOST_SANDBOX", msg: f"selfhost frontend is not permitted to invoke '{pack}.{op_name}'" }
+        }
+      } else if pack == "fs" {
+        if op_name == "find" {
+          let dir_s = if args["dir"] != none { str(args["dir"].v) } else { "." }
+          let glob_s = if args["glob"] != none { str(args["glob"].v) } else { "*" }
+          let mut excl: list<str>? = none
+          let mut arg_err: str? = none
+          if (args["exclude_dirs"] != none) && (args["exclude_dirs"].t != "none") {
+            if args["exclude_dirs"].t != "list" {
+              arg_err = "fs.find 'exclude_dirs' must be list<str>"
+            } else {
+              let mut exl: list<str> = []
+              let raw_ex: list<IVal> = args["exclude_dirs"].v
+              for it in raw_ex {
+                if (it.t != "str") && (it.t != "path") {
+                  arg_err = "fs.find 'exclude_dirs' entries must be strings"
+                  break
+                }
+                exl.push(str(it.v))
+              }
+              excl = exl
+            }
+          }
+          if arg_err != none {
+            io_reply = { ok: false, hard: true, code: "ARG_ERR", msg: str(arg_err) }
+          } else {
+            let fr = if excl != none {
+              fs.find(dir: dir_s, glob: glob_s, exclude_dirs: excl)
+            } else {
+              fs.find(dir: dir_s, glob: glob_s)
+            }
+            match fr {
+              ok(ps) => {
+                let mut ivs: list<IVal> = []
+                for p in ps { ivs.push(iv_path(str(p))) }
+                io_reply = { ok: true, value: iv_list(ivs) }
+              },
+              err(e) => { io_reply = { ok: true, value: iv_err(str(e.code), iv_str(str(e.detail ?? ""))) } }
+            }
+          }
+        } else if op_name == "read" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          match fs.read(path: p) {
+            ok(s) => { io_reply = { ok: true, value: iv_str(s) } },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_read_err", iv_str(f"{p}: {e.detail}")) } }
+          }
+        } else if op_name == "exists" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          io_reply = { ok: true, value: iv_bool(fs.exists(path: p)) }
+        } else if op_name == "stat" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let st = fs.stat(path: p) !? { size: 0, is_dir: false, exists: false }
+          io_reply = { ok: true, value: iv_rec({ size: iv_int(st.size), is_dir: iv_bool(st.is_dir), exists: iv_bool(st.exists) }) }
+        } else if op_name == "write" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let text = if args["text"] != none { str(args["text"].v) } else { "" }
+          match fs.write(path: p, text: text) {
+            ok(r) => {
+              host_ops_counts["fs.write"] = (host_ops_counts["fs.write"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_rec({ path: iv_path(p), bytes: iv_int(r.bytes) }) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_write_err", iv_str(f"{p}: {e.detail}")) } }
+          }
+        } else if op_name == "append" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let text = if args["text"] != none { str(args["text"].v) } else { "" }
+          match fs.append(path: p, text: text) {
+            ok(r) => {
+              host_ops_counts["fs.append"] = (host_ops_counts["fs.append"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_rec({ path: iv_path(p), bytes: iv_int(r.bytes) }) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_append_err", iv_str(str(e.detail ?? ""))) } }
+          }
+        } else if op_name == "mkdir" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          match fs.mkdir(path: p) {
+            ok(_) => {
+              host_ops_counts["fs.mkdir"] = (host_ops_counts["fs.mkdir"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_bool(true) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_mkdir_err", iv_str(str(e.detail ?? ""))) } }
+          }
+        } else if op_name == "move" {
+          let fr = if args["from"] != none { str(args["from"].v) } else { "" }
+          let to = if args["to"] != none { str(args["to"].v) } else { "" }
+          match fs.move(from: fr, to: to) {
+            ok(_) => {
+              host_ops_counts["fs.move"] = (host_ops_counts["fs.move"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_bool(true) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_move_err", iv_str(str(e.detail ?? ""))) } }
+          }
+        } else if op_name == "del" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          match fs.del(path: p) {
+            ok(_) => {
+              host_ops_counts["fs.del"] = (host_ops_counts["fs.del"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_bool(true) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_del_err", iv_str(str(e.detail ?? ""))) } }
+          }
+        } else if op_name == "read_bytes" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          match fs.read_bytes(path: p) {
+            ok(b) => { io_reply = { ok: true, value: iv_bytes(b) } },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_read_err", iv_str(f"{p}: {e.detail}")) } }
+          }
+        } else if op_name == "write_bytes" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let bv = args["data"]
+          if (bv == none) || (bv.t != "bytes") {
+            io_reply = { ok: false, hard: true, code: "ARG_ERR", msg: "fs.write_bytes expects data: bytes" }
+          } else {
+            let bdata: bytes = bv.v
+            match fs.write_bytes(path: p, data: bdata) {
+              ok(r) => {
+                host_ops_counts["fs.write_bytes"] = (host_ops_counts["fs.write_bytes"] ?? 0) + 1
+                io_reply = { ok: true, value: iv_rec({ path: iv_path(p), bytes: iv_int(r.bytes) }) }
+              },
+              err(e) => { io_reply = { ok: true, value: iv_err("fs_write_err", iv_str(f"{p}: {e.detail}")) } }
+            }
+          }
+        }
+      } else if pack == "env" {
+        if op_name == "get" {
+          let nm = if args["name"] != none { str(args["name"].v) } else { "" }
+          let ev = env.get(nm)
+          io_reply = { ok: true, value: if ev != none { iv_str(str(ev)) } else { iv_none() } }
+        } else if op_name == "cwd" {
+          io_reply = { ok: true, value: iv_path(str(env.cwd())) }
+        } else if op_name == "os" {
+          io_reply = { ok: true, value: iv_str(env.os()) }
+        }
+      } else if pack == "time" {
+        if op_name == "now" {
+          io_reply = { ok: true, value: iv_str(time.now()) }
+        } else if op_name == "unix_ms" {
+          io_reply = { ok: true, value: iv_int(time.unix_ms()) }
+        }
+      } else if pack == "exec" {
+        if op_name == "run" {
+          let bin_s = if args["bin"] != none { str(args["bin"].v) } else { "" }
+          let mut eargs: list<str> = []
+          if (args["args"] != none) && (args["args"].t == "list") {
+            let raw_al: list<IVal> = args["args"].v
+            for x in raw_al { eargs.push(str(x.v)) }
+          }
+          let cwd_opt: path? = if (args["cwd"] != none) && (args["cwd"].t != "none") { str(args["cwd"].v) } else { none }
+          let tms_opt: int? = if (args["timeout_ms"] != none) && (args["timeout_ms"].t == "int") { args["timeout_ms"].v } else { none }
+          let mut env_opt: map<str, str>? = none
+          if (args["env"] != none) && (args["env"].t == "rec") {
+            let mut em: map<str, str> = {}
+            let raw_em: map<str, IVal> = args["env"].v
+            for ek in keys(raw_em) { em[ek] = str(raw_em[ek].v) }
+            env_opt = em
+          }
+          match exec.run(bin: bin_s, args: eargs, cwd: cwd_opt, timeout_ms: tms_opt, env: env_opt) {
+            ok(r) => {
+              host_ops_counts["exec.run"] = (host_ops_counts["exec.run"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_rec({ code: iv_int(r.code), stdout: iv_str(r.stdout), stderr: iv_str(r.stderr) }) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err(str(e.code), iv_str(str(e.detail ?? ""))) } }
+          }
+        }
+      } else if sidecars_map[pack] != none {
+        let sc = sidecars_map[pack]
+        let fallible: bool = meta.fallible ?? false
+        let mutating: bool = meta.mutating ?? false
+        if is_mock {
+          let msg = f"unmocked sidecar op '{pack}.{op_name}' in test mode; provide a fixture in --mock-cap"
+          if fallible {
+            io_reply = { ok: true, value: iv_err("test_unmocked", iv_str(msg)) }
+          } else {
+            io_reply = { ok: false, hard: true, code: "TEST_UNMOCKED", msg: msg }
+          }
+        } else {
+          let args_j_r = ival_to_json(iv_rec(args), false)
+          if !args_j_r.ok {
+            io_reply = { ok: false, hard: true, code: args_j_r.code, msg: args_j_r.msg }
+          } else {
+            // Lazily open persistent sidecar handle
+            let mut open_err: str? = none
+            if sc_handles[pack] == none {
+              let sc_cwd: str? = if sc["cwd"] != none { str(sc.cwd) } else { none }
+              match dcli_sidecar_open(str(sc.bin), sc.args ?? [], sc_cwd) {
+                ok(h) => {
+                  sc_handles[pack] = h
+                  sc_next_id[pack] = 1
+                },
+                err(e) => { open_err = f"failed to start sidecar '{pack}': {e.detail}" }
+              }
+            }
+            if open_err != none {
+              if fallible { io_reply = { ok: true, value: iv_err("sidecar_spawn_err", iv_str(str(open_err))) } }
+              else { io_reply = { ok: false, hard: true, code: "sidecar_spawn_err", msg: str(open_err) } }
+            } else {
+              let req_id = sc_next_id[pack] ?? 1
+              sc_next_id[pack] = req_id + 1
+              let args_j = str(args_j_r.val)
+              let op_j = data.to_json(value: op_name, pretty: false) !? "\"\""
+              let req_line = f"{{\"id\":{req_id},\"method\":\"invoke\",\"op\":{op_j},\"args\":{args_j}}}"
+              let op_spec = sc.ops[op_name]
+              let raw_t: int = sc["timeout_ms"] ?? (if op_spec != none { op_spec["timeout_ms"] ?? 30000 } else { 30000 })
+              let t_ms = if raw_t < 1000 { 1000 } else if raw_t > 600000 { 600000 } else { raw_t }
+              let rpc_r = dcli_sidecar_rpc(sc_handles[pack], req_line, t_ms)
+              match rpc_r {
+                ok(resp_line) => {
+                  let rir = json_to_ival(txt.trim(resp_line))
+                  if !rir.ok || (rir.val.t != "rec") {
+                    let _ = dcli_sidecar_close(sc_handles[pack])
+                    let _ = sc_handles.remove(pack)
+                    let emsg = f"invalid JSON response: {rir.msg}"
+                    io_reply = if fallible { { ok: true, value: iv_err("sidecar_proto_err", iv_str(emsg)) } } else { { ok: false, hard: true, code: "sidecar_proto_err", msg: emsg } }
+                  } else {
+                    let rm: map<str, IVal> = rir.val.v
+                    let rid_ok = (rm["id"] != none) && ((rm["id"].t == "int") && (rm["id"].v == req_id))
+                    if !rid_ok {
+                      let _ = dcli_sidecar_close(sc_handles[pack])
+                      let _ = sc_handles.remove(pack)
+                      io_reply = if fallible { { ok: true, value: iv_err("sidecar_proto_err", iv_str("sidecar response id mismatch")) } } else { { ok: false, hard: true, code: "sidecar_proto_err", msg: "sidecar response id mismatch" } }
+                    } else if (rm["ok"] != none) && ((rm["ok"].t == "bool") && rm["ok"].v) {
+                      if mutating {
+                        let fbk = f"{pack}.{op_name}"
+                        host_ops_counts[fbk] = (host_ops_counts[fbk] ?? 0) + 1
+                      }
+                      let rv = rm["value"] ?? iv_none()
+                      io_reply = { ok: true, value: rv }
+                    } else {
+                      let ecode = if (rm["code"] != none) && (rm["code"].t == "str") { str(rm["code"].v) } else { "sidecar_err" }
+                      let det = rm["detail"]
+                      if fallible {
+                        io_reply = { ok: true, value: iv_err(ecode, det) }
+                      } else {
+                        let dmsg = if det != none { str((ival_to_json(det, false)).val ?? "sidecar call failed") } else { "sidecar call failed" }
+                        io_reply = { ok: false, hard: true, code: ecode, msg: dmsg }
+                      }
+                    }
+                  }
+                },
+                err(e) => {
+                  let _ = dcli_sidecar_close(sc_handles[pack])
+                  let _ = sc_handles.remove(pack)
+                  let ec = str(e.code)
+                  let mapped = if ec == "SIDECAR_TIMEOUT" { "sidecar_timeout" } else if ec == "SIDECAR_EOF" { "sidecar_crash" } else { "sidecar_io_err" }
+                  let emsg = str(e.detail ?? "sidecar rpc failed")
+                  io_reply = if fallible { { ok: true, value: iv_err(mapped, iv_str(emsg)) } } else { { ok: false, hard: true, code: mapped, msg: emsg } }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      step_res = vm_resume_host(step_res.state, io_reply)
+    }
+
+    // Explicitly close all opened sidecars before returning
+    for sk in keys(sc_handles) {
+      let _ = dcli_sidecar_close(sc_handles[sk])
+    }
+
+    let exec_ms = time.unix_ms() - t0
+    let rep = vm_get_report(step_res.state)
+    let mut merged_ops: map<str, int> = { ...(rep.ops_counts ?? {}) }
+    for hk in keys(host_ops_counts) {
+      merged_ops[hk] = (merged_ops[hk] ?? 0) + host_ops_counts[hk]
+    }
+    let serr = if want_profile && (mode != "run") { json_line({ profile: mk_profile_report(0, exec_ms, rep.steps, rep.profile_data) }) } else { "" }
+
+    if step_res.kind == "Fault" {
+      let fcode = str(step_res.fault["code"] ?? "VM001")
+      let fmsg = str(step_res.fault["msg"] ?? "")
+      ret {
+        ok: false, exit_code: 1, code: fcode, err: fmsg,
+        out_val: none, out_summary: none, fault: step_res.fault,
+        ops_counts: merged_ops, captured_ops: rep.captured_ops,
+        trace_events: rep.trace_events, trace_truncated: rep.trace_truncated,
+        steps: rep.steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: captured_ast, profile_data: rep.profile_data
+      }
+    }
+
+    let out_hv = ival_to_host_json_val(step_res.value)
+    let out_sum = ival_compact_summary(step_res.value)
+    {
+      ok: true, exit_code: 0, code: "", err: "",
+      out_val: out_hv, out_summary: out_sum, fault: none,
+      ops_counts: merged_ops, captured_ops: rep.captured_ops,
+      trace_events: rep.trace_events, trace_truncated: rep.trace_truncated,
+      steps: rep.steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: captured_ast, profile_data: rep.profile_data
+    }
+  }
+}

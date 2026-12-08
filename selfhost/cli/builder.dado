@@ -1,0 +1,694 @@
+// Pure Build Orchestration, Clang PCH Keying, Standalone Bundle V2 Trailer & Bootstrap SHA-256 (0 cap)
+
+use "./manifest.dado" {
+  strip_win_verbatim_prefix, norm_path, strip_prefix_ci, strip_base_prefix, is_abs_path, is_win_drive_prefix
+}
+
+// ============================================================================
+// 1. Build & Bootstrap CLI Flag Parsing
+// ============================================================================
+
+fn parse_build_args(rest: list<str>) -> any {
+  if rest.len == 0 {
+    ret { ok: false, err: "usage: dado build <file.dado> [-o <output_bin>] [--native] [--emit-c <out.c>] [--cc <compiler>]" }
+  }
+  let entry = rest[0]
+  let mut out_path: str? = none
+  let mut native_mode = false
+  let mut emit_c_path: str? = none
+  let mut cc_override: str? = none
+  let mut i = 1
+  while i < rest.len {
+    let a = rest[i]
+    if (a == "-o") || (a == "--out") {
+      if (i + 1) >= rest.len {
+        ret { ok: false, err: f"missing value for '{a}'" }
+      }
+      i = i + 1
+      out_path = rest[i]
+    } else if txt.starts_with(text: a, prefix: "--out=") {
+      let v = txt.slice(text: a, start: 6)
+      if v == "" { ret { ok: false, err: "missing value for '--out'" } }
+      out_path = v
+    } else if a == "--native" {
+      native_mode = true
+    } else if a == "--emit-c" {
+      if (i + 1) >= rest.len {
+        ret { ok: false, err: "missing value for '--emit-c'" }
+      }
+      i = i + 1
+      emit_c_path = rest[i]
+    } else if txt.starts_with(text: a, prefix: "--emit-c=") {
+      let v = txt.slice(text: a, start: 9)
+      if v == "" { ret { ok: false, err: "missing value for '--emit-c'" } }
+      emit_c_path = v
+    } else if a == "--cc" {
+      if (i + 1) >= rest.len {
+        ret { ok: false, err: "missing value for '--cc'" }
+      }
+      i = i + 1
+      cc_override = rest[i]
+    } else if txt.starts_with(text: a, prefix: "--cc=") {
+      let v = txt.slice(text: a, start: 5)
+      if v == "" { ret { ok: false, err: "missing value for '--cc'" } }
+      cc_override = v
+    } else {
+      ret { ok: false, err: f"unknown build flag '{a}'" }
+    }
+    i = i + 1
+  }
+  if (cc_override != none) && !native_mode {
+    ret { ok: false, err: "'--cc' can only be used together with '--native'" }
+  }
+  {
+    ok: true,
+    entry: entry,
+    out_path: out_path,
+    native_mode: native_mode,
+    emit_c_path: emit_c_path,
+    cc_override: cc_override,
+    err: ""
+  }
+}
+
+fn parse_bootstrap_args(rest: list<str>) -> any {
+  let mut entry = "selfhost/cli/main.dado"
+  let mut out_path = "selfhost/bootstrap.c.gz"
+  let mut runtime_dir: str? = none
+  let mut cc_override: str? = none
+  let mut stage_emit = false
+  let mut out_ast = ""
+  let mut out_c = ""
+  let mut out_canon_c = ""
+  let mut base_prefix = ""
+  let mut seen_entry = false
+  let mut i = 0
+  while i < rest.len {
+    let a = rest[i]
+    if (a == "-o") || (a == "--out") {
+      if (i + 1) >= rest.len {
+        ret { ok: false, err: f"missing value for '{a}'" }
+      }
+      i = i + 1
+      out_path = rest[i]
+    } else if txt.starts_with(text: a, prefix: "--out=") {
+      let v = txt.slice(text: a, start: 6)
+      if v == "" { ret { ok: false, err: "missing value for '--out'" } }
+      out_path = v
+    } else if (a == "--runtime-dir") || (a == "-RuntimeDir") {
+      if (i + 1) >= rest.len {
+        ret { ok: false, err: f"missing value for '{a}'" }
+      }
+      i = i + 1
+      runtime_dir = rest[i]
+    } else if txt.starts_with(text: a, prefix: "--runtime-dir=") {
+      let v = txt.slice(text: a, start: 14)
+      if v == "" { ret { ok: false, err: "missing value for '--runtime-dir'" } }
+      runtime_dir = v
+    } else if a == "--cc" {
+      if (i + 1) >= rest.len {
+        ret { ok: false, err: "missing value for '--cc'" }
+      }
+      i = i + 1
+      cc_override = rest[i]
+    } else if txt.starts_with(text: a, prefix: "--cc=") {
+      let v = txt.slice(text: a, start: 5)
+      if v == "" { ret { ok: false, err: "missing value for '--cc'" } }
+      cc_override = v
+    } else if a == "--stage-emit" {
+      stage_emit = true
+    } else if a == "--out-ast" {
+      if (i + 1) >= rest.len { ret { ok: false, err: "missing value for '--out-ast'" } }
+      i = i + 1
+      out_ast = rest[i]
+    } else if a == "--out-c" {
+      if (i + 1) >= rest.len { ret { ok: false, err: "missing value for '--out-c'" } }
+      i = i + 1
+      out_c = rest[i]
+    } else if a == "--out-canon-c" {
+      if (i + 1) >= rest.len { ret { ok: false, err: "missing value for '--out-canon-c'" } }
+      i = i + 1
+      out_canon_c = rest[i]
+    } else if a == "--base-prefix" {
+      if (i + 1) >= rest.len { ret { ok: false, err: "missing value for '--base-prefix'" } }
+      i = i + 1
+      base_prefix = rest[i]
+    } else if txt.starts_with(text: a, prefix: "-") {
+      ret { ok: false, err: f"unknown flag '{a}' for dado bootstrap (usage: dado bootstrap [entry_file] [-o <out.c.gz>] [--runtime-dir <dir>] [--cc <compiler>])" }
+    } else if !seen_entry {
+      entry = a
+      seen_entry = true
+    } else {
+      ret { ok: false, err: f"unexpected argument '{a}' for dado bootstrap" }
+    }
+    i = i + 1
+  }
+  {
+    ok: true,
+    entry: entry,
+    out_path: out_path,
+    runtime_dir: runtime_dir,
+    cc_override: cc_override,
+    stage_emit: stage_emit,
+    out_ast: out_ast,
+    out_c: out_c,
+    out_canon_c: out_canon_c,
+    base_prefix: base_prefix,
+    err: ""
+  }
+}
+
+// ============================================================================
+// 2. Native C99 Compiler Info, Flags & Clang PCH Cache Key
+// ============================================================================
+
+fn native_cc_base_flags() -> list<str> {
+  [
+    "-std=c99",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Wno-unused-function",
+    "-Wno-unused-parameter"
+  ]
+}
+
+fn parse_cc_info(cc: str, stdout: str, stderr: str) -> any {
+  let out_t = txt.trim(stdout)
+  let err_t = txt.trim(stderr)
+  let banner = if (out_t != "") && (err_t != "") {
+    out_t + "\n" + err_t
+  } else if out_t != "" {
+    out_t
+  } else {
+    err_t
+  }
+  let lower = txt.lower(banner)
+  let stem_lower = txt.lower(path.stem(cc))
+  let is_clang_cl = (stem_lower == "clang-cl") || txt.starts_with(text: stem_lower, prefix: "clang-cl-")
+  let is_clang = !is_clang_cl && txt.contains(text: lower, sub: "clang")
+  let is_msvc_target = (txt.contains(text: lower, sub: "msvc") && !txt.contains(text: lower, sub: "gnu")) && !txt.contains(text: lower, sub: "mingw")
+  {
+    path: cc,
+    is_clang: is_clang,
+    is_msvc_target: is_msvc_target,
+    version_banner: banner
+  }
+}
+
+fn compute_pch_cache_key(compiler: any, pch_flags: list<str>, env_vars: map<str, str>, rt_h: str) -> str {
+  let nul = bytes.from_list([0]) !? bytes.empty()
+  let mut parts: list<bytes> = [
+    bytes.from_str("dado-pch-v1"), nul,
+    bytes.from_str(str(compiler.path)), nul,
+    bytes.from_str(str(compiler.version_banner)), nul
+  ]
+  for fl in pch_flags {
+    parts.push(bytes.from_str(fl))
+    parts.push(nul)
+  }
+  parts.push(nul)
+  for env_name in ["CPATH", "C_INCLUDE_PATH", "INCLUDE", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
+    let v = env_vars[env_name]
+    if v != none {
+      parts.push(bytes.from_str(f"{env_name}={v}"))
+      parts.push(nul)
+    }
+  }
+  parts.push(nul)
+  let rt_bytes = bytes.from_str(rt_h)
+  let rt_len_le = bytes.from_int(value: rt_bytes.len, width: 8, endian: "le") !? bytes.empty()
+  parts.push(rt_len_le)
+  parts.push(rt_bytes)
+  let h = bytes.hash(bytes.concat(parts))
+  txt.slice(text: h, start: 0, end: 32)
+}
+
+fn build_full_c(rt_h: str, c_body: str, enable_extern: bool) -> str {
+  let prefix = if enable_extern {
+    "#ifndef DADO_ENABLE_EXTERN\n#define DADO_ENABLE_EXTERN 1\n#endif\n"
+  } else {
+    ""
+  }
+  prefix + rt_h + "\n" + c_body
+}
+
+fn build_native_linker_args(compiler: any, link_libs: list<str>, is_win: bool) -> list<str> {
+  let mut out: list<str> = []
+  if is_win {
+    if compiler.is_msvc_target {
+      out.push("-Wl,/STACK:16777216")
+    } else {
+      out.push("-Wl,--stack,16777216")
+    }
+    for lib in link_libs {
+      if compiler.is_msvc_target && txt.ends_with(text: lib, suffix: ".lib") {
+        out.push(f"-Wl,{lib}")
+      } else {
+        out.push(f"-l{lib}")
+      }
+    }
+  } else {
+    out.push("-lm")
+    for lib in link_libs {
+      if lib != "m" {
+        out.push(f"-l{lib}")
+      }
+    }
+  }
+  out
+}
+
+// ============================================================================
+// 3. Standalone Bundle V2 Payload & 56-byte Trailer Codec
+//    Format: [gz_ast_bytes][blake3_32][len_u64_le][MAGIC_16]
+// ============================================================================
+
+fn bundle_magic_bytes() -> bytes {
+  // "\0DADO_BUNDLE_V2!" (16-byte canonical V2 standalone bundle trailer magic)
+  bytes.from_list([0, 68, 65, 68, 79, 95, 66, 85, 78, 68, 76, 69, 95, 86, 50, 33]) !? bytes.empty()
+}
+
+fn pack_bundle_payload(entry: str, modules: any, module_deps: any) -> any {
+  let mut path_to_vkey: map<str, str> = {}
+  path_to_vkey[entry] = "/m0.dado"
+  let mut next_idx = 1
+  let mkeys = keys(modules) |> sort_by(by: k => k)
+  for mk in mkeys {
+    if path_to_vkey[mk] == none {
+      path_to_vkey[mk] = f"/m{next_idx}.dado"
+      next_idx = next_idx + 1
+    }
+  }
+  let mut out_mods: map<str, any> = {}
+  for mk in mkeys {
+    let m = modules[mk]
+    let vkey = path_to_vkey[mk]
+    let deps_list: list<any> = if (module_deps != none) && (module_deps[mk] != none) { module_deps[mk] } else { [] }
+    let orig_uses: list<any> = m.uses ?? []
+    let mut new_uses: list<any> = []
+    let mut ui = 0
+    while ui < orig_uses.len {
+      let u = orig_uses[ui]
+      let mut tgt_vkey = ""
+      if ui < deps_list.len {
+        let dt = str(deps_list[ui].target)
+        if path_to_vkey[dt] != none {
+          tgt_vkey = path_to_vkey[dt]
+        }
+      }
+      if tgt_vkey == "" {
+        ret { ok: false, payload: none, err: f"unmapped module import '{u.path}' from '{mk}' during build" }
+      }
+      new_uses.push({ ...u, path: "." + tgt_vkey })
+      ui = ui + 1
+    }
+    out_mods[vkey] = { ...m, file: vkey, uses: new_uses }
+  }
+  {
+    ok: true,
+    payload: {
+      version: 2,
+      entry: "/m0.dado",
+      modules: out_mods
+    },
+    err: ""
+  }
+}
+
+fn encode_bundle_trailer(gz_payload: bytes) -> any {
+  let max_gz = 33554432
+  if gz_payload.len > max_gz {
+    ret { ok: false, trailer: bytes.empty(), err: f"compressed bundle exceeds size limit ({gz_payload.len} > {max_gz} bytes)" }
+  }
+  let hash_hex = bytes.hash(gz_payload)
+  let hash_raw = match bytes.from_hex(hash_hex) {
+    ok(b) => b,
+    err(e) => { ret { ok: false, trailer: bytes.empty(), err: f"bundle hash error: {e.detail}" } }
+  }
+  let len_le = match bytes.from_int(value: gz_payload.len, width: 8, endian: "le") {
+    ok(b) => b,
+    err(e) => { ret { ok: false, trailer: bytes.empty(), err: f"bundle length error: {e.detail}" } }
+  }
+  let trailer = bytes.concat([hash_raw, len_le, bundle_magic_bytes()])
+  { ok: true, trailer: trailer, err: "" }
+}
+
+fn has_bundle_magic(exe_bytes: bytes) -> bool {
+  let n = exe_bytes.len
+  if n < 56 { ret false }
+  let tail_magic = bytes.slice(data: exe_bytes, start: n - 16, end: n)
+  tail_magic == bundle_magic_bytes()
+}
+
+fn check_bundle_trailer(exe_bytes: bytes) -> any {
+  let n = exe_bytes.len
+  if n < 56 {
+    ret { kind: "none", gz_payload: bytes.empty(), msg: "" }
+  }
+  let trailer = bytes.slice(data: exe_bytes, start: n - 56, end: n)
+  let magic = bytes.slice(data: trailer, start: 40, end: 56)
+  if magic != bundle_magic_bytes() {
+    ret { kind: "none", gz_payload: bytes.empty(), msg: "" }
+  }
+  let expected_hash_hex = bytes.to_hex(bytes.slice(data: trailer, start: 0, end: 32))
+  let payload_len = match bytes.read_int(data: trailer, offset: 32, width: 8, signed: false, endian: "le") {
+    ok(v) => v,
+    err(_) => { ret { kind: "corrupt", gz_payload: bytes.empty(), msg: "corrupted embedded bundle length" } }
+  }
+  let max_gz = 33554432
+  if ((payload_len <= 0) || (payload_len > max_gz)) || ((payload_len + 56) > n) {
+    ret { kind: "corrupt", gz_payload: bytes.empty(), msg: "corrupted embedded bundle length" }
+  }
+  let start_off = (n - 56) - payload_len
+  let gz_payload = bytes.slice(data: exe_bytes, start: start_off, end: n - 56)
+  let actual_hash_hex = bytes.hash(gz_payload)
+  if actual_hash_hex != expected_hash_hex {
+    ret { kind: "corrupt", gz_payload: bytes.empty(), msg: "embedded bundle checksum mismatch (binary corrupted or tampered)" }
+  }
+  { kind: "present", gz_payload: gz_payload, msg: "" }
+}
+
+fn reconstruct_module_deps_from_map(modules: any) -> any {
+  let mut module_deps: map<str, list<any>> = {}
+  for mk in keys(modules) {
+    let m = modules[mk]
+    let mdir = path.dir(mk)
+    let base_dir = if mdir == "" { "." } else { mdir }
+    let mut deps: list<any> = []
+    for u in m.uses ?? [] {
+      let up = str(u.path)
+      let mut target = ""
+      if txt.starts_with(text: up, prefix: "./m") && (modules[txt.slice(text: up, start: 1)] != none) {
+        target = txt.slice(text: up, start: 1)
+      } else {
+        let joined = norm_path(path.join(base: base_dir, child: up))
+        if modules[joined] != none {
+          target = joined
+        } else if modules[up] != none {
+          target = up
+        } else if txt.starts_with(text: up, prefix: "./") && (modules[txt.slice(text: up, start: 2)] != none) {
+          target = txt.slice(text: up, start: 2)
+        } else {
+          target = joined
+        }
+      }
+      let sp = u["span"] ?? {}
+      deps.push({
+        target: target,
+        spec: up,
+        names: u.names ?? [],
+        line: sp["line"] ?? 1,
+        col: sp["col"] ?? 1,
+        offset: sp["offset"] ?? 0,
+        len: sp["len"] ?? 0
+      })
+    }
+    module_deps[mk] = deps
+  }
+  module_deps
+}
+
+fn validate_bundle_payload_json(json_str: str) -> any {
+  let parsed = match data.from_json(json_str) {
+    ok(v) => v,
+    err(e) => { ret { ok: false, payload: none, err: f"invalid bundle JSON: {e.detail}" } }
+  }
+  let ver = parsed["version"] ?? 0
+  if ver != 2 {
+    ret { ok: false, payload: none, err: f"unsupported embedded bundle version {ver}" }
+  }
+  let entry = str(parsed["entry"] ?? "")
+  let modules = parsed["modules"]
+  if ((entry == "") || (modules == none)) || (modules[entry] == none) {
+    ret { ok: false, payload: none, err: f"embedded bundle missing entry module '{entry}'" }
+  }
+  let module_deps = reconstruct_module_deps_from_map(modules)
+  {
+    ok: true,
+    payload: { version: 2, entry: entry, modules: modules, module_deps: module_deps },
+    err: ""
+  }
+}
+
+// ============================================================================
+// 4. Pure Dado RFC 6234 SHA-256 & Bootstrap Canonicalization
+// ============================================================================
+
+fn sha256_rotr(x: int, n: int) -> int {
+  let m = 4294967295
+  let u = x & m
+  ((u >> n) | ((u << (32 - n)) & m)) & m
+}
+
+fn sha256_hex(data: bytes) -> str {
+  let m = 4294967295
+  let k_tbl: list<int> = [
+    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+    3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+    3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+    2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+    666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+    2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+    430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+    1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298
+  ]
+  let mut h0 = 1779033703
+  let mut h1 = 3144134277
+  let mut h2 = 1013904242
+  let mut h3 = 2773480762
+  let mut h4 = 1359893119
+  let mut h5 = 2600822924
+  let mut h6 = 528734635
+  let mut h7 = 1541459225
+
+  let orig_len = data.len
+  let bit_len = orig_len * 8
+  let rem = (orig_len + 9) % 64
+  let pad_zeros = if rem == 0 { 0 } else { 64 - rem }
+  let one_b = bytes.from_list([128]) !? bytes.empty()
+  let zero_b = bytes.alloc(pad_zeros) !? bytes.empty()
+  let len_be = bytes.from_int(value: bit_len, width: 8, endian: "be") !? bytes.empty()
+  let msg = bytes.concat([data, one_b, zero_b, len_be])
+
+  let n_blocks = msg.len / 64
+  let mut bi = 0
+  while bi < n_blocks {
+    let base = bi * 64
+    let mut w: list<int> = []
+    let mut i = 0
+    while i < 16 {
+      let wv = bytes.read_int(data: msg, offset: base + (i * 4), width: 4, signed: false, endian: "be") !? 0
+      w.push(wv & m)
+      i = i + 1
+    }
+    while i < 64 {
+      let w15 = w[i - 15]
+      let w2 = w[i - 2]
+      let s0 = (sha256_rotr(w15, 7) ^ sha256_rotr(w15, 18)) ^ (w15 >> 3)
+      let s1 = (sha256_rotr(w2, 17) ^ sha256_rotr(w2, 19)) ^ (w2 >> 10)
+      w.push((((w[i - 16] + s0) + w[i - 7]) + s1) & m)
+      i = i + 1
+    }
+
+    let mut a = h0
+    let mut b = h1
+    let mut c = h2
+    let mut d = h3
+    let mut e = h4
+    let mut f = h5
+    let mut g = h6
+    let mut hh = h7
+
+    let mut r = 0
+    while r < 64 {
+      let s1 = (sha256_rotr(e, 6) ^ sha256_rotr(e, 11)) ^ sha256_rotr(e, 25)
+      let ch = (e & f) ^ ((e ^ m) & g)
+      let t1 = ((((hh + s1) + ch) + k_tbl[r]) + w[r]) & m
+      let s0 = (sha256_rotr(a, 2) ^ sha256_rotr(a, 13)) ^ sha256_rotr(a, 22)
+      let maj = ((a & b) ^ (a & c)) ^ (b & c)
+      let t2 = (s0 + maj) & m
+
+      hh = g
+      g = f
+      f = e
+      e = (d + t1) & m
+      d = c
+      c = b
+      b = a
+      a = (t1 + t2) & m
+      r = r + 1
+    }
+
+    h0 = (h0 + a) & m
+    h1 = (h1 + b) & m
+    h2 = (h2 + c) & m
+    h3 = (h3 + d) & m
+    h4 = (h4 + e) & m
+    h5 = (h5 + f) & m
+    h6 = (h6 + g) & m
+    h7 = (h7 + hh) & m
+    bi = bi + 1
+  }
+
+  let mut hex_parts: list<str> = []
+  for hv in [h0, h1, h2, h3, h4, h5, h6, h7] {
+    let wb = bytes.from_int(value: hv, width: 4, endian: "be") !? bytes.empty()
+    hex_parts.push(bytes.to_hex(wb))
+  }
+  txt.join(items: hex_parts, sep: "")
+}
+
+fn determine_bootstrap_base_prefix(entry_raw: str, clean_entry: str, cwd_clean: str, is_win: bool) -> str {
+  if !is_abs_path(entry_raw) && (cwd_clean != "") {
+    let cwd_pref = if txt.ends_with(text: cwd_clean, suffix: "/") { cwd_clean } else { cwd_clean + "/" }
+    let matched = if is_win {
+      strip_prefix_ci(clean_entry, cwd_pref) != none
+    } else {
+      txt.starts_with(text: clean_entry, prefix: cwd_pref)
+    }
+    if matched { ret cwd_pref }
+  }
+  let dir = path.dir(clean_entry)
+  if dir != "" {
+    if txt.ends_with(text: dir, suffix: "/selfhost/cli") {
+      let sh_dir = path.dir(dir)
+      let repo_dir = path.dir(sh_dir)
+      if repo_dir != "" {
+        ret if txt.ends_with(text: repo_dir, suffix: "/") { repo_dir } else { repo_dir + "/" }
+      }
+    }
+    if txt.ends_with(text: dir, suffix: "/selfhost") {
+      let parent = path.dir(dir)
+      if parent != "" {
+        ret if txt.ends_with(text: parent, suffix: "/") { parent } else { parent + "/" }
+      }
+    }
+    ret if txt.ends_with(text: dir, suffix: "/") { dir } else { dir + "/" }
+  }
+  ""
+}
+
+fn validate_bootstrap_use_path(module_rel: str, use_path: str) -> any {
+  let clean = strip_win_verbatim_prefix(use_path)
+  if (((clean == "") || txt.starts_with(text: clean, prefix: "@")) || txt.starts_with(text: clean, prefix: "/")) || is_win_drive_prefix(clean) {
+    ret { ok: false, err: f"bootstrap snapshot forbids absolute or @pkg use path '{use_path}' in '{module_rel}'" }
+  }
+  let dir = path.dir(module_rel)
+  let mut depth = 0
+  if dir != "" {
+    for seg in txt.split(text: dir, sep: "/") {
+      if (seg != "") && (seg != ".") { depth = depth + 1 }
+    }
+  }
+  for seg in txt.split(text: clean, sep: "/") {
+    if (seg == "") || (seg == ".") { continue }
+    if seg == ".." {
+      depth = depth - 1
+      if depth < 0 {
+        ret { ok: false, err: f"bootstrap snapshot forbids escaping '..' use path '{use_path}' in '{module_rel}'" }
+      }
+    } else {
+      depth = depth + 1
+    }
+  }
+  { ok: true, err: "" }
+}
+
+fn canonicalize_bootstrap_ast(entry_raw: str, modules_in: any, base_prefix: str, is_win: bool) -> any {
+  let er = strip_base_prefix(entry_raw, base_prefix, is_win)
+  if !er.ok { ret { ok: false, ast: none, canonical_json: "", err: er.err } }
+  let entry_rel = str(er.val)
+  let mut out_mods: map<str, any> = {}
+  let mkeys = keys(modules_in) |> sort_by(by: k => k)
+  for mk in mkeys {
+    let rk_r = strip_base_prefix(mk, base_prefix, is_win)
+    if !rk_r.ok { ret { ok: false, ast: none, canonical_json: "", err: rk_r.err } }
+    let rk = str(rk_r.val)
+    let m = modules_in[mk]
+    let mf_r = strip_base_prefix(str(m.file ?? mk), base_prefix, is_win)
+    if !mf_r.ok { ret { ok: false, ast: none, canonical_json: "", err: mf_r.err } }
+    for u in m.uses ?? [] {
+      let vr = validate_bootstrap_use_path(rk, str(u.path))
+      if !vr.ok { ret { ok: false, ast: none, canonical_json: "", err: vr.err } }
+    }
+    if out_mods[rk] != none {
+      ret { ok: false, ast: none, canonical_json: "", err: f"duplicate canonical bootstrap module key '{rk}'" }
+    }
+    out_mods[rk] = { ...m, file: str(mf_r.val) }
+  }
+  if out_mods[entry_rel] == none {
+    ret { ok: false, ast: none, canonical_json: "", err: f"canonical bootstrap entry '{entry_rel}' not found in modules" }
+  }
+  let clean_ast = { entry: entry_rel, modules: out_mods }
+  let canon_json = match data.to_json(value: clean_ast, pretty: false) {
+    ok(s) => s,
+    err(e) => { ret { ok: false, ast: none, canonical_json: "", err: f"failed to serialize canonical bootstrap AST: {e.detail}" } }
+  }
+  { ok: true, ast: clean_ast, canonical_json: canon_json, err: "" }
+}
+
+fn format_c_byte_array(sym_prefix: str, data: bytes) -> str {
+  let hex_digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+  let mut lut: list<str> = []
+  let mut hi = 0
+  while hi < 16 {
+    let mut lo = 0
+    while lo < 16 {
+      lut.push("0x" + hex_digits[hi] + hex_digits[lo])
+      lo = lo + 1
+    }
+    hi = hi + 1
+  }
+  let n = data.len
+  let mut chunks: list<str> = ["const unsigned char " + sym_prefix + "_data[] = {\n"]
+  if n == 0 {
+    chunks.push("  0x00\n")
+  } else {
+    let chunk_sz = 4096
+    let mut off = 0
+    while off < n {
+      let end = if (off + chunk_sz) < n { off + chunk_sz } else { n }
+      let sl = bytes.slice(data: data, start: off, end: end)
+      let vals = bytes.to_list(sl)
+      let mut row: list<str> = []
+      let mut j = 0
+      while j < vals.len {
+        row.push(lut[vals[j]])
+        let abs_idx = off + j
+        if (row.len == 16) || ((abs_idx + 1) == n) {
+          let tail = if (abs_idx + 1) < n { ",\n" } else { "\n" }
+          chunks.push("  " + txt.join(items: row, sep: ", ") + tail)
+          row = []
+        }
+        j = j + 1
+      }
+      off = end
+    }
+  }
+  chunks.push("};\nconst size_t " + sym_prefix + "_len = " + str(n) + "u;\n\n")
+  txt.join(items: chunks, sep: "")
+}
+
+fn format_embedded_rt_c(rt_h: str, extern_h: str) -> str {
+  let header = "/* Auto-generated in-process by dado bootstrap */\n"
+    + "#include <stddef.h>\n\n"
+    + "extern const unsigned char dcli_emb_rt_h_data[];\n"
+    + "extern const size_t        dcli_emb_rt_h_len;\n"
+    + "extern const unsigned char dcli_emb_extern_h_data[];\n"
+    + "extern const size_t        dcli_emb_extern_h_len;\n\n"
+  header
+    + format_c_byte_array("dcli_emb_rt_h", bytes.from_str(rt_h))
+    + format_c_byte_array("dcli_emb_extern_h", bytes.from_str(extern_h))
+}
+
+fn check_c_no_host_path_leak(canonical_c: str, base_prefix: str, is_win: bool) -> bool {
+  if base_prefix == "" { ret true }
+  let norm_base = strip_win_verbatim_prefix(base_prefix)
+  let norm_c = txt.replace(text: txt.replace(text: canonical_c, from: "\\\\", to: "/"), from: "\\", to: "/")
+  if is_win {
+    !txt.contains(text: txt.lower(norm_c), sub: txt.lower(norm_base))
+  } else {
+    !txt.contains(text: norm_c, sub: norm_base)
+  }
+}

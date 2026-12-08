@@ -1,0 +1,3803 @@
+use "./codegen_types.dado" {
+  expr_tag, stmt_tag, ty_tag, build_program_index, qualify_ty_in_mod, q_resolve_ty, is_pure_builtin
+}
+use "./interp_val.dado" {
+  IVal,
+  iv_none, iv_bool, iv_int, iv_float, iv_str, iv_path, iv_bytes,
+  iv_list, iv_rec, iv_list_oid, iv_rec_oid, ival_oid, ival_tag_oids,
+  iv_variant, iv_ok, iv_err, iv_closure, iv_handle, iv_cont,
+  is_hard_fault_code, ival_type_name, ival_eq, ival_cmp,
+  ival_contains_cont, ival_contains_handle, ival_contains_closure, ival_find_closed_handle,
+  ival_to_str, ival_compact_summary, validate_ival, coerce_ival
+}
+use "./interp_ops.dado" {
+  eval_unary_op, eval_binary_op, eval_field, eval_index, eval_slice,
+  cow_path_set, cow_path_push, cow_path_pop, cow_path_remove,
+  arg_get_named, arg_get_pos, arg_has_named,
+  eval_simple_builtin, is_builtin_pack, pack_op_spec, bind_pack_args, eval_pure_pack,
+  cap_allows, mock_invoke_pack, mock_invoke_extern
+}
+
+fn vm_default_config() -> any {
+  {
+    max_steps: 20000000,
+    max_depth: 100,
+    mock_mode: false,
+    mock_store: none,
+    trace: none,
+    sidecars: {},
+    profile: false
+  }
+}
+
+fn vm_build_program(entry: str, modules: any, module_deps: any) -> any {
+  let idx = build_program_index(entry, modules, module_deps)
+  let em = modules[entry]
+  let mut default_unit = ""
+  let mut default_kind = ""
+  if em != none {
+    if (em.wires ?? []).len > 0 {
+      default_unit = str(em.wires[0].name)
+      default_kind = "wire"
+    } else if (em.cells ?? []).len > 0 {
+      default_unit = str(em.cells[0].name)
+      default_kind = "cell"
+    }
+  }
+  { entry: entry, idx: idx, modules: modules, default_unit: default_unit, default_kind: default_kind }
+}
+
+fn ast_expr_has_try(root: any) -> bool {
+  if root == none { ret false }
+  let mut work: list<any> = [{ kind: "e", node: root }]
+  while work.len > 0 {
+    let item: any = work.pop() ?? none
+    if item == none { break }
+    if str(item.kind) == "b" {
+      let blk = item.node
+      if blk != none {
+        for s in blk.stmts ?? [] {
+          work.push({ kind: "s", node: s })
+        }
+        if blk.tail != none {
+          work.push({ kind: "e", node: blk.tail })
+        }
+      }
+      continue
+    }
+    if str(item.kind) == "s" {
+      let s = item.node
+      let sk = stmt_tag(s)
+      if sk == "Let" {
+        work.push({ kind: "e", node: s["Let"].value })
+      } else if sk == "Ret" {
+        work.push({ kind: "e", node: s["Ret"].value })
+      } else if sk == "Assign" {
+        work.push({ kind: "e", node: s["Assign"].value })
+      } else if sk == "IndexAssign" {
+        work.push({ kind: "e", node: s["IndexAssign"].index })
+        work.push({ kind: "e", node: s["IndexAssign"].value })
+      } else if sk == "Push" {
+        work.push({ kind: "e", node: s["Push"].value })
+      } else if sk == "For" {
+        work.push({ kind: "e", node: s["For"].iter })
+        work.push({ kind: "b", node: s["For"].body })
+      } else if sk == "While" {
+        work.push({ kind: "e", node: s["While"].cond })
+        work.push({ kind: "b", node: s["While"].body })
+      } else if sk == "Expr" {
+        work.push({ kind: "e", node: s["Expr"] })
+      }
+      continue
+    }
+    let e = item.node
+    if e == none { continue }
+    let tag = expr_tag(e)
+    if tag == "Try" { ret true }
+    if (((((tag == "Lambda") || (tag == "None")) || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || ((tag == "Str") || (tag == "Ident")) {
+      continue
+    }
+    if tag == "Unary" {
+      work.push({ kind: "e", node: e.kind["Unary"].expr })
+    } else if tag == "Binary" {
+      let b = e.kind["Binary"]
+      if b.op != "ErrFallback" {
+        work.push({ kind: "e", node: b.left })
+      }
+      work.push({ kind: "e", node: b.right })
+    } else if tag == "Field" {
+      work.push({ kind: "e", node: e.kind["Field"].target })
+    } else if tag == "Index" {
+      work.push({ kind: "e", node: e.kind["Index"].target })
+      work.push({ kind: "e", node: e.kind["Index"].index })
+    } else if tag == "Slice" {
+      let sl = e.kind["Slice"]
+      work.push({ kind: "e", node: sl.target })
+      if sl.start != none { work.push({ kind: "e", node: sl.start }) }
+      if sl.end != none { work.push({ kind: "e", node: sl.end }) }
+    } else if tag == "List" {
+      for x in e.kind["List"] { work.push({ kind: "e", node: x }) }
+    } else if tag == "Record" {
+      for en in e.kind["Record"] {
+        let ek = keys(en)[0]
+        if ek == "Spread" {
+          work.push({ kind: "e", node: en["Spread"] })
+        } else {
+          work.push({ kind: "e", node: en["Field"][1] })
+        }
+      }
+    } else if tag == "FStr" {
+      for p in e.kind["FStr"] {
+        if keys(p)[0] == "Expr" { work.push({ kind: "e", node: p["Expr"] }) }
+      }
+    } else if tag == "Call" {
+      let cv = e.kind["Call"]
+      work.push({ kind: "e", node: cv.callee })
+      for a in cv.args { work.push({ kind: "e", node: a.value }) }
+    } else if tag == "If" {
+      let iv = e.kind["If"]
+      work.push({ kind: "e", node: iv.cond })
+      work.push({ kind: "b", node: iv.then_block })
+      if iv.else_block != none { work.push({ kind: "b", node: iv.else_block }) }
+    } else if tag == "Match" {
+      let mv = e.kind["Match"]
+      work.push({ kind: "e", node: mv.subject })
+      for a in mv.arms { work.push({ kind: "e", node: a.body }) }
+    } else if tag == "Block" {
+      work.push({ kind: "b", node: e.kind["Block"] })
+    } else if tag == "ErrVal" {
+      let ev = e.kind["ErrVal"]
+      work.push({ kind: "e", node: ev.code })
+      if ev.detail != none { work.push({ kind: "e", node: ev.detail }) }
+    } else if tag == "Handle" {
+      let hv = e.kind["Handle"]
+      work.push({ kind: "b", node: hv.body })
+      for cl in hv.clauses { work.push({ kind: "e", node: cl.body }) }
+    }
+  }
+  false
+}
+
+fn span_line(node: any) -> int {
+  if node == none { ret 0 }
+  let sp = node["span"]
+  if sp == none { ret 0 }
+  sp["line"] ?? 0
+}
+
+fn tick_step(st0: any) -> any {
+  if st0.steps_rem <= 0 {
+    ret make_fault(st0, "VM005", 0, f"execution exceeded {st0.cfg.max_steps} step limit", none, "check for infinite 'while' loop")
+  }
+  { ...st0, steps_used: st0.steps_used + 1, steps_rem: st0.steps_rem - 1 }
+}
+
+fn prof_enter(st0: any, key: str, name: str, kind: str) -> any {
+  if !(st0.prof_on ?? false) { ret st0 }
+  let mut fns: map<str, any> = { ...st0.prof_fns }
+  let cur = fns[key]
+  if cur == none {
+    fns[key] = { name: name, kind: kind, calls: 1, self_steps: 0, total_steps: 0, active_depth: 1 }
+  } else {
+    fns[key] = { ...cur, calls: cur.calls + 1, active_depth: cur.active_depth + 1 }
+  }
+  let mut stk: list<any> = st0.prof_fn_stack
+  stk.push({ key: key, start_steps: st0.steps_used, child_steps: 0 })
+  { ...st0, prof_fns: fns, prof_fn_stack: stk }
+}
+
+fn prof_exit(st0: any) -> any {
+  if !(st0.prof_on ?? false) { ret st0 }
+  let mut stk: list<any> = st0.prof_fn_stack
+  if stk.len == 0 { ret st0 }
+  let pf: any = stk.pop() ?? none
+  if pf == none { ret st0 }
+  let key = str(pf.key)
+  let raw_el: int = st0.steps_used - pf.start_steps
+  let elapsed = if raw_el < 0 { 0 } else { raw_el }
+  let raw_sd: int = elapsed - pf.child_steps
+  let self_delta = if raw_sd < 0 { 0 } else { raw_sd }
+  let mut fns: map<str, any> = { ...st0.prof_fns }
+  let cur = fns[key]
+  if cur != none {
+    let nd = if cur.active_depth > 0 { cur.active_depth - 1 } else { 0 }
+    let ntot = if nd == 0 { cur.total_steps + elapsed } else { cur.total_steps }
+    fns[key] = { ...cur, self_steps: cur.self_steps + self_delta, total_steps: ntot, active_depth: nd }
+  }
+  if stk.len > 0 {
+    let pi = stk.len - 1
+    let par = stk[pi]
+    stk[pi] = { ...par, child_steps: par.child_steps + elapsed }
+  }
+  { ...st0, prof_fns: fns, prof_fn_stack: stk }
+}
+
+fn prof_record_op(st0: any, op_key: str) -> any {
+  if !(st0.prof_on ?? false) { ret st0 }
+  let mut ops: map<str, int> = { ...st0.prof_ops }
+  ops[op_key] = (ops[op_key] ?? 0) + 1
+  { ...st0, prof_ops: ops }
+}
+
+fn prof_collect_expr_idents(root: any, acc0: map<str, bool>) -> map<str, bool> {
+  if root == none { ret acc0 }
+  let mut acc = acc0
+  let mut work: list<any> = [{ kind: "e", node: root }]
+  while work.len > 0 {
+    let item: any = work.pop() ?? none
+    if item == none { break }
+    let ik = str(item.kind)
+    if ik == "b" {
+      let blk = item.node
+      if blk != none {
+        for s in blk.stmts ?? [] { work.push({ kind: "s", node: s }) }
+        if blk.tail != none { work.push({ kind: "e", node: blk.tail }) }
+      }
+      continue
+    }
+    if ik == "p" {
+      let segs: list<any> = item.node ?? []
+      for seg in segs {
+        if keys(seg)[0] == "Index" { work.push({ kind: "e", node: seg["Index"] }) }
+      }
+      continue
+    }
+    if ik == "s" {
+      let s = item.node
+      let sk = stmt_tag(s)
+      if sk == "Let" {
+        work.push({ kind: "e", node: s["Let"].value })
+      } else if sk == "Ret" {
+        work.push({ kind: "e", node: s["Ret"].value })
+      } else if sk == "Assign" {
+        let ab = s["Assign"]
+        if (ab.path ?? []).len > 0 {
+          acc[str(ab.name)] = true
+          work.push({ kind: "p", node: ab.path })
+        }
+        work.push({ kind: "e", node: ab.value })
+      } else if sk == "IndexAssign" {
+        let ia = s["IndexAssign"]
+        acc[str(ia.target)] = true
+        work.push({ kind: "e", node: ia.index })
+        work.push({ kind: "e", node: ia.value })
+      } else if sk == "Push" {
+        let pb = s["Push"]
+        acc[str(pb.target)] = true
+        work.push({ kind: "p", node: pb.path })
+        work.push({ kind: "e", node: pb.value })
+      } else if sk == "For" {
+        work.push({ kind: "e", node: s["For"].iter })
+        work.push({ kind: "b", node: s["For"].body })
+      } else if sk == "While" {
+        work.push({ kind: "e", node: s["While"].cond })
+        work.push({ kind: "b", node: s["While"].body })
+      } else if sk == "Expr" {
+        work.push({ kind: "e", node: s["Expr"] })
+      }
+      continue
+    }
+    let e = item.node
+    if e == none { continue }
+    let tag = expr_tag(e)
+    if tag == "Ident" {
+      acc[str(e.kind["Ident"])] = true
+      continue
+    }
+    if (((tag == "None") || (tag == "Int")) || ((tag == "Float") || (tag == "Bool"))) || (tag == "Str") {
+      continue
+    }
+    if tag == "Try" {
+      work.push({ kind: "e", node: e.kind["Try"] })
+    } else if tag == "Unary" {
+      work.push({ kind: "e", node: e.kind["Unary"].expr })
+    } else if tag == "Binary" {
+      let b = e.kind["Binary"]
+      work.push({ kind: "e", node: b.left })
+      work.push({ kind: "e", node: b.right })
+    } else if tag == "Field" {
+      work.push({ kind: "e", node: e.kind["Field"].target })
+    } else if tag == "Index" {
+      work.push({ kind: "e", node: e.kind["Index"].target })
+      work.push({ kind: "e", node: e.kind["Index"].index })
+    } else if tag == "Slice" {
+      let sl = e.kind["Slice"]
+      work.push({ kind: "e", node: sl.target })
+      if sl.start != none { work.push({ kind: "e", node: sl.start }) }
+      if sl.end != none { work.push({ kind: "e", node: sl.end }) }
+    } else if tag == "List" {
+      for x in e.kind["List"] { work.push({ kind: "e", node: x }) }
+    } else if tag == "Record" {
+      for en in e.kind["Record"] {
+        let ek = keys(en)[0]
+        if ek == "Spread" { work.push({ kind: "e", node: en["Spread"] }) }
+        else { work.push({ kind: "e", node: en["Field"][1] }) }
+      }
+    } else if tag == "FStr" {
+      for p in e.kind["FStr"] {
+        if keys(p)[0] == "Expr" { work.push({ kind: "e", node: p["Expr"] }) }
+      }
+    } else if tag == "Call" {
+      let cv = e.kind["Call"]
+      work.push({ kind: "e", node: cv.callee })
+      for a in cv.args { work.push({ kind: "e", node: a.value }) }
+    } else if tag == "If" {
+      let iv = e.kind["If"]
+      work.push({ kind: "e", node: iv.cond })
+      work.push({ kind: "b", node: iv.then_block })
+      if iv.else_block != none { work.push({ kind: "b", node: iv.else_block }) }
+    } else if tag == "Match" {
+      let mv = e.kind["Match"]
+      work.push({ kind: "e", node: mv.subject })
+      for a in mv.arms { work.push({ kind: "e", node: a.body }) }
+    } else if tag == "Block" {
+      work.push({ kind: "b", node: e.kind["Block"] })
+    } else if tag == "Lambda" {
+      work.push({ kind: "e", node: e.kind["Lambda"].body })
+    } else if tag == "ErrVal" {
+      let ev = e.kind["ErrVal"]
+      work.push({ kind: "e", node: ev.code })
+      if ev.detail != none { work.push({ kind: "e", node: ev.detail }) }
+    } else if tag == "Pop" {
+      let pv = e.kind["Pop"]
+      acc[str(pv.target)] = true
+      work.push({ kind: "p", node: pv.path })
+    } else if tag == "Remove" {
+      let rv = e.kind["Remove"]
+      acc[str(rv.target)] = true
+      work.push({ kind: "p", node: rv.path })
+      work.push({ kind: "e", node: rv.key })
+    } else if tag == "Handle" {
+      let hv = e.kind["Handle"]
+      work.push({ kind: "b", node: hv.body })
+      for cl in hv.clauses { work.push({ kind: "e", node: cl.body }) }
+    }
+  }
+  acc
+}
+
+fn prof_liveness_block_back(stmts: list<any>, start_idx: int, tail: any, live0: map<str, bool>) -> map<str, bool> {
+  let mut live = live0
+  if tail != none {
+    live = prof_collect_expr_idents(tail, live)
+  }
+  let mut i = stmts.len - 1
+  while i >= start_idx {
+    let s = stmts[i]
+    let sk = stmt_tag(s)
+    if sk == "Let" {
+      let lb = s["Let"]
+      let _ = live.remove(str(lb.name))
+      live = prof_collect_expr_idents(lb.value, live)
+    } else if sk == "Assign" {
+      let ab = s["Assign"]
+      let ap: list<any> = ab.path ?? []
+      if ap.len == 0 {
+        let _ = live.remove(str(ab.name))
+        live = prof_collect_expr_idents(ab.value, live)
+      } else {
+        live[str(ab.name)] = true
+        for seg in ap {
+          if keys(seg)[0] == "Index" { live = prof_collect_expr_idents(seg["Index"], live) }
+        }
+        live = prof_collect_expr_idents(ab.value, live)
+      }
+    } else if sk == "IndexAssign" {
+      let ia = s["IndexAssign"]
+      live[str(ia.target)] = true
+      live = prof_collect_expr_idents(ia.index, live)
+      live = prof_collect_expr_idents(ia.value, live)
+    } else if sk == "Push" {
+      let pb = s["Push"]
+      live[str(pb.target)] = true
+      for seg in pb.path ?? [] {
+        if keys(seg)[0] == "Index" { live = prof_collect_expr_idents(seg["Index"], live) }
+      }
+      live = prof_collect_expr_idents(pb.value, live)
+    } else if sk == "Ret" {
+      live = prof_collect_expr_idents(s["Ret"].value, live)
+    } else if sk == "For" {
+      let fb = s["For"]
+      let mut bl = prof_liveness_block_back(fb.body.stmts ?? [], 0, fb.body.tail, {})
+      let _ = bl.remove(str(fb.var))
+      for bk in keys(bl) { live[bk] = true }
+      live = prof_collect_expr_idents(fb.iter, live)
+    } else if sk == "While" {
+      let wb = s["While"]
+      let bl = prof_liveness_block_back(wb.body.stmts ?? [], 0, wb.body.tail, {})
+      for bk in keys(bl) { live[bk] = true }
+      live = prof_collect_expr_idents(wb.cond, live)
+    } else if sk == "Expr" {
+      live = prof_collect_expr_idents(s["Expr"], live)
+    }
+    i = i - 1
+  }
+  live
+}
+
+fn prof_compute_frame_live_vars(f_ctrl: list<any>) -> map<str, bool> {
+  let mut live: map<str, bool> = {}
+  for kf in f_ctrl {
+    let kk = str(kf.k)
+    if kk == "KBlock" {
+      if str(kf.phase) != "tail" {
+        live = prof_liveness_block_back(kf.stmts ?? [], kf.idx ?? 0, kf.tail, live)
+      }
+    } else if kk == "KWhile" {
+      live = prof_collect_expr_idents(kf.cond, live)
+      let bl = prof_liveness_block_back(kf.body.stmts ?? [], 0, kf.body.tail, {})
+      for bk in keys(bl) { live[bk] = true }
+    } else if kk == "KFor" {
+      let mut bl = prof_liveness_block_back(kf.body.stmts ?? [], 0, kf.body.tail, {})
+      let _ = bl.remove(str(kf.var))
+      for bk in keys(bl) { live[bk] = true }
+    } else if kk == "KAssign" {
+      let _ = live.remove(str(kf.name))
+    } else if kk == "KLet" {
+      let _ = live.remove(str(kf.name))
+    } else if kk == "KBinR" {
+      live = prof_collect_expr_idents(kf.right, live)
+    } else if kk == "KLogic" {
+      live = prof_collect_expr_idents(kf.right, live)
+    } else if kk == "KCoalesce" {
+      live = prof_collect_expr_idents(kf.right, live)
+    } else if kk == "KOrElse" {
+      live = prof_collect_expr_idents(kf.right, live)
+    } else if kk == "KIf" {
+      if kf.then_block != none {
+        let tl = prof_liveness_block_back(kf.then_block.stmts ?? [], 0, kf.then_block.tail, {})
+        for k in keys(tl) { live[k] = true }
+      }
+      if kf.else_block != none {
+        let el = prof_liveness_block_back(kf.else_block.stmts ?? [], 0, kf.else_block.tail, {})
+        for k in keys(el) { live[k] = true }
+      }
+    } else if kk == "KMatch" {
+      for a in kf.arms ?? [] { live = prof_collect_expr_idents(a.body, live) }
+    } else if kk == "KIndexT" {
+      live = prof_collect_expr_idents(kf.index_expr, live)
+    } else if kk == "KSlice" {
+      if (str(kf.phase) == "target") && (kf.start_expr != none) { live = prof_collect_expr_idents(kf.start_expr, live) }
+      if kf.end_expr != none { live = prof_collect_expr_idents(kf.end_expr, live) }
+    } else if kk == "KList" {
+      let items: list<any> = kf.items ?? []
+      let mut j = (kf.idx ?? 0) + 1
+      while j < items.len {
+        live = prof_collect_expr_idents(items[j], live)
+        j = j + 1
+      }
+    } else if kk == "KRecord" {
+      let entries: list<any> = kf.entries ?? []
+      let mut j = (kf.idx ?? 0) + 1
+      while j < entries.len {
+        let en = entries[j]
+        if keys(en)[0] == "Spread" { live = prof_collect_expr_idents(en["Spread"], live) }
+        else { live = prof_collect_expr_idents(en["Field"][1], live) }
+        j = j + 1
+      }
+    } else if kk == "KFStr" {
+      let parts: list<any> = kf.parts ?? []
+      let mut j: int = kf.idx ?? 0
+      while j < parts.len {
+        if keys(parts[j])[0] == "Expr" { live = prof_collect_expr_idents(parts[j]["Expr"], live) }
+        j = j + 1
+      }
+    } else if kk == "KCallEval" {
+      let rargs: list<any> = kf.raw_args ?? []
+      let mut j = if str(kf.phase) == "callee" { 0 } else { (kf.idx ?? 0) + 1 }
+      while j < rargs.len {
+        live = prof_collect_expr_idents(rargs[j].value, live)
+        j = j + 1
+      }
+    } else if kk == "KErrVal" {
+      if (str(kf.phase) == "code") && (kf.detail_expr != none) { live = prof_collect_expr_idents(kf.detail_expr, live) }
+    } else if kk == "KPathEval" {
+      live[str(kf.target)] = true
+      if kf.value_expr != none { live = prof_collect_expr_idents(kf.value_expr, live) }
+      if kf.key_expr != none { live = prof_collect_expr_idents(kf.key_expr, live) }
+    } else if kk == "KHandle" {
+      for cl in kf.clauses ?? [] { live = prof_collect_expr_idents(cl.body, live) }
+    }
+  }
+  live
+}
+
+fn prof_collect_val_oids(root: IVal, acc0: map<str, bool>) -> map<str, bool> {
+  let mut acc = acc0
+  let mut work: list<IVal> = [root]
+  while work.len > 0 {
+    let cur = work.pop() ?? iv_none()
+    if cur.t == "list" {
+      let oid = ival_oid(cur)
+      if oid > 0 { acc[str(oid)] = true }
+      let xs: list<IVal> = cur.v
+      for x in xs { work.push(x) }
+    } else if cur.t == "rec" {
+      let oid = ival_oid(cur)
+      if oid > 0 { acc[str(oid)] = true }
+      let m: map<str, IVal> = cur.v
+      for k in keys(m) { work.push(m[k]) }
+    } else if cur.t == "ok" {
+      let inner: IVal = cur.v
+      work.push(inner)
+    } else if (cur.t == "err") && (cur.v.detail != none) {
+      let d: IVal = cur.v.detail
+      work.push(d)
+    } else if (cur.t == "variant") && (cur.v.payload != none) {
+      let p: IVal = cur.v.payload
+      work.push(p)
+    } else if cur.t == "closure" {
+      let env: map<str, IVal> = cur.v.env
+      for k in keys(env) { work.push(env[k]) }
+    }
+  }
+  acc
+}
+
+fn prof_collect_spine_oids(root: IVal, segs: list<any>, stop_depth: int) -> list<any> {
+  let mut out: list<any> = []
+  let mut cur = root
+  let mut i = 0
+  while i <= stop_depth {
+    if (cur.t == "list") || (cur.t == "rec") {
+      let oid = ival_oid(cur)
+      if oid > 0 {
+        out.push({ oid: oid, kind: cur.t })
+      }
+    }
+    if i == stop_depth { break }
+    let seg = segs[i]
+    let sk = str(seg.kind)
+    if (sk == "Field") && (cur.t == "rec") {
+      let m: map<str, IVal> = cur.v
+      let nxt = m[str(seg.key)]
+      if nxt == none { break }
+      cur = nxt
+    } else if (sk == "Index") && (cur.t == "list") {
+      let xs: list<IVal> = cur.v
+      let iv: IVal = seg.idx
+      if iv.t != "int" { break }
+      let idx_i: int = iv.v
+      if (idx_i < 0) || (idx_i >= xs.len) { break }
+      cur = xs[idx_i]
+    } else if (sk == "Index") && (cur.t == "rec") {
+      let m: map<str, IVal> = cur.v
+      let iv: IVal = seg.idx
+      if (iv.t != "str") && (iv.t != "path") { break }
+      let nxt = m[str(iv.v)]
+      if nxt == none { break }
+      cur = nxt
+    } else {
+      break
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn prof_retag_spine(v: IVal, segs: list<any>, seg_idx: int, stop_depth: int, next_oid0: int) -> any {
+  if v.t == "list" {
+    let new_oid = next_oid0
+    let mut nid = next_oid0 + 1
+    let mut xs: list<IVal> = v.v
+    if seg_idx < stop_depth {
+      let seg = segs[seg_idx]
+      let iv: IVal = seg.idx
+      if iv.t == "int" {
+        let idx_i: int = iv.v
+        if (idx_i >= 0) && (idx_i < xs.len) {
+          let rr = prof_retag_spine(xs[idx_i], segs, seg_idx + 1, stop_depth, nid)
+          xs[idx_i] = rr.val
+          nid = rr.next_oid
+        }
+      }
+    }
+    ret { val: iv_list_oid(xs, new_oid), next_oid: nid }
+  }
+  if v.t == "rec" {
+    let new_oid = next_oid0
+    let mut nid = next_oid0 + 1
+    let mut m: map<str, IVal> = { ...v.v }
+    if seg_idx < stop_depth {
+      let seg = segs[seg_idx]
+      let fk = if str(seg.kind) == "Field" { str(seg.key) } else { str(seg.idx.v) }
+      if m[fk] != none {
+        let rr = prof_retag_spine(m[fk], segs, seg_idx + 1, stop_depth, nid)
+        m[fk] = rr.val
+        nid = rr.next_oid
+      }
+    }
+    ret { val: iv_rec_oid(m, new_oid), next_oid: nid }
+  }
+  { val: v, next_oid: next_oid0 }
+}
+
+fn prof_record_cow_mutation(st0: any, target_nm: str, old_root: IVal, new_root: IVal, segs: list<any>, op: str) -> any {
+  if !(st0.prof_on ?? false) {
+    ret { state: st0, root: new_root }
+  }
+  let stop_depth = if op == "set" { segs.len - 1 } else { segs.len }
+  if stop_depth < 0 {
+    ret { state: st0, root: new_root }
+  }
+  let spine = prof_collect_spine_oids(old_root, segs, stop_depth)
+  if spine.len == 0 {
+    let rr0 = prof_retag_spine(new_root, segs, 0, stop_depth, st0.next_oid)
+    ret { state: { ...st0, next_oid: rr0.next_oid }, root: rr0.val }
+  }
+
+  // Partition st.ctrl by frame index
+  let nf = st0.frames.len
+  let mut by_frame: list<list<any>> = []
+  let mut fi0 = 0
+  while fi0 < nf {
+    by_frame.push([])
+    fi0 = fi0 + 1
+  }
+  let mut cur_fi = 0
+  let mut other_oids: map<str, bool> = {}
+  for kf in st0.ctrl {
+    let kk = str(kf.k)
+    if ((kk == "KFnBoundary") || (kk == "KUnitBoundary")) || (kk == "KClauseBoundary") {
+      let fd: int = kf.frame_depth
+      if (fd >= 0) && (fd < nf) { cur_fi = fd }
+    } else {
+      if (cur_fi >= 0) && (cur_fi < nf) {
+        let mut lst = by_frame[cur_fi]
+        lst.push(kf)
+        by_frame[cur_fi] = lst
+      }
+      // Also collect already-evaluated IVals held directly on st.ctrl
+      if kk == "KCallEval" {
+        for ea in kf.eval_args ?? [] { other_oids = prof_collect_val_oids(ea.val, other_oids) }
+        if kf.piped != none { other_oids = prof_collect_val_oids(kf.piped, other_oids) }
+      } else if kk == "KList" {
+        for lv in kf.acc ?? [] { other_oids = prof_collect_val_oids(lv, other_oids) }
+      } else if kk == "KRecord" {
+        let rm: map<str, IVal> = kf.acc ?? {}
+        for rk in keys(rm) { other_oids = prof_collect_val_oids(rm[rk], other_oids) }
+      } else if kk == "KBinR" {
+        other_oids = prof_collect_val_oids(kf.left_val, other_oids)
+      } else if kk == "KIndexI" {
+        other_oids = prof_collect_val_oids(kf.target_val, other_oids)
+      } else if kk == "KSlice" {
+        if str(kf.phase) != "target" { other_oids = prof_collect_val_oids(kf.target_val, other_oids) }
+      } else if kk == "KFor" {
+        if str(kf.kind) == "list" {
+          let fxs: list<IVal> = kf.items ?? []
+          let mut j = (kf.idx ?? 0) + 1
+          while j < fxs.len {
+            other_oids = prof_collect_val_oids(fxs[j], other_oids)
+            j = j + 1
+          }
+        }
+      } else if kk == "KHof" {
+        let hxs: list<IVal> = kf.items ?? []
+        let mut j = (kf.idx ?? 0) + 1
+        while j < hxs.len {
+          other_oids = prof_collect_val_oids(hxs[j], other_oids)
+          j = j + 1
+        }
+      }
+    }
+  }
+
+  // Locate the exact (target_fi, target_si) slot being mutated
+  let mut target_fi = nf - 1
+  let mut target_si = -1
+  let mut hops = 0
+  while (target_fi >= 0) && (hops < 128) {
+    let tf = st0.frames[target_fi]
+    let tscs: list<any> = tf.scopes
+    let mut si = tscs.len - 1
+    while si >= 0 {
+      if tscs[si].vals[target_nm] != none {
+        target_si = si
+        break
+      }
+      si = si - 1
+    }
+    if target_si >= 0 { break }
+    let oid_f: int = tf.clause_owner_id
+    if oid_f >= 0 {
+      target_fi = find_frame_idx_by_id(st0.frames, oid_f)
+      hops = hops + 1
+    } else {
+      break
+    }
+  }
+
+  // Collect oids from all OTHER live variables across all frames
+  let mut fi = 0
+  while fi < nf {
+    let live = prof_compute_frame_live_vars(by_frame[fi])
+    let f = st0.frames[fi]
+    let scs: list<any> = f.scopes
+    for vname in keys(live) {
+      let mut si = scs.len - 1
+      while si >= 0 {
+        let vv = scs[si].vals[vname]
+        if vv != none {
+          if !(((fi == target_fi) && (si == target_si)) && (vname == target_nm)) {
+            other_oids = prof_collect_val_oids(vv, other_oids)
+          }
+          break
+        }
+        si = si - 1
+      }
+    }
+    fi = fi + 1
+  }
+
+  let mut cl_list: int = st0.prof_cow_list
+  let mut cl_rec: int = st0.prof_cow_rec
+  for sp in spine {
+    if other_oids[str(sp.oid)] ?? false {
+      if str(sp.kind) == "list" { cl_list = cl_list + 1 }
+      else if str(sp.kind) == "rec" { cl_rec = cl_rec + 1 }
+    }
+  }
+
+  let rr = prof_retag_spine(new_root, segs, 0, stop_depth, st0.next_oid)
+  {
+    state: { ...st0, prof_cow_list: cl_list, prof_cow_rec: cl_rec, next_oid: rr.next_oid },
+    root: rr.val
+  }
+}
+
+fn find_frame_idx_by_id(frames: list<any>, fid: int) -> int {
+  let mut i = frames.len - 1
+  while i >= 0 {
+    if frames[i].id == fid {
+      ret i
+    }
+    i = i - 1
+  }
+  -1
+}
+
+fn env_get(frames: list<any>, name: str) -> any {
+  if frames.len == 0 { ret { found: false, val: iv_none() } }
+  let mut fi = frames.len - 1
+  let mut hops = 0
+  while (fi >= 0) && (hops < 128) {
+    let f = frames[fi]
+    let scs: list<any> = f.scopes
+    let mut si = scs.len - 1
+    while si >= 0 {
+      let v = scs[si].vals[name]
+      if v != none {
+        ret { found: true, val: v }
+      }
+      si = si - 1
+    }
+    let owner_id: int = f.clause_owner_id
+    if owner_id >= 0 {
+      fi = find_frame_idx_by_id(frames, owner_id)
+      hops = hops + 1
+    } else {
+      break
+    }
+  }
+  { found: false, val: iv_none() }
+}
+
+fn env_set(frames0: list<any>, name: str, new_val: IVal, require_mut: bool) -> any {
+  let mut frames = frames0
+  if frames.len == 0 {
+    ret { ok: false, code: "NAM001", msg: f"undefined variable '{name}'", frames: frames }
+  }
+  let mut fi = frames.len - 1
+  let mut hops = 0
+  while (fi >= 0) && (hops < 128) {
+    let f = frames[fi]
+    let scs: list<any> = f.scopes
+    let mut si = scs.len - 1
+    while si >= 0 {
+      if scs[si].vals[name] != none {
+        if require_mut && !(scs[si].muts[name] ?? false) {
+          ret { ok: false, code: "MUT001", msg: f"cannot mutate immutable variable '{name}'", frames: frames }
+        }
+        let mut new_vals: map<str, IVal> = { ...scs[si].vals }
+        new_vals[name] = new_val
+        let mut new_scs: list<any> = scs
+        new_scs[si] = { vals: new_vals, muts: scs[si].muts }
+        frames[fi] = { ...f, scopes: new_scs }
+        ret { ok: true, code: "", msg: "", frames: frames }
+      }
+      si = si - 1
+    }
+    let owner_id: int = f.clause_owner_id
+    if owner_id >= 0 {
+      fi = find_frame_idx_by_id(frames, owner_id)
+      hops = hops + 1
+    } else {
+      break
+    }
+  }
+  { ok: false, code: "NAM001", msg: f"undefined variable '{name}'", frames: frames }
+}
+
+fn env_bind_top(frames0: list<any>, name: str, val: IVal, is_mut: bool) -> list<any> {
+  let mut frames = frames0
+  let fi = frames.len - 1
+  let f = frames[fi]
+  let mut scs: list<any> = f.scopes
+  let si = scs.len - 1
+  let mut new_vals: map<str, IVal> = { ...scs[si].vals }
+  let mut new_muts: map<str, bool> = { ...scs[si].muts }
+  new_vals[name] = val
+  new_muts[name] = is_mut
+  scs[si] = { vals: new_vals, muts: new_muts }
+  frames[fi] = { ...f, scopes: scs }
+  frames
+}
+
+fn env_push_scope(frames0: list<any>) -> list<any> {
+  let mut frames = frames0
+  let fi = frames.len - 1
+  let f = frames[fi]
+  let mut scs: list<any> = f.scopes
+  scs.push({ vals: {}, muts: {} })
+  frames[fi] = { ...f, scopes: scs }
+  frames
+}
+
+fn env_pop_scope(frames0: list<any>) -> list<any> {
+  let mut frames = frames0
+  if frames.len == 0 { ret frames }
+  let fi = frames.len - 1
+  let f = frames[fi]
+  let mut scs: list<any> = f.scopes
+  if scs.len > 1 {
+    let _ = scs.pop()
+  }
+  frames[fi] = { ...f, scopes: scs }
+  frames
+}
+
+fn env_restore_scope_depth(frames0: list<any>, depth: int) -> list<any> {
+  let mut frames = frames0
+  if frames.len == 0 { ret frames }
+  let fi = frames.len - 1
+  let f = frames[fi]
+  let scs: list<any> = f.scopes
+  if (depth >= 1) && (scs.len > depth) {
+    frames[fi] = { ...f, scopes: scs[0..depth] }
+  }
+  frames
+}
+
+fn env_snapshot(frames: list<any>) -> map<str, IVal> {
+  let mut chain: list<int> = []
+  let mut fi = frames.len - 1
+  let mut hops = 0
+  while (fi >= 0) && (hops < 128) {
+    chain.push(fi)
+    let owner_id: int = frames[fi].clause_owner_id
+    if owner_id >= 0 {
+      fi = find_frame_idx_by_id(frames, owner_id)
+      hops = hops + 1
+    } else {
+      break
+    }
+  }
+  let mut out: map<str, IVal> = {}
+  let mut ci = chain.len - 1
+  while ci >= 0 {
+    let f = frames[chain[ci]]
+    for sc in f.scopes {
+      let vs: map<str, IVal> = sc.vals
+      for k in keys(vs) {
+        out[k] = vs[k]
+      }
+    }
+    ci = ci - 1
+  }
+  out
+}
+
+fn env_summary_map(frames: list<any>) -> map<str, any> {
+  let snap = env_snapshot(frames)
+  let mut out: map<str, any> = {}
+  for k in keys(snap) {
+    out[k] = ival_compact_summary(snap[k])
+  }
+  out
+}
+
+fn trace_matches_cell(tcfg: any, cell_name: str) -> bool {
+  if tcfg == none { ret false }
+  let fc = tcfg["cell"]
+  if (fc == none) || (str(fc) == "") { ret true }
+  str(fc) == cell_name
+}
+
+fn trace_watch_empty(tcfg: any) -> bool {
+  let w = tcfg["watch"]
+  if w == none { ret true }
+  keys(w).len == 0
+}
+
+fn trace_watch_has(tcfg: any, name: str) -> bool {
+  let w = tcfg["watch"]
+  if w == none { ret false }
+  w[name] ?? false
+}
+
+fn trace_push(st0: any, kind: str, cell_name: str, line: any, label: any, val: any) -> any {
+  let tcfg = st0.trace_cfg
+  if tcfg == none { ret st0 }
+  let max_ev: int = tcfg["max_events"] ?? 50
+  let seen = st0.trace_seen + 1
+  let mut evs: list<any> = st0.trace_events
+  if evs.len < max_ev {
+    let mut ev: map<str, any> = { seq: seen, kind: kind, cell: cell_name, val: val }
+    if line != none { ev["line"] = line }
+    if label != none { ev["label"] = label }
+    evs.push(ev)
+  }
+  { ...st0, trace_seen: seen, trace_events: evs }
+}
+
+fn trace_on_cell_enter(st: any, cell_name: str, inputs: map<str, IVal>) -> any {
+  let tcfg = st.trace_cfg
+  if tcfg == none { ret st }
+  if !trace_matches_cell(tcfg, cell_name) || (tcfg["line"] != none) { ret st }
+  let w_empty = trace_watch_empty(tcfg)
+  let mut obj: map<str, any> = {}
+  for k in keys(inputs) {
+    if w_empty || trace_watch_has(tcfg, k) {
+      obj[k] = ival_compact_summary(inputs[k])
+    }
+  }
+  if !w_empty && (keys(obj).len == 0) { ret st }
+  trace_push(st, "cell_enter", cell_name, none, none, obj)
+}
+
+fn trace_on_cell_exit(st: any, cell_name: str, out_val: IVal) -> any {
+  let tcfg = st.trace_cfg
+  if tcfg == none { ret st }
+  if !trace_matches_cell(tcfg, cell_name) || (tcfg["line"] != none) { ret st }
+  let w_empty = trace_watch_empty(tcfg)
+  if !w_empty {
+    if out_val.t == "rec" {
+      let m: map<str, IVal> = out_val.v
+      let mut obj: map<str, any> = {}
+      for k in keys(m) {
+        if trace_watch_has(tcfg, k) {
+          obj[k] = ival_compact_summary(m[k])
+        }
+      }
+      if keys(obj).len > 0 {
+        ret trace_push(st, "cell_exit", cell_name, none, none, obj)
+      }
+    }
+    ret st
+  }
+  trace_push(st, "cell_exit", cell_name, none, none, ival_compact_summary(out_val))
+}
+
+fn trace_on_let(st: any, cell_name: str, line: int, var_name: str, val: IVal) -> any {
+  let tcfg = st.trace_cfg
+  if tcfg == none { ret st }
+  if !trace_matches_cell(tcfg, cell_name) || (tcfg["line"] != none) { ret st }
+  if !trace_watch_empty(tcfg) && !trace_watch_has(tcfg, var_name) { ret st }
+  trace_push(st, "let", cell_name, line, var_name, ival_compact_summary(val))
+}
+
+fn trace_on_pipe(st: any, cell_name: str, line: int, label: str, val: IVal) -> any {
+  let tcfg = st.trace_cfg
+  if tcfg == none { ret st }
+  if (!trace_matches_cell(tcfg, cell_name) || (tcfg["line"] != none)) || !trace_watch_empty(tcfg) { ret st }
+  let short_lbl = if label.len > 48 { txt.slice(text: label, start: 0, end: 48) } else { label }
+  trace_push(st, "pipe", cell_name, line, short_lbl, ival_compact_summary(val))
+}
+
+fn trace_on_stmt_line(st: any, cell_name: str, line: int) -> any {
+  let tcfg = st.trace_cfg
+  if tcfg == none { ret st }
+  let bp = tcfg["line"]
+  if (bp == none) || !trace_matches_cell(tcfg, cell_name) { ret st }
+  if line != bp { ret st }
+  let snap = env_snapshot(st.frames)
+  let w_empty = trace_watch_empty(tcfg)
+  let mut locs: map<str, any> = {}
+  for k in keys(snap) {
+    if w_empty || trace_watch_has(tcfg, k) {
+      locs[k] = ival_compact_summary(snap[k])
+    }
+  }
+  if !w_empty && (keys(locs).len == 0) { ret st }
+  trace_push(st, "breakpoint", cell_name, line, none, locs)
+}
+
+fn make_fault(st: any, code: str, line: int, msg: str, detail: any, hint: any) -> any {
+  let cell_name = if st.frames.len > 0 { str(st.frames[st.frames.len - 1].unit_name) } else { "" }
+  let use_line = if line > 0 {
+    line
+  } else if st.frames.len > 0 {
+    st.frames[st.frames.len - 1].last_line
+  } else {
+    0
+  }
+  let locs = if st.frames.len > 0 { env_summary_map(st.frames) } else { {} }
+  let f = {
+    ok: false,
+    code: code,
+    cell: cell_name,
+    line: use_line,
+    msg: msg,
+    detail: detail,
+    locals: locs,
+    committed_ops: st.committed_ops,
+    hint: hint
+  }
+  { ...st, mode: "fault", fault: f }
+}
+
+fn is_hof_builtin(name: str) -> bool {
+  match name {
+    "map" => true,
+    "flat_map" => true,
+    "filter_map" => true,
+    "filter" => true,
+    "fold" => true,
+    "any" => true,
+    "all" => true,
+    "find" => true,
+    "group_by" => true,
+    "sort_by" => true,
+    _ => false
+  }
+}
+
+fn sort_keyed_ivals(items0: list<any>, desc: bool) -> list<IVal> {
+  let n = items0.len
+  if n <= 1 {
+    let mut single: list<IVal> = []
+    for it in items0 { single.push(it.v) }
+    ret single
+  }
+  let mut arr: list<any> = items0
+  let mut width = 1
+  while width < n {
+    let mut next: list<any> = []
+    let mut left = 0
+    while left < n {
+      let mid = if (left + width) < n { left + width } else { n }
+      let right = if (left + (width * 2)) < n { left + (width * 2) } else { n }
+      let mut i = left
+      let mut j = mid
+      while (i < mid) && (j < right) {
+        let c = ival_cmp(arr[i].k, arr[j].k)
+        let take_left = if desc { c >= 0 } else { c <= 0 }
+        if take_left {
+          next.push(arr[i])
+          i = i + 1
+        } else {
+          next.push(arr[j])
+          j = j + 1
+        }
+      }
+      while i < mid {
+        next.push(arr[i])
+        i = i + 1
+      }
+      while j < right {
+        next.push(arr[j])
+        j = j + 1
+      }
+      left = left + (width * 2)
+    }
+    arr = next
+    width = width * 2
+  }
+  let mut out: list<IVal> = []
+  for it in arr {
+    out.push(it.v)
+  }
+  out
+}
+
+fn relocate_ctrl(saved: list<any>, frame_delta: int) -> list<any> {
+  if frame_delta == 0 { ret saved }
+  let mut out: list<any> = []
+  for k in saved {
+    let kk = str(k.k)
+    if ((((kk == "KHandle") || (kk == "KOrElse")) || (kk == "KFor")) || (kk == "KWhile")) || ((kk == "KFnBoundary") || (kk == "KUnitBoundary")) {
+      out.push({ ...k, frame_depth: k.frame_depth + frame_delta })
+    } else if kk == "KClauseBoundary" {
+      out.push({ ...k, frame_depth: k.frame_depth + frame_delta })
+    } else {
+      out.push(k)
+    }
+  }
+  out
+}
+
+fn check_boundary_val(st: any, val: IVal, unit_name: str) -> any {
+  if ival_contains_cont(val) {
+    ret { ok: false, code: "EFF003", msg: "effect continuation cannot cross isolation boundary or be serialized", hint: "effect continuations cannot cross cell/wire isolation boundaries" }
+  }
+  if ival_contains_handle(val) {
+    ret { ok: false, code: "ISO005", msg: "opaque handle cannot be serialized or cross isolation boundary", hint: "handles are confined to the owning cell and cannot cross cell/wire boundaries" }
+  }
+  if st.any_closure && ival_contains_closure(val) {
+    ret { ok: false, code: "ISO004", msg: "cannot return closure across cell/wire boundary", hint: "cells and wires exchange pure data values only" }
+  }
+  { ok: true, code: "", msg: "", hint: none }
+}
+
+fn build_caps_map(caps_ast: any) -> map<str, bool> {
+  let mut m: map<str, bool> = {}
+  for c in caps_ast ?? [] {
+    m[str(c[0])] = true
+  }
+  m
+}
+
+fn is_fallible_ty(ty: any, mod_key: str, idx: any) -> bool {
+  if ty == none { ret false }
+  let qt = qualify_ty_in_mod(ty, mod_key, idx.scopes, {})
+  let resolved = q_resolve_ty(qt, idx)
+  ty_tag(resolved) == "Fallible"
+}
+
+fn mk_base_state(prog: any, cfg0: any) -> any {
+  let dcfg = vm_default_config()
+  let cfg = if cfg0 == none { dcfg } else { { ...dcfg, ...cfg0 } }
+  let max_steps: int = cfg.max_steps
+  let max_depth: int = cfg.max_depth
+  {
+    prog: prog,
+    cfg: cfg,
+    mock_store: cfg.mock_store,
+    mode: "deliver",
+    cur_expr: none,
+    cur_stmt: none,
+    cur_val: iv_none(),
+    prop_code: "",
+    prop_detail: none,
+    frames: [],
+    ctrl: [],
+    next_frame_id: 1,
+    next_handler_id: 1,
+    next_cont_id: 1,
+    live_handlers: {},
+    conts: {},
+    steps_used: 0,
+    steps_rem: max_steps,
+    max_depth: max_depth,
+    committed_ops: 0,
+    ops_counts: {},
+    captured_ops: [],
+    any_closure: false,
+    active_wires: {},
+    trace_cfg: cfg.trace,
+    trace_events: [],
+    trace_seen: 0,
+    prof_on: cfg.profile ?? false,
+    prof_fns: {},
+    prof_ops: {},
+    prof_fn_stack: [],
+    prof_cow_list: 0,
+    prof_cow_rec: 0,
+    next_oid: 1,
+    pending_host: none,
+    fault: none
+  }
+}
+
+fn push_unit_enter(st0: any, unit_kind: str, unit_entry: any, provided: map<str, IVal>, is_top: bool, line: int) -> any {
+  let mut st = tick_step(st0)
+  if str(st.mode) == "fault" { ret st }
+  let uname = str(unit_entry.name)
+  let mod_key = str(unit_entry.mod)
+  let decl = unit_entry.decl
+  if unit_kind == "wire" {
+    if st.active_wires[f"{mod_key}::{uname}"] ?? false {
+      ret make_fault(st, "WIR001", line, f"wire cycle detected invoking '{uname}'", none, none)
+    }
+  }
+  if st.frames.len >= st.max_depth {
+    ret make_fault(st, "VM004", line, f"maximum call depth ({st.max_depth}) exceeded calling '{uname}'", none, "check for infinite recursion")
+  }
+  for pk in keys(provided) {
+    let chk = check_boundary_val(st, provided[pk], uname)
+    if !chk.ok {
+      ret make_fault(st, chk.code, line, chk.msg, none, chk.hint)
+    }
+  }
+  let mut aw: map<str, bool> = { ...st.active_wires }
+  if unit_kind == "wire" {
+    aw[f"{mod_key}::{uname}"] = true
+  }
+  let fid = st.next_frame_id
+  let caps = if unit_kind == "cell" { build_caps_map(decl["caps"]) } else { {} }
+  let body_blk = if unit_kind == "cell" { decl.run } else { decl.body }
+  let frame = {
+    id: fid,
+    unit_name: uname,
+    mod: mod_key,
+    scope: unit_kind,
+    caps: caps,
+    scopes: [{ vals: {}, muts: {} }],
+    clause_owner_id: -1,
+    clause_hid: -1,
+    is_closure: false,
+    last_line: span_line(decl)
+  }
+  let mut frames: list<any> = st.frames
+  let frame_depth = frames.len
+  frames.push(frame)
+  let mut ctrl: list<any> = st.ctrl
+  ctrl.push({
+    k: "KUnitBoundary",
+    unit_name: uname,
+    unit_kind: unit_kind,
+    mod: mod_key,
+    outputs: decl.outputs ?? [],
+    frame_depth: frame_depth,
+    is_top: is_top
+  })
+  ctrl.push({
+    k: "KInitInputs",
+    unit_name: uname,
+    unit_kind: unit_kind,
+    mod: mod_key,
+    specs: decl.inputs ?? [],
+    idx: 0,
+    provided: provided,
+    bound: {},
+    body: body_blk,
+    waiting_default: false,
+    cur_spec: none,
+    frame_depth: frame_depth,
+    is_top: is_top,
+    line: line
+  })
+  st = prof_enter(st, f"{unit_kind}:{mod_key}::{uname}", uname, unit_kind)
+  st = { ...st, active_wires: aw, next_frame_id: fid + 1, frames: frames, ctrl: ctrl, mode: "deliver", cur_val: iv_none() }
+  st
+}
+
+fn vm_init_unit(prog: any, unit_name0: str, inputs_rec: map<str, IVal>, cfg: any) -> any {
+  let st = mk_base_state(prog, cfg)
+  let entry_sc = prog.idx.scopes[prog.entry]
+  if entry_sc == none {
+    ret make_fault(st, "MOD001", 0, f"entry module '{prog.entry}' not found", none, none)
+  }
+  let uname = if unit_name0 == "" { str(prog.default_unit) } else { unit_name0 }
+  if uname == "" {
+    ret make_fault(st, "CAL001", 0, "no entry cell or wire found in module", none, none)
+  }
+  let w = entry_sc.wires[uname]
+  if w != none {
+    ret push_unit_enter(st, "wire", w, inputs_rec, true, 0)
+  }
+  let c = entry_sc.cells[uname]
+  if c != none {
+    ret push_unit_enter(st, "cell", c, inputs_rec, true, 0)
+  }
+  make_fault(st, "CAL001", 0, f"unknown cell or wire '{uname}'", none, none)
+}
+
+fn vm_init_fn(prog: any, fn_name: str, pos_args: list<IVal>, named_args: any, cfg: any) -> any {
+  let mut st = mk_base_state(prog, cfg)
+  let entry_sc = prog.idx.scopes[prog.entry]
+  if entry_sc == none {
+    ret make_fault(st, "MOD001", 0, f"entry module '{prog.entry}' not found", none, none)
+  }
+  let fe = entry_sc.fns[fn_name]
+  if fe == none {
+    ret make_fault(st, "CAL001", 0, f"unknown fn '{fn_name}'", none, none)
+  }
+  let decl = fe.decl
+  if decl["extern_spec"] != none {
+    ret make_fault(st, "ISO003", 0, f"pure fn '{fn_name}' cannot invoke @extern directly", none, none)
+  }
+  let mod_key = str(fe.mod)
+  let params: list<any> = decl.params ?? []
+  let mut vals: map<str, IVal> = {}
+  let mut muts: map<str, bool> = {}
+  if named_args != none {
+    let nm: map<str, IVal> = named_args
+    for p in params {
+      let pn = str(p[0])
+      let pty = p[1]
+      let qt = qualify_ty_in_mod(pty, mod_key, prog.idx.scopes, {})
+      let av = nm[pn]
+      if av == none {
+        if ty_tag(q_resolve_ty(qt, prog.idx)) == "Optional" {
+          vals[pn] = iv_none()
+          muts[pn] = false
+          continue
+        }
+        ret make_fault(st, "IN003", 0, f"missing required parameter '{pn}' for fn '{fn_name}'", none, none)
+      }
+      let cr = coerce_ival(av, qt, prog.idx.canon_types, pn)
+      if !cr.ok {
+        ret make_fault(st, "IN003", 0, cr.msg, none, none)
+      }
+      vals[pn] = cr.val
+      muts[pn] = false
+    }
+  } else {
+    if pos_args.len > params.len {
+      ret make_fault(st, "IN003", 0, f"fn '{fn_name}' expects {params.len} argument(s), got {pos_args.len}", none, none)
+    }
+    let mut i = 0
+    while i < params.len {
+      let pn = str(params[i][0])
+      let pty = params[i][1]
+      let qt = qualify_ty_in_mod(pty, mod_key, prog.idx.scopes, {})
+      if i >= pos_args.len {
+        if ty_tag(q_resolve_ty(qt, prog.idx)) == "Optional" {
+          vals[pn] = iv_none()
+          muts[pn] = false
+          i = i + 1
+          continue
+        }
+        ret make_fault(st, "IN003", 0, f"fn '{fn_name}' expects {params.len} argument(s), got {pos_args.len}", none, none)
+      }
+      let cr = coerce_ival(pos_args[i], qt, prog.idx.canon_types, pn)
+      if !cr.ok {
+        ret make_fault(st, "IN003", 0, cr.msg, none, none)
+      }
+      vals[pn] = cr.val
+      muts[pn] = false
+      i = i + 1
+    }
+  }
+  let fid = st.next_frame_id
+  let frame = {
+    id: fid,
+    unit_name: fn_name,
+    mod: mod_key,
+    scope: "fn",
+    caps: {},
+    scopes: [{ vals: vals, muts: muts }],
+    clause_owner_id: -1,
+    clause_hid: -1,
+    is_closure: false,
+    last_line: span_line(decl)
+  }
+  let mut frames: list<any> = [frame]
+  let fallible_ret = is_fallible_ty(decl.ret_ty, mod_key, prog.idx)
+  let mut ctrl: list<any> = [
+    { k: "KFnBoundary", frame_depth: 0, is_fallible: fallible_ret, is_top: true, mod: mod_key, unit_name: fn_name },
+    { k: "KBlock", phase: "stmt", stmts: decl.body.stmts ?? [], idx: 0, tail: decl.body.tail, pushed_scope: false }
+  ]
+  st = tick_step(st)
+  if str(st.mode) == "fault" { ret st }
+  st = prof_enter(st, f"fn:{mod_key}::{fn_name}", fn_name, "fn")
+  st = { ...st, next_frame_id: fid + 1, frames: frames, ctrl: ctrl, mode: "deliver", cur_val: iv_none() }
+  st
+}
+
+fn vm_get_report(st: any) -> any {
+  let seen: int = st.trace_seen
+  let kept = (st.trace_events ?? []).len
+  let trunc = if seen > kept { seen - kept } else { 0 }
+  {
+    steps: st.steps_used,
+    committed_ops: st.committed_ops,
+    ops_counts: st.ops_counts,
+    captured_ops: st.captured_ops,
+    trace_events: st.trace_events,
+    trace_total_seen: seen,
+    trace_truncated: trunc,
+    profile_data: {
+      cow_list_clones: st.prof_cow_list ?? 0,
+      cow_record_clones: st.prof_cow_rec ?? 0,
+      fns: st.prof_fns ?? {},
+      ops: st.prof_ops ?? {}
+    }
+  }
+}
+
+fn start_call(st0: any, callee_e: any, type_arg: any, type_args: list<any>, raw_args: list<any>, piped: any, line: int) -> any {
+  let mut st = st0
+  let cur_f = st.frames[st.frames.len - 1]
+  let mod_key = str(cur_f.mod)
+  let sc = st.prog.idx.scopes[mod_key]
+  let ctag = expr_tag(callee_e)
+
+  let mut ckind = "dyn"
+  let mut tinfo: any = none
+
+  if ctag == "Ident" {
+    let nm = str(callee_e.kind["Ident"])
+    let lv = env_get(st.frames, nm)
+    if !lv.found {
+      if is_pure_builtin(nm) {
+        ckind = "builtin"
+        tinfo = { name: nm }
+      } else if (sc != none) && (sc.fns[nm] != none) {
+        let fe = sc.fns[nm]
+        if fe.decl["extern_spec"] != none {
+          ckind = "extern"
+          tinfo = fe
+        } else {
+          ckind = "fn"
+          tinfo = fe
+        }
+      } else if (sc != none) && (sc.cells[nm] != none) {
+        ckind = "cell"
+        tinfo = sc.cells[nm]
+      } else if (sc != none) && (sc.wires[nm] != none) {
+        ckind = "wire"
+        tinfo = sc.wires[nm]
+      } else {
+        ret make_fault(st, "CAL001", line, f"unknown callee '{nm}'", none, none)
+      }
+    }
+  } else if ctag == "Field" {
+    let fv = callee_e.kind["Field"]
+    let t_e = fv.target
+    let fname = str(fv.field)
+    if expr_tag(t_e) == "Ident" {
+      let obj = str(t_e.kind["Ident"])
+      let lv = env_get(st.frames, obj)
+      if !lv.found {
+        if (sc != none) && (sc.effects[obj] != none) {
+          let ee = sc.effects[obj]
+          let op_spec = ee.ops[fname]
+          if op_spec == none {
+            ret make_fault(st, "EFF001", line, f"unknown effect operation '{obj}.{fname}'", none, none)
+          }
+          ckind = "effect"
+          tinfo = { eff_canon: ee.canon, eff_name: obj, op_name: fname, params: op_spec.params }
+        } else if (sc != none) && (sc.tagged_enums[obj] ?? false) {
+          ckind = "variant"
+          tinfo = { enum_name: obj, variant: fname }
+        } else if is_builtin_pack(obj) || (st.cfg.sidecars[obj] != none) {
+          ckind = "pack"
+          tinfo = { pack: obj, op: fname }
+        }
+      }
+    }
+  }
+
+  let mut ctrl: list<any> = st.ctrl
+  if ckind == "dyn" {
+    ctrl.push({
+      k: "KCallEval",
+      phase: "callee",
+      callee_kind: "dyn",
+      target_info: none,
+      callee_val: iv_none(),
+      raw_args: raw_args,
+      idx: 0,
+      eval_args: [],
+      piped: piped,
+      type_arg: type_arg,
+      type_args: type_args,
+      line: line
+    })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: callee_e }
+  }
+  if raw_args.len == 0 {
+    ctrl.push({
+      k: "KCallEval",
+      phase: "invoke",
+      callee_kind: ckind,
+      target_info: tinfo,
+      callee_val: iv_none(),
+      raw_args: raw_args,
+      idx: 0,
+      eval_args: [],
+      piped: piped,
+      type_arg: type_arg,
+      type_args: type_args,
+      line: line
+    })
+    ret { ...st, ctrl: ctrl, mode: "deliver", cur_val: iv_none() }
+  }
+  ctrl.push({
+    k: "KCallEval",
+    phase: "arg",
+    callee_kind: ckind,
+    target_info: tinfo,
+    callee_val: iv_none(),
+    raw_args: raw_args,
+    idx: 0,
+    eval_args: [],
+    piped: piped,
+    type_arg: type_arg,
+    type_args: type_args,
+    line: line
+  })
+  { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: raw_args[0].value }
+}
+
+fn invoke_closure_val(st0: any, cd: any, arg_vals: list<IVal>, line: int) -> any {
+  let mut st = tick_step(st0)
+  if str(st.mode) == "fault" { ret st }
+  if st.frames.len >= st.max_depth {
+    ret make_fault(st, "VM004", line, f"maximum call depth ({st.max_depth}) exceeded calling closure", none, "check for infinite recursion")
+  }
+  let cparams: list<str> = cd.params
+  let mut vals: map<str, IVal> = { ...cd.env }
+  let mut muts: map<str, bool> = {}
+  let mut i = 0
+  while i < cparams.len {
+    let pn = cparams[i]
+    if i < arg_vals.len {
+      vals[pn] = arg_vals[i]
+    } else {
+      vals[pn] = iv_none()
+    }
+    muts[pn] = false
+    i = i + 1
+  }
+  let caller_scope = if st.frames.len > 0 { str(st.frames[st.frames.len - 1].scope) } else { "fn" }
+  let caller_caps = if st.frames.len > 0 { st.frames[st.frames.len - 1].caps } else { {} }
+  let fid = st.next_frame_id
+  let frame = {
+    id: fid,
+    unit_name: str(cd.unit),
+    mod: str(cd.mod),
+    scope: caller_scope,
+    caps: caller_caps,
+    scopes: [{ vals: vals, muts: muts }],
+    clause_owner_id: -1,
+    clause_hid: -1,
+    is_closure: true,
+    last_line: line
+  }
+  let mut frames: list<any> = st.frames
+  let fdepth = frames.len
+  frames.push(frame)
+  let mut ctrl: list<any> = st.ctrl
+  ctrl.push({ k: "KFnBoundary", frame_depth: fdepth, is_fallible: false, is_top: false, mod: str(cd.mod), unit_name: str(cd.unit) })
+  let cd_line: int = cd["line"] ?? 0
+  let lname = if cd_line > 0 { f"<lambda:L{cd_line}>" } else { "<lambda>" }
+  st = prof_enter(st, f"lambda:{cd.mod}:{cd_line}", lname, "lambda")
+  { ...st, next_frame_id: fid + 1, frames: frames, ctrl: ctrl, mode: "eval_expr", cur_expr: cd.body }
+}
+
+fn invoke_fn_decl(st0: any, fe: any, eval_args: list<any>, piped: any, line: int) -> any {
+  let mut st = tick_step(st0)
+  if str(st.mode) == "fault" { ret st }
+  if st.frames.len >= st.max_depth {
+    ret make_fault(st, "VM004", line, f"maximum call depth ({st.max_depth}) exceeded calling '{fe.name}'", none, "check for infinite recursion")
+  }
+  let decl = fe.decl
+  let pnames: list<str> = fe.params
+  let mut vals: map<str, IVal> = {}
+  let mut muts: map<str, bool> = {}
+  if (piped != none) && (pnames.len > 0) {
+    vals[pnames[0]] = piped
+    muts[pnames[0]] = false
+  }
+  let mut pos_vals: list<IVal> = []
+  for a in eval_args {
+    if a.name != none {
+      vals[str(a.name)] = a.val
+      muts[str(a.name)] = false
+    } else {
+      pos_vals.push(a.val)
+    }
+  }
+  let mut pi = 0
+  for pv in pos_vals {
+    while (pi < pnames.len) && (vals[pnames[pi]] != none) {
+      pi = pi + 1
+    }
+    if pi < pnames.len {
+      vals[pnames[pi]] = pv
+      muts[pnames[pi]] = false
+      pi = pi + 1
+    }
+  }
+  for pn in pnames {
+    if vals[pn] == none {
+      ret make_fault(st, "ARG_ERR", line, f"missing required argument '{pn}' for fn '{fe.name}'", none, none)
+    }
+  }
+  let fid = st.next_frame_id
+  let mod_key = str(fe.mod)
+  let frame = {
+    id: fid,
+    unit_name: str(fe.name),
+    mod: mod_key,
+    scope: "fn",
+    caps: {},
+    scopes: [{ vals: vals, muts: muts }],
+    clause_owner_id: -1,
+    clause_hid: -1,
+    is_closure: false,
+    last_line: span_line(decl)
+  }
+  let mut frames: list<any> = st.frames
+  let fdepth = frames.len
+  frames.push(frame)
+  let fallible_ret = is_fallible_ty(decl.ret_ty, mod_key, st.prog.idx)
+  let mut ctrl: list<any> = st.ctrl
+  ctrl.push({ k: "KFnBoundary", frame_depth: fdepth, is_fallible: fallible_ret, is_top: false, mod: mod_key, unit_name: str(fe.name) })
+  ctrl.push({ k: "KBlock", phase: "stmt", stmts: decl.body.stmts ?? [], idx: 0, tail: decl.body.tail, pushed_scope: false })
+  st = prof_enter(st, f"fn:{mod_key}::{fe.name}", str(fe.name), "fn")
+  { ...st, next_frame_id: fid + 1, frames: frames, ctrl: ctrl, mode: "deliver", cur_val: iv_none() }
+}
+
+fn check_extern_return(st0: any, val: IVal, symbol: str, ret_ty: any, mod_key: str, line: int) -> any {
+  let st = st0
+  if ret_ty == none {
+    ret { ...st, mode: "deliver", cur_val: val }
+  }
+  let qt = qualify_ty_in_mod(ret_ty, mod_key, st.prog.idx.scopes, {})
+  let resolved = q_resolve_ty(qt, st.prog.idx)
+  if ty_tag(resolved) == "Fallible" {
+    let inner_ty = resolved["Fallible"]
+    if val.t == "err" {
+      let ec = str(val.v.code)
+      if is_hard_fault_code(ec) {
+        let msg = if val.v.detail != none { ival_to_str(val.v.detail) } else { "extern hard error" }
+        ret make_fault(st, ec, line, msg, none, none)
+      }
+      ret { ...st, mode: "deliver", cur_val: val }
+    }
+    if val.t == "ok" {
+      let vr = validate_ival(val.v, inner_ty, st.prog.idx.canon_types, "return")
+      if !vr.ok {
+        ret make_fault(st, "EXT004", line, f"extern symbol '{symbol}' returned invalid type: {vr.msg}", none, none)
+      }
+      ret { ...st, mode: "deliver", cur_val: val }
+    }
+    let vr2 = validate_ival(val, inner_ty, st.prog.idx.canon_types, "return")
+    if !vr2.ok {
+      ret make_fault(st, "EXT004", line, f"extern symbol '{symbol}' returned invalid type: {vr2.msg}", none, none)
+    }
+    ret { ...st, mode: "deliver", cur_val: iv_ok(val) }
+  }
+  if val.t == "err" {
+    let ec = str(val.v.code)
+    if is_hard_fault_code(ec) {
+      let msg = if val.v.detail != none { ival_to_str(val.v.detail) } else { "extern hard error" }
+      ret make_fault(st, ec, line, msg, none, none)
+    }
+    ret make_fault(st, "EXT004", line, f"extern symbol '{symbol}' returned invalid type: non-fallible extern returned err('{ec}')", none, none)
+  }
+  if val.t == "ok" {
+    ret make_fault(st, "EXT004", line, f"extern symbol '{symbol}' returned invalid type: non-fallible extern returned ok(...)", none, none)
+  }
+  let vr3 = validate_ival(val, resolved, st.prog.idx.canon_types, "return")
+  if !vr3.ok {
+    ret make_fault(st, "EXT004", line, f"extern symbol '{symbol}' returned invalid type: {vr3.msg}", none, none)
+  }
+  { ...st, mode: "deliver", cur_val: val }
+}
+
+fn do_perform_effect(st0: any, eff_canon: str, eff_name: str, op_name: str, arg_vals: list<IVal>, line: int) -> any {
+  let mut st = tick_step(st0)
+  if str(st.mode) == "fault" { ret st }
+  let ctrl: list<any> = st.ctrl
+  let mut matched_ci = -1
+  let mut matched_cl: any = none
+  let mut ci = ctrl.len - 1
+  while ci >= 0 {
+    let k = ctrl[ci]
+    let kk = str(k.k)
+    if kk == "KHandle" {
+      for cl in k.clauses {
+        if (str(cl.eff_canon) == eff_canon) && (str(cl.op) == op_name) {
+          matched_ci = ci
+          matched_cl = cl
+          break
+        }
+      }
+      if matched_ci >= 0 { break }
+    }
+    ci = ci - 1
+  }
+  if matched_ci < 0 {
+    ret make_fault(st, "EFF001", line, f"unhandled effect '{eff_name}.{op_name}'", none, "wrap the call in `handle { ... } with { ... }`")
+  }
+  // Guard: cannot suspend across KHof or KUnitBoundary!
+  let mut gi = matched_ci + 1
+  while gi < ctrl.len {
+    let gk = str(ctrl[gi].k)
+    if (gk == "KHof") || (gk == "KUnitBoundary") {
+      ret make_fault(st, "EFF003", line, "cannot suspend effect continuation across builtin HOF or isolation boundary", none, "use a 'for' loop instead of builtin HOF callbacks when performing outer effects, or place 'handle' inside the callback")
+    }
+    gi = gi + 1
+  }
+
+  let kh = ctrl[matched_ci]
+  let body_depth: int = kh.frame_depth
+  let saved_ctrl: list<any> = ctrl[(matched_ci + 1)..ctrl.len]
+  let saved_frames: list<any> = st.frames[body_depth..st.frames.len]
+  let new_ctrl_base: list<any> = ctrl[0..matched_ci]
+  let new_frames: list<any> = st.frames[0..body_depth]
+
+  // Suspend inner root live_handlers
+  let mut live_h: map<str, int> = { ...st.live_handlers }
+  let mut suspended_hids: list<any> = []
+  for sk in saved_ctrl {
+    if (str(sk.k) == "KHandle") && sk.is_root {
+      let shid_s = str(sk.hid)
+      let own = live_h[shid_s]
+      if own != none {
+        suspended_hids.push({ hid: sk.hid, owner_id: own })
+        let _ = live_h.remove(shid_s)
+      }
+    } else if str(sk.k) == "KCleanupHandler" {
+      let shid_s = str(sk.hid)
+      let own = live_h[shid_s]
+      if own != none {
+        suspended_hids.push({ hid: sk.hid, owner_id: own })
+        let _ = live_h.remove(shid_s)
+      }
+    }
+  }
+
+  let cont_id = st.next_cont_id
+  let mut conts: map<str, any> = { ...st.conts }
+  conts[str(cont_id)] = {
+    used: false,
+    hid: kh.hid,
+    handler: kh,
+    orig_body_depth: body_depth,
+    saved_ctrl: saved_ctrl,
+    saved_frames: saved_frames,
+    suspended_hids: suspended_hids
+  }
+  let cont_val = iv_cont(cont_id)
+
+  // Verify owner frame is still live
+  let owner_id: int = kh.owner_frame_id
+  let owner_idx = find_frame_idx_by_id(new_frames, owner_id)
+  if owner_idx < 0 {
+    ret make_fault(st, "EFF003", line, "effect handler owner frame expired", none, none)
+  }
+  let owner_f = new_frames[owner_idx]
+
+  let mut c_vals: map<str, IVal> = {}
+  let mut c_muts: map<str, bool> = {}
+  let cl_params: list<str> = matched_cl.params
+  let mut pi = 0
+  while pi < cl_params.len {
+    let pn = cl_params[pi]
+    if pn != "_" {
+      c_vals[pn] = if pi < arg_vals.len { arg_vals[pi] } else { iv_none() }
+      c_muts[pn] = false
+    }
+    pi = pi + 1
+  }
+  let rname = str(matched_cl.resume)
+  if rname != "_" {
+    c_vals[rname] = cont_val
+    c_muts[rname] = false
+  }
+
+  let fid = st.next_frame_id
+  let clause_frame = {
+    id: fid,
+    unit_name: str(owner_f.unit_name),
+    mod: str(kh.mod),
+    scope: str(owner_f.scope),
+    caps: owner_f.caps,
+    scopes: [{ vals: c_vals, muts: c_muts }],
+    clause_owner_id: owner_id,
+    clause_hid: kh.hid,
+    is_closure: true,
+    last_line: span_line(matched_cl)
+  }
+  let mut frames_after = new_frames
+  let c_fdepth = frames_after.len
+  frames_after.push(clause_frame)
+
+  let mut ctrl_after = new_ctrl_base
+  if kh.is_root {
+    ctrl_after.push({ k: "KCleanupHandler", hid: kh.hid })
+  }
+  ctrl_after.push({ k: "KClauseBoundary", frame_depth: c_fdepth })
+
+  {
+    ...st,
+    next_frame_id: fid + 1,
+    next_cont_id: cont_id + 1,
+    live_handlers: live_h,
+    conts: conts,
+    frames: frames_after,
+    ctrl: ctrl_after,
+    mode: "eval_expr",
+    cur_expr: matched_cl.body
+  }
+}
+
+fn do_resume_cont(st0: any, cont_id: int, resume_val: IVal, line: int) -> any {
+  let mut st = tick_step(st0)
+  if str(st.mode) == "fault" { ret st }
+  let cid_s = str(cont_id)
+  let cdata = st.conts[cid_s]
+  if cdata == none {
+    ret make_fault(st, "EFF002", line, "effect continuation already resumed", none, none)
+  }
+  if cdata.used {
+    ret make_fault(st, "EFF002", line, "effect continuation already resumed", none, none)
+  }
+  let mut conts: map<str, any> = { ...st.conts }
+  conts[cid_s] = { ...cdata, used: true }
+  st = { ...st, conts: conts }
+
+  let hid_s = str(cdata.hid)
+  let cur_owner_id = st.live_handlers[hid_s]
+  if cur_owner_id == none {
+    ret make_fault(st, "EFF003", line, "cannot resume expired effect continuation", none, none)
+  }
+  let saved_frames: list<any> = cdata.saved_frames
+  if (st.frames.len + saved_frames.len) > st.max_depth {
+    ret make_fault(st, "VM004", line, f"maximum call depth ({st.max_depth}) exceeded resuming continuation", none, "check for infinite recursion")
+  }
+
+  let mut live_h: map<str, int> = { ...st.live_handlers }
+  let susp_hids: list<any> = cdata.suspended_hids
+  for sf in saved_frames {
+    let chid: int = sf.clause_hid
+    if chid >= 0 {
+      let chid_s = str(chid)
+      let mut ok_h = live_h[chid_s] != none
+      if !ok_h {
+        for sh in susp_hids {
+          if sh.hid == chid {
+            ok_h = true
+            break
+          }
+        }
+      }
+      if !ok_h {
+        ret make_fault(st, "EFF003", line, "cannot resume continuation whose handler clause expired", none, none)
+      }
+    }
+  }
+  for sh in susp_hids {
+    live_h[str(sh.hid)] = sh.owner_id
+  }
+
+  let new_body_depth = st.frames.len
+  let frame_delta = new_body_depth - cdata.orig_body_depth
+  let reloc_ctrl = relocate_ctrl(cdata.saved_ctrl, frame_delta)
+
+  let kh_reinstalled = { ...cdata.handler, is_root: false, frame_depth: new_body_depth, owner_frame_id: cur_owner_id }
+  let mut ctrl_after: list<any> = st.ctrl
+  ctrl_after.push(kh_reinstalled)
+  for rk in reloc_ctrl {
+    ctrl_after.push(rk)
+  }
+  let mut frames_after: list<any> = st.frames
+  for sf in saved_frames {
+    frames_after.push(sf)
+  }
+
+  {
+    ...st,
+    live_handlers: live_h,
+    frames: frames_after,
+    ctrl: ctrl_after,
+    mode: "deliver",
+    cur_val: resume_val
+  }
+}
+
+fn dispatch_call(st0: any, kf: any) -> any {
+  let mut st = st0
+  let ckind = str(kf.callee_kind)
+  let tinfo = kf.target_info
+  let eval_args: list<any> = kf.eval_args
+  let piped = kf.piped
+  let line: int = kf.line
+
+  if ckind == "builtin" {
+    let bname = str(tinfo.name)
+    let list_explicit = (piped != none) || arg_has_named(eval_args, "items")
+    let second_arg = if list_explicit { arg_get_pos(eval_args, 0) } else { arg_get_pos(eval_args, 1) }
+
+    let is_sum_with_by = (bname == "sum") && ((arg_get_named(eval_args, "by") ?? second_arg) != none)
+    if !is_hof_builtin(bname) && !is_sum_with_by {
+      let br = eval_simple_builtin(bname, eval_args, piped)
+      if !br.ok { ret make_fault(st, br.code, line, br.msg, none, none) }
+      ret { ...st, mode: "deliver", cur_val: br.val }
+    }
+    let lv: any = piped ?? (arg_get_named(eval_args, "items") ?? arg_get_pos(eval_args, 0))
+    if (lv == none) || (lv.t != "list") {
+      ret make_fault(st, "TYP005", line, f"{bname} expects list", none, none)
+    }
+    let xs: list<IVal> = lv.v
+    let mut cl_v: any = none
+    if (bname == "group_by") || ((bname == "sort_by") || (bname == "sum")) {
+      cl_v = arg_get_named(eval_args, "by") ?? second_arg
+    } else if bname == "fold" {
+      cl_v = arg_get_named(eval_args, "fn") ?? second_arg
+    } else {
+      cl_v = arg_get_named(eval_args, "fn") ?? second_arg
+    }
+    if (cl_v == none) || (cl_v.t != "closure") {
+      let ecode = if bname == "fold" { "TYP009" } else if (bname == "group_by") || (bname == "sort_by") { "TYP008" } else { "TYP005" }
+      ret make_fault(st, ecode, line, f"{bname} expects closure", none, none)
+    }
+    let cd = cl_v.v
+    let init_fallible: bool = cd.has_try ?? false
+    let desc_v = arg_get_named(eval_args, "desc")
+    let desc = if (desc_v != none) && (desc_v.t == "bool") { desc_v.v } else { false }
+    let init_val: IVal = if bname == "fold" { arg_get_named(eval_args, "init") ?? iv_none() } else { iv_none() }
+
+    if xs.len == 0 {
+      if bname == "fold" {
+        ret { ...st, mode: "deliver", cur_val: if init_fallible { iv_ok(init_val) } else { init_val } }
+      }
+      if bname == "any" {
+        ret { ...st, mode: "deliver", cur_val: if init_fallible { iv_ok(iv_bool(false)) } else { iv_bool(false) } }
+      }
+      if bname == "all" {
+        ret { ...st, mode: "deliver", cur_val: if init_fallible { iv_ok(iv_bool(true)) } else { iv_bool(true) } }
+      }
+      if bname == "find" {
+        ret { ...st, mode: "deliver", cur_val: if init_fallible { iv_ok(iv_none()) } else { iv_none() } }
+      }
+      if bname == "group_by" {
+        ret { ...st, mode: "deliver", cur_val: if init_fallible { iv_ok(iv_rec({})) } else { iv_rec({}) } }
+      }
+      if bname == "sum" {
+        ret { ...st, mode: "deliver", cur_val: iv_int(0) }
+      }
+      if bname == "sort_by" {
+        ret { ...st, mode: "deliver", cur_val: iv_list([]) }
+      }
+      ret { ...st, mode: "deliver", cur_val: if init_fallible { iv_ok(iv_list([])) } else { iv_list([]) } }
+    }
+
+    let mut ctrl: list<any> = st.ctrl
+    let init_acc: any = if bname == "fold" {
+      init_val
+    } else if bname == "group_by" {
+      {}
+    } else if bname == "sum" {
+      { total_i: 0, total_f: 0.0, is_float: false }
+    } else {
+      []
+    }
+    ctrl.push({
+      k: "KHof",
+      kind: bname,
+      items: xs,
+      idx: 0,
+      closure: cd,
+      acc: init_acc,
+      fallible: init_fallible,
+      desc: desc,
+      frame_depth: st.frames.len,
+      line: line
+    })
+    st = { ...st, ctrl: ctrl }
+    let first_args: list<IVal> = if bname == "fold" { [init_val, xs[0]] } else { [xs[0]] }
+    ret invoke_closure_val(st, cd, first_args, line)
+  }
+
+  if ckind == "fn" {
+    ret invoke_fn_decl(st, tinfo, eval_args, piped, line)
+  }
+
+  if ckind == "extern" {
+    let cur_f = st.frames[st.frames.len - 1]
+    let decl = tinfo.decl
+    let espec = decl.extern_spec
+    let sym = str(espec.symbol)
+    let abi = str(espec.abi)
+    let req_cap = str(espec.cap)
+    if str(cur_f.scope) == "wire" {
+      ret make_fault(st, "ISO002", line, f"wire '{cur_f.unit_name}' cannot invoke @extern symbol '{sym}' (requires cap '{req_cap}')", none, none)
+    }
+    if str(cur_f.scope) == "fn" {
+      ret make_fault(st, "ISO003", line, f"pure fn '{cur_f.unit_name}' cannot invoke @extern symbol '{sym}' (requires cap '{req_cap}')", none, none)
+    }
+    if !cap_allows(cur_f.caps, req_cap) {
+      ret make_fault(st, "CAP001", line, f"cell '{cur_f.unit_name}' lacks capability '{req_cap}' for @extern '{sym}'", none, none)
+    }
+    let pnames: list<str> = tinfo.params
+    let mut bound: map<str, IVal> = {}
+    if (piped != none) && (pnames.len > 0) {
+      bound[pnames[0]] = piped
+    }
+    let mut pos_vals: list<IVal> = []
+    for a in eval_args {
+      if a.name != none {
+        bound[str(a.name)] = a.val
+      } else {
+        pos_vals.push(a.val)
+      }
+    }
+    let mut pi = 0
+    for pv in pos_vals {
+      while (pi < pnames.len) && (bound[pnames[pi]] != none) { pi = pi + 1 }
+      if pi < pnames.len {
+        bound[pnames[pi]] = pv
+        pi = pi + 1
+      }
+    }
+    let mut pairs: list<any> = []
+    let mut arg_list: list<IVal> = []
+    for pn in pnames {
+      let av = bound[pn]
+      if av == none {
+        ret make_fault(st, "ARG_ERR", line, f"missing required argument '{pn}' for @extern '{sym}'", none, none)
+      }
+      let closed_tag = ival_find_closed_handle(av)
+      if closed_tag != none {
+        ret make_fault(st, "EXT002", line, f"use-after-close on handle '{closed_tag}'", none, none)
+      }
+      pairs.push({ name: pn, val: av })
+      arg_list.push(av)
+    }
+    if st.cfg.mock_mode {
+      let mr = mock_invoke_extern(st.mock_store, abi, sym, req_cap, pairs, st.ops_counts, st.captured_ops)
+      st = { ...st, mock_store: mr.store, ops_counts: mr.ops_counts, captured_ops: mr.captured_ops }
+      if !mr.ok {
+        ret make_fault(st, str(mr.code), line, str(mr.msg), none, none)
+      }
+      ret check_extern_return(st, mr.val, sym, decl.ret_ty, str(tinfo.mod), line)
+    }
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KExternCheck", symbol: sym, ret_ty: decl.ret_ty, mod: str(tinfo.mod), line: line })
+    ret {
+      ...st,
+      ctrl: ctrl,
+      mode: "need_host",
+      pending_host: {
+        op: "extern",
+        pack: "extern",
+        op_name: sym,
+        args: bound,
+        meta: { abi: abi, symbol: sym, cap: req_cap, param_names: pnames, arg_list: arg_list }
+      }
+    }
+  }
+
+  if ckind == "pack" {
+    let pack = str(tinfo.pack)
+    let op = str(tinfo.op)
+    let cur_f = st.frames[st.frames.len - 1]
+    let mut spec = pack_op_spec(pack, op)
+    if spec == none {
+      let sc_pack = st.cfg.sidecars[pack]
+      if (sc_pack != none) && (sc_pack.ops[op] != none) {
+        spec = sc_pack.ops[op]
+      }
+    }
+    if spec == none {
+      ret make_fault(st, "CAL001", line, f"unknown pack operation '{pack}.{op}'", none, none)
+    }
+    let is_pure: bool = spec.pure ?? false
+    if !is_pure {
+      let req_cap = str(spec.cap)
+      if str(cur_f.scope) == "wire" {
+        ret make_fault(st, "ISO002", line, f"wire '{cur_f.unit_name}' cannot call side-effecting '{pack}.{op}'", none, none)
+      }
+      if str(cur_f.scope) == "fn" {
+        ret make_fault(st, "ISO003", line, f"pure fn '{cur_f.unit_name}' cannot call side-effecting '{pack}.{op}'", none, none)
+      }
+      if !cap_allows(cur_f.caps, req_cap) {
+        ret make_fault(st, "CAP001", line, f"cell '{cur_f.unit_name}' lacks capability '{req_cap}' for '{pack}.{op}'", none, none)
+      }
+    }
+    let br = bind_pack_args(spec, eval_args, piped)
+    if !br.ok {
+      ret make_fault(st, br.code, line, br.msg, none, none)
+    }
+    let arg_map: map<str, IVal> = br.val
+    st = tick_step(st)
+    if str(st.mode) == "fault" { ret st }
+    st = prof_record_op(st, f"{pack}.{op}")
+    if is_pure {
+      let pr = eval_pure_pack(pack, op, arg_map, kf.type_arg, str(cur_f.mod), st.prog.idx)
+      if !pr.ok { ret make_fault(st, pr.code, line, pr.msg, none, none) }
+      if st.prof_on ?? false {
+        let tr = ival_tag_oids(pr.val, st.next_oid)
+        ret { ...st, next_oid: tr.next_oid, mode: "deliver", cur_val: tr.val }
+      }
+      ret { ...st, mode: "deliver", cur_val: pr.val }
+    }
+    if st.cfg.mock_mode {
+      let mr = mock_invoke_pack(st.mock_store, pack, op, spec, arg_map, st.ops_counts, st.captured_ops)
+      st = { ...st, mock_store: mr.store, ops_counts: mr.ops_counts, captured_ops: mr.captured_ops }
+      if mr.handled {
+        if !mr.ok {
+          ret make_fault(st, str(mr.code), line, str(mr.msg), none, none)
+        }
+        ret { ...st, mode: "deliver", cur_val: mr.val }
+      }
+    }
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KPackAfter", pack: pack, op: op, fallible: spec.fallible, mutating: spec.mutating, line: line })
+    ret {
+      ...st,
+      ctrl: ctrl,
+      mode: "need_host",
+      pending_host: {
+        op: "pack",
+        pack: pack,
+        op_name: op,
+        args: arg_map,
+        meta: { fallible: spec.fallible, mutating: spec.mutating, cap: spec.cap }
+      }
+    }
+  }
+
+  if ckind == "variant" {
+    let vname = str(tinfo.variant)
+    let mut pay: any = piped ?? arg_get_pos(eval_args, 0)
+    if (pay == none) && (eval_args.len > 0) {
+      pay = eval_args[0].val
+    }
+    ret { ...st, mode: "deliver", cur_val: iv_variant(vname, pay) }
+  }
+
+  if ckind == "effect" {
+    let pnames: list<str> = tinfo.params
+    let mut bound: map<str, IVal> = {}
+    if (piped != none) && (pnames.len > 0) {
+      bound[pnames[0]] = piped
+    }
+    let mut pos_vals: list<IVal> = []
+    for a in eval_args {
+      if a.name != none {
+        bound[str(a.name)] = a.val
+      } else {
+        pos_vals.push(a.val)
+      }
+    }
+    let mut pi = 0
+    for pv in pos_vals {
+      while (pi < pnames.len) && (bound[pnames[pi]] != none) { pi = pi + 1 }
+      if pi < pnames.len {
+        bound[pnames[pi]] = pv
+        pi = pi + 1
+      }
+    }
+    let mut ordered: list<IVal> = []
+    for pn in pnames {
+      ordered.push(bound[pn] ?? iv_none())
+    }
+    ret do_perform_effect(st, str(tinfo.eff_canon), str(tinfo.eff_name), str(tinfo.op_name), ordered, line)
+  }
+
+  if (ckind == "cell") || (ckind == "wire") {
+    let cur_f = st.frames[st.frames.len - 1]
+    if str(cur_f.scope) != "wire" {
+      ret make_fault(st, "ISO001", line, f"runtime isolation violation: '{cur_f.unit_name}' cannot invoke {ckind} '{tinfo.name}'", none, none)
+    }
+    let mut named: map<str, IVal> = {}
+    let in_specs: list<any> = tinfo.inputs ?? []
+    if (piped != none) && (in_specs.len > 0) {
+      named[str(in_specs[0].name)] = piped
+    }
+    let mut pos_vals: list<IVal> = []
+    for a in eval_args {
+      if a.name != none {
+        named[str(a.name)] = a.val
+      } else {
+        pos_vals.push(a.val)
+      }
+    }
+    let mut pi = 0
+    for pv in pos_vals {
+      while (pi < in_specs.len) && (named[str(in_specs[pi].name)] != none) { pi = pi + 1 }
+      if pi < in_specs.len {
+        named[str(in_specs[pi].name)] = pv
+        pi = pi + 1
+      }
+    }
+    ret push_unit_enter(st, ckind, tinfo, named, false, line)
+  }
+
+  // Dynamic callee: closure or continuation
+  let cv: IVal = kf.callee_val
+  let mut arg_vals: list<IVal> = []
+  if piped != none {
+    arg_vals.push(piped)
+  }
+  for a in eval_args {
+    arg_vals.push(a.val)
+  }
+  if cv.t == "closure" {
+    ret invoke_closure_val(st, cv.v, arg_vals, line)
+  }
+  if cv.t == "cont" {
+    if arg_vals.len != 1 {
+      ret make_fault(st, "VM002", line, f"effect continuation expects 1 argument, got {arg_vals.len}", none, none)
+    }
+    ret do_resume_cont(st, cv.v, arg_vals[0], line)
+  }
+  make_fault(st, "CAL001", line, f"cannot call value of type {ival_type_name(cv)}", none, none)
+}
+
+fn match_arm_check(subj: IVal, pat: any) -> any {
+  if pat == "Wild" {
+    ret { ok: true, bind_name: "", bind_val: iv_none() }
+  }
+  if pat == "None" {
+    if subj.t == "none" { ret { ok: true, bind_name: "", bind_val: iv_none() } }
+    ret { ok: false, bind_name: "", bind_val: iv_none() }
+  }
+  let pk = keys(pat)[0]
+  if pk == "Bool" {
+    if (subj.t == "bool") && (subj.v == pat["Bool"]) { ret { ok: true, bind_name: "", bind_val: iv_none() } }
+    ret { ok: false, bind_name: "", bind_val: iv_none() }
+  }
+  if pk == "Int" {
+    if (subj.t == "int") && (subj.v == pat["Int"]) { ret { ok: true, bind_name: "", bind_val: iv_none() } }
+    ret { ok: false, bind_name: "", bind_val: iv_none() }
+  }
+  if pk == "Str" {
+    if ((subj.t == "str") || (subj.t == "path")) && (str(subj.v) == str(pat["Str"])) {
+      ret { ok: true, bind_name: "", bind_val: iv_none() }
+    }
+    ret { ok: false, bind_name: "", bind_val: iv_none() }
+  }
+  if pk == "Some" {
+    if subj.t != "none" {
+      let bn = str(pat["Some"])
+      ret { ok: true, bind_name: if bn == "_" { "" } else { bn }, bind_val: subj }
+    }
+    ret { ok: false, bind_name: "", bind_val: iv_none() }
+  }
+  if pk == "Ok" {
+    if subj.t == "ok" {
+      let bn = str(pat["Ok"])
+      ret { ok: true, bind_name: if bn == "_" { "" } else { bn }, bind_val: subj.v }
+    }
+    ret { ok: false, bind_name: "", bind_val: iv_none() }
+  }
+  if pk == "Err" {
+    if subj.t == "err" {
+      let bn = str(pat["Err"])
+      ret { ok: true, bind_name: if bn == "_" { "" } else { bn }, bind_val: subj }
+    }
+    ret { ok: false, bind_name: "", bind_val: iv_none() }
+  }
+  if pk == "Variant" {
+    let vp = pat["Variant"]
+    let vname = str(vp.variant)
+    let want_bind = vp.bind != none
+    if subj.t == "variant" {
+      if (str(subj.v.tag) == vname) && ((subj.v.payload != none) == want_bind) {
+        let bn = if want_bind { str(vp.bind) } else { "" }
+        let bv = if want_bind { subj.v.payload } else { iv_none() }
+        ret { ok: true, bind_name: if bn == "_" { "" } else { bn }, bind_val: bv }
+      }
+      ret { ok: false, bind_name: "", bind_val: iv_none() }
+    }
+    if !want_bind && (subj.t == "str") && (str(subj.v) == vname) {
+      ret { ok: true, bind_name: "", bind_val: iv_none() }
+    }
+    if want_bind && (subj.t == "rec") {
+      let m: map<str, IVal> = subj.v
+      if (keys(m).len == 1) && (m[vname] != none) {
+        let bn = str(vp.bind)
+        ret { ok: true, bind_name: if bn == "_" { "" } else { bn }, bind_val: m[vname] }
+      }
+    }
+    ret { ok: false, bind_name: "", bind_val: iv_none() }
+  }
+  { ok: false, bind_name: "", bind_val: iv_none() }
+}
+
+fn finalize_unit_outcome(st0: any, kb: any, is_prop: bool, val: IVal, pcode: str, pdetail: any) -> any {
+  let mut st = st0
+  let uname = str(kb.unit_name)
+  let mod_key = str(kb.mod)
+  let ukind = str(kb.unit_kind)
+  let is_top: bool = kb.is_top
+  let fdepth: int = kb.frame_depth
+
+  let mut aw: map<str, bool> = { ...st.active_wires }
+  if ukind == "wire" {
+    let _ = aw.remove(f"{mod_key}::{uname}")
+  }
+  let frames_after: list<any> = st.frames[0..fdepth]
+  st = prof_exit({ ...st, active_wires: aw, frames: frames_after })
+
+  if is_prop {
+    if pdetail != none {
+      let chk = check_boundary_val(st, pdetail, uname)
+      if !chk.ok {
+        ret make_fault(st, chk.code, 0, chk.msg, none, chk.hint)
+      }
+    }
+    if is_top {
+      let det = if pdetail != none { ival_compact_summary(pdetail) } else { none }
+      let f = {
+        ok: false, code: pcode, cell: uname, line: 0, msg: "propagated error via '?'",
+        detail: det, locals: {}, committed_ops: st.committed_ops,
+        hint: "handle with `!? fallback` or `match { ok(v) => ..., err(e) => ... }`"
+      }
+      ret { ...st, mode: "fault", fault: f }
+    }
+    ret { ...st, mode: "deliver", cur_val: iv_err(pcode, pdetail) }
+  }
+
+  let mut unwrapped = val
+  if val.t == "ok" {
+    unwrapped = val.v
+  } else if val.t == "err" {
+    let ec = str(val.v.code)
+    let ed = val.v.detail
+    if ed != none {
+      let chk = check_boundary_val(st, ed, uname)
+      if !chk.ok {
+        ret make_fault(st, chk.code, 0, chk.msg, none, chk.hint)
+      }
+    }
+    if is_hard_fault_code(ec) {
+      let msg = if ed != none { ival_to_str(ed) } else { "hard fault" }
+      ret make_fault(st, ec, 0, msg, none, none)
+    }
+    if is_top {
+      let det = if ed != none { ival_compact_summary(ed) } else { none }
+      let f = {
+        ok: false, code: ec, cell: uname, line: 0, msg: "cell/wire returned err",
+        detail: det, locals: {}, committed_ops: st.committed_ops, hint: none
+      }
+      ret { ...st, mode: "fault", fault: f }
+    }
+    ret { ...st, mode: "deliver", cur_val: val }
+  }
+
+  let chk = check_boundary_val(st, unwrapped, uname)
+  if !chk.ok {
+    ret make_fault(st, chk.code, 0, chk.msg, none, chk.hint)
+  }
+
+  let outs: list<any> = kb.outputs
+  if outs.len > 0 {
+    let mut rec_fields: list<any> = []
+    for o in outs {
+      let qt = qualify_ty_in_mod(o.ty, mod_key, st.prog.idx.scopes, {})
+      rec_fields.push([str(o.name), qt])
+    }
+    let exp_ty = { Record: rec_fields }
+    let vr = validate_ival(unwrapped, exp_ty, st.prog.idx.canon_types, "out")
+    if !vr.ok {
+      if is_top {
+        let f = {
+          ok: false, code: "OUT001", cell: uname, line: 0, msg: vr.msg,
+          detail: ival_compact_summary(unwrapped), locals: {}, committed_ops: st.committed_ops,
+          hint: "return record must match declared `out { ... }` schema"
+        }
+        ret { ...st, mode: "fault", fault: f }
+      }
+      ret { ...st, mode: "deliver", cur_val: iv_err("OUT001", iv_str(vr.msg)) }
+    }
+  }
+
+  st = trace_on_cell_exit(st, uname, unwrapped)
+  if is_top {
+    ret { ...st, mode: "done", cur_val: unwrapped }
+  }
+  { ...st, mode: "deliver", cur_val: iv_ok(unwrapped) }
+}
+
+fn step_eval_expr(st0: any) -> any {
+  let mut st = st0
+  let e = st.cur_expr
+  if e == none {
+    ret { ...st, mode: "deliver", cur_val: iv_none() }
+  }
+  let line = span_line(e)
+  if (line > 0) && (st.frames.len > 0) {
+    let mut frames = st.frames
+    let fi = frames.len - 1
+    frames[fi] = { ...frames[fi], last_line: line }
+    st = { ...st, frames: frames }
+  }
+  let tag = expr_tag(e)
+
+  if tag == "None" { ret { ...st, mode: "deliver", cur_val: iv_none() } }
+  if tag == "Int" { ret { ...st, mode: "deliver", cur_val: iv_int(e.kind["Int"]) } }
+  if tag == "Float" { ret { ...st, mode: "deliver", cur_val: iv_float(e.kind["Float"]) } }
+  if tag == "Bool" { ret { ...st, mode: "deliver", cur_val: iv_bool(e.kind["Bool"]) } }
+  if tag == "Str" { ret { ...st, mode: "deliver", cur_val: iv_str(str(e.kind["Str"])) } }
+
+  if tag == "Ident" {
+    let nm = str(e.kind["Ident"])
+    let lv = env_get(st.frames, nm)
+    if lv.found {
+      ret { ...st, mode: "deliver", cur_val: lv.val }
+    }
+    ret make_fault(st, "NAM001", line, f"undefined identifier '{nm}'", none, none)
+  }
+
+  if tag == "FStr" {
+    let parts: list<any> = e.kind["FStr"]
+    if parts.len == 0 { ret { ...st, mode: "deliver", cur_val: iv_str("") } }
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KFStr", parts: parts, idx: 0, acc: [] })
+    ret { ...st, ctrl: ctrl, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if tag == "Unary" {
+    let u = e.kind["Unary"]
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KUnary", op: str(u.op), line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: u.expr }
+  }
+
+  if tag == "Binary" {
+    let b = e.kind["Binary"]
+    let op = str(b.op)
+    let mut ctrl: list<any> = st.ctrl
+    if op == "Pipe" {
+      ctrl.push({ k: "KPipe", right: b.right, line: line })
+      ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: b.left }
+    }
+    if (op == "And") || (op == "Or") {
+      ctrl.push({ k: "KLogic", op: op, right: b.right, phase: "left", line: line })
+      ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: b.left }
+    }
+    if op == "Coalesce" {
+      ctrl.push({ k: "KCoalesce", right: b.right, line: line })
+      ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: b.left }
+    }
+    if op == "ErrFallback" {
+      let fdepth = st.frames.len
+      let sdepth = st.frames[fdepth - 1].scopes.len
+      ctrl.push({ k: "KOrElse", right: b.right, frame_depth: fdepth, scope_depth: sdepth, line: line })
+      ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: b.left }
+    }
+    ctrl.push({ k: "KBinL", op: op, right: b.right, line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: b.left }
+  }
+
+  if tag == "Try" {
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KTry", line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: e.kind["Try"] }
+  }
+
+  if tag == "ErrVal" {
+    let ev = e.kind["ErrVal"]
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KErrVal", phase: "code", detail_expr: ev.detail, code_str: "", line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: ev.code }
+  }
+
+  if tag == "Field" {
+    let fv = e.kind["Field"]
+    let fname = str(fv.field)
+    if expr_tag(fv.target) == "Ident" {
+      let obj = str(fv.target.kind["Ident"])
+      let lv = env_get(st.frames, obj)
+      if !lv.found {
+        let cur_f = st.frames[st.frames.len - 1]
+        let sc = st.prog.idx.scopes[str(cur_f.mod)]
+        if (sc != none) && (sc.tagged_enums[obj] ?? false) {
+          ret { ...st, mode: "deliver", cur_val: iv_variant(fname, none) }
+        }
+      }
+    }
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KField", field: fname, line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: fv.target }
+  }
+
+  if tag == "Index" {
+    let ix = e.kind["Index"]
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KIndexT", index_expr: ix.index, line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: ix.target }
+  }
+
+  if tag == "Slice" {
+    let sl = e.kind["Slice"]
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KSlice", phase: "target", start_expr: sl.start, end_expr: sl.end, target_val: iv_none(), start_val: none, line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: sl.target }
+  }
+
+  if tag == "List" {
+    let items: list<any> = e.kind["List"]
+    if items.len == 0 {
+      if st.prof_on ?? false {
+        let oid = st.next_oid
+        ret { ...st, next_oid: oid + 1, mode: "deliver", cur_val: iv_list_oid([], oid) }
+      }
+      ret { ...st, mode: "deliver", cur_val: iv_list([]) }
+    }
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KList", items: items, idx: 0, acc: [] })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: items[0] }
+  }
+
+  if tag == "Record" {
+    let entries: list<any> = e.kind["Record"]
+    if entries.len == 0 {
+      if st.prof_on ?? false {
+        let oid = st.next_oid
+        ret { ...st, next_oid: oid + 1, mode: "deliver", cur_val: iv_rec_oid({}, oid) }
+      }
+      ret { ...st, mode: "deliver", cur_val: iv_rec({}) }
+    }
+    let en0 = entries[0]
+    let ek0 = keys(en0)[0]
+    let is_sp = ek0 == "Spread"
+    let key0 = if is_sp { "" } else { str(en0["Field"][0]) }
+    let ex0 = if is_sp { en0["Spread"] } else { en0["Field"][1] }
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KRecord", entries: entries, idx: 0, acc: {}, cur_key: key0, cur_is_spread: is_sp, line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: ex0 }
+  }
+
+  if tag == "Lambda" {
+    let lv = e.kind["Lambda"]
+    let cur_f = st.frames[st.frames.len - 1]
+    let snap = env_snapshot(st.frames)
+    let mut ps: list<str> = []
+    for p in lv.params ?? [] { ps.push(str(p)) }
+    let cd = {
+      params: ps,
+      body: lv.body,
+      env: snap,
+      mod: str(cur_f.mod),
+      has_try: ast_expr_has_try(lv.body),
+      scope: str(cur_f.scope),
+      caps: cur_f.caps,
+      unit: str(cur_f.unit_name),
+      line: line
+    }
+    ret { ...st, any_closure: true, mode: "deliver", cur_val: iv_closure(cd) }
+  }
+
+  if tag == "Block" {
+    let blk = e.kind["Block"]
+    let frames = env_push_scope(st.frames)
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KBlock", phase: "stmt", stmts: blk.stmts ?? [], idx: 0, tail: blk.tail, pushed_scope: true })
+    ret { ...st, frames: frames, ctrl: ctrl, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if tag == "If" {
+    let iv = e.kind["If"]
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KIf", then_block: iv.then_block, else_block: iv.else_block, line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: iv.cond }
+  }
+
+  if tag == "Match" {
+    let mv = e.kind["Match"]
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KMatch", arms: mv.arms ?? [], line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: mv.subject }
+  }
+
+  if tag == "Call" {
+    let cv = e.kind["Call"]
+    ret start_call(st, cv.callee, cv.type_arg, cv["type_args"] ?? [], cv.args ?? [], none, line)
+  }
+
+  if tag == "Pop" {
+    let pv = e.kind["Pop"]
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KPathEval", op: "pop", target: str(pv.target), path: pv.path ?? [], idx: 0, eval_segs: [], value_expr: none, key_expr: none, phase: "path", line: line })
+    ret { ...st, ctrl: ctrl, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if tag == "Remove" {
+    let rv = e.kind["Remove"]
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KPathEval", op: "remove", target: str(rv.target), path: rv.path ?? [], idx: 0, eval_segs: [], value_expr: none, key_expr: rv.key, phase: "path", line: line })
+    ret { ...st, ctrl: ctrl, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if tag == "Handle" {
+    let hv = e.kind["Handle"]
+    if st.frames.len >= st.max_depth {
+      ret make_fault(st, "VM004", line, f"maximum call depth ({st.max_depth}) exceeded in handle", none, "check for infinite recursion")
+    }
+    let owner_f = st.frames[st.frames.len - 1]
+    let mod_key = str(owner_f.mod)
+    let sc = st.prog.idx.scopes[mod_key]
+    let mut clauses: list<any> = []
+    for cl in hv.clauses ?? [] {
+      let ename = str(cl.effect)
+      let ee = if sc != none { sc.effects[ename] } else { none }
+      let ecanon = if ee != none { str(ee.canon) } else { f"unknown::{ename}" }
+      let mut cps: list<str> = []
+      for p in cl.params ?? [] { cps.push(str(p)) }
+      clauses.push({
+        eff_canon: ecanon,
+        eff_name: ename,
+        op: str(cl.op),
+        params: cps,
+        resume: str(cl.resume),
+        body: cl.body,
+        span: cl.span
+      })
+    }
+    let snap = env_snapshot(st.frames)
+    let hid = st.next_handler_id
+    let fid = st.next_frame_id
+    let body_depth = st.frames.len
+    let body_frame = {
+      id: fid,
+      unit_name: str(owner_f.unit_name),
+      mod: mod_key,
+      scope: str(owner_f.scope),
+      caps: owner_f.caps,
+      scopes: [{ vals: snap, muts: {} }],
+      clause_owner_id: -1,
+      clause_hid: -1,
+      is_closure: true,
+      last_line: line
+    }
+    let mut live_h: map<str, int> = { ...st.live_handlers }
+    live_h[str(hid)] = owner_f.id
+    let mut frames: list<any> = st.frames
+    frames.push(body_frame)
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({
+      k: "KHandle",
+      hid: hid,
+      owner_frame_id: owner_f.id,
+      clauses: clauses,
+      mod: mod_key,
+      is_root: true,
+      frame_depth: body_depth
+    })
+    ctrl.push({ k: "KBlock", phase: "stmt", stmts: hv.body.stmts ?? [], idx: 0, tail: hv.body.tail, pushed_scope: false })
+    ret {
+      ...st,
+      next_frame_id: fid + 1,
+      next_handler_id: hid + 1,
+      live_handlers: live_h,
+      frames: frames,
+      ctrl: ctrl,
+      mode: "deliver",
+      cur_val: iv_none()
+    }
+  }
+
+  make_fault(st, "VM002", line, f"unsupported expression tag '{tag}'", none, none)
+}
+
+fn step_exec_stmt(st0: any) -> any {
+  let mut st = st0
+  let s = st.cur_stmt
+  let sk = stmt_tag(s)
+  let sbody = s[sk]
+  let line = if sk == "Expr" { span_line(sbody) } else { span_line(sbody) }
+  if (line > 0) && (st.frames.len > 0) {
+    let mut frames = st.frames
+    let fi = frames.len - 1
+    frames[fi] = { ...frames[fi], last_line: line }
+    st = { ...st, frames: frames }
+    st = trace_on_stmt_line(st, str(frames[fi].unit_name), line)
+  }
+
+  if sk == "Let" {
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KLet", name: str(sbody.name), mutable: sbody.mutable ?? false, line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: sbody.value }
+  }
+
+  if sk == "Ret" {
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KRet", line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: sbody.value }
+  }
+
+  if sk == "Assign" {
+    let p: list<any> = sbody.path ?? []
+    let mut ctrl: list<any> = st.ctrl
+    if p.len == 0 {
+      ctrl.push({ k: "KAssign", name: str(sbody.name), line: line })
+      ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: sbody.value }
+    }
+    ctrl.push({ k: "KPathEval", op: "set", target: str(sbody.name), path: p, idx: 0, eval_segs: [], value_expr: sbody.value, key_expr: none, phase: "path", line: line })
+    ret { ...st, ctrl: ctrl, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if sk == "IndexAssign" {
+    let p: list<any> = [{ Index: sbody.index }]
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KPathEval", op: "set", target: str(sbody.target), path: p, idx: 0, eval_segs: [], value_expr: sbody.value, key_expr: none, phase: "path", line: line })
+    ret { ...st, ctrl: ctrl, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if sk == "Push" {
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KPathEval", op: "push", target: str(sbody.target), path: sbody.path ?? [], idx: 0, eval_segs: [], value_expr: sbody.value, key_expr: none, phase: "path", line: line })
+    ret { ...st, ctrl: ctrl, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if sk == "For" {
+    let fdepth = st.frames.len
+    let sdepth = st.frames[fdepth - 1].scopes.len
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KFor", phase: "iter", var: str(sbody.var), kind: "", items: [], idx: 0, body: sbody.body, frame_depth: fdepth, scope_depth: sdepth, line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: sbody.iter }
+  }
+
+  if sk == "While" {
+    let fdepth = st.frames.len
+    let sdepth = st.frames[fdepth - 1].scopes.len
+    let mut ctrl: list<any> = st.ctrl
+    ctrl.push({ k: "KWhile", phase: "cond", cond: sbody.cond, body: sbody.body, frame_depth: fdepth, scope_depth: sdepth, line: line })
+    ret { ...st, ctrl: ctrl, mode: "eval_expr", cur_expr: sbody.cond }
+  }
+
+  if sk == "Break" {
+    ret { ...st, mode: "break", cur_val: iv_none() }
+  }
+
+  if sk == "Continue" {
+    ret { ...st, mode: "continue", cur_val: iv_none() }
+  }
+
+  if sk == "Expr" {
+    ret { ...st, mode: "eval_expr", cur_expr: sbody }
+  }
+
+  make_fault(st, "VM002", line, f"unsupported statement tag '{sk}'", none, none)
+}
+
+fn step_deliver(st0: any) -> any {
+  let mut st = st0
+  let mut ctrl: list<any> = st.ctrl
+  if ctrl.len == 0 {
+    ret { ...st, mode: "done" }
+  }
+  let kf: any = ctrl.pop() ?? none
+  st = { ...st, ctrl: ctrl }
+  let kk = str(kf.k)
+  let val: IVal = st.cur_val
+
+  if kk == "KBlock" {
+    let phase = str(kf.phase)
+    let stmts: list<any> = kf.stmts
+    let idx: int = kf.idx
+    if phase == "tail" {
+      let frames = if kf.pushed_scope { env_pop_scope(st.frames) } else { st.frames }
+      ret { ...st, frames: frames, mode: "deliver", cur_val: val }
+    }
+    if idx < stmts.len {
+      let mut nctrl = st.ctrl
+      nctrl.push({ ...kf, phase: "stmt", idx: idx + 1 })
+      ret { ...st, ctrl: nctrl, mode: "exec_stmt", cur_stmt: stmts[idx] }
+    }
+    if kf.tail != none {
+      let tline = span_line(kf.tail)
+      if (tline > 0) && (st.frames.len > 0) {
+        let mut frames = st.frames
+        let fi = frames.len - 1
+        frames[fi] = { ...frames[fi], last_line: tline }
+        st = { ...st, frames: frames }
+        st = trace_on_stmt_line(st, str(frames[fi].unit_name), tline)
+      }
+      let mut nctrl = st.ctrl
+      nctrl.push({ ...kf, phase: "tail" })
+      ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.tail }
+    }
+    let frames = if kf.pushed_scope { env_pop_scope(st.frames) } else { st.frames }
+    ret { ...st, frames: frames, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if kk == "KPopScope" {
+    let frames = env_pop_scope(st.frames)
+    ret { ...st, frames: frames, mode: "deliver", cur_val: val }
+  }
+
+  if kk == "KLet" {
+    let nm = str(kf.name)
+    let frames = env_bind_top(st.frames, nm, val, kf.mutable)
+    st = { ...st, frames: frames }
+    if frames.len > 0 {
+      st = trace_on_let(st, str(frames[frames.len - 1].unit_name), kf.line, nm, val)
+    }
+    ret { ...st, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if kk == "KAssign" {
+    let res = env_set(st.frames, str(kf.name), val, true)
+    if !res.ok {
+      ret make_fault(st, str(res.code), kf.line, str(res.msg), none, none)
+    }
+    ret { ...st, frames: res.frames, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if kk == "KPathEval" {
+    let op = str(kf.op)
+    let path: list<any> = kf.path
+    let phase = str(kf.phase)
+    let mut segs: list<any> = kf.eval_segs
+    let mut idx: int = kf.idx
+
+    if phase == "path_idx" {
+      segs.push({ kind: "Index", key: "", idx: val })
+      idx = idx + 1
+    } else if phase == "val" {
+      let target_nm = str(kf.target)
+      let lv = env_get(st.frames, target_nm)
+      if !lv.found {
+        ret make_fault(st, "NAM001", kf.line, f"undefined variable '{target_nm}'", none, none)
+      }
+      // Verify mutability before mutating
+      let mut_chk = env_set(st.frames, target_nm, lv.val, true)
+      if !mut_chk.ok {
+        ret make_fault(st, str(mut_chk.code), kf.line, str(mut_chk.msg), none, none)
+      }
+      if op == "set" {
+        let cr = cow_path_set(lv.val, segs, val)
+        if !cr.ok { ret make_fault(st, cr.code, kf.line, cr.msg, none, none) }
+        let prm = prof_record_cow_mutation(st, target_nm, lv.val, cr.val, segs, "set")
+        st = prm.state
+        let sr = env_set(st.frames, target_nm, prm.root, true)
+        if !sr.ok { ret make_fault(st, str(sr.code), kf.line, str(sr.msg), none, none) }
+        ret { ...st, frames: sr.frames, mode: "deliver", cur_val: iv_none() }
+      }
+      if op == "push" {
+        let cr = cow_path_push(lv.val, segs, val)
+        if !cr.ok { ret make_fault(st, cr.code, kf.line, cr.msg, none, none) }
+        let prm = prof_record_cow_mutation(st, target_nm, lv.val, cr.val, segs, "push")
+        st = prm.state
+        let sr = env_set(st.frames, target_nm, prm.root, true)
+        if !sr.ok { ret make_fault(st, str(sr.code), kf.line, str(sr.msg), none, none) }
+        ret { ...st, frames: sr.frames, mode: "deliver", cur_val: iv_none() }
+      }
+    } else if phase == "key" {
+      let target_nm = str(kf.target)
+      let lv = env_get(st.frames, target_nm)
+      if !lv.found {
+        ret make_fault(st, "NAM001", kf.line, f"undefined variable '{target_nm}'", none, none)
+      }
+      let mut_chk = env_set(st.frames, target_nm, lv.val, true)
+      if !mut_chk.ok {
+        ret make_fault(st, str(mut_chk.code), kf.line, str(mut_chk.msg), none, none)
+      }
+      let rr = cow_path_remove(lv.val, segs, val)
+      if !rr.ok { ret make_fault(st, rr.code, kf.line, rr.msg, none, none) }
+      let prm = prof_record_cow_mutation(st, target_nm, lv.val, rr.val.root, segs, "remove")
+      st = prm.state
+      let sr = env_set(st.frames, target_nm, prm.root, true)
+      if !sr.ok { ret make_fault(st, str(sr.code), kf.line, str(sr.msg), none, none) }
+      ret { ...st, frames: sr.frames, mode: "deliver", cur_val: rr.val.removed }
+    }
+
+    // Advance path segment evaluation
+    while idx < path.len {
+      let seg = path[idx]
+      let sk = keys(seg)[0]
+      if sk == "Field" {
+        segs.push({ kind: "Field", key: str(seg["Field"]), idx: iv_none() })
+        idx = idx + 1
+      } else {
+        let mut nctrl = st.ctrl
+        nctrl.push({ ...kf, phase: "path_idx", idx: idx, eval_segs: segs })
+        ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: seg["Index"] }
+      }
+    }
+    if (op == "set") || (op == "push") {
+      let mut nctrl = st.ctrl
+      nctrl.push({ ...kf, phase: "val", idx: idx, eval_segs: segs })
+      ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.value_expr }
+    }
+    if op == "remove" {
+      let mut nctrl = st.ctrl
+      nctrl.push({ ...kf, phase: "key", idx: idx, eval_segs: segs })
+      ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.key_expr }
+    }
+    // op == "pop"
+    let target_nm = str(kf.target)
+    let lv = env_get(st.frames, target_nm)
+    if !lv.found {
+      ret make_fault(st, "NAM001", kf.line, f"undefined variable '{target_nm}'", none, none)
+    }
+    let mut_chk = env_set(st.frames, target_nm, lv.val, true)
+    if !mut_chk.ok {
+      ret make_fault(st, str(mut_chk.code), kf.line, str(mut_chk.msg), none, none)
+    }
+    let pr = cow_path_pop(lv.val, segs)
+    if !pr.ok { ret make_fault(st, pr.code, kf.line, pr.msg, none, none) }
+    let prm = prof_record_cow_mutation(st, target_nm, lv.val, pr.val.root, segs, "pop")
+    st = prm.state
+    let sr = env_set(st.frames, target_nm, prm.root, true)
+    if !sr.ok { ret make_fault(st, str(sr.code), kf.line, str(sr.msg), none, none) }
+    ret { ...st, frames: sr.frames, mode: "deliver", cur_val: pr.val.popped }
+  }
+
+  if kk == "KFor" {
+    let phase = str(kf.phase)
+    let mut kind = str(kf.kind)
+    let mut items: any = kf.items
+    let mut idx: int = kf.idx
+    if phase == "iter" {
+      if val.t == "list" {
+        kind = "list"
+        items = val.v
+      } else if val.t == "bytes" {
+        kind = "bytes"
+        items = val.v
+      } else {
+        ret make_fault(st, "VM002", kf.line, f"for loop requires list or bytes, got {ival_type_name(val)}", none, none)
+      }
+      idx = 0
+    } else {
+      st = { ...st, frames: env_restore_scope_depth(st.frames, kf.scope_depth) }
+      idx = idx + 1
+    }
+    let total = if kind == "bytes" {
+      let b: bytes = items
+      b.len
+    } else {
+      let xs: list<IVal> = items
+      xs.len
+    }
+    if idx >= total {
+      ret { ...st, mode: "deliver", cur_val: iv_none() }
+    }
+    st = tick_step(st)
+    if str(st.mode) == "fault" { ret st }
+    let elem: IVal = if kind == "bytes" {
+      let b: bytes = items
+      iv_int(b[idx])
+    } else {
+      let xs: list<IVal> = items
+      xs[idx]
+    }
+    let mut frames = env_push_scope(st.frames)
+    let vname = str(kf.var)
+    if (vname != "") && (vname != "_") {
+      frames = env_bind_top(frames, vname, elem, false)
+    }
+    let mut nctrl = st.ctrl
+    nctrl.push({ ...kf, phase: "body", kind: kind, items: items, idx: idx })
+    nctrl.push({ k: "KBlock", phase: "stmt", stmts: kf.body.stmts ?? [], idx: 0, tail: kf.body.tail, pushed_scope: false })
+    ret { ...st, frames: frames, ctrl: nctrl, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if kk == "KWhile" {
+    let phase = str(kf.phase)
+    if phase == "cond" {
+      if val.t != "bool" {
+        ret make_fault(st, "VM002", kf.line, f"while condition must be bool, got {ival_type_name(val)}", none, none)
+      }
+      if !val.v {
+        ret { ...st, mode: "deliver", cur_val: iv_none() }
+      }
+      st = tick_step(st)
+      if str(st.mode) == "fault" { ret st }
+      let frames = env_push_scope(st.frames)
+      let mut nctrl = st.ctrl
+      nctrl.push({ ...kf, phase: "body" })
+      nctrl.push({ k: "KBlock", phase: "stmt", stmts: kf.body.stmts ?? [], idx: 0, tail: kf.body.tail, pushed_scope: false })
+      ret { ...st, frames: frames, ctrl: nctrl, mode: "deliver", cur_val: iv_none() }
+    }
+    let frames = env_restore_scope_depth(st.frames, kf.scope_depth)
+    let mut nctrl = st.ctrl
+    nctrl.push({ ...kf, phase: "cond" })
+    ret { ...st, frames: frames, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.cond }
+  }
+
+  if kk == "KFStr" {
+    let parts: list<any> = kf.parts
+    let mut idx: int = kf.idx
+    let mut acc: list<str> = kf.acc
+    if idx > 0 {
+      acc.push(ival_to_str(val))
+    }
+    while idx < parts.len {
+      let p = parts[idx]
+      let pk = keys(p)[0]
+      if pk == "Lit" {
+        acc.push(str(p["Lit"]))
+        idx = idx + 1
+      } else {
+        let mut nctrl = st.ctrl
+        nctrl.push({ k: "KFStr", parts: parts, idx: idx + 1, acc: acc })
+        ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: p["Expr"] }
+      }
+    }
+    ret { ...st, mode: "deliver", cur_val: iv_str(txt.join(items: acc, sep: "")) }
+  }
+
+  if kk == "KUnary" {
+    let ur = eval_unary_op(str(kf.op), val)
+    if !ur.ok { ret make_fault(st, ur.code, kf.line, ur.msg, none, none) }
+    ret { ...st, mode: "deliver", cur_val: ur.val }
+  }
+
+  if kk == "KBinL" {
+    let mut nctrl = st.ctrl
+    nctrl.push({ k: "KBinR", op: kf.op, left_val: val, line: kf.line })
+    ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.right }
+  }
+
+  if kk == "KBinR" {
+    let br = eval_binary_op(str(kf.op), kf.left_val, val)
+    if !br.ok { ret make_fault(st, br.code, kf.line, br.msg, none, none) }
+    ret { ...st, mode: "deliver", cur_val: br.val }
+  }
+
+  if kk == "KLogic" {
+    if val.t != "bool" {
+      ret make_fault(st, "VM002", kf.line, f"logical operator '{kf.op}' requires bool, got {ival_type_name(val)}", none, none)
+    }
+    if str(kf.phase) == "right" {
+      ret { ...st, mode: "deliver", cur_val: val }
+    }
+    if (str(kf.op) == "And") && !val.v {
+      ret { ...st, mode: "deliver", cur_val: iv_bool(false) }
+    }
+    if (str(kf.op) == "Or") && val.v {
+      ret { ...st, mode: "deliver", cur_val: iv_bool(true) }
+    }
+    let mut nctrl = st.ctrl
+    nctrl.push({ ...kf, phase: "right" })
+    ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.right }
+  }
+
+  if kk == "KCoalesce" {
+    if val.t != "none" {
+      ret { ...st, mode: "deliver", cur_val: val }
+    }
+    ret { ...st, mode: "eval_expr", cur_expr: kf.right }
+  }
+
+  if kk == "KOrElse" {
+    if val.t == "ok" {
+      ret { ...st, mode: "deliver", cur_val: val.v }
+    }
+    if val.t == "err" {
+      let ec = str(val.v.code)
+      if is_hard_fault_code(ec) {
+        let msg = if val.v.detail != none { ival_to_str(val.v.detail) } else { "hard fault" }
+        ret make_fault(st, ec, kf.line, msg, none, none)
+      }
+      ret { ...st, mode: "eval_expr", cur_expr: kf.right }
+    }
+    ret { ...st, mode: "deliver", cur_val: val }
+  }
+
+  if kk == "KTry" {
+    if val.t == "ok" {
+      ret { ...st, mode: "deliver", cur_val: val.v }
+    }
+    if val.t == "err" {
+      let ec = str(val.v.code)
+      if is_hard_fault_code(ec) {
+        let msg = if val.v.detail != none { ival_to_str(val.v.detail) } else { "hard fault" }
+        ret make_fault(st, ec, kf.line, msg, none, none)
+      }
+      ret { ...st, mode: "prop_err", prop_code: ec, prop_detail: val.v.detail }
+    }
+    ret { ...st, mode: "deliver", cur_val: val }
+  }
+
+  if kk == "KErrVal" {
+    if str(kf.phase) == "code" {
+      let cs = if (val.t == "str") || (val.t == "path") { str(val.v) } else { "err" }
+      if kf.detail_expr == none {
+        ret { ...st, mode: "deliver", cur_val: iv_err(cs, none) }
+      }
+      let mut nctrl = st.ctrl
+      nctrl.push({ ...kf, phase: "detail", code_str: cs })
+      ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.detail_expr }
+    }
+    ret { ...st, mode: "deliver", cur_val: iv_err(str(kf.code_str), val) }
+  }
+
+  if kk == "KField" {
+    let fr = eval_field(val, str(kf.field))
+    if !fr.ok { ret make_fault(st, fr.code, kf.line, fr.msg, none, none) }
+    ret { ...st, mode: "deliver", cur_val: fr.val }
+  }
+
+  if kk == "KIndexT" {
+    let mut nctrl = st.ctrl
+    nctrl.push({ k: "KIndexI", target_val: val, line: kf.line })
+    ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.index_expr }
+  }
+
+  if kk == "KIndexI" {
+    let ir = eval_index(kf.target_val, val)
+    if !ir.ok { ret make_fault(st, ir.code, kf.line, ir.msg, none, none) }
+    ret { ...st, mode: "deliver", cur_val: ir.val }
+  }
+
+  if kk == "KSlice" {
+    let phase = str(kf.phase)
+    if phase == "target" {
+      if kf.start_expr != none {
+        let mut nctrl = st.ctrl
+        nctrl.push({ ...kf, phase: "start", target_val: val })
+        ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.start_expr }
+      }
+      if kf.end_expr != none {
+        let mut nctrl = st.ctrl
+        nctrl.push({ ...kf, phase: "end", target_val: val, start_val: none })
+        ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.end_expr }
+      }
+      let sr = eval_slice(val, none, none)
+      if !sr.ok { ret make_fault(st, sr.code, kf.line, sr.msg, none, none) }
+      ret { ...st, mode: "deliver", cur_val: sr.val }
+    }
+    if phase == "start" {
+      if kf.end_expr != none {
+        let mut nctrl = st.ctrl
+        nctrl.push({ ...kf, phase: "end", start_val: val })
+        ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.end_expr }
+      }
+      let sr = eval_slice(kf.target_val, val, none)
+      if !sr.ok { ret make_fault(st, sr.code, kf.line, sr.msg, none, none) }
+      ret { ...st, mode: "deliver", cur_val: sr.val }
+    }
+    let sr = eval_slice(kf.target_val, kf.start_val, val)
+    if !sr.ok { ret make_fault(st, sr.code, kf.line, sr.msg, none, none) }
+    ret { ...st, mode: "deliver", cur_val: sr.val }
+  }
+
+  if kk == "KList" {
+    let items: list<any> = kf.items
+    let mut acc: list<IVal> = kf.acc
+    acc.push(val)
+    let next_idx = kf.idx + 1
+    if next_idx < items.len {
+      let mut nctrl = st.ctrl
+      nctrl.push({ k: "KList", items: items, idx: next_idx, acc: acc })
+      ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: items[next_idx] }
+    }
+    if st.prof_on ?? false {
+      let oid = st.next_oid
+      ret { ...st, next_oid: oid + 1, mode: "deliver", cur_val: iv_list_oid(acc, oid) }
+    }
+    ret { ...st, mode: "deliver", cur_val: iv_list(acc) }
+  }
+
+  if kk == "KRecord" {
+    let entries: list<any> = kf.entries
+    let mut acc: map<str, IVal> = { ...kf.acc }
+    if kf.cur_is_spread {
+      if val.t != "rec" {
+        ret make_fault(st, "VM002", kf.line, f"record spread requires record, got {ival_type_name(val)}", none, none)
+      }
+      let sm: map<str, IVal> = val.v
+      for k in keys(sm) {
+        acc[k] = sm[k]
+      }
+    } else {
+      acc[str(kf.cur_key)] = val
+    }
+    let next_idx = kf.idx + 1
+    if next_idx < entries.len {
+      let en = entries[next_idx]
+      let ek = keys(en)[0]
+      let is_sp = ek == "Spread"
+      let nkey = if is_sp { "" } else { str(en["Field"][0]) }
+      let nex = if is_sp { en["Spread"] } else { en["Field"][1] }
+      let mut nctrl = st.ctrl
+      nctrl.push({ k: "KRecord", entries: entries, idx: next_idx, acc: acc, cur_key: nkey, cur_is_spread: is_sp, line: kf.line })
+      ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: nex }
+    }
+    if st.prof_on ?? false {
+      let oid = st.next_oid
+      ret { ...st, next_oid: oid + 1, mode: "deliver", cur_val: iv_rec_oid(acc, oid) }
+    }
+    ret { ...st, mode: "deliver", cur_val: iv_rec(acc) }
+  }
+
+  if kk == "KIf" {
+    if val.t != "bool" {
+      ret make_fault(st, "VM002", kf.line, f"if condition must be bool, got {ival_type_name(val)}", none, none)
+    }
+    if val.v {
+      let frames = env_push_scope(st.frames)
+      let mut nctrl = st.ctrl
+      nctrl.push({ k: "KBlock", phase: "stmt", stmts: kf.then_block.stmts ?? [], idx: 0, tail: kf.then_block.tail, pushed_scope: true })
+      ret { ...st, frames: frames, ctrl: nctrl, mode: "deliver", cur_val: iv_none() }
+    }
+    if kf.else_block != none {
+      let frames = env_push_scope(st.frames)
+      let mut nctrl = st.ctrl
+      nctrl.push({ k: "KBlock", phase: "stmt", stmts: kf.else_block.stmts ?? [], idx: 0, tail: kf.else_block.tail, pushed_scope: true })
+      ret { ...st, frames: frames, ctrl: nctrl, mode: "deliver", cur_val: iv_none() }
+    }
+    ret { ...st, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if kk == "KMatch" {
+    let arms: list<any> = kf.arms
+    for arm in arms {
+      let mr = match_arm_check(val, arm.pat)
+      if mr.ok {
+        let bn = str(mr.bind_name)
+        if bn != "" {
+          let mut frames = env_push_scope(st.frames)
+          frames = env_bind_top(frames, bn, mr.bind_val, false)
+          let mut nctrl = st.ctrl
+          nctrl.push({ k: "KPopScope" })
+          ret { ...st, frames: frames, ctrl: nctrl, mode: "eval_expr", cur_expr: arm.body }
+        }
+        ret { ...st, mode: "eval_expr", cur_expr: arm.body }
+      }
+    }
+    ret make_fault(st, "MAT001", kf.line, "non-exhaustive match", none, none)
+  }
+
+  if kk == "KPipe" {
+    let r = kf.right
+    let rtag = expr_tag(r)
+    let mut nctrl = st.ctrl
+    if st.trace_cfg != none {
+      let lbl = if rtag == "Call" {
+        let ce = r.kind["Call"].callee
+        if expr_tag(ce) == "Ident" { str(ce.kind["Ident"]) } else if expr_tag(ce) == "Field" { str(ce.kind["Field"].field) } else { "pipe" }
+      } else if rtag == "Try" {
+        "pipe?"
+      } else {
+        "pipe"
+      }
+      nctrl.push({ k: "KTracePipe", label: lbl, line: kf.line })
+      st = { ...st, ctrl: nctrl }
+    }
+    if rtag == "Call" {
+      let cv = r.kind["Call"]
+      ret start_call(st, cv.callee, cv.type_arg, cv["type_args"] ?? [], cv.args ?? [], val, kf.line)
+    }
+    if (rtag == "Try") && (expr_tag(r.kind["Try"]) == "Call") {
+      let mut ctrl2 = st.ctrl
+      ctrl2.push({ k: "KTry", line: kf.line })
+      st = { ...st, ctrl: ctrl2 }
+      let cv = r.kind["Try"].kind["Call"]
+      ret start_call(st, cv.callee, cv.type_arg, cv["type_args"] ?? [], cv.args ?? [], val, kf.line)
+    }
+    ret make_fault(st, "PIP001", kf.line, "right side of '|>' must be a call", none, none)
+  }
+
+  if kk == "KTracePipe" {
+    if st.frames.len > 0 {
+      st = trace_on_pipe(st, str(st.frames[st.frames.len - 1].unit_name), kf.line, str(kf.label), val)
+    }
+    ret { ...st, mode: "deliver", cur_val: val }
+  }
+
+  if kk == "KCallEval" {
+    let phase = str(kf.phase)
+    let raw_args: list<any> = kf.raw_args
+    if phase == "callee" {
+      if raw_args.len == 0 {
+        ret dispatch_call(st, { ...kf, callee_val: val })
+      }
+      let mut nctrl = st.ctrl
+      nctrl.push({ ...kf, phase: "arg", callee_val: val, idx: 0, eval_args: [] })
+      ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: raw_args[0].value }
+    }
+    if phase == "arg" {
+      let idx: int = kf.idx
+      let mut eargs: list<any> = kf.eval_args
+      eargs.push({ name: raw_args[idx].name, val: val })
+      let next_idx = idx + 1
+      if next_idx < raw_args.len {
+        let mut nctrl = st.ctrl
+        nctrl.push({ ...kf, phase: "arg", idx: next_idx, eval_args: eargs })
+        ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: raw_args[next_idx].value }
+      }
+      ret dispatch_call(st, { ...kf, eval_args: eargs })
+    }
+    ret dispatch_call(st, kf)
+  }
+
+  if kk == "KHof" {
+    let hkind = str(kf.kind)
+    let xs: list<IVal> = kf.items
+    let idx: int = kf.idx
+    let mut fallible: bool = kf.fallible
+    let mut acc: any = kf.acc
+    let mut rval = val
+
+    if rval.t == "err" {
+      let ec = str(rval.v.code)
+      if is_hard_fault_code(ec) {
+        let msg = if rval.v.detail != none { ival_to_str(rval.v.detail) } else { "hard fault" }
+        ret make_fault(st, ec, kf.line, msg, none, none)
+      }
+      ret { ...st, mode: "deliver", cur_val: rval }
+    }
+    if rval.t == "ok" {
+      fallible = true
+      rval = rval.v
+    }
+
+    if hkind == "map" {
+      let mut out_l: list<IVal> = acc
+      out_l.push(rval)
+      acc = out_l
+    } else if hkind == "flat_map" {
+      if rval.t != "list" {
+        ret make_fault(st, "TYP006", kf.line, f"flat_map closure must return list, got {ival_type_name(rval)}", none, none)
+      }
+      let mut out_l: list<IVal> = acc
+      let sub: list<IVal> = rval.v
+      for sv in sub { out_l.push(sv) }
+      acc = out_l
+    } else if hkind == "filter_map" {
+      if rval.t != "none" {
+        let mut out_l: list<IVal> = acc
+        out_l.push(rval)
+        acc = out_l
+      }
+    } else if hkind == "filter" {
+      if rval.t != "bool" {
+        ret make_fault(st, "TYP006", kf.line, "filter predicate must return bool", none, none)
+      }
+      if rval.v {
+        let mut out_l: list<IVal> = acc
+        out_l.push(xs[idx])
+        acc = out_l
+      }
+    } else if hkind == "fold" {
+      acc = rval
+    } else if hkind == "any" {
+      if rval.t != "bool" {
+        ret make_fault(st, "TYP006", kf.line, "any predicate must return bool", none, none)
+      }
+      if rval.v {
+        ret { ...st, mode: "deliver", cur_val: if fallible { iv_ok(iv_bool(true)) } else { iv_bool(true) } }
+      }
+    } else if hkind == "all" {
+      if rval.t != "bool" {
+        ret make_fault(st, "TYP006", kf.line, "all predicate must return bool", none, none)
+      }
+      if !rval.v {
+        ret { ...st, mode: "deliver", cur_val: if fallible { iv_ok(iv_bool(false)) } else { iv_bool(false) } }
+      }
+    } else if hkind == "find" {
+      if rval.t != "bool" {
+        ret make_fault(st, "TYP006", kf.line, "find predicate must return bool", none, none)
+      }
+      if rval.v {
+        ret { ...st, mode: "deliver", cur_val: if fallible { iv_ok(xs[idx]) } else { xs[idx] } }
+      }
+    } else if hkind == "group_by" {
+      let gk = ival_to_str(rval)
+      let mut gm: map<str, list<IVal>> = { ...acc }
+      let mut gl: list<IVal> = gm[gk] ?? []
+      gl.push(xs[idx])
+      gm[gk] = gl
+      acc = gm
+    } else if hkind == "sort_by" {
+      let mut kl: list<any> = acc
+      kl.push({ k: rval, v: xs[idx] })
+      acc = kl
+    } else if hkind == "sum" {
+      let mut ti: int = acc.total_i
+      let mut tf: float = acc.total_f
+      let mut isf: bool = acc.is_float
+      if rval.t == "int" {
+        let xn: int = rval.v
+        ti = ti + xn
+        tf = tf + (float(xn) !? 0.0)
+      } else if rval.t == "float" {
+        let xf: float = rval.v
+        isf = true
+        tf = tf + xf
+      } else {
+        ret make_fault(st, "TYP007", kf.line, "sum expects numeric values", none, none)
+      }
+      acc = { total_i: ti, total_f: tf, is_float: isf }
+    }
+
+    let next_idx = idx + 1
+    if next_idx < xs.len {
+      let mut nctrl = st.ctrl
+      nctrl.push({ ...kf, idx: next_idx, acc: acc, fallible: fallible })
+      st = { ...st, ctrl: nctrl }
+      let next_args: list<IVal> = if hkind == "fold" { [acc, xs[next_idx]] } else { [xs[next_idx]] }
+      ret invoke_closure_val(st, kf.closure, next_args, kf.line)
+    }
+
+    if hkind == "fold" {
+      ret { ...st, mode: "deliver", cur_val: if fallible { iv_ok(acc) } else { acc } }
+    }
+    if hkind == "any" {
+      ret { ...st, mode: "deliver", cur_val: if fallible { iv_ok(iv_bool(false)) } else { iv_bool(false) } }
+    }
+    if hkind == "all" {
+      ret { ...st, mode: "deliver", cur_val: if fallible { iv_ok(iv_bool(true)) } else { iv_bool(true) } }
+    }
+    if hkind == "find" {
+      ret { ...st, mode: "deliver", cur_val: if fallible { iv_ok(iv_none()) } else { iv_none() } }
+    }
+    if hkind == "group_by" {
+      let gm: map<str, list<IVal>> = acc
+      let mut rec_m: map<str, IVal> = {}
+      for k in keys(gm) { rec_m[k] = iv_list(gm[k]) }
+      let rv = iv_rec(rec_m)
+      ret { ...st, mode: "deliver", cur_val: if fallible { iv_ok(rv) } else { rv } }
+    }
+    if hkind == "sort_by" {
+      ret { ...st, mode: "deliver", cur_val: iv_list(sort_keyed_ivals(acc, kf.desc)) }
+    }
+    if hkind == "sum" {
+      let sv = if acc.is_float { iv_float(acc.total_f) } else { iv_int(acc.total_i) }
+      ret { ...st, mode: "deliver", cur_val: sv }
+    }
+    let lv_out = iv_list(acc)
+    ret { ...st, mode: "deliver", cur_val: if fallible { iv_ok(lv_out) } else { lv_out } }
+  }
+
+  if kk == "KRet" {
+    ret { ...st, mode: "ret", cur_val: val }
+  }
+
+  if kk == "KFnBoundary" {
+    let frames_after: list<any> = st.frames[0..kf.frame_depth]
+    st = prof_exit({ ...st, frames: frames_after })
+    if kf.is_top {
+      ret { ...st, mode: "done", cur_val: val }
+    }
+    ret { ...st, mode: "deliver", cur_val: val }
+  }
+
+  if kk == "KClauseBoundary" {
+    let frames_after: list<any> = st.frames[0..kf.frame_depth]
+    ret { ...st, frames: frames_after, mode: "deliver", cur_val: val }
+  }
+
+  if kk == "KHandle" {
+    let frames_after: list<any> = st.frames[0..kf.frame_depth]
+    let mut live_h: map<str, int> = { ...st.live_handlers }
+    if kf.is_root {
+      let _ = live_h.remove(str(kf.hid))
+    }
+    ret { ...st, frames: frames_after, live_handlers: live_h, mode: "deliver", cur_val: val }
+  }
+
+  if kk == "KCleanupHandler" {
+    let mut live_h: map<str, int> = { ...st.live_handlers }
+    let _ = live_h.remove(str(kf.hid))
+    ret { ...st, live_handlers: live_h, mode: "deliver", cur_val: val }
+  }
+
+  if kk == "KExternCheck" {
+    ret check_extern_return(st, val, str(kf.symbol), kf.ret_ty, str(kf.mod), kf.line)
+  }
+
+  if kk == "KPackAfter" {
+    ret { ...st, mode: "deliver", cur_val: val }
+  }
+
+  if kk == "KInitInputs" {
+    let specs: list<any> = kf.specs
+    let mod_key = str(kf.mod)
+    let is_top: bool = kf.is_top ?? true
+    let mut idx: int = kf.idx
+    let mut bound: map<str, IVal> = { ...kf.bound }
+
+    if kf.waiting_default {
+      let sp = kf.cur_spec
+      let nm = str(sp.name)
+      let qt = qualify_ty_in_mod(sp.ty, mod_key, st.prog.idx.scopes, {})
+      let cr = coerce_ival(val, qt, st.prog.idx.canon_types, nm)
+      if !cr.ok {
+        if is_top {
+          ret make_fault(st, "IN003", span_line(sp), cr.msg, none, none)
+        }
+        let mut uctrl: list<any> = st.ctrl
+        if (uctrl.len > 0) && (str(uctrl[uctrl.len - 1].k) == "KUnitBoundary") {
+          let _ = uctrl.pop()
+        }
+        let mut aw: map<str, bool> = { ...st.active_wires }
+        if str(kf.unit_kind) == "wire" {
+          let _ = aw.remove(f"{mod_key}::{kf.unit_name}")
+        }
+        let fdepth: int = kf.frame_depth ?? (st.frames.len - 1)
+        let frames_after: list<any> = st.frames[0..fdepth]
+        st = prof_exit({ ...st, ctrl: uctrl, active_wires: aw, frames: frames_after })
+        ret { ...st, mode: "deliver", cur_val: iv_err("IN003", iv_str(cr.msg)) }
+      }
+      let mut cval: IVal = cr.val
+      if st.prof_on ?? false {
+        let tr = ival_tag_oids(cval, st.next_oid)
+        cval = tr.val
+        st = { ...st, next_oid: tr.next_oid }
+      }
+      bound[nm] = cval
+      st = { ...st, frames: env_bind_top(st.frames, nm, cval, false) }
+      idx = idx + 1
+    }
+
+    while idx < specs.len {
+      let sp = specs[idx]
+      let nm = str(sp.name)
+      let pv = kf.provided[nm]
+      if pv != none {
+        let qt = qualify_ty_in_mod(sp.ty, mod_key, st.prog.idx.scopes, {})
+        let cr = coerce_ival(pv, qt, st.prog.idx.canon_types, nm)
+        if !cr.ok {
+          if is_top {
+            ret make_fault(st, "IN003", span_line(sp), cr.msg, none, none)
+          }
+          let mut uctrl: list<any> = st.ctrl
+          if (uctrl.len > 0) && (str(uctrl[uctrl.len - 1].k) == "KUnitBoundary") {
+            let _ = uctrl.pop()
+          }
+          let mut aw: map<str, bool> = { ...st.active_wires }
+          if str(kf.unit_kind) == "wire" {
+            let _ = aw.remove(f"{mod_key}::{kf.unit_name}")
+          }
+          let fdepth: int = kf.frame_depth ?? (st.frames.len - 1)
+          let frames_after: list<any> = st.frames[0..fdepth]
+          st = prof_exit({ ...st, ctrl: uctrl, active_wires: aw, frames: frames_after })
+          ret { ...st, mode: "deliver", cur_val: iv_err("IN003", iv_str(cr.msg)) }
+        }
+        let mut cval: IVal = cr.val
+        if st.prof_on ?? false {
+          let tr = ival_tag_oids(cval, st.next_oid)
+          cval = tr.val
+          st = { ...st, next_oid: tr.next_oid }
+        }
+        bound[nm] = cval
+        st = { ...st, frames: env_bind_top(st.frames, nm, cval, false) }
+        idx = idx + 1
+      } else if sp.default != none {
+        let mut nctrl = st.ctrl
+        nctrl.push({ ...kf, idx: idx, bound: bound, waiting_default: true, cur_spec: sp })
+        ret { ...st, ctrl: nctrl, mode: "eval_expr", cur_expr: sp.default }
+      } else if ty_tag(q_resolve_ty(qualify_ty_in_mod(sp.ty, mod_key, st.prog.idx.scopes, {}), st.prog.idx)) == "Optional" {
+        bound[nm] = iv_none()
+        st = { ...st, frames: env_bind_top(st.frames, nm, iv_none(), false) }
+        idx = idx + 1
+      } else {
+        let emsg = f"missing required input '{nm}'"
+        if is_top {
+          ret make_fault(st, "IN003", span_line(sp), emsg, none, none)
+        }
+        let mut uctrl: list<any> = st.ctrl
+        if (uctrl.len > 0) && (str(uctrl[uctrl.len - 1].k) == "KUnitBoundary") {
+          let _ = uctrl.pop()
+        }
+        let mut aw: map<str, bool> = { ...st.active_wires }
+        if str(kf.unit_kind) == "wire" {
+          let _ = aw.remove(f"{mod_key}::{kf.unit_name}")
+        }
+        let fdepth: int = kf.frame_depth ?? (st.frames.len - 1)
+        let frames_after: list<any> = st.frames[0..fdepth]
+        st = prof_exit({ ...st, ctrl: uctrl, active_wires: aw, frames: frames_after })
+        ret { ...st, mode: "deliver", cur_val: iv_err("IN003", iv_str(emsg)) }
+      }
+    }
+
+    st = trace_on_cell_enter(st, str(kf.unit_name), bound)
+    let mut nctrl = st.ctrl
+    nctrl.push({ k: "KBlock", phase: "stmt", stmts: kf.body.stmts ?? [], idx: 0, tail: kf.body.tail, pushed_scope: false })
+    ret { ...st, ctrl: nctrl, mode: "deliver", cur_val: iv_none() }
+  }
+
+  if kk == "KUnitBoundary" {
+    ret finalize_unit_outcome(st, kf, false, val, "", none)
+  }
+
+  make_fault(st, "VM002", 0, f"unknown continuation frame '{kk}'", none, none)
+}
+
+fn step_unwind(st0: any) -> any {
+  let mut st = st0
+  let mode = str(st.mode)
+  let mut ctrl: list<any> = st.ctrl
+
+  if ctrl.len == 0 {
+    if mode == "prop_err" {
+      let det = if st.prop_detail != none { ival_compact_summary(st.prop_detail) } else { none }
+      ret make_fault(st, str(st.prop_code), 0, "propagated error via '?'", det, none)
+    }
+    if (mode == "break") || (mode == "continue") {
+      ret make_fault(st, "CTL001", 0, f"'{mode}' used outside of loop", none, none)
+    }
+    ret { ...st, mode: "done" }
+  }
+
+  let kf: any = ctrl.pop() ?? none
+  st = { ...st, ctrl: ctrl }
+  let kk = str(kf.k)
+
+  if mode == "ret" {
+    if kk == "KFnBoundary" {
+      let frames_after: list<any> = st.frames[0..kf.frame_depth]
+      st = prof_exit({ ...st, frames: frames_after })
+      if kf.is_top {
+        ret { ...st, mode: "done", cur_val: st.cur_val }
+      }
+      ret { ...st, mode: "deliver", cur_val: st.cur_val }
+    }
+    if kk == "KClauseBoundary" {
+      let frames_after: list<any> = st.frames[0..kf.frame_depth]
+      ret { ...st, frames: frames_after, mode: "deliver", cur_val: st.cur_val }
+    }
+    if kk == "KUnitBoundary" {
+      ret finalize_unit_outcome(st, kf, false, st.cur_val, "", none)
+    }
+    if kk == "KHandle" {
+      let frames_after: list<any> = st.frames[0..kf.frame_depth]
+      let mut live_h: map<str, int> = { ...st.live_handlers }
+      if kf.is_root { let _ = live_h.remove(str(kf.hid)) }
+      ret { ...st, frames: frames_after, live_handlers: live_h }
+    }
+    if kk == "KCleanupHandler" {
+      let mut live_h: map<str, int> = { ...st.live_handlers }
+      let _ = live_h.remove(str(kf.hid))
+      ret { ...st, live_handlers: live_h }
+    }
+    if kk == "KBlock" {
+      if kf.pushed_scope {
+        ret { ...st, frames: env_pop_scope(st.frames) }
+      }
+    }
+    if kk == "KPopScope" {
+      ret { ...st, frames: env_pop_scope(st.frames) }
+    }
+    ret st
+  }
+
+  if (mode == "break") || (mode == "continue") {
+    if kk == "KFor" {
+      let frames = env_restore_scope_depth(st.frames, kf.scope_depth)
+      if mode == "break" {
+        ret { ...st, frames: frames, mode: "deliver", cur_val: iv_none() }
+      }
+      let mut nctrl = st.ctrl
+      nctrl.push(kf)
+      ret { ...st, frames: frames, ctrl: nctrl, mode: "deliver", cur_val: iv_none() }
+    }
+    if kk == "KWhile" {
+      let frames = env_restore_scope_depth(st.frames, kf.scope_depth)
+      if mode == "break" {
+        ret { ...st, frames: frames, mode: "deliver", cur_val: iv_none() }
+      }
+      let mut nctrl = st.ctrl
+      nctrl.push({ ...kf, phase: "cond" })
+      ret { ...st, frames: frames, ctrl: nctrl, mode: "eval_expr", cur_expr: kf.cond }
+    }
+    if (((kk == "KFnBoundary") || (kk == "KUnitBoundary")) || (kk == "KClauseBoundary")) || ((kk == "KHandle") || (kk == "KHof")) {
+      ret make_fault(st, "CTL001", 0, f"'{mode}' cannot cross function/handler/loop boundary", none, none)
+    }
+    if (kk == "KBlock") && kf.pushed_scope {
+      ret { ...st, frames: env_pop_scope(st.frames) }
+    }
+    if kk == "KPopScope" {
+      ret { ...st, frames: env_pop_scope(st.frames) }
+    }
+    ret st
+  }
+
+  // mode == "prop_err"
+  if kk == "KOrElse" {
+    if is_hard_fault_code(str(st.prop_code)) {
+      let msg = if st.prop_detail != none { ival_to_str(st.prop_detail) } else { "hard fault" }
+      ret make_fault(st, str(st.prop_code), kf.line, msg, none, none)
+    }
+    let mut frames_after: list<any> = st.frames[0..kf.frame_depth]
+    frames_after = env_restore_scope_depth(frames_after, kf.scope_depth)
+    ret { ...st, frames: frames_after, mode: "eval_expr", cur_expr: kf.right }
+  }
+  if kk == "KHof" {
+    let frames_after: list<any> = st.frames[0..kf.frame_depth]
+    ret { ...st, frames: frames_after, mode: "deliver", cur_val: iv_err(str(st.prop_code), st.prop_detail) }
+  }
+  if kk == "KFnBoundary" {
+    let frames_after: list<any> = st.frames[0..kf.frame_depth]
+    st = prof_exit({ ...st, frames: frames_after })
+    if kf.is_top {
+      if kf.is_fallible {
+        ret { ...st, mode: "done", cur_val: iv_err(str(st.prop_code), st.prop_detail) }
+      }
+      let det = if st.prop_detail != none { ival_compact_summary(st.prop_detail) } else { none }
+      ret make_fault(st, str(st.prop_code), 0, "propagated error via '?'", det, none)
+    }
+    if kf.is_fallible {
+      ret { ...st, mode: "deliver", cur_val: iv_err(str(st.prop_code), st.prop_detail) }
+    }
+    ret st
+  }
+  if kk == "KClauseBoundary" {
+    let frames_after: list<any> = st.frames[0..kf.frame_depth]
+    ret { ...st, frames: frames_after }
+  }
+  if kk == "KHandle" {
+    let frames_after: list<any> = st.frames[0..kf.frame_depth]
+    let mut live_h: map<str, int> = { ...st.live_handlers }
+    if kf.is_root { let _ = live_h.remove(str(kf.hid)) }
+    ret { ...st, frames: frames_after, live_handlers: live_h }
+  }
+  if kk == "KCleanupHandler" {
+    let mut live_h: map<str, int> = { ...st.live_handlers }
+    let _ = live_h.remove(str(kf.hid))
+    ret { ...st, live_handlers: live_h }
+  }
+  if kk == "KUnitBoundary" {
+    ret finalize_unit_outcome(st, kf, true, iv_none(), str(st.prop_code), st.prop_detail)
+  }
+  if (kk == "KBlock") && kf.pushed_scope {
+    ret { ...st, frames: env_pop_scope(st.frames) }
+  }
+  if kk == "KPopScope" {
+    ret { ...st, frames: env_pop_scope(st.frames) }
+  }
+  st
+}
+
+fn vm_step_until_io(st0: any) -> any {
+  let mut st = st0
+  while true {
+    let mode = str(st.mode)
+    if mode == "done" {
+      ret { kind: "Done", value: st.cur_val, state: st }
+    }
+    if mode == "fault" {
+      ret { kind: "Fault", fault: st.fault, state: st }
+    }
+    if mode == "need_host" {
+      let ph = st.pending_host
+      ret {
+        kind: "NeedHost",
+        op: str(ph.op),
+        pack: str(ph.pack),
+        op_name: str(ph.op_name),
+        args: ph.args,
+        meta: ph.meta,
+        state: st
+      }
+    }
+
+    if mode == "eval_expr" {
+      st = step_eval_expr(st)
+    } else if mode == "exec_stmt" {
+      st = step_exec_stmt(st)
+    } else if mode == "deliver" {
+      st = step_deliver(st)
+    } else {
+      st = step_unwind(st)
+    }
+  }
+  { kind: "Fault", fault: st.fault, state: st }
+}
+
+fn vm_resume_host(st0: any, io_res: any) -> any {
+  let mut st = st0
+  if str(st.mode) != "need_host" {
+    ret vm_step_until_io(st)
+  }
+  let ph = st.pending_host
+  let is_ok: bool = io_res.ok ?? false
+  let mut committed = st.committed_ops
+  if (str(ph.op) == "pack") && (ph.meta.mutating ?? false) && is_ok {
+    committed = committed + 1
+  }
+  st = { ...st, committed_ops: committed, pending_host: none }
+
+  if !is_ok {
+    let code = str(io_res["code"] ?? "HOST_ERR")
+    let msg = str(io_res["msg"] ?? "host operation failed")
+    let is_hard: bool = (io_res["hard"] ?? false) || is_hard_fault_code(code)
+    if is_hard || (str(ph.op) == "extern") {
+      st = make_fault(st, code, 0, msg, none, none)
+      ret { kind: "Fault", fault: st.fault, state: st }
+    }
+    if ph.meta.fallible ?? false {
+      st = { ...st, mode: "deliver", cur_val: iv_err(code, iv_str(msg)) }
+      ret vm_step_until_io(st)
+    }
+    st = make_fault(st, code, 0, msg, none, none)
+    ret { kind: "Fault", fault: st.fault, state: st }
+  }
+
+  let val: IVal = io_res.value
+  if (str(ph.op) == "pack") && (ph.meta.fallible ?? false) {
+    if (val.t != "ok") && (val.t != "err") {
+      st = { ...st, mode: "deliver", cur_val: iv_ok(val) }
+      ret vm_step_until_io(st)
+    }
+  }
+  st = { ...st, mode: "deliver", cur_val: val }
+  vm_step_until_io(st)
+}

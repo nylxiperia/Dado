@@ -1,0 +1,223 @@
+<#
+.SYNOPSIS
+    Zero-dependency cold-start bootstrap and from-source builder for Dado (`target/dado.exe`).
+.DESCRIPTION
+    Default mode (cold start, zero Rust / zero existing dado binary required):
+      1. Generates `target/embedded_rt.c` from `runtime_c/` via `scripts/gen_embedded_rt.ps1`.
+      2. Amalgamates `runtime_c/parts/*.h` + decompressed `selfhost/bootstrap.c.gz` -> `target/bootstrap_full.c`.
+      3. Compiles and links `target/dado.exe` with strict C99 `-O2 -s -Wall -Wextra -Werror`.
+
+    `-FromSource` mode:
+      Uses an existing `target/dado.exe` (or `-DadoBin`) to compile `selfhost/cli/main.dado`
+      directly from Dado source, refreshing `runtime_c/parts/*.h` and `target/embedded_rt.c`,
+      and safely replacing `target/dado.exe`.
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File scripts/bootstrap.ps1
+    powershell -ExecutionPolicy Bypass -File scripts/bootstrap.ps1 -FromSource
+#>
+param(
+    [switch]$FromSource,
+    [string]$DadoBin = "",
+    [string]$Cc = "",
+    [string]$OutFile = "",
+    [string]$SeedFile = "",
+    [string]$RuntimeDir = ""
+)
+
+$ErrorActionPreference = "Stop"
+$SwTotal = [System.Diagnostics.Stopwatch]::StartNew()
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = (Resolve-Path (Join-Path $ScriptDir "..")).Path
+$TargetDir = Join-Path $RepoRoot "target"
+
+if ([string]::IsNullOrWhiteSpace($RuntimeDir)) {
+    $RuntimeDir = Join-Path $RepoRoot "runtime_c"
+}
+if ([string]::IsNullOrWhiteSpace($SeedFile)) {
+    $SeedFile = Join-Path $RepoRoot "selfhost\bootstrap.c.gz"
+}
+if ([string]::IsNullOrWhiteSpace($OutFile)) {
+    $OutFile = Join-Path $TargetDir "dado.exe"
+}
+
+$PartsDir = Join-Path $RuntimeDir "parts"
+$CliHostC = Join-Path $RuntimeDir "cli_host.c"
+$CliEntry = Join-Path $RepoRoot "selfhost\cli\main.dado"
+
+if (-not (Test-Path -LiteralPath $PartsDir)) {
+    throw "Runtime parts directory not found: $PartsDir"
+}
+if (-not (Test-Path -LiteralPath $CliHostC)) {
+    throw "CLI host bridge not found: $CliHostC"
+}
+
+# Detect C99 compiler if not specified
+if ([string]::IsNullOrWhiteSpace($Cc)) {
+    foreach ($cand in @("clang", "gcc", "cc")) {
+        $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+        if ($null -ne $cmd) {
+            $Cc = $cand
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($Cc)) {
+        throw "No C99 compiler found (tried clang, gcc, cc). Install clang or gcc, or pass -Cc <compiler>."
+    }
+}
+
+if (-not (Test-Path -LiteralPath $TargetDir)) {
+    [void](New-Item -ItemType Directory -Path $TargetDir -Force)
+}
+$OutParent = Split-Path -Parent $OutFile
+if (-not [string]::IsNullOrWhiteSpace($OutParent) -and -not (Test-Path -LiteralPath $OutParent)) {
+    [void](New-Item -ItemType Directory -Path $OutParent -Force)
+}
+
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Read-AmalgamatedRuntime {
+    param([string]$Dir)
+    $PartFiles = @(Get-ChildItem -LiteralPath $Dir -File -Filter "*.h")
+    if ($PartFiles.Count -eq 0) {
+        throw "No *.h part files found in $Dir"
+    }
+    [System.Array]::Sort(
+        $PartFiles,
+        [System.Comparison[System.IO.FileInfo]]{
+            param($a, $b)
+            return [System.StringComparer]::Ordinal.Compare($a.Name, $b.Name)
+        }
+    )
+    $Sb = New-Object System.Text.StringBuilder(524288)
+    [void]$Sb.Append("#ifndef DADO_ENABLE_EXTERN`n#define DADO_ENABLE_EXTERN 1`n#endif`n")
+    foreach ($pf in $PartFiles) {
+        [void]$Sb.Append([System.IO.File]::ReadAllText($pf.FullName, $Utf8NoBom))
+    }
+    [void]$Sb.Append("`n")
+    return $Sb.ToString()
+}
+
+# Step 1: Generate target/embedded_rt.c
+$SwGen = [System.Diagnostics.Stopwatch]::StartNew()
+$EmbeddedRtC = Join-Path $TargetDir "embedded_rt.c"
+Write-Host "[1/3] Generating $EmbeddedRtC from $RuntimeDir..."
+& (Join-Path $ScriptDir "gen_embedded_rt.ps1") -RuntimeDir $RuntimeDir -OutFile $EmbeddedRtC
+if (-not $?) { throw "gen_embedded_rt.ps1 failed" }
+$SwGen.Stop()
+
+# Step 2: Prepare full C99 translation unit (runtime_c/parts/*.h + C body)
+$SwPrep = [System.Diagnostics.Stopwatch]::StartNew()
+$FullCPath = Join-Path $TargetDir "bootstrap_full.c"
+
+if ($FromSource) {
+    if ([string]::IsNullOrWhiteSpace($DadoBin)) {
+        $DadoBin = Join-Path $TargetDir "dado.exe"
+    }
+    if (-not (Test-Path -LiteralPath $DadoBin)) {
+        throw "-FromSource requires an existing dado binary (checked '$DadoBin'). Run without -FromSource first for cold-start bootstrap."
+    }
+    Write-Host "[2/3] Compiling $CliEntry to C99 using $DadoBin..."
+    $EmittedPath = Join-Path $TargetDir "bootstrap_emitted.c"
+    $EmitOut = & $DadoBin build $CliEntry --emit-c $EmittedPath 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $EmittedPath)) {
+        throw "Failed to emit C99 from '$CliEntry' using '$DadoBin': $EmitOut"
+    }
+    $EmittedText = [System.IO.File]::ReadAllText($EmittedPath, $Utf8NoBom)
+    $Marker = "/* === Generated by Dado Self-Hosted C99 Backend (codegen_c.dado) === */"
+    $Idx = $EmittedText.IndexOf($Marker, [System.StringComparison]::Ordinal)
+    if ($Idx -ge 0) {
+        $CBody = $EmittedText.Substring($Idx)
+        $RtHeader = Read-AmalgamatedRuntime -Dir $PartsDir
+        [System.IO.File]::WriteAllText($FullCPath, ($RtHeader + $CBody), $Utf8NoBom)
+    } else {
+        [System.IO.File]::WriteAllText($FullCPath, $EmittedText, $Utf8NoBom)
+    }
+    Remove-Item -LiteralPath $EmittedPath -Force -ErrorAction SilentlyContinue
+} else {
+    if (-not (Test-Path -LiteralPath $SeedFile)) {
+        throw "Bootstrap C seed not found: $SeedFile"
+    }
+    Write-Host "[2/3] Decompressing $SeedFile and amalgamating runtime_c/parts/*.h..."
+    $Fs = [System.IO.File]::OpenRead($SeedFile)
+    try {
+        $Gz = New-Object System.IO.Compression.GZipStream($Fs, [System.IO.Compression.CompressionMode]::Decompress)
+        try {
+            $Sr = New-Object System.IO.StreamReader($Gz, $Utf8NoBom)
+            try {
+                $CBody = $Sr.ReadToEnd()
+            } finally {
+                $Sr.Dispose()
+            }
+        } finally {
+            $Gz.Dispose()
+        }
+    } finally {
+        $Fs.Dispose()
+    }
+    $RtHeader = Read-AmalgamatedRuntime -Dir $PartsDir
+    [System.IO.File]::WriteAllText($FullCPath, ($RtHeader + $CBody), $Utf8NoBom)
+}
+$SwPrep.Stop()
+
+# Step 3: Compile & link with strict C99 -Werror and stripped binary (-s)
+$SwCc = [System.Diagnostics.Stopwatch]::StartNew()
+$CcVer = (& $Cc --version 2>&1 | Out-String).ToLowerInvariant()
+$IsMsvc = $CcVer.Contains("msvc") -and (-not $CcVer.Contains("gnu")) -and (-not $CcVer.Contains("mingw"))
+$StackFlag = if ($IsMsvc) { "-Wl,/STACK:16777216" } else { "-Wl,--stack,16777216" }
+
+# Stage to a temporary path first when rebuilding in-place on Windows
+$StageOut = if ($FromSource -and (Test-Path -LiteralPath $OutFile)) {
+    Join-Path $TargetDir "dado_new.exe"
+} else {
+    $OutFile
+}
+
+Write-Host "[3/3] Compiling $OutFile with $Cc (-std=c99 -O2 -Wall -Wextra -Werror)..."
+$CcArgs = @(
+    "-std=c99",
+    "-O2"
+)
+if (-not $IsMsvc) {
+    $CcArgs += "-s"
+}
+$CcArgs += @(
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wno-unused-function",
+    "-Wno-unused-parameter",
+    "-DDADO_CLI_RAW_MAIN=1",
+    "-DDADO_ENABLE_EXTERN=1",
+    $StackFlag,
+    "-I", $RuntimeDir,
+    $FullCPath,
+    $CliHostC,
+    $EmbeddedRtC,
+    "-o", $StageOut
+)
+
+& $Cc @CcArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "C compiler '$Cc' failed with exit code $LASTEXITCODE"
+}
+
+$FinalOut = $OutFile
+if ($StageOut -ne $OutFile) {
+    try {
+        Move-Item -LiteralPath $StageOut -Destination $OutFile -Force
+    } catch {
+        $FinalOut = $StageOut
+        Write-Warning "Could not replace '$OutFile' (file may be in use). New binary written to '$StageOut'. Replace it manually once existing processes exit."
+    }
+}
+
+$SwCc.Stop()
+$SwTotal.Stop()
+
+$Info = Get-Item -LiteralPath $FinalOut
+$SizeKB = [Math]::Round($Info.Length / 1024.0, 1)
+$SizeMB = [Math]::Round($Info.Length / 1048576.0, 2)
+$ModeTag = if ($FromSource) { "from-source" } else { "cold-start" }
+Write-Host ("Built {0} [{1}] ({2} bytes / {3} KB / {4} MB) in {5} ms (gen={6} ms, prep={7} ms, cc={8} ms)" -f `
+    $FinalOut, $ModeTag, $Info.Length, $SizeKB, $SizeMB, $SwTotal.ElapsedMilliseconds, $SwGen.ElapsedMilliseconds, $SwPrep.ElapsedMilliseconds, $SwCc.ElapsedMilliseconds)

@@ -1,0 +1,53 @@
+// Internal C99 host bridge declarations for Pure-Dado CLI & Interpreter (`cli_host.c`)
+// All 17 primitives use the `dcli_*` symbol prefix and `cap: "cli.host"`.
+
+@extern(abi: "c", symbol: "dcli_read_stdin", cap: "cli.host")
+fn dcli_read_stdin() -> str!
+
+@extern(abi: "c", symbol: "dcli_write_stdout", cap: "cli.host")
+fn dcli_write_stdout(text: str) -> bool
+
+@extern(abi: "c", symbol: "dcli_write_stderr", cap: "cli.host")
+fn dcli_write_stderr(text: str) -> bool
+
+@extern(abi: "c", symbol: "dcli_realpath", cap: "cli.host")
+fn dcli_realpath(path: str) -> str!
+
+@extern(abi: "c", symbol: "dcli_temp_dir", cap: "cli.host")
+fn dcli_temp_dir() -> str
+
+@extern(abi: "c", symbol: "dcli_pch_cache_dir", cap: "cli.host")
+fn dcli_pch_cache_dir() -> str
+
+@extern(abi: "c", symbol: "dcli_pid", cap: "cli.host")
+fn dcli_pid() -> int
+
+@extern(abi: "c", symbol: "dcli_atomic_write", cap: "cli.host")
+fn dcli_atomic_write(path: str, data: bytes, executable: bool) -> bool!
+
+@extern(abi: "c", symbol: "dcli_hard_link", cap: "cli.host")
+fn dcli_hard_link(src: str, dst: str) -> bool!
+
+@extern(abi: "c", symbol: "dcli_embedded_rt_h", cap: "cli.host")
+fn dcli_embedded_rt_h() -> str
+
+@extern(abi: "c", symbol: "dcli_embedded_extern_h", cap: "cli.host")
+fn dcli_embedded_extern_h() -> str
+
+@extern(abi: "c", symbol: "dcli_type_tag", cap: "cli.host")
+fn dcli_type_tag(v: any) -> str
+
+@extern(abi: "c", symbol: "dcli_sidecar_open", cap: "cli.host")
+fn dcli_sidecar_open(bin: str, args: list<str>, cwd: str?) -> handle<SidecarProc>!
+
+@extern(abi: "c", symbol: "dcli_sidecar_rpc", cap: "cli.host")
+fn dcli_sidecar_rpc(h: handle<SidecarProc>, req_line: str, timeout_ms: int) -> str!
+
+@extern(abi: "c", symbol: "dcli_sidecar_close", cap: "cli.host")
+fn dcli_sidecar_close(h: handle<SidecarProc>) -> bool
+
+@extern(abi: "c", symbol: "dcli_gzip_compress", cap: "cli.host")
+fn dcli_gzip_compress(data: bytes) -> bytes!
+
+@extern(abi: "c", symbol: "dcli_gzip_decompress", cap: "cli.host")
+fn dcli_gzip_decompress(data: bytes, max_bytes: int) -> bytes!

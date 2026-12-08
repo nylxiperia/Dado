@@ -1,0 +1,498 @@
+// Zero-cap pure Dado test fixtures for the 4 flagship feature suites:
+//   3. bytes_bitwise
+//   4. generics
+//   5. extern_handle
+//   6. effects
+
+fn src_bytes_bitwise_parity() -> str {
+  txt.join(items: [
+    "cell bytes_bw {",
+    "  cap fs.read, fs.write, fs.del",
+    "  in { bin_file: path }",
+    "  out {",
+    "    empty_len: int,",
+    "    alloc_len: int,",
+    "    utf8_rt: str,",
+    "    hex_rt: str,",
+    "    b64_rt: str,",
+    "    slice_hex: str,",
+    "    cow_shared_hex: str,",
+    "    cow_mut_hex: str,",
+    "    popped: int,",
+    "    concat_hex: str,",
+    "    idx_found: int,",
+    "    hash_hex: str,",
+    "    le_u32: int,",
+    "    be_i16: int,",
+    "    io_hex: str,",
+    "    bw_ops: list<int>",
+    "  }",
+    "  run {",
+    "    let e = bytes.empty()",
+    "    let a = bytes.alloc(4)?",
+    "    let b_str = bytes.from_str(\"Dado!\")",
+    "    let utf8_rt = bytes.to_str(b_str)?",
+    "    let from_l = bytes.from_list([0x44, 0x61, 0x64, 0x6f])?",
+    "    let hex_rt = bytes.to_hex(bytes.from_hex(\"deadbeef\")?)",
+    "    let b64_raw = bytes.from_base64(\"RGFkbw==\")?",
+    "    let b64_rt = bytes.to_base64(b64_raw)",
+    "    let sliced = b_str[1..4]",
+    "    let slice_hex = bytes.to_hex(sliced)",
+    "    let mut shared = bytes.from_list([1, 2, 3, 4])?",
+    "    let snap = shared[1..4]",
+    "    shared[1] = 0x2a",
+    "    shared.push(0x55)",
+    "    let popped = shared.pop() ?? -1",
+    "    let combined = bytes.concat([from_l, bytes.from_list([0x21])?])",
+    "    let idx_found = bytes.index_of(data: combined, sub: bytes.from_str(\"do\"))",
+    "    let hash_hex = bytes.hash(combined)",
+    "    let i_le = bytes.from_int(value: 0x01020304, width: 4, endian: \"le\")?",
+    "    let le_u32 = bytes.read_int(data: i_le, offset: 0, width: 4, signed: false, endian: \"le\")?",
+    "    let i_be = bytes.from_int(value: -42, width: 2, endian: \"be\")?",
+    "    let be_i16 = bytes.read_int(data: i_be, offset: 0, width: 2, signed: true, endian: \"be\")?",
+    "    let _w = fs.write_bytes(path: bin_file, data: combined)?",
+    "    let rb = fs.read_bytes(bin_file)?",
+    "    let io_hex = bytes.to_hex(rb)",
+    "    let _d = fs.del(bin_file) !? false",
+    "    let x = 0x0f0f",
+    "    let y = 0b10101010",
+    "    let bw_ops = [x & y, x | y, x ^ y, (~0) & 0xff, (1 << 12), ((-16) >> 2)]",
+    "    {",
+    "      empty_len: e.len,",
+    "      alloc_len: a.len,",
+    "      utf8_rt: utf8_rt,",
+    "      hex_rt: hex_rt,",
+    "      b64_rt: b64_rt,",
+    "      slice_hex: slice_hex,",
+    "      cow_shared_hex: bytes.to_hex(snap),",
+    "      cow_mut_hex: bytes.to_hex(shared),",
+    "      popped: popped,",
+    "      concat_hex: bytes.to_hex(combined),",
+    "      idx_found: idx_found,",
+    "      hash_hex: hash_hex,",
+    "      le_u32: le_u32,",
+    "      be_i16: be_i16,",
+    "      io_hex: io_hex,",
+    "      bw_ops: bw_ops",
+    "    }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_bytes_errors() -> str {
+  txt.join(items: [
+    "cell bytes_errs {",
+    "  in { kind: str = \"b64\" }",
+    "  out { code: str }",
+    "  run {",
+    "    if kind == \"b64\" {",
+    "      match bytes.from_base64(\"not!valid!b64===\") {",
+    "        ok(_) => { ret { code: \"UNEXPECTED_OK\" } },",
+    "        err(e) => { ret { code: e.code } }",
+    "      }",
+    "    }",
+    "    if kind == \"b64_pad\" {",
+    "      // Non-canonical padding bit rejected by strict RFC 4648",
+    "      match bytes.from_base64(\"AB==\") {",
+    "        ok(_) => { ret { code: \"UNEXPECTED_OK\" } },",
+    "        err(e) => { ret { code: e.code } }",
+    "      }",
+    "    }",
+    "    if kind == \"width\" {",
+    "      match bytes.from_int(value: 1, width: 3, endian: \"le\") {",
+    "        ok(_) => { ret { code: \"UNEXPECTED_OK\" } },",
+    "        err(e) => { ret { code: e.code } }",
+    "      }",
+    "    }",
+    "    if kind == \"shift\" {",
+    "      let s = 65",
+    "      let v = 1 << s",
+    "      ret { code: str(v) }",
+    "    }",
+    "    match bytes.from_list([300]) {",
+    "      ok(_) => { code: \"UNEXPECTED_OK\" },",
+    "      err(e) => { code: e.code }",
+    "    }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_generics_parity() -> str {
+  txt.join(items: [
+    "type Box<T> = { value: T }",
+    "type Pair<A, B> = { first: A, second: B }",
+    "type Tree<T> = enum(Leaf(T) | Node({ l: Tree<T>, r: Tree<T> }))",
+    "",
+    "fn id<T>(x: T) -> T { x }",
+    "fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> { { first: p.second, second: p.first } }",
+    "fn box_of<T>(v: T) -> Box<T> { { value: v } }",
+    "fn pick_first<T>(a: T, b: T, flag: bool) -> T { if flag { a } else { b } }",
+    "",
+    "fn tree_sum(t: Tree<int>) -> int {",
+    "  match t {",
+    "    Tree.Leaf(n) => n,",
+    "    Tree.Node(p) => tree_sum(p.l) + tree_sum(p.r)",
+    "  }",
+    "}",
+    "",
+    "cell gen_smoke {",
+    "  in {}",
+    "  out { i: int, f: float, b: bool, sw_a: str, sw_b: int, t_sum: int, parsed_sum: int, box_v: str }",
+    "  run {",
+    "    let i = pick_first(a: id(40), b: 1, flag: true) + id(2)",
+    "    let f = pick_first(a: id(1.5), b: 2.5, flag: false)",
+    "    let b = pick_first(a: id(true), b: false, flag: true)",
+    "    let sw = swap<int, str>({ first: 7, second: \"ok\" })",
+    "    let t = Tree.Node({ l: Tree.Leaf(10), r: Tree.Node({ l: Tree.Leaf(20), r: Tree.Leaf(12) }) })",
+    "    let t_sum = tree_sum(t)",
+    "    let jt = \"{\\\"Node\\\":{\\\"l\\\":{\\\"Leaf\\\":5},\\\"r\\\":{\\\"Leaf\\\":9}}}\"",
+    "    let parsed_t = data.from_json<Tree<int>>(jt)?",
+    "    let parsed_sum = tree_sum(parsed_t)",
+    "    let bx = box_of(sw.first)",
+    "    { i: i, f: f, b: b, sw_a: sw.first, sw_b: sw.second, t_sum: t_sum, parsed_sum: parsed_sum, box_v: bx.value }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_generics_cycle() -> str {
+  txt.join(items: [
+    "type Loop<T> = Loop<T>",
+    "cell c { in { x: Loop<int> } out { y: int } run { { y: 1 } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_generics_depth_guard() -> str {
+  txt.join(items: [
+    "type Grow<T> = Grow<list<T>>",
+    "cell c { in { x: Grow<int> } out { y: int } run { { y: 1 } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_extern_bridge_c() -> str {
+  txt.join(items: [
+    "#include \"dado_extern.h\"",
+    "#include <stdlib.h>",
+    "",
+    "static int64_t g_dtor_calls = 0;",
+    "",
+    "typedef struct {",
+    "    int64_t val;",
+    "} TestRes;",
+    "",
+    "static void test_res_dtor(void* ptr) {",
+    "    if (ptr) {",
+    "        g_dtor_calls += 1;",
+    "        free(ptr);",
+    "    }",
+    "}",
+    "",
+    "DadoVal test_res_open(DadoVal v) {",
+    "    TestRes* r = (TestRes*)malloc(sizeof(TestRes));",
+    "    if (!r) return dado_ext_hard_err(\"EXT_OOM\", \"oom\");",
+    "    r->val = dado_ext_as_int(v);",
+    "    return dado_ext_handle_new(\"Res\", r, test_res_dtor);",
+    "}",
+    "",
+    "DadoVal test_res_read(DadoVal h) {",
+    "    TestRes* r = (TestRes*)dado_ext_handle_get(h, \"Res\");",
+    "    if (!r) return dado_ext_int(-1);",
+    "    return dado_ext_int(r->val);",
+    "}",
+    "",
+    "DadoVal test_res_close(DadoVal h) {",
+    "    return dado_ext_bool(dado_ext_handle_close(h, \"Res\"));",
+    "}",
+    "",
+    "DadoVal test_res_dtor_count(void) {",
+    "    return dado_ext_int(g_dtor_calls);",
+    "}",
+    "",
+    "DadoVal test_bad_ret(void) {",
+    "    return dado_ext_cstr(\"wrong_type\");",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_extern_toml() -> str {
+  txt.join(items: [
+    "[project]",
+    "name = \"ext-test\"",
+    "entry = \"main.dado\"",
+    "",
+    "[extern]",
+    "c_sources = [\"bridge.c\"]",
+    ""
+  ], sep: "\n")
+}
+
+fn src_extern_main() -> str {
+  txt.join(items: [
+    "@extern(abi: \"c\", symbol: \"test_res_open\", cap: \"res.io\")",
+    "fn res_open(v: int) -> handle<Res>",
+    "",
+    "@extern(abi: \"c\", symbol: \"test_res_read\", cap: \"res.io\")",
+    "fn res_read(h: handle<Res>) -> int",
+    "",
+    "@extern(abi: \"c\", symbol: \"test_res_close\", cap: \"res.io\")",
+    "fn res_close(h: handle<Res>) -> bool",
+    "",
+    "@extern(abi: \"c\", symbol: \"test_res_dtor_count\", cap: \"res.io\")",
+    "fn res_dtor_count() -> int",
+    "",
+    "@extern(abi: \"c\", symbol: \"test_bad_ret\", cap: \"res.io\")",
+    "fn bad_ret_int() -> int",
+    "",
+    "cell ext_demo {",
+    "  cap res.io",
+    "  in { mode: str = \"ok\" }",
+    "  out { read_v: int, closed_ok: bool, dtor_after_scope: int }",
+    "  run {",
+    "    if mode == \"ext002\" {",
+    "      let h = res_open(9)",
+    "      let _c = res_close(h)",
+    "      let v = res_read(h) !? 999",
+    "      ret { read_v: v, closed_ok: true, dtor_after_scope: res_dtor_count() }",
+    "    }",
+    "    if mode == \"ext004\" {",
+    "      let v = bad_ret_int() !? 999",
+    "      ret { read_v: v, closed_ok: false, dtor_after_scope: 0 }",
+    "    }",
+    "    let mut read_v = 0",
+    "    if true {",
+    "      let auto_h = res_open(42)",
+    "      read_v = res_read(auto_h)",
+    "    }",
+    "    let dtor_after_scope = res_dtor_count()",
+    "    let h2 = res_open(7)",
+    "    let closed_ok = res_close(h2)",
+    "    { read_v: read_v, closed_ok: closed_ok, dtor_after_scope: dtor_after_scope }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_extern_ext003() -> str {
+  txt.join(items: [
+    "@extern(abi: \"c\", symbol: \"dado_reserved_sym\", cap: \"res.io\")",
+    "fn bad_sym() -> int",
+    "cell c { cap res.io in {} out { x: int } run { { x: bad_sym() } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_extern_iso005() -> str {
+  txt.join(items: [
+    "@extern(abi: \"c\", symbol: \"test_res_open\", cap: \"res.io\")",
+    "fn res_open(v: int) -> handle<Res>",
+    "cell c { cap res.io in {} out { h: handle<Res> } run { { h: res_open(1) } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_extern_mock_cell() -> str {
+  txt.join(items: [
+    "@extern(abi: \"c\", symbol: \"db_open\", cap: \"db.io\")",
+    "fn db_open(name: str) -> handle<Db>",
+    "",
+    "@extern(abi: \"c\", symbol: \"db_query\", cap: \"db.io\")",
+    "fn db_query(h: handle<Db>) -> int",
+    "",
+    "cell mock_db {",
+    "  cap db.io",
+    "  in { name: str = \"main\" }",
+    "  out { label: str, count: int }",
+    "  run {",
+    "    let h = db_open(name)",
+    "    let count = db_query(h)",
+    "    { label: str(h), count: count }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_effects_parity() -> str {
+  txt.join(items: [
+    "effect Log { emit(msg: str) -> any }",
+    "effect Ask { get() -> int }",
+    "effect Yield { pause(tag: str) -> int }",
+    "",
+    "fn work_nested(x: int) -> int with Log, Ask {",
+    "  let _ = Log.emit(f\"start:{x}\")",
+    "  let base = Ask.get()",
+    "  let _ = Log.emit(f\"got:{base}\")",
+    "  x + base",
+    "}",
+    "",
+    "fn may_fail(flag: bool) -> int! with Log {",
+    "  let _ = Log.emit(\"before_err\")",
+    "  if flag { ret err(\"SOFT_EFF\", \"boom\") }",
+    "  ok(10)",
+    "}",
+    "",
+    "fn task_a() -> int with Yield, Log {",
+    "  let _ = Log.emit(\"A1\")",
+    "  let v = Yield.pause(\"A\")",
+    "  let _ = Log.emit(f\"A2:{v}\")",
+    "  v + 1",
+    "}",
+    "",
+    "cell eff_smoke {",
+    "  in {}",
+    "  out { nested_res: int, around_res: int, logs: list<str>, err_fb: int, sched_sum: int }",
+    "  run {",
+    "    let mut logs: list<str> = []",
+    "    let nested_res = handle {",
+    "      handle {",
+    "        work_nested(5)",
+    "      } with {",
+    "        Ask.get(resume) => resume(37)",
+    "      }",
+    "    } with {",
+    "      Log.emit(msg, resume) => {",
+    "        logs.push(msg)",
+    "        resume(none)",
+    "      }",
+    "    }",
+    "    let around_res = handle {",
+    "      let a = Ask.get()",
+    "      a + 2",
+    "    } with {",
+    "      Ask.get(resume) => {",
+    "        let r = resume(10)",
+    "        r * 3 + 1",
+    "      }",
+    "    }",
+    "    let err_fb = handle {",
+    "      let v = may_fail(true)?",
+    "      v + 1",
+    "    } with {",
+    "      Log.emit(msg, resume) => {",
+    "        logs.push(msg)",
+    "        resume(none)",
+    "      }",
+    "    } !? 777",
+    "    let mut queue: list<any> = []",
+    "    let mut sched_trace: list<str> = []",
+    "    let sched_sum = handle {",
+    "      let _ = Log.emit(\"T1_start\")",
+    "      let a = Yield.pause(\"T1_p1\")",
+    "      let b = Yield.pause(\"T1_p2\")",
+    "      a + b",
+    "    } with {",
+    "      Log.emit(msg, resume) => {",
+    "        logs.push(msg)",
+    "        resume(none)",
+    "      },",
+    "      Yield.pause(tag, resume) => {",
+    "        sched_trace.push(tag)",
+    "        queue.push(resume)",
+    "        let mut acc = 0",
+    "        while queue.len > 0 {",
+    "          let k = queue[0]",
+    "          queue = queue[1..]",
+    "          let step_v = if sched_trace.len == 1 { 10 } else { 32 }",
+    "          acc = acc + k(step_v)",
+    "        }",
+    "        acc",
+    "      }",
+    "    }",
+    "    { nested_res: nested_res, around_res: around_res, logs: logs, err_fb: err_fb, sched_sum: sched_sum }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_effects_raii_abort() -> str {
+  txt.join(items: [
+    "@extern(abi: \"c\", symbol: \"test_res_open\", cap: \"res.io\")",
+    "fn res_open(v: int) -> handle<Res>",
+    "",
+    "@extern(abi: \"c\", symbol: \"test_res_dtor_count\", cap: \"res.io\")",
+    "fn res_dtor_count() -> int",
+    "",
+    "effect Abort { stop(code: int) -> int }",
+    "",
+    "cell abort_raii {",
+    "  cap res.io",
+    "  in {}",
+    "  out { aborted: int, dtor_count: int }",
+    "  run {",
+    "    let aborted = handle {",
+    "      let _h = res_open(99)",
+    "      let _x = Abort.stop(123)",
+    "      0",
+    "    } with {",
+    "      Abort.stop(code, _resume) => code",
+    "    }",
+    "    { aborted: aborted, dtor_count: res_dtor_count() }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_effects_eff001() -> str {
+  txt.join(items: [
+    "effect Unhandled { ping() -> int }",
+    "cell c { in {} out { x: int } run { { x: Unhandled.ping() } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_effects_eff002() -> str {
+  txt.join(items: [
+    "effect Step { ask() -> int }",
+    "cell c {",
+    "  in {}",
+    "  out { x: int }",
+    "  run {",
+    "    let v = handle {",
+    "      Step.ask()",
+    "    } with {",
+    "      Step.ask(resume) => {",
+    "        let _a = resume(1)",
+    "        resume(2)",
+    "      }",
+    "    } !? 999",
+    "    { x: v }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_effects_eff003() -> str {
+  txt.join(items: [
+    "effect Esc { capture() -> int }",
+    "cell c {",
+    "  in {}",
+    "  out { x: int }",
+    "  run {",
+    "    let mut saved: any = none",
+    "    let _ = handle {",
+    "      Esc.capture()",
+    "    } with {",
+    "      Esc.capture(resume) => {",
+    "        saved = resume",
+    "        0",
+    "      }",
+    "    }",
+    "    let r = saved(42) !? 999",
+    "    { x: r }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}

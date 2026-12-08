@@ -132,21 +132,17 @@ cell bench {
   }
   run {
     let t_total_start = time.unix_ms()
-    let has_win_rel = fs.exists("target/release/dado.exe")
-    let has_unix_rel = fs.exists("target/release/dado")
+    let has_win_bin = fs.exists("target/dado.exe")
+    let has_unix_bin = fs.exists("target/dado")
     let bin_clean = txt.trim(dado_bin)
     let resolved_bin = if bin_clean.len > 0 {
       bin_clean
+    } else if has_win_bin {
+      "target/dado.exe"
+    } else if has_unix_bin {
+      "target/dado"
     } else {
-      if has_win_rel {
-        "target/release/dado.exe"
-      } else {
-        if has_unix_rel {
-          "target/release/dado"
-        } else {
-          "dado"
-        }
-      }
+      "dado"
     }
     let is_win = env.os() == "windows"
     let work_clean = txt.trim(work_dir)

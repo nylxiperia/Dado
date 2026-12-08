@@ -1,0 +1,377 @@
+// Zero-cap pure Dado test fixtures for suites:
+//   1. core_lang
+//   2. ide_and_pkg
+//   8. manifest_and_cli_units
+
+fn src_core_syntax_cow_adt() -> str {
+  txt.join(items: [
+    "type Expr = enum(| Int(int) | Add({ l: Expr, r: Expr }) | Nil)",
+    "",
+    "fn eval_expr(e: Expr) -> int {",
+    "  match e {",
+    "    Expr.Int(n) => n,",
+    "    Expr.Add(p) => eval_expr(p.l) + eval_expr(p.r),",
+    "    Expr.Nil => 0",
+    "  }",
+    "}",
+    "",
+    "fn soft_fail(flag: bool) -> int! {",
+    "  if flag { ret err(\"SOFT_ERR\", \"recoverable\") }",
+    "  ok(42)",
+    "}",
+    "",
+    "cell core_smoke {",
+    "  in { seed: int = 3 }",
+    "  out { piped: int, fmt: str, spread_v: int, cow_orig: int, cow_mut: int, map_left: int, adt_val: int, soft_fb: int, soft_ok: int }",
+    "  run {",
+    "    let xs = [1, 2, 3, 4, 5]",
+    "    let piped = xs |> filter(x => x >= seed) |> map(x => x * 2) |> sum()",
+    "    let fmt = f\"val={{seed}}:{seed}\"",
+    "    let base = { a: 10, b: 20 }",
+    "    let ext = { ...base, b: 25, c: seed }",
+    "    let spread_v = ext.a + ext.b + ext.c",
+    "    let mut state = { nested: { val: 1 }, items: [{ k: 10 }, { k: 20 }], grid: { row: { col: 7 } } }",
+    "    let snap = state",
+    "    state.nested.val = 99",
+    "    state.items[1].k = 77",
+    "    state.items.push({ k: 88 })",
+    "    let _popped = state.items.pop()",
+    "    state.grid[\"row\"][\"col\"] = 55",
+    "    let mut m: map<str, int> = { x: 1, y: 2 }",
+    "    let _rm = m.remove(\"x\")",
+    "    let map_left = m.len",
+    "    let tree = Expr.Add({ l: Expr.Int(12), r: Expr.Add({ l: Expr.Int(30), r: Expr.Nil }) })",
+    "    let adt_val = eval_expr(tree)",
+    "    let soft_fb = soft_fail(true) !? 999",
+    "    let soft_ok = soft_fail(false) !? 0",
+    "    {",
+    "      piped: piped,",
+    "      fmt: fmt,",
+    "      spread_v: spread_v,",
+    "      cow_orig: snap.nested.val + snap.items[1].k + snap.grid[\"row\"][\"col\"],",
+    "      cow_mut: state.nested.val + state.items[1].k + state.grid[\"row\"][\"col\"],",
+    "      map_left: map_left,",
+    "      adt_val: adt_val,",
+    "      soft_fb: soft_fb,",
+    "      soft_ok: soft_ok",
+    "    }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_core_autofix() -> str {
+  txt.join(items: [
+    "fn   add_two( a:int , b:int )->int{",
+    "let   mut  s=a+b",
+    "s=s+1",
+    "s",
+    "}",
+    "cell fix_demo {",
+    "in { x: int = 5 }",
+    "out { y: int }",
+    "run { { y: add_two(a: x, b: 10) } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_core_mat002() -> str {
+  txt.join(items: [
+    "type Color = enum(Red | Green | Blue)",
+    "fn name_of(c: Color) -> str {",
+    "  match c {",
+    "    Color.Red => \"r\",",
+    "    Color.Green => \"g\"",
+    "  }",
+    "}",
+    "cell c { in {} out { s: str } run { { s: name_of(Color.Red) } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_core_hard_faults() -> str {
+  txt.join(items: [
+    "cell hard_fault {",
+    "  in { kind: str = \"div\" }",
+    "  out { v: int }",
+    "  run {",
+    "    if kind == \"div\" {",
+    "      let z = 0",
+    "      let r = (10 / z) !? 999",
+    "      ret { v: r }",
+    "    }",
+    "    if kind == \"ovf\" {",
+    "      let sh = 64",
+    "      let r = (1 << sh) !? 999",
+    "      ret { v: r }",
+    "    }",
+    "    let bad: any = \"not_int\"",
+    "    let r = (bad & 1) !? 999",
+    "    { v: r }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_core_iso(kind: str) -> str {
+  if kind == "iso001" {
+    ret txt.join(items: [
+      "cell a { in {} out { x: int } run { { x: 1 } } }",
+      "cell b { in {} out { x: int } run { a() } }",
+      ""
+    ], sep: "\n")
+  }
+  if kind == "iso002" {
+    ret txt.join(items: [
+      "wire w { in {} out { ok: bool } run { { ok: fs.exists(\"a\") } } }",
+      ""
+    ], sep: "\n")
+  }
+  if kind == "iso003" {
+    ret txt.join(items: [
+      "fn bad() -> bool { fs.exists(\"a\") }",
+      "cell c { in {} out { ok: bool } run { { ok: bad() } } }",
+      ""
+    ], sep: "\n")
+  }
+  txt.join(items: [
+    "cell c { in {} out { f: any } run { { f: x => x + 1 } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_core_vm_depth() -> str {
+  txt.join(items: [
+    "fn boom(n: int) -> int { boom(n + 1) }",
+    "cell c { in {} out { n: int } run { { n: boom(0) } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_core_vm_steps() -> str {
+  txt.join(items: [
+    "cell c {",
+    "  in {}",
+    "  out { n: int }",
+    "  run {",
+    "    let mut i = 0",
+    "    while true { i = i + 1 }",
+    "    { n: i }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_core_max_chars() -> str {
+  txt.join(items: [
+    "cell big {",
+    "  in {}",
+    "  out { text: str }",
+    "  run {",
+    "    let mut parts: list<str> = []",
+    "    let mut i = 0",
+    "    while i < 40 {",
+    "      parts.push(\"abcdefghij\")",
+    "      i = i + 1",
+    "    }",
+    "    { text: txt.join(items: parts, sep: \"-\") }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_ide_helper() -> str {
+  txt.join(items: [
+    "fn scale_val(x: int, factor: int) -> int {",
+    "  let prod = x * factor",
+    "  prod + 1",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_ide_main() -> str {
+  txt.join(items: [
+    "use \"./helper.dado\" { scale_val }",
+    "",
+    "fn compute_total(n: int) -> int {",
+    "  let mut acc = 0",
+    "  let mut i = 1",
+    "  while i <= n {",
+    "    acc = acc + scale_val(x: i, factor: 2)",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "",
+    "cell cell_a {",
+    "  in { n: int = 3 }",
+    "  out { total: int }",
+    "  run {",
+    "    let total = compute_total(n)",
+    "    { total: total }",
+    "  }",
+    "}",
+    "",
+    "cell cell_b {",
+    "  in { n: int = 3 }",
+    "  out { total: int }",
+    "  run { { total: n * 10 } }",
+    "}",
+    "",
+    "wire flow_ide {",
+    "  in { n: int = 3 }",
+    "  out { total: int }",
+    "  run { cell_a(n: n)? }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_pkg_mod() -> str {
+  txt.join(items: [
+    "fn pkg_double(v: int) -> int { v * 2 }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_pkg_consumer() -> str {
+  txt.join(items: [
+    "use \"@myutil\" { pkg_double }",
+    "",
+    "cell use_pkg {",
+    "  in { x: int = 21 }",
+    "  out { y: int }",
+    "  run { { y: pkg_double(x) } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_pkg_escape_consumer() -> str {
+  txt.join(items: [
+    "use \"@myutil/link_escape.dado\" { secret_fn }",
+    "cell bad_pkg {",
+    "  in {}",
+    "  out { v: int }",
+    "  run { { v: secret_fn() } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_sidecar_dummy_c() -> str {
+  txt.join(items: [
+    "#include <stdio.h>",
+    "#include <string.h>",
+    "int main(int argc, char** argv) {",
+    "  if (argc > 1 && strcmp(argv[1], \"--dado-manifest\") == 0) {",
+    "    printf(\"{\\\"pack\\\":\\\"demo\\\",\\\"ops\\\":[{\\\"op\\\":\\\"echo\\\",\\\"effect\\\":\\\"read\\\",\\\"cap\\\":\\\"demo.read\\\",\\\"params\\\":[\\\"msg\\\"],\\\"optional_params\\\":[\\\"tag\\\"],\\\"pipe_param\\\":null,\\\"fallible\\\":false}]}\\n\");",
+    "    return 0;",
+    "  }",
+    "  char buf[4096];",
+    "  while (fgets(buf, sizeof(buf), stdin) != NULL) {",
+    "    printf(\"{\\\"id\\\":1,\\\"ok\\\":true,\\\"value\\\":\\\"live-ok\\\"}\\n\");",
+    "    fflush(stdout);",
+    "    break;",
+    "  }",
+    "  return 0;",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_sidecar_demo_dado() -> str {
+  txt.join(items: [
+    "cell call_sc {",
+    "  cap demo.read",
+    "  in { msg: str = \"hello\" }",
+    "  out { res: any }",
+    "  run {",
+    "    let r = demo.echo(msg)",
+    "    { res: r }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_sidecar_iso004_dado() -> str {
+  txt.join(items: [
+    "cell call_sc_iso {",
+    "  cap demo.read",
+    "  in {}",
+    "  out { res: any }",
+    "  run {",
+    "    let f = x => x",
+    "    let r = demo.echo(msg: f)",
+    "    { res: r }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_bundle_demo() -> str {
+  txt.join(items: [
+    "cell greet {",
+    "  in { name: str = \"world\" }",
+    "  out { msg: str }",
+    "  run { { msg: f\"hello {name}\" } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn cases_manifest_strip_verbatim() -> list<any> {
+  [
+    { name: "win_drive", args: ["\\\\?\\D:\\proj\\a.dado"], expect: "D:/proj/a.dado" },
+    { name: "win_unc", args: ["\\\\?\\UNC\\srv\\share\\dir\\mod.dado"], expect: "//srv/share/dir/mod.dado" },
+    { name: "posix_clean", args: ["/opt/dado/main.dado"], expect: "/opt/dado/main.dado" }
+  ]
+}
+
+fn cases_manifest_strip_base() -> list<any> {
+  [
+    {
+      name: "win_ci_rel",
+      args: ["D:/Proj/Selfhost/main.dado", "d:/proj/", true],
+      expect: { ok: true, val: "Selfhost/main.dado", err: "" }
+    },
+    {
+      name: "non_ascii_ci",
+      args: ["D:/\u0130stanbul/selfhost/main.dado", "D:/\u0130stanbul/", true],
+      expect: { ok: true, val: "selfhost/main.dado", err: "" }
+    }
+  ]
+}
+
+fn cases_builder_sha256() -> list<any> {
+  [
+    { name: "empty", args: [""], expect: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+    { name: "abc", args: ["YWJj"], expect: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }
+  ]
+}
+
+fn cases_http_validate_url() -> list<any> {
+  [
+    { name: "https_ok", args: ["https://example.com/api?q=1"], expect: true },
+    { name: "http_ok", args: ["http://localhost:8080/health"], expect: true },
+    { name: "reject_flag", args: ["-o/tmp/x"], expect: false },
+    { name: "reject_file", args: ["file:///etc/passwd"], expect: false },
+    { name: "reject_ctrl", args: ["https://example.com/a\nb"], expect: false }
+  ]
+}
+
+fn cases_http_validate_header() -> list<any> {
+  [
+    { name: "valid", args: ["X-Custom-Token", "abc-123"], expect: true },
+    { name: "reject_crlf", args: ["X-Test", "val\r\nEvil: 1"], expect: false },
+    { name: "reject_bad_name", args: ["Bad Name", "v"], expect: false }
+  ]
+}

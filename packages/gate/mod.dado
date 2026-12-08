@@ -1,9 +1,17 @@
+// Official Zero-Rust 6-Step Release Gate (@gate)
+// 1. zero_rust_clean        — verify 0 Cargo.toml / Cargo.lock / crates/ / *.rs files
+// 2. selfhost_check_strict  — strict `dado check` (0 diags, 0 repairs) on all 8 core entrypoints
+// 3. bootstrap_zero_drift   — 2-round `dado bootstrap selfhost/cli/main.dado` fixed_point + seed sync
+// 4. dado_test_suite        — build & run pure-Dado `tests/mod.dado` (--native)
+// 5. spec_mirror_sync       — byte-for-byte BLAKE3 equality between SPEC.md and spec_mirror
+// 6. privacy_scan           — scan repo text files + decompressed `selfhost/bootstrap.c.gz`
+
 type StepStatus = enum("pass"|"fail"|"skip")
 type GateStep = { name: str, status: StepStatus, ms: int, detail: str }
 type CheckResult<T> = { ok: bool, detail: str, data: T }
 type Pair<A, B> = { first: A, second: B }
-type BootstrapJson = { ast_sha256: str, c_sha256: str }
-type BootstrapSnapshot = { ast_sha256: str, c_sha256: str, ast_gz_hash: str, c_gz_hash: str }
+type BootstrapReceipt = { c_sha256: str, c_output: str, ast_output: str }
+type BootstrapSnapshot = { c_sha256: str, c_gz_hash: str }
 type GateReport = { ok: bool, elapsed_ms: int, passed: int, failed: int, skipped: int, steps: list<GateStep>, summary: str }
 
 fn pass_result<T>(detail: str, data: T) -> CheckResult<T> {
@@ -46,12 +54,10 @@ fn short_hash(h: str) -> str {
 fn clamp_exec_timeout(timeout_ms: int) -> int {
   if timeout_ms > 300000 {
     300000
+  } else if timeout_ms < 1000 {
+    1000
   } else {
-    if timeout_ms < 1000 {
-      1000
-    } else {
-      timeout_ms
-    }
+    timeout_ms
   }
 }
 
@@ -79,18 +85,6 @@ fn resolve_path(base: path, target: str) -> path {
   path.join(base: base, child: clean)
 }
 
-fn release_dado_bin(abs_repo: path, os_name: str) -> path {
-  if os_name == "windows" {
-    path.join(base: abs_repo, child: "target/release/dado.exe")
-  } else {
-    path.join(base: abs_repo, child: "target/release/dado")
-  }
-}
-
-fn strict_rust_env() -> map<str, str> {
-  { RUSTFLAGS: "-D warnings" }
-}
-
 fn tail_snippet(stdout: str, stderr: str, max_chars: int) -> str {
   let err_t = txt.trim(stderr)
   let out_t = txt.trim(stdout)
@@ -107,78 +101,180 @@ fn tail_snippet(stdout: str, stderr: str, max_chars: int) -> str {
   }
 }
 
-fn eval_cargo_deps_clean(code: int, stdout: str, stderr: str) -> CheckResult<list<str>> {
-  if code != 0 {
-    ret fail_result(detail: f"git diff exited with code {code}: {tail_snippet(stdout: stdout, stderr: stderr, max_chars: 240)}", data: [])
+fn strict_check_targets() -> list<str> {
+  [
+    "selfhost/cli/main.dado",
+    "selfhost/main.dado",
+    "packages/bench/mod.dado",
+    "packages/fuzz/mod.dado",
+    "packages/gate/mod.dado",
+    "packages/lens/mod.dado",
+    "packages/http/mod.dado",
+    "tests/mod.dado"
+  ]
+}
+
+fn is_rust_artifact_path(rel_path: str) -> bool {
+  let norm = txt.replace(text: rel_path, from: "\\", to: "/")
+  let low = txt.lower(norm)
+  let base = path.name(norm)
+  if (base == "Cargo.toml") || (base == "Cargo.lock") {
+    ret true
   }
-  let mut dirty: list<str> = []
-  for line in txt.lines(stdout) {
-    let t = txt.trim(line)
-    if t.len > 0 {
-      dirty.push(t)
+  if txt.ends_with(text: low, suffix: ".rs") {
+    ret true
+  }
+  if ((norm == "crates") || txt.starts_with(text: norm, prefix: "crates/")) || txt.contains(text: norm, sub: "/crates/") {
+    ret true
+  }
+  false
+}
+
+fn sha256_rotr(x: int, n: int) -> int {
+  let m = 4294967295
+  let u = x & m
+  ((u >> n) | ((u << (32 - n)) & m)) & m
+}
+
+fn sha256_hex(data: bytes) -> str {
+  let m = 4294967295
+  let k_tbl: list<int> = [
+    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+    3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+    3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+    2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+    666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+    2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+    430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+    1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298
+  ]
+  let mut h0 = 1779033703
+  let mut h1 = 3144134277
+  let mut h2 = 1013904242
+  let mut h3 = 2773480762
+  let mut h4 = 1359893119
+  let mut h5 = 2600822924
+  let mut h6 = 528734635
+  let mut h7 = 1541459225
+
+  let orig_len = data.len
+  let bit_len = orig_len * 8
+  let rem = (orig_len + 9) % 64
+  let pad_zeros = if rem == 0 { 0 } else { 64 - rem }
+  let one_b = bytes.from_list([128]) !? bytes.empty()
+  let zero_b = bytes.alloc(pad_zeros) !? bytes.empty()
+  let len_be = bytes.from_int(value: bit_len, width: 8, endian: "be") !? bytes.empty()
+  let msg = bytes.concat([data, one_b, zero_b, len_be])
+
+  let n_blocks = msg.len / 64
+  let mut bi = 0
+  while bi < n_blocks {
+    let base = bi * 64
+    let mut w: list<int> = []
+    let mut i = 0
+    while i < 16 {
+      let wv = bytes.read_int(data: msg, offset: base + (i * 4), width: 4, signed: false, endian: "be") !? 0
+      w.push(wv & m)
+      i = i + 1
     }
+    while i < 64 {
+      let w15 = w[i - 15]
+      let w2 = w[i - 2]
+      let s0 = (sha256_rotr(w15, 7) ^ sha256_rotr(w15, 18)) ^ (w15 >> 3)
+      let s1 = (sha256_rotr(w2, 17) ^ sha256_rotr(w2, 19)) ^ (w2 >> 10)
+      w.push((((w[i - 16] + s0) + w[i - 7]) + s1) & m)
+      i = i + 1
+    }
+
+    let mut a = h0
+    let mut b = h1
+    let mut c = h2
+    let mut d = h3
+    let mut e = h4
+    let mut f = h5
+    let mut g = h6
+    let mut hh = h7
+
+    let mut r = 0
+    while r < 64 {
+      let s1 = (sha256_rotr(e, 6) ^ sha256_rotr(e, 11)) ^ sha256_rotr(e, 25)
+      let ch = (e & f) ^ ((e ^ m) & g)
+      let t1 = ((((hh + s1) + ch) + k_tbl[r]) + w[r]) & m
+      let s0 = (sha256_rotr(a, 2) ^ sha256_rotr(a, 13)) ^ sha256_rotr(a, 22)
+      let maj = ((a & b) ^ (a & c)) ^ (b & c)
+      let t2 = (s0 + maj) & m
+
+      hh = g
+      g = f
+      f = e
+      e = (d + t1) & m
+      d = c
+      c = b
+      b = a
+      a = (t1 + t2) & m
+      r = r + 1
+    }
+
+    h0 = (h0 + a) & m
+    h1 = (h1 + b) & m
+    h2 = (h2 + c) & m
+    h3 = (h3 + d) & m
+    h4 = (h4 + e) & m
+    h5 = (h5 + f) & m
+    h6 = (h6 + g) & m
+    h7 = (h7 + hh) & m
+    bi = bi + 1
   }
-  if dirty.len == 0 {
-    ret pass_result(detail: "Cargo.toml and Cargo.lock have no diff", data: dirty)
+
+  let mut hex_parts: list<str> = []
+  for hv in [h0, h1, h2, h3, h4, h5, h6, h7] {
+    let wb = bytes.from_int(value: hv, width: 4, endian: "be") !? bytes.empty()
+    hex_parts.push(bytes.to_hex(wb))
   }
-  let joined = txt.join(items: dirty, sep: ", ")
-  fail_result(detail: f"unexpected diff in {joined}", data: dirty)
+  txt.join(items: hex_parts, sep: "")
 }
 
-fn eval_cargo_cmd(label: str, code: int, stdout: str, stderr: str) -> CheckResult<int> {
-  if code == 0 {
-    ret pass_result(detail: f"{label} passed with RUSTFLAGS='-D warnings'", data: 0)
-  }
-  let snip = tail_snippet(stdout: stdout, stderr: stderr, max_chars: 300)
-  fail_result(detail: f"{label} failed (code {code}): {snip}", data: code)
+fn empty_bootstrap_receipt() -> BootstrapReceipt {
+  { c_sha256: "", c_output: "", ast_output: "" }
 }
 
-fn empty_bootstrap_json() -> BootstrapJson {
-  { ast_sha256: "", c_sha256: "" }
-}
-
-fn parse_bootstrap_receipt(round_name: str, code: int, stdout: str, stderr: str) -> CheckResult<BootstrapJson> {
+fn parse_bootstrap_receipt(round_name: str, code: int, stdout: str, stderr: str) -> CheckResult<BootstrapReceipt> {
   if code != 0 {
     let snip = tail_snippet(stdout: stdout, stderr: stderr, max_chars: 260)
-    ret fail_result(detail: f"{round_name}: dado bootstrap exited with code {code}: {snip}", data: empty_bootstrap_json())
+    ret fail_result(detail: f"{round_name}: dado bootstrap exited with code {code}: {snip}", data: empty_bootstrap_receipt())
   }
   let trimmed = txt.trim(stdout)
   let parsed = match data.from_json(text: trimmed) {
     ok(v) => v,
     err(e) => {
-      ret fail_result(detail: f"{round_name}: invalid bootstrap JSON ({e.detail})", data: empty_bootstrap_json())
+      ret fail_result(detail: f"{round_name}: invalid bootstrap JSON ({e.detail})", data: empty_bootstrap_receipt())
     }
   }
   let ok_flag = parsed["ok"] == true
   let fp_flag = parsed["fixed_point"] == true
-  let ast_sha = str(parsed["ast_sha256"] ?? "")
   let c_sha = str(parsed["c_sha256"] ?? "")
+  let c_out = str(parsed["c_output"] ?? parsed["output"] ?? "")
+  let ast_out = str(parsed["output"] ?? "")
   if !ok_flag || !fp_flag {
-    ret fail_result(detail: f"{round_name}: bootstrap reported ok={ok_flag}, fixed_point={fp_flag}", data: { ast_sha256: ast_sha, c_sha256: c_sha })
+    ret fail_result(detail: f"{round_name}: bootstrap reported ok={ok_flag}, fixed_point={fp_flag}", data: { c_sha256: c_sha, c_output: c_out, ast_output: ast_out })
   }
-  if (ast_sha.len == 0) || (c_sha.len == 0) {
-    ret fail_result(detail: f"{round_name}: bootstrap JSON missing ast_sha256 or c_sha256", data: { ast_sha256: ast_sha, c_sha256: c_sha })
+  if c_sha.len == 0 {
+    ret fail_result(detail: f"{round_name}: bootstrap JSON missing c_sha256", data: { c_sha256: c_sha, c_output: c_out, ast_output: ast_out })
   }
-  pass_result(detail: f"{round_name}: fixed_point=true", data: { ast_sha256: ast_sha, c_sha256: c_sha })
+  pass_result(detail: f"{round_name}: fixed_point=true", data: { c_sha256: c_sha, c_output: c_out, ast_output: ast_out })
 }
 
 fn compare_bootstrap_snapshots(r1: BootstrapSnapshot, r2: BootstrapSnapshot) -> CheckResult<Pair<BootstrapSnapshot, BootstrapSnapshot>> {
   let pair = make_pair(first: r1, second: r2)
   let mut mismatches: list<str> = []
-  if !pair_equal(make_pair(first: r1.ast_sha256, second: r2.ast_sha256)) {
-    mismatches.push(f"ast_sha256 ({short_hash(r1.ast_sha256)} != {short_hash(r2.ast_sha256)})")
-  }
   if !pair_equal(make_pair(first: r1.c_sha256, second: r2.c_sha256)) {
     mismatches.push(f"c_sha256 ({short_hash(r1.c_sha256)} != {short_hash(r2.c_sha256)})")
-  }
-  if !pair_equal(make_pair(first: r1.ast_gz_hash, second: r2.ast_gz_hash)) {
-    mismatches.push(f"ast_gz_blake3 ({short_hash(r1.ast_gz_hash)} != {short_hash(r2.ast_gz_hash)})")
   }
   if !pair_equal(make_pair(first: r1.c_gz_hash, second: r2.c_gz_hash)) {
     mismatches.push(f"c_gz_blake3 ({short_hash(r1.c_gz_hash)} != {short_hash(r2.c_gz_hash)})")
   }
   if mismatches.len == 0 {
-    ret pass_result(detail: f"2 rounds fixed_point=true, zero drift (ast_sha256={short_hash(r2.ast_sha256)}, c_sha256={short_hash(r2.c_sha256)}, ast_gz_b3={short_hash(r2.ast_gz_hash)}, c_gz_b3={short_hash(r2.c_gz_hash)})", data: pair)
+    ret pass_result(detail: f"2 rounds fixed_point=true, zero drift + seed synced (c_sha256={short_hash(r2.c_sha256)}, c_gz_b3={short_hash(r2.c_gz_hash)})", data: pair)
   }
   let joined = txt.join(items: mismatches, sep: ", ")
   fail_result(detail: f"bootstrap drift detected: {joined}", data: pair)
@@ -230,7 +326,7 @@ fn build_privacy_patterns(extra_tokens: list<str>) -> list<str> {
 
 fn is_binary_path(p: str) -> bool {
   let low = txt.lower(p)
-  let exts = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".gz", ".zip", ".tar", ".tgz", ".xz", ".bz2", ".zst", ".exe", ".dll", ".so", ".dylib", ".a", ".o", ".obj", ".lib", ".pdb", ".wasm", ".pdf", ".ttf", ".otf", ".woff", ".woff2", ".pyc"]
+  let exts = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".gz", ".zip", ".tar", ".tgz", ".xz", ".bz2", ".zst", ".exe", ".dll", ".so", ".dylib", ".a", ".o", ".obj", ".lib", ".pdb", ".wasm", ".pdf", ".ttf", ".otf", ".woff", ".woff2", ".pyc", ".pch"]
   for ext in exts {
     if txt.ends_with(text: low, suffix: ext) {
       ret true
@@ -248,16 +344,6 @@ fn has_any_pattern(text: str, patterns: list<str>) -> bool {
   false
 }
 
-fn is_whitelisted_privacy_line(rel_path: str, line: str) -> bool {
-  let norm = txt.replace(text: rel_path, from: "\\", to: "/")
-  if txt.contains(text: norm, sub: "crates/dado-cli/tests/") && txt.ends_with(text: norm, suffix: ".rs") {
-    if txt.contains(text: line, sub: "!c_text.contains(") {
-      ret true
-    }
-  }
-  false
-}
-
 fn scan_text_lines(rel_path: str, text: str, patterns: list<str>, max_hits: int) -> list<str> {
   if !has_any_pattern(text: text, patterns: patterns) {
     ret []
@@ -267,16 +353,14 @@ fn scan_text_lines(rel_path: str, text: str, patterns: list<str>, max_hits: int)
   let mut i = 0
   while (i < ls.len) && (hits.len < max_hits) {
     let line = ls[i]
-    if !is_whitelisted_privacy_line(rel_path: rel_path, line: line) {
-      let mut pi = 0
-      while pi < patterns.len {
-        let pat = patterns[pi]
-        if (pat.len > 0) && txt.contains(text: line, sub: pat) {
-          hits.push(f"{rel_path}:{i + 1} (pattern[{pi}])")
-          break
-        }
-        pi = pi + 1
+    let mut pi = 0
+    while pi < patterns.len {
+      let pat = patterns[pi]
+      if (pat.len > 0) && txt.contains(text: line, sub: pat) {
+        hits.push(f"{rel_path}:{i + 1} (pattern[{pi}])")
+        break
       }
+      pi = pi + 1
     }
     i = i + 1
   }
@@ -307,12 +391,10 @@ fn summarize_gate(steps: list<GateStep>, elapsed_ms: int) -> GateReport {
   for st in steps {
     if st.status == "pass" {
       passed = passed + 1
+    } else if st.status == "fail" {
+      failed = failed + 1
     } else {
-      if st.status == "fail" {
-        failed = failed + 1
-      } else {
-        skipped = skipped + 1
-      }
+      skipped = skipped + 1
     }
   }
   let ok = failed == 0
@@ -326,65 +408,155 @@ fn summarize_gate(steps: list<GateStep>, elapsed_ms: int) -> GateReport {
 }
 
 cell release_gate {
-  cap fs.read, exec, env.read, time
-  in  { repo_dir: path = ".", spec_mirror: str = "", allow_cargo_diff: bool = false, run_cargo_check: bool = true, run_bootstrap: bool = false, run_tests: bool = true, run_privacy: bool = true, privacy_tokens: list<str> = [], timeout_ms: int(5000..600000) = 300000 }
+  cap fs.read, fs.del, exec, env.read, time
+  in  {
+    repo_dir: path = ".",
+    dado_bin: str = "",
+    spec_mirror: str = "",
+    run_bootstrap: bool = false,
+    run_tests: bool = true,
+    run_privacy: bool = true,
+    privacy_tokens: list<str> = [],
+    timeout_ms: int(5000..600000) = 300000
+  }
   out { ok: bool, elapsed_ms: int, passed: int, failed: int, skipped: int, steps: list<GateStep>, summary: str }
   run {
     let t_total = time.unix_ms()
     let exec_timeout = clamp_exec_timeout(timeout_ms)
     let os_name = env.os()
+    let is_win = os_name == "windows"
     let abs_repo = resolve_path(base: env.cwd(), target: str(repo_dir))
+
+    let bin_in = txt.trim(dado_bin)
+    let cand_win = path.join(base: abs_repo, child: "target/dado.exe")
+    let cand_unix = path.join(base: abs_repo, child: "target/dado")
+    let cand_ng_win = path.join(base: abs_repo, child: "target/dado_ng.exe")
+    let cand_ng_unix = path.join(base: abs_repo, child: "target/dado_ng")
+    let resolved_dado = if bin_in.len > 0 {
+      if is_abs_path(bin_in) { bin_in } else { str(resolve_path(base: abs_repo, target: bin_in)) }
+    } else if fs.exists(cand_win) {
+      str(cand_win)
+    } else if fs.exists(cand_unix) {
+      str(cand_unix)
+    } else if fs.exists(cand_ng_win) {
+      str(cand_ng_win)
+    } else if fs.exists(cand_ng_unix) {
+      str(cand_ng_unix)
+    } else {
+      "dado"
+    }
+
     let mut steps: list<GateStep> = []
-    if allow_cargo_diff {
-      steps.push(skip_step(name: "cargo_deps_clean", detail: "skipped (allow_cargo_diff=true)"))
-    } else {
+
+    // -------------------------------------------------------------------------
+    // Step 1: zero_rust_clean
+    // -------------------------------------------------------------------------
+    {
       let t0 = time.unix_ms()
-      let step_res: CheckResult<list<str>> = match exec.run(bin: "git", args: ["diff", "--name-only", "Cargo.toml", "Cargo.lock"], cwd: repo_dir, timeout_ms: exec_timeout) {
-        ok(ex) => eval_cargo_deps_clean(code: ex.code, stdout: ex.stdout, stderr: ex.stderr),
-        err(e) => fail_result(detail: f"git exec error: {e.detail}", data: [])
+      let mut rust_hits: list<str> = []
+      if fs.exists(path.join(base: abs_repo, child: "Cargo.toml")) {
+        rust_hits.push("Cargo.toml")
       }
-      steps.push(result_to_step(name: "cargo_deps_clean", ms: time.unix_ms() - t0, res: step_res))
+      if fs.exists(path.join(base: abs_repo, child: "Cargo.lock")) {
+        rust_hits.push("Cargo.lock")
+      }
+      if fs.exists(path.join(base: abs_repo, child: "crates")) {
+        rust_hits.push("crates/")
+      }
+      match fs.find(dir: repo_dir, glob: "*", exclude_dirs: [".git", "target"]) {
+        err(e) => {
+          rust_hits.push(f"fs.find error: {e.detail}")
+        },
+        ok(files) => {
+          for fpath in files {
+            let ps = str(fpath)
+            if is_rust_artifact_path(ps) && (rust_hits.len < 20) {
+              rust_hits.push(ps)
+            }
+          }
+        }
+      }
+      let zr_res: CheckResult<list<str>> = if rust_hits.len == 0 {
+        pass_result(detail: "0 Cargo.toml, 0 Cargo.lock, 0 crates/, 0 .rs files (pure Zero-Rust)", data: rust_hits)
+      } else {
+        let joined = txt.join(items: rust_hits, sep: ", ")
+        fail_result(detail: f"found {rust_hits.len} Rust artifact(s): {joined}", data: rust_hits)
+      }
+      steps.push(result_to_step(name: "zero_rust_clean", ms: time.unix_ms() - t0, res: zr_res))
     }
-    if !run_cargo_check {
-      steps.push(skip_step(name: "cargo_check_strict", detail: "skipped (run_cargo_check=false)"))
-    } else {
+
+    // -------------------------------------------------------------------------
+    // Step 2: selfhost_check_strict
+    // -------------------------------------------------------------------------
+    {
       let t0 = time.unix_ms()
-      let step_res: CheckResult<int> = match exec.run(bin: "cargo", args: ["check", "--all-targets"], cwd: repo_dir, timeout_ms: exec_timeout, env: strict_rust_env()) {
-        ok(ex) => eval_cargo_cmd(label: "cargo check --all-targets", code: ex.code, stdout: ex.stdout, stderr: ex.stderr),
-        err(e) => fail_result(detail: f"cargo check exec error: {e.detail}", data: -1)
+      let targets = strict_check_targets()
+      let mut checked_ok = 0
+      let mut check_errs: list<str> = []
+      for tgt in targets {
+        let tgt_abs = path.join(base: abs_repo, child: tgt)
+        if !fs.exists(tgt_abs) {
+          check_errs.push(f"{tgt}: file missing")
+          continue
+        }
+        match exec.run(bin: resolved_dado, args: ["check", tgt], cwd: repo_dir, timeout_ms: exec_timeout) {
+          err(e) => {
+            check_errs.push(f"{tgt}: exec error ({e.detail})")
+          },
+          ok(ex) => {
+            if ex.code != 0 {
+              check_errs.push(f"{tgt}: exit {ex.code} ({tail_snippet(stdout: ex.stdout, stderr: ex.stderr, max_chars: 140)})")
+            } else {
+              match data.from_json(text: txt.trim(ex.stdout)) {
+                err(e) => {
+                  check_errs.push(f"{tgt}: invalid JSON ({e.detail})")
+                },
+                ok(parsed) => {
+                  let diags = parsed["diagnostics"] ?? []
+                  let reps = parsed["repairs"] ?? []
+                  let ok_flag = parsed["ok"] == true
+                  if !ok_flag || ((diags.len > 0) || (reps.len > 0)) {
+                    check_errs.push(f"{tgt}: ok={ok_flag}, diags={diags.len}, repairs={reps.len}")
+                  } else {
+                    checked_ok = checked_ok + 1
+                  }
+                }
+              }
+            }
+          }
+        }
       }
-      steps.push(result_to_step(name: "cargo_check_strict", ms: time.unix_ms() - t0, res: step_res))
+      let chk_res: CheckResult<int> = if check_errs.len == 0 {
+        pass_result(detail: f"{checked_ok}/{targets.len} strict checks passed (0 diagnostics, 0 repairs)", data: checked_ok)
+      } else {
+        let joined = txt.join(items: check_errs, sep: "; ")
+        fail_result(detail: f"{check_errs.len} strict check failure(s): {joined}", data: checked_ok)
+      }
+      steps.push(result_to_step(name: "selfhost_check_strict", ms: time.unix_ms() - t0, res: chk_res))
     }
+
+    // -------------------------------------------------------------------------
+    // Step 3: bootstrap_zero_drift
+    // -------------------------------------------------------------------------
     if !run_bootstrap {
       steps.push(skip_step(name: "bootstrap_zero_drift", detail: "skipped (run_bootstrap=false)"))
     } else {
       let t0 = time.unix_ms()
-      let dado_bin = release_dado_bin(abs_repo: abs_repo, os_name: os_name)
-      let ast_gz_path = path.join(base: repo_dir, child: "selfhost/bootstrap.ast.json.gz")
-      let c_gz_path = path.join(base: repo_dir, child: "selfhost/bootstrap.c.gz")
+      let seed_c_gz = path.join(base: abs_repo, child: "selfhost/bootstrap.c.gz")
+      let tmp_r1 = f"target/gate_boot_r1_{t0}.c.gz"
+      let tmp_r2 = f"target/gate_boot_r2_{t0}.c.gz"
+      let tmp_outs = [tmp_r1, tmp_r2]
+      let rounds = ["round1", "round2"]
       let mut boot_err = ""
       let mut snaps: list<BootstrapSnapshot> = []
-      let rounds = ["round1", "round2"]
-      for rname in rounds {
-        if boot_err.len > 0 {
-          break
-        }
-        let b_res = exec.run(bin: "cargo", args: ["build", "--release"], cwd: repo_dir, timeout_ms: exec_timeout, env: strict_rust_env())
-        match b_res {
-          ok(ex) => {
-            if ex.code != 0 {
-              boot_err = f"{rname}: cargo build --release failed (code {ex.code}): {tail_snippet(stdout: ex.stdout, stderr: ex.stderr, max_chars: 260)}"
-            }
-          },
-          err(e) => {
-            boot_err = f"{rname}: cargo build exec error: {e.detail}"
-          }
-        }
-        if boot_err.len > 0 {
-          break
-        }
-        let run_res = exec.run(bin: str(dado_bin), args: ["bootstrap"], cwd: repo_dir, timeout_ms: exec_timeout)
-        let mut receipt = empty_bootstrap_json()
+      let mut cleanup_paths: list<str> = [tmp_r1, tmp_r2]
+
+      let mut ri = 0
+      while (ri < 2) && (boot_err.len == 0) {
+        let rname = rounds[ri]
+        let out_arg = tmp_outs[ri]
+        let run_res = exec.run(bin: resolved_dado, args: ["bootstrap", "selfhost/cli/main.dado", "-o", out_arg], cwd: repo_dir, timeout_ms: exec_timeout)
+        let mut receipt = empty_bootstrap_receipt()
         match run_res {
           ok(ex) => {
             let parsed = parse_bootstrap_receipt(round_name: rname, code: ex.code, stdout: ex.stdout, stderr: ex.stderr)
@@ -398,31 +570,81 @@ cell release_gate {
             boot_err = f"{rname}: dado bootstrap exec error: {e.detail}"
           }
         }
-        if boot_err.len > 0 {
-          break
-        }
-        let ast_b3 = match fs.read_bytes(ast_gz_path) {
-          ok(b) => bytes.hash(b),
-          err(e) => {
-            boot_err = f"{rname}: failed reading bootstrap.ast.json.gz ({e.detail})"
-            ""
+        if boot_err.len == 0 {
+          let c_gz_rel = if receipt.c_output.len > 0 { receipt.c_output } else { out_arg }
+          cleanup_paths.push(c_gz_rel)
+          if (receipt.ast_output.len > 0) && (receipt.ast_output != c_gz_rel) {
+            cleanup_paths.push(receipt.ast_output)
+          }
+          let c_gz_abs = resolve_path(base: abs_repo, target: c_gz_rel)
+          match fs.read_bytes(c_gz_abs) {
+            ok(b) => {
+              snaps.push({ c_sha256: receipt.c_sha256, c_gz_hash: bytes.hash(b) })
+            },
+            err(e) => {
+              boot_err = f"{rname}: failed reading bootstrap output '{c_gz_rel}' ({e.detail})"
+            }
           }
         }
-        if boot_err.len > 0 {
-          break
-        }
-        let c_b3 = match fs.read_bytes(c_gz_path) {
-          ok(b) => bytes.hash(b),
-          err(e) => {
-            boot_err = f"{rname}: failed reading bootstrap.c.gz ({e.detail})"
-            ""
-          }
-        }
-        if boot_err.len > 0 {
-          break
-        }
-        snaps.push({ ast_sha256: receipt.ast_sha256, c_sha256: receipt.c_sha256, ast_gz_hash: ast_b3, c_gz_hash: c_b3 })
+        ri = ri + 1
       }
+
+      // Verify committed selfhost/bootstrap.c.gz exists and matches current source c_sha256
+      if boot_err.len == 0 {
+        if !fs.exists(seed_c_gz) {
+          boot_err = "missing committed seed selfhost/bootstrap.c.gz"
+        } else {
+          match fs.read_bytes(seed_c_gz) {
+            err(e) => {
+              boot_err = f"failed reading selfhost/bootstrap.c.gz ({e.detail})"
+            },
+            ok(seed_bytes) => {
+              let seed_gz_b3 = bytes.hash(seed_bytes)
+              if seed_gz_b3 != snaps[1].c_gz_hash {
+                // Fallback: gunzip seed and compare canonical C SHA-256 directly
+                let mut seed_txt: str? = none
+                let mut gunzip_err = ""
+                match exec.run(bin: "gzip", args: ["-dc", str(seed_c_gz)], cwd: repo_dir, timeout_ms: exec_timeout) {
+                  ok(ex) => {
+                    if ex.code == 0 { seed_txt = ex.stdout } else { gunzip_err = f"gzip exited {ex.code}" }
+                  },
+                  err(e) => { gunzip_err = e.detail }
+                }
+                if (seed_txt == none) && is_win {
+                  match exec.run(bin: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", ps_gunzip_command()], cwd: repo_dir, timeout_ms: exec_timeout, env: { DADO_GATE_GZ: str(seed_c_gz) }) {
+                    ok(ex) => {
+                      if ex.code == 0 {
+                        seed_txt = ex.stdout
+                        gunzip_err = ""
+                      } else {
+                        gunzip_err = f"powershell gunzip exited {ex.code}"
+                      }
+                    },
+                    err(e) => { gunzip_err = e.detail }
+                  }
+                }
+                if seed_txt == none {
+                  boot_err = f"seed selfhost/bootstrap.c.gz differs from fresh build and gunzip failed ({gunzip_err})"
+                } else {
+                  let canon_seed = txt.replace(text: seed_txt ?? "", from: "\r\n", to: "\n")
+                  let seed_sha = sha256_hex(bytes.from_str(canon_seed))
+                  if seed_sha != snaps[1].c_sha256 {
+                    boot_err = f"stale selfhost/bootstrap.c.gz: seed c_sha256={short_hash(seed_sha)} != current={short_hash(snaps[1].c_sha256)} (refresh bootstrap seed)"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      for cp in cleanup_paths {
+        let abs_cp = resolve_path(base: abs_repo, target: cp)
+        if fs.exists(abs_cp) {
+          let _ = fs.del(abs_cp) !? false
+        }
+      }
+
       let boot_step = if boot_err.len > 0 {
         result_to_step(name: "bootstrap_zero_drift", ms: time.unix_ms() - t0, res: fail_result(detail: boot_err, data: 0))
       } else {
@@ -431,16 +653,65 @@ cell release_gate {
       }
       steps.push(boot_step)
     }
+
+    // -------------------------------------------------------------------------
+    // Step 4: dado_test_suite (build & run pure-Dado tests/mod.dado --native)
+    // -------------------------------------------------------------------------
     if !run_tests {
-      steps.push(skip_step(name: "cargo_test_workspace", detail: "skipped (run_tests=false)"))
+      steps.push(skip_step(name: "dado_test_suite", detail: "skipped (run_tests=false)"))
     } else {
       let t0 = time.unix_ms()
-      let step_res: CheckResult<int> = match exec.run(bin: "cargo", args: ["test", "--workspace"], cwd: repo_dir, timeout_ms: exec_timeout, env: strict_rust_env()) {
-        ok(ex) => eval_cargo_cmd(label: "cargo test --workspace", code: ex.code, stdout: ex.stdout, stderr: ex.stderr),
-        err(e) => fail_result(detail: f"cargo test exec error: {e.detail}", data: -1)
+      let test_bin_rel = if is_win { "target/dado_tests.exe" } else { "target/dado_tests" }
+      let test_bin_abs = path.join(base: abs_repo, child: test_bin_rel)
+      let mut test_err = ""
+      let mut test_detail = ""
+      match exec.run(bin: resolved_dado, args: ["build", "tests/mod.dado", "--native", "-o", test_bin_rel], cwd: repo_dir, timeout_ms: exec_timeout) {
+        err(e) => {
+          test_err = f"build tests/mod.dado exec error: {e.detail}"
+        },
+        ok(exb) => {
+          if exb.code != 0 {
+            test_err = f"build tests/mod.dado failed (code {exb.code}): {tail_snippet(stdout: exb.stdout, stderr: exb.stderr, max_chars: 240)}"
+          } else {
+            match exec.run(bin: str(test_bin_abs), args: ["--dado_bin", resolved_dado], cwd: repo_dir, timeout_ms: exec_timeout) {
+              err(e) => {
+                test_err = f"run {test_bin_rel} exec error: {e.detail}"
+              },
+              ok(exr) => {
+                match data.from_json(text: txt.trim(exr.stdout)) {
+                  err(e) => {
+                    test_err = f"invalid test suite JSON (code {exr.code}, {e.detail}): {tail_snippet(stdout: exr.stdout, stderr: exr.stderr, max_chars: 220)}"
+                  },
+                  ok(j) => {
+                    let payload = j["out"] ?? j
+                    let ok_v = (j["ok"] == true) && (payload["ok"] == true)
+                    let fail_n = int(payload["failed"] ?? 1) !? 1
+                    let pass_n = int(payload["passed"] ?? 0) !? 0
+                    let tot_n = int(payload["total"] ?? 0) !? 0
+                    if (exr.code != 0) || (!ok_v || (fail_n != 0)) {
+                      let sum_s = str(payload["summary"] ?? tail_snippet(stdout: exr.stdout, stderr: exr.stderr, max_chars: 220))
+                      test_err = f"tests failed ({pass_n}/{tot_n}, failed={fail_n}): {sum_s}"
+                    } else {
+                      test_detail = str(payload["summary"] ?? f"{pass_n}/{tot_n} passed")
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
-      steps.push(result_to_step(name: "cargo_test_workspace", ms: time.unix_ms() - t0, res: step_res))
+      let ts_res: CheckResult<int> = if test_err.len == 0 {
+        pass_result(detail: test_detail, data: 0)
+      } else {
+        fail_result(detail: test_err, data: 1)
+      }
+      steps.push(result_to_step(name: "dado_test_suite", ms: time.unix_ms() - t0, res: ts_res))
     }
+
+    // -------------------------------------------------------------------------
+    // Step 5: spec_mirror_sync
+    // -------------------------------------------------------------------------
     let mirror_clean = txt.trim(spec_mirror)
     if mirror_clean.len == 0 {
       steps.push(skip_step(name: "spec_mirror_sync", detail: "skipped (spec_mirror not set)"))
@@ -458,6 +729,10 @@ cell release_gate {
       }
       steps.push(result_to_step(name: "spec_mirror_sync", ms: time.unix_ms() - t0, res: spec_res))
     }
+
+    // -------------------------------------------------------------------------
+    // Step 6: privacy_scan (text files + decompressed selfhost/bootstrap.c.gz)
+    // -------------------------------------------------------------------------
     if !run_privacy {
       steps.push(skip_step(name: "privacy_scan", detail: "skipped (run_privacy=false)"))
     } else {
@@ -502,13 +777,11 @@ cell release_gate {
           }
         }
       }
-      let gz_targets = ["selfhost/bootstrap.ast.json.gz", "selfhost/bootstrap.c.gz"]
-      for gz_rel in gz_targets {
-        let gz_abs = path.join(base: abs_repo, child: gz_rel)
-        if !fs.exists(gz_abs) {
-          findings.push(f"missing_snapshot:{gz_rel}")
-          continue
-        }
+      let gz_rel = "selfhost/bootstrap.c.gz"
+      let gz_abs = path.join(base: abs_repo, child: gz_rel)
+      if !fs.exists(gz_abs) {
+        findings.push(f"missing_snapshot:{gz_rel}")
+      } else {
         let mut decompressed: str? = none
         let mut decomp_err = ""
         match exec.run(bin: "gzip", args: ["-dc", str(gz_abs)], cwd: repo_dir, timeout_ms: exec_timeout) {
@@ -523,7 +796,7 @@ cell release_gate {
             decomp_err = e.detail
           }
         }
-        if (decompressed == none) && (os_name == "windows") {
+        if (decompressed == none) && is_win {
           match exec.run(bin: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", ps_gunzip_command()], cwd: repo_dir, timeout_ms: exec_timeout, env: { DADO_GATE_GZ: str(gz_abs) }) {
             ok(ex) => {
               if ex.code == 0 {
@@ -552,13 +825,14 @@ cell release_gate {
         }
       }
       let priv_res: CheckResult<list<str>> = if findings.len == 0 {
-        pass_result(detail: f"0 hits across {scanned_files} text files + {gz_scanned} decompressed .gz snapshots ({patterns.len} patterns, 0 cache artifacts)", data: findings)
+        pass_result(detail: f"0 hits across {scanned_files} text files + {gz_scanned} decompressed .gz snapshot ({patterns.len} patterns, 0 cache artifacts)", data: findings)
       } else {
         let joined = txt.join(items: findings, sep: "; ")
         fail_result(detail: f"{findings.len} privacy/cache finding(s) (cache={cache_hits}): {joined}", data: findings)
       }
       steps.push(result_to_step(name: "privacy_scan", ms: time.unix_ms() - t0, res: priv_res))
     }
+
     summarize_gate(steps: steps, elapsed_ms: time.unix_ms() - t_total)
   }
 }

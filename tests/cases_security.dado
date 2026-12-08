@@ -1,0 +1,71 @@
+// Zero-cap pure Dado test fixtures for:
+//   7. native_aot (NaN-box boundaries, -Werror -DDADO_RT_DEBUG_ALLOC 0-leak check, PCH cache & self-heal)
+
+fn src_aot_nanbox_and_leak() -> str {
+  txt.join(items: [
+    "type Node = enum(Val(int) | Pair({ a: Node, b: Node }))",
+    "effect Calc { offset() -> int }",
+    "",
+    "fn sum_node(n: Node) -> int {",
+    "  match n {",
+    "    Node.Val(v) => v,",
+    "    Node.Pair(p) => sum_node(p.a) + sum_node(p.b)",
+    "  }",
+    "}",
+    "",
+    "fn soft_param_roundtrip(x: int!) -> int {",
+    "  match x {",
+    "    ok(v) => v + 1,",
+    "    err(e) => e.code.len",
+    "  }",
+    "}",
+    "",
+    "cell nanbox_leak {",
+    "  in { big_in: int = 1152921504606846976, neg_big: int = -1152921504606846976, flt: float = 3.141592653589793 }",
+    "  out { inline_edge: int, boxed_sum: int, flt_ok: bool, soft_a: int, soft_b: int, adt_sum: int, eff_v: int, bytes_len: int }",
+    "  run {",
+    "    let edge_pos = (1 << 46) - 1",
+    "    let edge_neg = -(1 << 46)",
+    "    let inline_edge = edge_pos + edge_neg",
+    "    let boxed_sum = big_in + neg_big + 123456789012345",
+    "    let flt_ok = (flt > 3.14) && (flt < 3.15)",
+    "    let soft_a = soft_param_roundtrip(ok(41))",
+    "    let soft_b = soft_param_roundtrip(err(\"SOFT_X\", \"d\"))",
+    "    let tree = Node.Pair({ a: Node.Val(10), b: Node.Pair({ a: Node.Val(20), b: Node.Val(30) }) })",
+    "    let adt_sum = sum_node(tree)",
+    "    let eff_v = handle {",
+    "      Calc.offset() + 5",
+    "    } with {",
+    "      Calc.offset(resume) => resume(37)",
+    "    }",
+    "    let mut b = bytes.from_str(\"hello-native-aot\")",
+    "    let sub = b[0..5]",
+    "    b.push(33)",
+    "    let _ = b.pop()",
+    "    let bytes_len = b.len + sub.len",
+    "    {",
+    "      inline_edge: inline_edge,",
+    "      boxed_sum: boxed_sum,",
+    "      flt_ok: flt_ok,",
+    "      soft_a: soft_a,",
+    "      soft_b: soft_b,",
+    "      adt_sum: adt_sum,",
+    "      eff_v: eff_v,",
+    "      bytes_len: bytes_len",
+    "    }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_aot_pch_smoke() -> str {
+  txt.join(items: [
+    "cell pch_smoke {",
+    "  in { n: int = 7 }",
+    "  out { sq: int }",
+    "  run { { sq: n * n } }",
+    "}",
+    ""
+  ], sep: "\n")
+}

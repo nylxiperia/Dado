@@ -1,0 +1,1638 @@
+use "./codegen_types.dado" { qualify_ty_in_mod }
+use "./interp_val.dado" {
+  IVal, OpRes, op_ok, op_err,
+  iv_none, iv_bool, iv_int, iv_float, iv_str, iv_path, iv_bytes,
+  iv_list, iv_rec, iv_ok, iv_err,
+  is_hard_fault_code, ival_type_name, ival_eq, ival_cmp,
+  ival_to_str, ival_to_json, ival_compact_summary, json_to_ival,
+  decode_mock_handle_ival, coerce_ival
+}
+
+fn i64_max() -> int {
+  9223372036854775807
+}
+
+fn i64_min() -> int {
+  -9223372036854775807 - 1
+}
+
+fn eval_unary_op(op: str, v: IVal) -> OpRes {
+  if op == "Not" {
+    if v.t != "bool" {
+      ret op_err("VM002", f"operator '!' requires bool, got {ival_type_name(v)}")
+    }
+    ret op_ok(iv_bool(!v.v))
+  }
+  if op == "Neg" {
+    if v.t == "int" {
+      let n: int = v.v
+      if n == i64_min() {
+        ret op_err("OVF001", "integer negation overflow")
+      }
+      ret op_ok(iv_int(-n))
+    }
+    if v.t == "float" {
+      let f: float = v.v
+      ret op_ok(iv_float(-f))
+    }
+    ret op_err("VM002", f"unary '-' requires numeric operand, got {ival_type_name(v)}")
+  }
+  if op == "BitNot" {
+    if v.t != "int" {
+      ret op_err("VM002", f"bitwise '~' requires int, got {ival_type_name(v)}")
+    }
+    let n: int = v.v
+    ret op_ok(iv_int(~n))
+  }
+  op_err("VM002", f"unknown unary operator '{op}'")
+}
+
+fn checked_add_i64(a: int, b: int) -> OpRes {
+  let mx = i64_max()
+  let mn = i64_min()
+  if (b > 0) && (a > (mx - b)) {
+    ret op_err("OVF001", "integer addition overflow")
+  }
+  if (b < 0) && (a < (mn - b)) {
+    ret op_err("OVF001", "integer addition overflow")
+  }
+  op_ok(a + b)
+}
+
+fn checked_sub_i64(a: int, b: int) -> OpRes {
+  let mx = i64_max()
+  let mn = i64_min()
+  if (b < 0) && (a > (mx + b)) {
+    ret op_err("OVF001", "integer subtraction overflow")
+  }
+  if (b > 0) && (a < (mn + b)) {
+    ret op_err("OVF001", "integer subtraction overflow")
+  }
+  op_ok(a - b)
+}
+
+fn checked_mul_i64(a: int, b: int) -> OpRes {
+  if (a == 0) || (b == 0) {
+    ret op_ok(0)
+  }
+  let mx = i64_max()
+  let mn = i64_min()
+  if ((a == -1) && (b == mn)) || ((b == -1) && (a == mn)) {
+    ret op_err("OVF001", "integer multiplication overflow")
+  }
+  if a > 0 {
+    if b > 0 {
+      if a > (mx / b) { ret op_err("OVF001", "integer multiplication overflow") }
+    } else {
+      if b < (mn / a) { ret op_err("OVF001", "integer multiplication overflow") }
+    }
+  } else {
+    if b > 0 {
+      if a < (mn / b) { ret op_err("OVF001", "integer multiplication overflow") }
+    } else {
+      if (a == mn) || (b == mn) { ret op_err("OVF001", "integer multiplication overflow") }
+      if (-a) > (mx / (-b)) { ret op_err("OVF001", "integer multiplication overflow") }
+    }
+  }
+  op_ok(a * b)
+}
+
+fn checked_div_i64(a: int, b: int) -> OpRes {
+  if b == 0 {
+    ret op_err("DIV001", "division by zero")
+  }
+  if (a == i64_min()) && (b == -1) {
+    ret op_err("OVF001", "integer division overflow")
+  }
+  op_ok(a / b)
+}
+
+fn checked_mod_i64(a: int, b: int) -> OpRes {
+  if b == 0 {
+    ret op_err("DIV001", "modulo by zero")
+  }
+  if (a == i64_min()) && (b == -1) {
+    ret op_err("OVF001", "integer modulo overflow")
+  }
+  op_ok(a % b)
+}
+
+fn eval_binary_op(op: str, l: IVal, r: IVal) -> OpRes {
+  if op == "Eq" {
+    ret op_ok(iv_bool(ival_eq(l, r)))
+  }
+  if op == "Ne" {
+    ret op_ok(iv_bool(!ival_eq(l, r)))
+  }
+  let lt = l.t
+  let rt = r.t
+
+  if op == "Add" {
+    if (lt == "int") && (rt == "int") {
+      let nr = checked_add_i64(l.v, r.v)
+      if !nr.ok { ret nr }
+      ret op_ok(iv_int(nr.val))
+    }
+    if ((lt == "int") || (lt == "float")) && ((rt == "int") || (rt == "float")) {
+      let lf = if lt == "float" { l.v } else { float(l.v) !? 0.0 }
+      let rf = if rt == "float" { r.v } else { float(r.v) !? 0.0 }
+      ret op_ok(iv_float(lf + rf))
+    }
+    if ((lt == "str") || (lt == "path")) && ((rt == "str") || (rt == "path")) {
+      ret op_ok(iv_str(str(l.v) + str(r.v)))
+    }
+    if (lt == "list") && (rt == "list") {
+      let la: list<IVal> = l.v
+      let lb: list<IVal> = r.v
+      ret op_ok(iv_list(la + lb))
+    }
+    if (lt == "bytes") && (rt == "bytes") {
+      let ba: bytes = l.v
+      let bb: bytes = r.v
+      ret op_ok(iv_bytes(ba + bb))
+    }
+    ret op_err("VM002", f"cannot apply '+' to {ival_type_name(l)} and {ival_type_name(r)}")
+  }
+
+  if op == "Sub" {
+    if (lt == "int") && (rt == "int") {
+      let nr = checked_sub_i64(l.v, r.v)
+      if !nr.ok { ret nr }
+      ret op_ok(iv_int(nr.val))
+    }
+    if ((lt == "int") || (lt == "float")) && ((rt == "int") || (rt == "float")) {
+      let lf = if lt == "float" { l.v } else { float(l.v) !? 0.0 }
+      let rf = if rt == "float" { r.v } else { float(r.v) !? 0.0 }
+      ret op_ok(iv_float(lf - rf))
+    }
+    ret op_err("VM002", f"cannot apply '-' to {ival_type_name(l)} and {ival_type_name(r)}")
+  }
+
+  if op == "Mul" {
+    if (lt == "int") && (rt == "int") {
+      let nr = checked_mul_i64(l.v, r.v)
+      if !nr.ok { ret nr }
+      ret op_ok(iv_int(nr.val))
+    }
+    if ((lt == "int") || (lt == "float")) && ((rt == "int") || (rt == "float")) {
+      let lf = if lt == "float" { l.v } else { float(l.v) !? 0.0 }
+      let rf = if rt == "float" { r.v } else { float(r.v) !? 0.0 }
+      ret op_ok(iv_float(lf * rf))
+    }
+    ret op_err("VM002", f"cannot apply '*' to {ival_type_name(l)} and {ival_type_name(r)}")
+  }
+
+  if op == "Div" {
+    if (lt == "int") && (rt == "int") {
+      let nr = checked_div_i64(l.v, r.v)
+      if !nr.ok { ret nr }
+      ret op_ok(iv_int(nr.val))
+    }
+    if ((lt == "int") || (lt == "float")) && ((rt == "int") || (rt == "float")) {
+      let lf = if lt == "float" { l.v } else { float(l.v) !? 0.0 }
+      let rf = if rt == "float" { r.v } else { float(r.v) !? 0.0 }
+      if rf == 0.0 {
+        ret op_err("DIV001", "division by zero")
+      }
+      ret op_ok(iv_float(lf / rf))
+    }
+    ret op_err("VM002", f"cannot apply '/' to {ival_type_name(l)} and {ival_type_name(r)}")
+  }
+
+  if op == "Mod" {
+    if (lt == "int") && (rt == "int") {
+      let nr = checked_mod_i64(l.v, r.v)
+      if !nr.ok { ret nr }
+      ret op_ok(iv_int(nr.val))
+    }
+    if ((lt == "int") || (lt == "float")) && ((rt == "int") || (rt == "float")) {
+      let lf = if lt == "float" { l.v } else { float(l.v) !? 0.0 }
+      let rf = if rt == "float" { r.v } else { float(r.v) !? 0.0 }
+      if rf == 0.0 {
+        ret op_err("DIV001", "modulo by zero")
+      }
+      ret op_ok(iv_float(lf % rf))
+    }
+    ret op_err("VM002", f"cannot apply '%' to {ival_type_name(l)} and {ival_type_name(r)}")
+  }
+
+  if ((((op == "BitAnd") || (op == "BitOr")) || (op == "BitXor")) || (op == "Shl")) || (op == "Shr") {
+    if (lt != "int") || (rt != "int") {
+      ret op_err("VM002", f"bitwise operator '{op}' requires int operands, got {ival_type_name(l)} and {ival_type_name(r)}")
+    }
+    let a: int = l.v
+    let b: int = r.v
+    if op == "BitAnd" { ret op_ok(iv_int(a & b)) }
+    if op == "BitOr" { ret op_ok(iv_int(a | b)) }
+    if op == "BitXor" { ret op_ok(iv_int(a ^ b)) }
+    if (b < 0) || (b >= 64) {
+      ret op_err("OVF001", "shift count out of range (0..63)")
+    }
+    if op == "Shl" { ret op_ok(iv_int(a << b)) }
+    ret op_ok(iv_int(a >> b))
+  }
+
+  if (((op == "Lt") || (op == "Le")) || (op == "Gt")) || (op == "Ge") {
+    let ok_num = ((lt == "int") || (lt == "float")) && ((rt == "int") || (rt == "float"))
+    let ok_str = ((lt == "str") || (lt == "path")) && ((rt == "str") || (rt == "path"))
+    let ok_bytes = (lt == "bytes") && (rt == "bytes")
+    if (!ok_num && !ok_str) && !ok_bytes {
+      ret op_err("VM002", f"cannot order {ival_type_name(l)} and {ival_type_name(r)}")
+    }
+    let c = ival_cmp(l, r)
+    if op == "Lt" { ret op_ok(iv_bool(c < 0)) }
+    if op == "Le" { ret op_ok(iv_bool(c <= 0)) }
+    if op == "Gt" { ret op_ok(iv_bool(c > 0)) }
+    ret op_ok(iv_bool(c >= 0))
+  }
+
+  op_err("VM002", f"unsupported binary operator '{op}'")
+}
+
+fn eval_field(v: IVal, field: str) -> OpRes {
+  let t = v.t
+  if field == "len" {
+    if t == "list" {
+      let xs: list<IVal> = v.v
+      ret op_ok(iv_int(xs.len))
+    }
+    if (t == "str") || (t == "path") {
+      ret op_ok(iv_int(txt.chars(str(v.v)).len))
+    }
+    if t == "bytes" {
+      let b: bytes = v.v
+      ret op_ok(iv_int(b.len))
+    }
+    if t == "rec" {
+      let m: map<str, IVal> = v.v
+      ret op_ok(iv_int(keys(m).len))
+    }
+    ret op_err("FLD003", f"cannot access '.len' on {ival_type_name(v)}")
+  }
+  if t == "rec" {
+    let m: map<str, IVal> = v.v
+    let fv = m[field]
+    if fv == none {
+      ret op_err("FLD002", f"record has no field '{field}'")
+    }
+    ret op_ok(fv)
+  }
+  if t == "err" {
+    if field == "code" {
+      ret op_ok(iv_str(str(v.v.code)))
+    }
+    if field == "detail" {
+      if v.v.detail == none {
+        ret op_ok(iv_none())
+      }
+      ret op_ok(v.v.detail)
+    }
+  }
+  op_err("FLD003", f"cannot access '.{field}' on {ival_type_name(v)}")
+}
+
+fn eval_index(target: IVal, idx: IVal) -> OpRes {
+  let t = target.t
+  if t == "list" {
+    if idx.t != "int" {
+      ret op_err("IDX002", "list index must be int")
+    }
+    let xs: list<IVal> = target.v
+    let i: int = idx.v
+    if (i < 0) || (i >= xs.len) {
+      ret op_err("IDX001", "index out of bounds")
+    }
+    ret op_ok(xs[i])
+  }
+  if t == "bytes" {
+    if idx.t != "int" {
+      ret op_err("IDX002", "bytes index must be int")
+    }
+    let b: bytes = target.v
+    let i: int = idx.v
+    if (i < 0) || (i >= b.len) {
+      ret op_err("VM003", "bytes index out of bounds")
+    }
+    ret op_ok(iv_int(b[i]))
+  }
+  if (t == "str") || (t == "path") {
+    if idx.t != "int" {
+      ret op_err("IDX002", "string index must be int")
+    }
+    let chs = txt.chars(str(target.v))
+    let i: int = idx.v
+    if (i < 0) || (i >= chs.len) {
+      ret op_err("IDX001", "string index out of bounds")
+    }
+    ret op_ok(iv_str(chs[i]))
+  }
+  if t == "rec" {
+    if (idx.t != "str") && (idx.t != "path") {
+      ret op_err("IDX002", "record index must be str")
+    }
+    let m: map<str, IVal> = target.v
+    let fv = m[str(idx.v)]
+    if fv == none {
+      ret op_ok(iv_none())
+    }
+    ret op_ok(fv)
+  }
+  op_err("IDX002", "invalid index operation")
+}
+
+fn clamp_slice_idx(n: int, v: int) -> int {
+  if v < 0 { ret 0 }
+  if v > n { ret n }
+  v
+}
+
+fn eval_slice(target: IVal, start_v: any, end_v: any) -> OpRes {
+  let mut s_opt: any = none
+  if start_v != none {
+    let sv: IVal = start_v
+    if sv.t != "none" {
+      if sv.t != "int" {
+        ret op_err("IDX002", f"slice start expects int, got {ival_type_name(sv)}")
+      }
+      s_opt = sv.v
+    }
+  }
+  let mut e_opt: any = none
+  if end_v != none {
+    let ev: IVal = end_v
+    if ev.t != "none" {
+      if ev.t != "int" {
+        ret op_err("IDX002", f"slice end expects int, got {ival_type_name(ev)}")
+      }
+      e_opt = ev.v
+    }
+  }
+  let t = target.t
+  if t == "list" {
+    let xs: list<IVal> = target.v
+    let n = xs.len
+    let s = clamp_slice_idx(n, s_opt ?? 0)
+    let e = clamp_slice_idx(n, e_opt ?? n)
+    if e <= s {
+      ret op_ok(iv_list([]))
+    }
+    ret op_ok(iv_list(xs[s..e]))
+  }
+  if (t == "str") || (t == "path") {
+    let text = str(target.v)
+    let s = s_opt ?? 0
+    if e_opt == none {
+      ret op_ok(iv_str(txt.slice(text: text, start: s)))
+    }
+    ret op_ok(iv_str(txt.slice(text: text, start: s, end: e_opt)))
+  }
+  if t == "bytes" {
+    let b: bytes = target.v
+    let s = s_opt ?? 0
+    if e_opt == none {
+      ret op_ok(iv_bytes(bytes.slice(data: b, start: s)))
+    }
+    ret op_ok(iv_bytes(bytes.slice(data: b, start: s, end: e_opt)))
+  }
+  op_err("IDX002", f"cannot slice {ival_type_name(target)}")
+}
+
+fn cow_descend(root: IVal, segs: list<any>, stop_len: int) -> OpRes {
+  let mut cur = root
+  let mut trail: list<any> = []
+  let mut i = 0
+  while i < stop_len {
+    let seg = segs[i]
+    let sk = str(seg.kind)
+    if sk == "Field" {
+      let fk = str(seg.key)
+      if cur.t != "rec" {
+        ret op_err("FLD003", f"cannot access '.{fk}' on {ival_type_name(cur)}")
+      }
+      let m: map<str, IVal> = cur.v
+      let child = m[fk]
+      if child == none {
+        ret op_err("FLD002", f"record has no field '{fk}'")
+      }
+      trail.push({ parent: cur, kind: "Field", key: fk, idx: 0 })
+      cur = child
+    } else {
+      let iv: IVal = seg.idx
+      if cur.t == "list" {
+        if iv.t != "int" {
+          ret op_err("IDX002", "invalid index in path mutation")
+        }
+        let xs: list<IVal> = cur.v
+        let idx_i: int = iv.v
+        if (idx_i < 0) || (idx_i >= xs.len) {
+          ret op_err("IDX001", "index out of bounds in assignment")
+        }
+        trail.push({ parent: cur, kind: "ListIdx", key: "", idx: idx_i })
+        cur = xs[idx_i]
+      } else if cur.t == "rec" {
+        if (iv.t != "str") && (iv.t != "path") {
+          ret op_err("IDX002", "invalid index in path mutation")
+        }
+        let rk = str(iv.v)
+        let m: map<str, IVal> = cur.v
+        let child = m[rk]
+        if child == none {
+          ret op_err("FLD002", f"record has no field '{rk}'")
+        }
+        trail.push({ parent: cur, kind: "Field", key: rk, idx: 0 })
+        cur = child
+      } else {
+        ret op_err("IDX002", "invalid index in path mutation")
+      }
+    }
+    i = i + 1
+  }
+  op_ok({ leaf: cur, trail: trail })
+}
+
+fn cow_rebuild(trail: list<any>, leaf_val: IVal) -> IVal {
+  let mut cur = leaf_val
+  let mut i = trail.len - 1
+  while i >= 0 {
+    let step = trail[i]
+    let p: IVal = step.parent
+    let sk = str(step.kind)
+    if sk == "Field" {
+      let mut m: map<str, IVal> = { ...p.v }
+      m[str(step.key)] = cur
+      cur = iv_rec(m)
+    } else {
+      let mut xs: list<IVal> = p.v
+      let idx_i: int = step.idx
+      xs[idx_i] = cur
+      cur = iv_list(xs)
+    }
+    i = i - 1
+  }
+  cur
+}
+
+fn cow_path_set(root: IVal, segs: list<any>, rhs: IVal) -> OpRes {
+  if segs.len == 0 {
+    ret op_ok(rhs)
+  }
+  let dr = cow_descend(root, segs, segs.len - 1)
+  if !dr.ok { ret dr }
+  let leaf: IVal = dr.val.leaf
+  let last = segs[segs.len - 1]
+  let lk = str(last.kind)
+  let mut updated: IVal = leaf
+  if lk == "Field" {
+    let fk = str(last.key)
+    if leaf.t != "rec" {
+      ret op_err("FLD003", f"cannot assign '.{fk}' on {ival_type_name(leaf)}")
+    }
+    let mut m: map<str, IVal> = { ...leaf.v }
+    m[fk] = rhs
+    updated = iv_rec(m)
+  } else {
+    let iv: IVal = last.idx
+    if leaf.t == "list" {
+      if iv.t != "int" {
+        ret op_err("IDX002", "invalid index assignment target or key")
+      }
+      let mut xs: list<IVal> = leaf.v
+      let idx_i: int = iv.v
+      if (idx_i < 0) || (idx_i >= xs.len) {
+        ret op_err("IDX001", "index out of bounds in assignment")
+      }
+      xs[idx_i] = rhs
+      updated = iv_list(xs)
+    } else if leaf.t == "bytes" {
+      if iv.t != "int" {
+        ret op_err("IDX002", "invalid index assignment target or key")
+      }
+      let mut b: bytes = leaf.v
+      let idx_i: int = iv.v
+      if (idx_i < 0) || (idx_i >= b.len) {
+        ret op_err("VM003", "bytes index out of bounds in assignment")
+      }
+      if rhs.t != "int" {
+        ret op_err("VM002", f"bytes element must be int in 0..=255, got {ival_type_name(rhs)}")
+      }
+      let bv: int = rhs.v
+      if (bv < 0) || (bv > 255) {
+        ret op_err("VM002", f"byte value {bv} out of range 0..=255")
+      }
+      b[idx_i] = bv
+      updated = iv_bytes(b)
+    } else if leaf.t == "rec" {
+      if (iv.t != "str") && (iv.t != "path") {
+        ret op_err("IDX002", "invalid index assignment target or key")
+      }
+      let mut m: map<str, IVal> = { ...leaf.v }
+      m[str(iv.v)] = rhs
+      updated = iv_rec(m)
+    } else {
+      ret op_err("IDX002", "invalid index assignment target or key")
+    }
+  }
+  op_ok(cow_rebuild(dr.val.trail, updated))
+}
+
+fn cow_path_push(root: IVal, segs: list<any>, val: IVal) -> OpRes {
+  let dr = cow_descend(root, segs, segs.len)
+  if !dr.ok { ret dr }
+  let leaf: IVal = dr.val.leaf
+  if leaf.t == "list" {
+    let mut xs: list<IVal> = leaf.v
+    xs.push(val)
+    ret op_ok(cow_rebuild(dr.val.trail, iv_list(xs)))
+  }
+  if leaf.t == "bytes" {
+    if val.t != "int" {
+      ret op_err("VM002", f"bytes.push expects int in 0..=255, got {ival_type_name(val)}")
+    }
+    let bv: int = val.v
+    if (bv < 0) || (bv > 255) {
+      ret op_err("VM002", f"byte value {bv} out of range 0..=255")
+    }
+    let mut b: bytes = leaf.v
+    b.push(bv)
+    ret op_ok(cow_rebuild(dr.val.trail, iv_bytes(b)))
+  }
+  op_err("VM002", f"push requires list or bytes, got {ival_type_name(leaf)}")
+}
+
+fn cow_path_pop(root: IVal, segs: list<any>) -> OpRes {
+  let dr = cow_descend(root, segs, segs.len)
+  if !dr.ok { ret dr }
+  let leaf: IVal = dr.val.leaf
+  if leaf.t == "list" {
+    let mut xs: list<IVal> = leaf.v
+    let popped = xs.pop() ?? iv_none()
+    ret op_ok({ root: cow_rebuild(dr.val.trail, iv_list(xs)), popped: popped })
+  }
+  if leaf.t == "bytes" {
+    let mut b: bytes = leaf.v
+    let pb = b.pop()
+    let pv = if pb == none { iv_none() } else { iv_int(pb ?? 0) }
+    ret op_ok({ root: cow_rebuild(dr.val.trail, iv_bytes(b)), popped: pv })
+  }
+  op_err("VM002", f"pop requires list or bytes, got {ival_type_name(leaf)}")
+}
+
+fn cow_path_remove(root: IVal, segs: list<any>, key: IVal) -> OpRes {
+  let dr = cow_descend(root, segs, segs.len)
+  if !dr.ok { ret dr }
+  let leaf: IVal = dr.val.leaf
+  if leaf.t != "rec" {
+    ret op_err("VM002", f"remove requires record/map, got {ival_type_name(leaf)}")
+  }
+  if (key.t != "str") && (key.t != "path") {
+    ret op_err("IDX002", "remove key must be str")
+  }
+  let mut m: map<str, IVal> = { ...leaf.v }
+  let rk = str(key.v)
+  let rem = m.remove(rk) ?? iv_none()
+  op_ok({ root: cow_rebuild(dr.val.trail, iv_rec(m)), removed: rem })
+}
+
+fn arg_get_named(args: list<any>, name: str) -> any {
+  let mut i = args.len - 1
+  while i >= 0 {
+    if args[i].name == name {
+      ret args[i].val
+    }
+    i = i - 1
+  }
+  none
+}
+
+fn arg_get_pos(args: list<any>, want_idx: int) -> any {
+  let mut cur = 0
+  for a in args {
+    if a.name == none {
+      if cur == want_idx {
+        ret a.val
+      }
+      cur = cur + 1
+    }
+  }
+  none
+}
+
+fn arg_has_named(args: list<any>, name: str) -> bool {
+  for a in args {
+    if a.name == name {
+      ret true
+    }
+  }
+  false
+}
+
+fn eval_simple_builtin(name: str, args: list<any>, piped: any) -> OpRes {
+  if name == "ok" {
+    let v: IVal = piped ?? (arg_get_pos(args, 0) ?? iv_none())
+    ret op_ok(iv_ok(v))
+  }
+  if name == "str" {
+    let v: IVal = piped ?? (arg_get_pos(args, 0) ?? iv_none())
+    ret op_ok(iv_str(ival_to_str(v)))
+  }
+  if name == "int" {
+    let v: IVal = piped ?? (arg_get_pos(args, 0) ?? iv_none())
+    if v.t == "int" { ret op_ok(iv_ok(v)) }
+    if v.t == "float" {
+      match int(v.v) {
+        ok(n) => { ret op_ok(iv_ok(iv_int(n))) },
+        err(e) => { ret op_ok(iv_err("parse_int_err", iv_str(str(e.detail ?? "invalid int")))) }
+      }
+    }
+    if (v.t == "str") || (v.t == "path") {
+      match int(txt.trim(str(v.v))) {
+        ok(n) => { ret op_ok(iv_ok(iv_int(n))) },
+        err(e) => { ret op_ok(iv_err("parse_int_err", iv_str(str(e.detail ?? "invalid int")))) }
+      }
+    }
+    ret op_ok(iv_err("parse_int_err", none))
+  }
+  if name == "float" {
+    let v: IVal = piped ?? (arg_get_pos(args, 0) ?? iv_none())
+    if v.t == "float" { ret op_ok(iv_ok(v)) }
+    if v.t == "int" {
+      match float(v.v) {
+        ok(f) => { ret op_ok(iv_ok(iv_float(f))) },
+        err(e) => { ret op_ok(iv_err("parse_float_err", iv_str(str(e.detail ?? "invalid float")))) }
+      }
+    }
+    if (v.t == "str") || (v.t == "path") {
+      match float(txt.trim(str(v.v))) {
+        ok(f) => { ret op_ok(iv_ok(iv_float(f))) },
+        err(e) => { ret op_ok(iv_err("parse_float_err", iv_str(str(e.detail ?? "invalid float")))) }
+      }
+    }
+    ret op_ok(iv_err("parse_float_err", none))
+  }
+  if name == "keys" {
+    let v: any = piped ?? (arg_get_named(args, "rec") ?? arg_get_pos(args, 0))
+    if (v == none) || (v.t != "rec") {
+      ret op_err("TYP005", "keys expects record")
+    }
+    let m: map<str, IVal> = v.v
+    let ks = keys(m) |> sort_by(by: k => k)
+    let mut out: list<IVal> = []
+    for k in ks {
+      out.push(iv_str(k))
+    }
+    ret op_ok(iv_list(out))
+  }
+  if name == "values" {
+    let v: any = piped ?? (arg_get_named(args, "rec") ?? arg_get_pos(args, 0))
+    if (v == none) || (v.t != "rec") {
+      ret op_err("TYP005", "values expects record")
+    }
+    let m: map<str, IVal> = v.v
+    let ks = keys(m) |> sort_by(by: k => k)
+    let mut out: list<IVal> = []
+    for k in ks {
+      out.push(m[k])
+    }
+    ret op_ok(iv_list(out))
+  }
+  if name == "entries" {
+    let v: any = piped ?? (arg_get_named(args, "rec") ?? arg_get_pos(args, 0))
+    if (v == none) || (v.t != "rec") {
+      ret op_err("TYP005", "entries expects record")
+    }
+    let m: map<str, IVal> = v.v
+    let ks = keys(m) |> sort_by(by: k => k)
+    let mut out: list<IVal> = []
+    for k in ks {
+      out.push(iv_rec({ key: iv_str(k), value: m[k] }))
+    }
+    ret op_ok(iv_list(out))
+  }
+
+  let list_explicit = (piped != none) || arg_has_named(args, "items")
+  let second_arg = if list_explicit { arg_get_pos(args, 0) } else { arg_get_pos(args, 1) }
+
+  if name == "take" {
+    let lv: any = piped ?? (arg_get_named(args, "items") ?? arg_get_pos(args, 0))
+    if (lv == none) || (lv.t != "list") {
+      ret op_err("TYP005", "take expects list")
+    }
+    let nv: any = arg_get_named(args, "n") ?? second_arg
+    let mut n = 0
+    if (nv != none) && (nv.t == "int") {
+      n = nv.v
+      if n < 0 { n = 0 }
+    }
+    let xs: list<IVal> = lv.v
+    let end = if n > xs.len { xs.len } else { n }
+    ret op_ok(iv_list(xs[0..end]))
+  }
+  if name == "skip" {
+    let lv: any = piped ?? (arg_get_named(args, "items") ?? arg_get_pos(args, 0))
+    if (lv == none) || (lv.t != "list") {
+      ret op_err("TYP005", "skip expects list")
+    }
+    let nv: any = arg_get_named(args, "n") ?? second_arg
+    let mut n = 0
+    if (nv != none) && (nv.t == "int") {
+      n = nv.v
+      if n < 0 { n = 0 }
+    }
+    let xs: list<IVal> = lv.v
+    let st = if n > xs.len { xs.len } else { n }
+    ret op_ok(iv_list(xs[st..xs.len]))
+  }
+  if name == "slice" {
+    let tv: any = piped ?? (arg_get_named(args, "items") ?? arg_get_pos(args, 0))
+    if (tv == none) || (((tv.t != "list") && (tv.t != "str")) && ((tv.t != "path") && (tv.t != "bytes"))) {
+      ret op_err("TYP005", "slice expects list, str, or bytes")
+    }
+    let start_pos_idx = if list_explicit { 0 } else { 1 }
+    let has_named_start = arg_has_named(args, "start")
+    let start_val = arg_get_named(args, "start") ?? arg_get_pos(args, start_pos_idx)
+    let end_pos_idx = if has_named_start { start_pos_idx } else { start_pos_idx + 1 }
+    let end_val = arg_get_named(args, "end") ?? arg_get_pos(args, end_pos_idx)
+    if (start_val != none) && ((start_val.t != "none") && (start_val.t != "int")) {
+      ret op_err("TYP005", "slice start must be int")
+    }
+    if (end_val != none) && ((end_val.t != "none") && (end_val.t != "int")) {
+      ret op_err("TYP005", "slice end must be int")
+    }
+    ret eval_slice(tv, start_val, end_val)
+  }
+  if name == "reverse" {
+    let lv: any = piped ?? (arg_get_named(args, "items") ?? arg_get_pos(args, 0))
+    if (lv == none) || (lv.t != "list") {
+      ret op_err("TYP005", "reverse expects list")
+    }
+    let xs: list<IVal> = lv.v
+    let mut out: list<IVal> = []
+    let mut i = xs.len - 1
+    while i >= 0 {
+      out.push(xs[i])
+      i = i - 1
+    }
+    ret op_ok(iv_list(out))
+  }
+  if name == "unique" {
+    let lv: any = piped ?? (arg_get_named(args, "items") ?? arg_get_pos(args, 0))
+    if (lv == none) || (lv.t != "list") {
+      ret op_err("TYP005", "unique expects list")
+    }
+    let xs: list<IVal> = lv.v
+    let mut out: list<IVal> = []
+    for x in xs {
+      let mut found = false
+      for u in out {
+        if ival_eq(u, x) {
+          found = true
+          break
+        }
+      }
+      if !found {
+        out.push(x)
+      }
+    }
+    ret op_ok(iv_list(out))
+  }
+  if name == "sum" {
+    let lv: any = piped ?? (arg_get_named(args, "items") ?? arg_get_pos(args, 0))
+    if (lv == none) || (lv.t != "list") {
+      ret op_err("TYP005", "sum expects list")
+    }
+    let xs: list<IVal> = lv.v
+    let mut total_i = 0
+    let mut total_f = 0.0
+    let mut is_float = false
+    for x in xs {
+      if x.t == "int" {
+        let xn: int = x.v
+        total_i = total_i + xn
+        total_f = total_f + (float(xn) !? 0.0)
+      } else if x.t == "float" {
+        let xf: float = x.v
+        is_float = true
+        total_f = total_f + xf
+      } else {
+        ret op_err("TYP007", "sum expects numeric values")
+      }
+    }
+    if is_float {
+      ret op_ok(iv_float(total_f))
+    }
+    ret op_ok(iv_int(total_i))
+  }
+  op_err("CAL001", f"unknown builtin '{name}'")
+}
+
+fn is_builtin_pack(pack: str) -> bool {
+  ((((((pack == "fs") || (pack == "txt")) || (pack == "data")) || (pack == "bytes")) || (pack == "path")) || (pack == "env")) || ((pack == "time") || (pack == "exec"))
+}
+
+fn pack_op_spec(pack: str, op: str) -> any {
+  if pack == "fs" {
+    match op {
+      "find" => { cap: "fs.read", pure: false, fallible: true, mutating: false, params: ["dir", "glob"], opt: ["exclude_dirs"], pipe: "dir" },
+      "read" => { cap: "fs.read", pure: false, fallible: true, mutating: false, params: ["path"], opt: [], pipe: "path" },
+      "exists" => { cap: "fs.read", pure: false, fallible: false, mutating: false, params: ["path"], opt: [], pipe: "path" },
+      "stat" => { cap: "fs.read", pure: false, fallible: true, mutating: false, params: ["path"], opt: [], pipe: "path" },
+      "write" => { cap: "fs.write", pure: false, fallible: true, mutating: true, params: ["path", "text"], opt: [], pipe: none },
+      "append" => { cap: "fs.write", pure: false, fallible: true, mutating: true, params: ["path", "text"], opt: [], pipe: none },
+      "mkdir" => { cap: "fs.write", pure: false, fallible: true, mutating: true, params: ["path"], opt: [], pipe: "path" },
+      "move" => { cap: "fs.write", pure: false, fallible: true, mutating: true, params: ["from", "to"], opt: [], pipe: none },
+      "del" => { cap: "fs.del", pure: false, fallible: true, mutating: true, params: ["path"], opt: [], pipe: "path" },
+      "read_bytes" => { cap: "fs.read", pure: false, fallible: true, mutating: false, params: ["path"], opt: [], pipe: "path" },
+      "write_bytes" => { cap: "fs.write", pure: false, fallible: true, mutating: true, params: ["path", "data"], opt: [], pipe: none },
+      _ => none
+    }
+  } else if pack == "txt" {
+    match op {
+      "contains" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text", "sub"], opt: [], pipe: "text" },
+      "count" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text", "sub"], opt: [], pipe: "text" },
+      "replace" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text", "from", "to"], opt: [], pipe: "text" },
+      "split" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text", "sep"], opt: [], pipe: "text" },
+      "join" => { cap: "", pure: true, fallible: false, mutating: false, params: ["items", "sep"], opt: [], pipe: "items" },
+      "trim" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "lower" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "upper" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "lines" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "words" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "starts_with" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text", "prefix"], opt: [], pipe: "text" },
+      "ends_with" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text", "suffix"], opt: [], pipe: "text" },
+      "regex_find" => { cap: "", pure: true, fallible: true, mutating: false, params: ["text", "pattern"], opt: [], pipe: "text" },
+      "regex_replace" => { cap: "", pure: true, fallible: true, mutating: false, params: ["text", "pattern", "to"], opt: [], pipe: "text" },
+      "chars" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "slice" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text", "start"], opt: ["end"], pipe: "text" },
+      "index_of" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text", "sub"], opt: [], pipe: "text" },
+      "char_code" => { cap: "", pure: true, fallible: false, mutating: false, params: ["ch"], opt: [], pipe: "ch" },
+      "from_char_code" => { cap: "", pure: true, fallible: true, mutating: false, params: ["code"], opt: [], pipe: "code" },
+      _ => none
+    }
+  } else if pack == "data" {
+    match op {
+      "from_json" => { cap: "", pure: true, fallible: true, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "to_json" => { cap: "", pure: true, fallible: true, mutating: false, params: ["value"], opt: ["pretty"], pipe: "value" },
+      "from_toml" => { cap: "", pure: true, fallible: true, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "to_toml" => { cap: "", pure: true, fallible: true, mutating: false, params: ["value"], opt: [], pipe: "value" },
+      "from_csv" => { cap: "", pure: true, fallible: true, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "to_csv" => { cap: "", pure: true, fallible: true, mutating: false, params: ["rows"], opt: [], pipe: "rows" },
+      "hash" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      _ => none
+    }
+  } else if pack == "bytes" {
+    match op {
+      "empty" => { cap: "", pure: true, fallible: false, mutating: false, params: [], opt: [], pipe: none },
+      "alloc" => { cap: "", pure: true, fallible: true, mutating: false, params: ["len"], opt: [], pipe: "len" },
+      "from_str" => { cap: "", pure: true, fallible: false, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "to_str" => { cap: "", pure: true, fallible: true, mutating: false, params: ["data"], opt: [], pipe: "data" },
+      "from_list" => { cap: "", pure: true, fallible: true, mutating: false, params: ["items"], opt: [], pipe: "items" },
+      "to_list" => { cap: "", pure: true, fallible: false, mutating: false, params: ["data"], opt: [], pipe: "data" },
+      "from_hex" => { cap: "", pure: true, fallible: true, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "to_hex" => { cap: "", pure: true, fallible: false, mutating: false, params: ["data"], opt: [], pipe: "data" },
+      "from_base64" => { cap: "", pure: true, fallible: true, mutating: false, params: ["text"], opt: [], pipe: "text" },
+      "to_base64" => { cap: "", pure: true, fallible: false, mutating: false, params: ["data"], opt: [], pipe: "data" },
+      "slice" => { cap: "", pure: true, fallible: false, mutating: false, params: ["data", "start"], opt: ["end"], pipe: "data" },
+      "concat" => { cap: "", pure: true, fallible: false, mutating: false, params: ["items"], opt: [], pipe: "items" },
+      "index_of" => { cap: "", pure: true, fallible: false, mutating: false, params: ["data", "sub"], opt: [], pipe: "data" },
+      "hash" => { cap: "", pure: true, fallible: false, mutating: false, params: ["data"], opt: [], pipe: "data" },
+      "read_int" => { cap: "", pure: true, fallible: true, mutating: false, params: ["data", "offset", "width"], opt: ["signed", "endian"], pipe: "data" },
+      "from_int" => { cap: "", pure: true, fallible: true, mutating: false, params: ["value", "width"], opt: ["endian"], pipe: "value" },
+      _ => none
+    }
+  } else if pack == "path" {
+    match op {
+      "join" => { cap: "", pure: true, fallible: false, mutating: false, params: ["base", "child"], opt: [], pipe: "base" },
+      "dir" => { cap: "", pure: true, fallible: false, mutating: false, params: ["path"], opt: [], pipe: "path" },
+      "name" => { cap: "", pure: true, fallible: false, mutating: false, params: ["path"], opt: [], pipe: "path" },
+      "stem" => { cap: "", pure: true, fallible: false, mutating: false, params: ["path"], opt: [], pipe: "path" },
+      "ext" => { cap: "", pure: true, fallible: false, mutating: false, params: ["path"], opt: [], pipe: "path" },
+      _ => none
+    }
+  } else if pack == "env" {
+    match op {
+      "get" => { cap: "env.read", pure: false, fallible: false, mutating: false, params: ["name"], opt: [], pipe: "name" },
+      "cwd" => { cap: "env.read", pure: false, fallible: false, mutating: false, params: [], opt: [], pipe: none },
+      "os" => { cap: "env.read", pure: false, fallible: false, mutating: false, params: [], opt: [], pipe: none },
+      _ => none
+    }
+  } else if pack == "time" {
+    match op {
+      "now" => { cap: "time", pure: false, fallible: false, mutating: false, params: [], opt: [], pipe: none },
+      "unix_ms" => { cap: "time", pure: false, fallible: false, mutating: false, params: [], opt: [], pipe: none },
+      _ => none
+    }
+  } else if pack == "exec" {
+    match op {
+      "run" => { cap: "exec", pure: false, fallible: true, mutating: true, params: ["bin", "args"], opt: ["cwd", "timeout_ms", "env"], pipe: none },
+      _ => none
+    }
+  } else {
+    none
+  }
+}
+
+fn bind_pack_args(spec: any, raw_args: list<any>, piped: any) -> OpRes {
+  let mut out: map<str, IVal> = {}
+  let req_params: list<str> = spec.params
+  let opt_params: list<str> = spec.opt
+  let all_params = req_params + opt_params
+  if (piped != none) && (spec.pipe != none) {
+    out[str(spec.pipe)] = piped
+  }
+  let mut pos_vals: list<IVal> = []
+  for a in raw_args {
+    if a.name != none {
+      out[str(a.name)] = a.val
+    } else {
+      pos_vals.push(a.val)
+    }
+  }
+  let mut pi = 0
+  for pv in pos_vals {
+    while (pi < all_params.len) && (out[all_params[pi]] != none) {
+      pi = pi + 1
+    }
+    if pi < all_params.len {
+      out[all_params[pi]] = pv
+      pi = pi + 1
+    }
+  }
+  for rp in req_params {
+    if out[rp] == none {
+      ret op_err("ARG_ERR", f"missing required argument '{rp}'")
+    }
+  }
+  op_ok(out)
+}
+
+fn req_str_arg(m: map<str, IVal>, key: str) -> OpRes {
+  let v = m[key]
+  if (v == none) || ((v.t != "str") && (v.t != "path")) {
+    ret op_err("ARG_ERR", f"argument '{key}' must be str")
+  }
+  op_ok(str(v.v))
+}
+
+fn req_int_arg(m: map<str, IVal>, key: str) -> OpRes {
+  let v = m[key]
+  if (v == none) || (v.t != "int") {
+    ret op_err("ARG_ERR", f"argument '{key}' must be int")
+  }
+  let n: int = v.v
+  op_ok(n)
+}
+
+fn req_bytes_arg(m: map<str, IVal>, key: str) -> OpRes {
+  let v = m[key]
+  if (v == none) || (v.t != "bytes") {
+    ret op_err("ARG_ERR", f"argument '{key}' must be bytes")
+  }
+  let b: bytes = v.v
+  op_ok(b)
+}
+
+fn eval_pure_pack(pack: str, op: str, arg_map: map<str, IVal>, type_arg: any, mod_key: str, idx: any) -> OpRes {
+  if pack == "txt" {
+    if op == "contains" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let subr = req_str_arg(arg_map, "sub")
+      if !subr.ok { ret subr }
+      ret op_ok(iv_bool(txt.contains(text: sr.val, sub: subr.val)))
+    }
+    if op == "count" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let subr = req_str_arg(arg_map, "sub")
+      if !subr.ok { ret subr }
+      ret op_ok(iv_int(txt.count(text: sr.val, sub: subr.val)))
+    }
+    if op == "replace" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let fr = req_str_arg(arg_map, "from")
+      if !fr.ok { ret fr }
+      let tr = req_str_arg(arg_map, "to")
+      if !tr.ok { ret tr }
+      ret op_ok(iv_str(txt.replace(text: sr.val, from: fr.val, to: tr.val)))
+    }
+    if op == "split" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let sepr = req_str_arg(arg_map, "sep")
+      if !sepr.ok { ret sepr }
+      let parts = txt.split(text: sr.val, sep: sepr.val)
+      let mut out: list<IVal> = []
+      for p in parts { out.push(iv_str(p)) }
+      ret op_ok(iv_list(out))
+    }
+    if op == "join" {
+      let iv = arg_map["items"]
+      if (iv == none) || (iv.t != "list") { ret op_err("ARG_ERR", "txt.join 'items' must be list<str>") }
+      let sepr = req_str_arg(arg_map, "sep")
+      if !sepr.ok { ret sepr }
+      let xs: list<IVal> = iv.v
+      let mut ss: list<str> = []
+      for x in xs { ss.push(ival_to_str(x)) }
+      ret op_ok(iv_str(txt.join(items: ss, sep: sepr.val)))
+    }
+    if op == "trim" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      ret op_ok(iv_str(txt.trim(sr.val)))
+    }
+    if op == "lower" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      ret op_ok(iv_str(txt.lower(sr.val)))
+    }
+    if op == "upper" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      ret op_ok(iv_str(txt.upper(sr.val)))
+    }
+    if op == "lines" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let ls = txt.lines(sr.val)
+      let mut out: list<IVal> = []
+      for l in ls { out.push(iv_str(l)) }
+      ret op_ok(iv_list(out))
+    }
+    if op == "words" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let ws = txt.words(sr.val)
+      let mut out: list<IVal> = []
+      for w in ws { out.push(iv_str(w)) }
+      ret op_ok(iv_list(out))
+    }
+    if op == "starts_with" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let pr = req_str_arg(arg_map, "prefix")
+      if !pr.ok { ret pr }
+      ret op_ok(iv_bool(txt.starts_with(text: sr.val, prefix: pr.val)))
+    }
+    if op == "ends_with" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let pr = req_str_arg(arg_map, "suffix")
+      if !pr.ok { ret pr }
+      ret op_ok(iv_bool(txt.ends_with(text: sr.val, suffix: pr.val)))
+    }
+    if op == "regex_find" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let pat = req_str_arg(arg_map, "pattern")
+      if !pat.ok { ret pat }
+      match txt.regex_find(text: sr.val, pattern: pat.val) {
+        ok(ms) => {
+          let mut out: list<IVal> = []
+          for m in ms { out.push(iv_str(m)) }
+          ret op_ok(iv_ok(iv_list(out)))
+        },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+    if op == "regex_replace" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let pat = req_str_arg(arg_map, "pattern")
+      if !pat.ok { ret pat }
+      let tor = req_str_arg(arg_map, "to")
+      if !tor.ok { ret tor }
+      match txt.regex_replace(text: sr.val, pattern: pat.val, to: tor.val) {
+        ok(res) => { ret op_ok(iv_ok(iv_str(res))) },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+    if op == "chars" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let chs = txt.chars(sr.val)
+      let mut out: list<IVal> = []
+      for c in chs { out.push(iv_str(c)) }
+      ret op_ok(iv_list(out))
+    }
+    if op == "slice" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let strt = req_int_arg(arg_map, "start")
+      if !strt.ok { ret strt }
+      let ev = arg_map["end"]
+      if (ev == none) || (ev.t == "none") {
+        ret op_ok(iv_str(txt.slice(text: sr.val, start: strt.val)))
+      }
+      if ev.t != "int" { ret op_err("ARG_ERR", "txt.slice 'end' must be int") }
+      let en: int = ev.v
+      ret op_ok(iv_str(txt.slice(text: sr.val, start: strt.val, end: en)))
+    }
+    if op == "index_of" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let subr = req_str_arg(arg_map, "sub")
+      if !subr.ok { ret subr }
+      ret op_ok(iv_int(txt.index_of(text: sr.val, sub: subr.val)))
+    }
+    if op == "char_code" {
+      let sr = req_str_arg(arg_map, "ch")
+      if !sr.ok { ret sr }
+      ret op_ok(iv_int(txt.char_code(sr.val)))
+    }
+    if op == "from_char_code" {
+      let cr = req_int_arg(arg_map, "code")
+      if !cr.ok { ret cr }
+      match txt.from_char_code(cr.val) {
+        ok(res) => { ret op_ok(iv_ok(iv_str(res))) },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+  }
+
+  if pack == "path" {
+    if op == "join" {
+      let br = req_str_arg(arg_map, "base")
+      if !br.ok { ret br }
+      let cr = req_str_arg(arg_map, "child")
+      if !cr.ok { ret cr }
+      ret op_ok(iv_path(str(path.join(base: br.val, child: cr.val))))
+    }
+    if op == "dir" {
+      let pr = req_str_arg(arg_map, "path")
+      if !pr.ok { ret pr }
+      ret op_ok(iv_path(str(path.dir(pr.val))))
+    }
+    if op == "name" {
+      let pr = req_str_arg(arg_map, "path")
+      if !pr.ok { ret pr }
+      ret op_ok(iv_str(path.name(pr.val)))
+    }
+    if op == "stem" {
+      let pr = req_str_arg(arg_map, "path")
+      if !pr.ok { ret pr }
+      ret op_ok(iv_str(path.stem(pr.val)))
+    }
+    if op == "ext" {
+      let pr = req_str_arg(arg_map, "path")
+      if !pr.ok { ret pr }
+      ret op_ok(iv_str(path.ext(pr.val)))
+    }
+  }
+
+  if pack == "bytes" {
+    if op == "empty" {
+      ret op_ok(iv_bytes(bytes.empty()))
+    }
+    if op == "alloc" {
+      let nr = req_int_arg(arg_map, "len")
+      if !nr.ok { ret nr }
+      match bytes.alloc(nr.val) {
+        ok(b) => { ret op_ok(iv_ok(iv_bytes(b))) },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+    if op == "from_str" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      ret op_ok(iv_bytes(bytes.from_str(sr.val)))
+    }
+    if op == "to_str" {
+      let br = req_bytes_arg(arg_map, "data")
+      if !br.ok { ret br }
+      match bytes.to_str(br.val) {
+        ok(s) => { ret op_ok(iv_ok(iv_str(s))) },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+    if op == "from_list" {
+      let lv = arg_map["items"]
+      if (lv == none) || (lv.t != "list") { ret op_err("ARG_ERR", "bytes.from_list expects items: list<int>") }
+      let xs: list<IVal> = lv.v
+      let mut nums: list<int> = []
+      for x in xs {
+        if x.t != "int" { ret op_ok(iv_err("BYTES001", iv_str("bytes.from_list elements must be int"))) }
+        let xn: int = x.v
+        nums.push(xn)
+      }
+      match bytes.from_list(nums) {
+        ok(b) => { ret op_ok(iv_ok(iv_bytes(b))) },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+    if op == "to_list" {
+      let br = req_bytes_arg(arg_map, "data")
+      if !br.ok { ret br }
+      let nums = bytes.to_list(br.val)
+      let mut out: list<IVal> = []
+      for n in nums { out.push(iv_int(n)) }
+      ret op_ok(iv_list(out))
+    }
+    if op == "from_hex" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      match bytes.from_hex(sr.val) {
+        ok(b) => { ret op_ok(iv_ok(iv_bytes(b))) },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+    if op == "to_hex" {
+      let br = req_bytes_arg(arg_map, "data")
+      if !br.ok { ret br }
+      ret op_ok(iv_str(bytes.to_hex(br.val)))
+    }
+    if op == "from_base64" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      match bytes.from_base64(sr.val) {
+        ok(b) => { ret op_ok(iv_ok(iv_bytes(b))) },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+    if op == "to_base64" {
+      let br = req_bytes_arg(arg_map, "data")
+      if !br.ok { ret br }
+      ret op_ok(iv_str(bytes.to_base64(br.val)))
+    }
+    if op == "slice" {
+      let br = req_bytes_arg(arg_map, "data")
+      if !br.ok { ret br }
+      let strt = req_int_arg(arg_map, "start")
+      if !strt.ok { ret strt }
+      let ev = arg_map["end"]
+      if (ev == none) || (ev.t == "none") {
+        ret op_ok(iv_bytes(bytes.slice(data: br.val, start: strt.val)))
+      }
+      if ev.t != "int" { ret op_err("ARG_ERR", "bytes.slice 'end' must be int") }
+      let en: int = ev.v
+      ret op_ok(iv_bytes(bytes.slice(data: br.val, start: strt.val, end: en)))
+    }
+    if op == "concat" {
+      let lv = arg_map["items"]
+      if (lv == none) || (lv.t != "list") { ret op_err("VM002", "bytes.concat expects list<bytes>") }
+      let xs: list<IVal> = lv.v
+      let mut bs: list<bytes> = []
+      for x in xs {
+        if x.t != "bytes" { ret op_err("VM002", f"bytes.concat elements must be bytes, got {ival_type_name(x)}") }
+        let bx: bytes = x.v
+        bs.push(bx)
+      }
+      ret op_ok(iv_bytes(bytes.concat(bs)))
+    }
+    if op == "index_of" {
+      let br = req_bytes_arg(arg_map, "data")
+      if !br.ok { ret br }
+      let subr = req_bytes_arg(arg_map, "sub")
+      if !subr.ok { ret subr }
+      ret op_ok(iv_int(bytes.index_of(data: br.val, sub: subr.val)))
+    }
+    if op == "hash" {
+      let br = req_bytes_arg(arg_map, "data")
+      if !br.ok { ret br }
+      ret op_ok(iv_str(bytes.hash(br.val)))
+    }
+    if op == "read_int" {
+      let br = req_bytes_arg(arg_map, "data")
+      if !br.ok { ret br }
+      let offr = req_int_arg(arg_map, "offset")
+      if !offr.ok { ret offr }
+      let wr = req_int_arg(arg_map, "width")
+      if !wr.ok { ret wr }
+      let mut signed = false
+      let sv = arg_map["signed"]
+      if (sv != none) && (sv.t != "none") {
+        if sv.t != "bool" { ret op_err("ARG_ERR", "bytes.read_int expects signed: bool") }
+        signed = sv.v
+      }
+      let mut endian = "le"
+      let ev = arg_map["endian"]
+      if (ev != none) && (ev.t != "none") {
+        if ev.t != "str" { ret op_err("ARG_ERR", "bytes.read_int expects endian: str") }
+        endian = str(ev.v)
+      }
+      match bytes.read_int(data: br.val, offset: offr.val, width: wr.val, signed: signed, endian: endian) {
+        ok(n) => { ret op_ok(iv_ok(iv_int(n))) },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+    if op == "from_int" {
+      let vr = req_int_arg(arg_map, "value")
+      if !vr.ok { ret vr }
+      let wr = req_int_arg(arg_map, "width")
+      if !wr.ok { ret wr }
+      let mut endian = "le"
+      let ev = arg_map["endian"]
+      if (ev != none) && (ev.t != "none") {
+        if ev.t != "str" { ret op_err("ARG_ERR", "bytes.from_int expects endian: str") }
+        endian = str(ev.v)
+      }
+      match bytes.from_int(value: vr.val, width: wr.val, endian: endian) {
+        ok(b) => { ret op_ok(iv_ok(iv_bytes(b))) },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+  }
+
+  if pack == "data" {
+    if op == "hash" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      ret op_ok(iv_str(data.hash(sr.val)))
+    }
+    if op == "from_json" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      let jr = json_to_ival(sr.val)
+      if !jr.ok {
+        ret op_ok(iv_err(jr.code, iv_str(jr.msg)))
+      }
+      if type_arg != none {
+        let qt = qualify_ty_in_mod(type_arg, mod_key, idx.scopes, {})
+        let cr = coerce_ival(jr.val, qt, idx.canon_types, "typed_call")
+        if !cr.ok {
+          ret op_ok(iv_err("schema_mismatch", iv_str(cr.msg)))
+        }
+        ret op_ok(iv_ok(cr.val))
+      }
+      ret op_ok(iv_ok(jr.val))
+    }
+    if op == "to_json" {
+      let v = arg_map["value"] ?? iv_none()
+      let pv = arg_map["pretty"]
+      let pretty = if (pv != none) && (pv.t == "bool") { pv.v } else { false }
+      let jr = ival_to_json(v, pretty)
+      if !jr.ok {
+        if is_hard_fault_code(jr.code) {
+          ret jr
+        }
+        ret op_ok(iv_err(jr.code, iv_str(jr.msg)))
+      }
+      ret op_ok(iv_ok(iv_str(str(jr.val))))
+    }
+    if op == "from_toml" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      match data.from_toml(sr.val) {
+        ok(hv) => {
+          match data.to_json(hv) {
+            ok(js) => {
+              let jr = json_to_ival(js)
+              if !jr.ok { ret op_ok(iv_err(jr.code, iv_str(jr.msg))) }
+              ret op_ok(iv_ok(jr.val))
+            },
+            err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+          }
+        },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+    if op == "to_toml" {
+      let v = arg_map["value"] ?? iv_none()
+      let jr = ival_to_json(v, false)
+      if !jr.ok {
+        if is_hard_fault_code(jr.code) { ret jr }
+        ret op_ok(iv_err(jr.code, iv_str(jr.msg)))
+      }
+      match data.from_json(str(jr.val)) {
+        ok(hv) => {
+          match data.to_toml(hv) {
+            ok(ts) => { ret op_ok(iv_ok(iv_str(ts))) },
+            err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+          }
+        },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+    if op == "from_csv" {
+      let sr = req_str_arg(arg_map, "text")
+      if !sr.ok { ret sr }
+      match data.from_csv(sr.val) {
+        ok(hv) => {
+          match data.to_json(hv) {
+            ok(js) => {
+              let jr = json_to_ival(js)
+              if !jr.ok { ret op_ok(iv_err(jr.code, iv_str(jr.msg))) }
+              ret op_ok(iv_ok(jr.val))
+            },
+            err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+          }
+        },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+    if op == "to_csv" {
+      let v = arg_map["rows"] ?? iv_none()
+      let jr = ival_to_json(v, false)
+      if !jr.ok {
+        if is_hard_fault_code(jr.code) { ret jr }
+        ret op_ok(iv_err(jr.code, iv_str(jr.msg)))
+      }
+      match data.from_json(str(jr.val)) {
+        ok(hv) => {
+          match data.to_csv(hv) {
+            ok(cs) => { ret op_ok(iv_ok(iv_str(cs))) },
+            err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+          }
+        },
+        err(e) => { ret op_ok(iv_err(e.code, iv_str(str(e.detail ?? "")))) }
+      }
+    }
+  }
+
+  op_err("CAL001", f"unknown pure pack op '{pack}.{op}'")
+}
+
+fn cap_allows(cell_caps: map<str, bool>, req_cap: str) -> bool {
+  if req_cap == "" { ret true }
+  if cell_caps[req_cap] ?? false { ret true }
+  for ck in keys(cell_caps) {
+    if (cell_caps[ck] ?? false) && txt.starts_with(text: req_cap, prefix: ck + ".") {
+      ret true
+    }
+  }
+  false
+}
+
+fn mock_store_from_ival(root: IVal) -> OpRes {
+  if root.t != "rec" {
+    ret op_err("IN003", "mock fixture must be a JSON object")
+  }
+  let m: map<str, IVal> = root.v
+  let mut entries: map<str, list<IVal>> = {}
+  for k in keys(m) {
+    let v = m[k]
+    if (v.t == "rec") && (v.v["_seq"] != none) {
+      let sv: IVal = v.v["_seq"]
+      if sv.t == "list" {
+        let sl: list<IVal> = sv.v
+        entries[k] = sl
+      } else {
+        entries[k] = [v]
+      }
+    } else {
+      entries[k] = [v]
+    }
+  }
+  op_ok({ entries: entries })
+}
+
+fn mock_store_take(store: any, exact_key: str, fallback_key: str) -> any {
+  if store == none {
+    ret { hit: false, val: none, store: store }
+  }
+  let mut entries: map<str, list<IVal>> = { ...store.entries }
+  for key in [exact_key, fallback_key] {
+    let q = entries[key]
+    if (q != none) && (q.len > 0) {
+      let head = q[0]
+      if q.len > 1 {
+        entries[key] = q[1..q.len]
+      }
+      ret { hit: true, val: head, store: { entries: entries } }
+    }
+  }
+  { hit: false, val: none, store: store }
+}
+
+fn mock_invoke_pack(store0: any, pack: str, op: str, spec: any, arg_map: map<str, IVal>, ops_counts0: map<str, int>, captured_ops0: list<any>) -> any {
+  let mut store = store0
+  let mut ops_counts: map<str, int> = { ...ops_counts0 }
+  let mut captured_ops: list<any> = captured_ops0
+  let mut key_arg = ""
+  for kname in ["path", "bin", "from", "dir", "name"] {
+    let av = arg_map[kname]
+    if (av != none) && ((av.t == "str") || (av.t == "path")) {
+      key_arg = str(av.v)
+      break
+    }
+  }
+  let exact = f"{pack}.{op}:{key_arg}"
+  let fallback = f"{pack}.{op}"
+  let is_fallible: bool = spec.fallible
+  let is_mut: bool = spec.mutating
+  if is_mut {
+    let prev = ops_counts[fallback] ?? 0
+    ops_counts[fallback] = prev + 1
+    captured_ops.push({ op: fallback, args: ival_compact_summary(iv_rec(arg_map)) })
+  }
+  let taken = mock_store_take(store, exact, fallback)
+  store = taken.store
+  if taken.hit {
+    let mv: IVal = taken.val
+    if (pack == "fs") && (op == "read_bytes") {
+      if mv.t == "str" {
+        match bytes.from_base64(str(mv.v)) {
+          ok(b) => {
+            let bv = iv_bytes(b)
+            let out_v = if is_fallible { iv_ok(bv) } else { bv }
+            ret { handled: true, ok: true, val: out_v, code: "", msg: "", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+          },
+          err(e) => {
+            let ev = iv_err("BYTES004", iv_str(f"mock fs.read_bytes invalid base64: {e.detail}"))
+            ret { handled: true, ok: true, val: ev, code: "", msg: "", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+          }
+        }
+      }
+    }
+    if (mv.t == "rec") && (mv.v["err"] != none) {
+      let ev_raw: IVal = mv.v["err"]
+      if ev_raw.t == "rec" {
+        let code_v = ev_raw.v["code"]
+        if (code_v != none) && (code_v.t == "str") {
+          let code_s = str(code_v.v)
+          let det = ev_raw.v["detail"]
+          if is_hard_fault_code(code_s) {
+            let msg = if det != none { ival_to_str(det) } else { f"mock {fallback} hard fault" }
+            ret { handled: true, ok: false, val: iv_none(), code: code_s, msg: msg, store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+          }
+          ret { handled: true, ok: true, val: iv_err(code_s, det), code: "", msg: "", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+        }
+      }
+    }
+    let out_v = if is_fallible { iv_ok(mv) } else { mv }
+    ret { handled: true, ok: true, val: out_v, code: "", msg: "", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+  }
+  if is_mut {
+    let rec_v = iv_rec({ mocked: iv_bool(true), op: iv_str(fallback) })
+    let out_v = if is_fallible { iv_ok(rec_v) } else { rec_v }
+    ret { handled: true, ok: true, val: out_v, code: "", msg: "", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+  }
+  { handled: false, ok: true, val: iv_none(), code: "", msg: "", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+}
+
+fn mock_invoke_extern(store0: any, abi: str, symbol: str, cap: str, pairs: list<any>, ops_counts0: map<str, int>, captured_ops0: list<any>) -> any {
+  let mut store = store0
+  let mut ops_counts: map<str, int> = { ...ops_counts0 }
+  let mut captured_ops: list<any> = captured_ops0
+  let fallback = f"extern.{symbol}"
+  let mut first_str = ""
+  let mut arg_m: map<str, IVal> = {}
+  for pr in pairs {
+    let pv: IVal = pr.val
+    arg_m[str(pr.name)] = pv
+    if (first_str == "") && ((pv.t == "str") || (pv.t == "path")) {
+      first_str = str(pv.v)
+    }
+  }
+  let exact = f"extern.{symbol}:{first_str}"
+  ops_counts[fallback] = (ops_counts[fallback] ?? 0) + 1
+  captured_ops.push({ op: fallback, abi: abi, cap: cap, args: ival_compact_summary(iv_rec(arg_m)) })
+  let taken = mock_store_take(store, exact, fallback)
+  store = taken.store
+  if !taken.hit {
+    ret {
+      ok: false,
+      val: iv_none(),
+      code: "EXT001",
+      msg: f"extern symbol '{symbol}' (abi: '{abi}', cap: '{cap}') requires native compilation ('dado build --native') or 'dado test --mock-cap'",
+      store: store,
+      ops_counts: ops_counts,
+      captured_ops: captured_ops
+    }
+  }
+  let mv: IVal = taken.val
+  if mv.t == "rec" {
+    let ev_raw = mv.v["err"]
+    if ev_raw != none {
+      if ev_raw.t == "rec" {
+        let code_v = ev_raw.v["code"]
+        if (code_v != none) && (code_v.t == "str") {
+          let code_s = str(code_v.v)
+          let mut det = none
+          if ev_raw.v["detail"] != none {
+            let dr = decode_mock_handle_ival(ev_raw.v["detail"])
+            if !dr.ok {
+              ret { ok: false, val: iv_none(), code: "EXT004", msg: f"invalid mock handle in extern '{symbol}': {dr.msg}", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+            }
+            det = dr.val
+          }
+          if is_hard_fault_code(code_s) {
+            let msg = if det != none { ival_to_str(det) } else { f"mock extern '{symbol}' hard fault" }
+            ret { ok: false, val: iv_none(), code: code_s, msg: msg, store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+          }
+          ret { ok: true, val: iv_err(code_s, det), code: "", msg: "", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+        }
+      } else if ev_raw.t == "str" {
+        let code_s = str(ev_raw.v)
+        let mut det = none
+        if mv.v["detail"] != none {
+          let dr = decode_mock_handle_ival(mv.v["detail"])
+          if !dr.ok {
+            ret { ok: false, val: iv_none(), code: "EXT004", msg: f"invalid mock handle in extern '{symbol}': {dr.msg}", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+          }
+          det = dr.val
+        }
+        if is_hard_fault_code(code_s) {
+          let msg = if det != none { ival_to_str(det) } else { f"mock extern '{symbol}' hard fault" }
+          ret { ok: false, val: iv_none(), code: code_s, msg: msg, store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+        }
+        ret { ok: true, val: iv_err(code_s, det), code: "", msg: "", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+      }
+    }
+  }
+  let dv = decode_mock_handle_ival(mv)
+  if !dv.ok {
+    ret { ok: false, val: iv_none(), code: "EXT004", msg: f"invalid mock handle in extern '{symbol}': {dv.msg}", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+  }
+  { ok: true, val: dv.val, code: "", msg: "", store: store, ops_counts: ops_counts, captured_ops: captured_ops }
+}

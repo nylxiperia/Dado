@@ -110,12 +110,21 @@ fn check_mutate_response(cmd_name: str, code: int, stdout: str, stderr: str) -> 
 
 cell fuzz_compiler {
   cap fs.read, fs.write, fs.del, exec, env.read, time
-  in  { dado_bin: path = "target/release/dado.exe", cases: int(1..10000) = 20, seed: int = 20261208, mode: enum("all"|"diff"|"roundtrip"|"mutate") = "all", check_leaks: bool = true, cc: str = "clang", opt_level: enum("O0"|"O1"|"O2") = "O1", work_dir: path = ".dado_fuzz_tmp", save_failures_dir: path = ".dado_fuzz_failures", timeout_ms: int(500..60000) = 8000 }
+  in  { dado_bin: str = "", cases: int(1..10000) = 20, seed: int = 20261208, mode: enum("all"|"diff"|"roundtrip"|"mutate") = "all", check_leaks: bool = true, cc: str = "clang", opt_level: enum("O0"|"O1"|"O2") = "O1", work_dir: path = ".dado_fuzz_tmp", save_failures_dir: path = ".dado_fuzz_failures", timeout_ms: int(500..60000) = 8000 }
   out { ok: bool, seed: int, total_cases: int, diff_passed: int, diff_failed: int, roundtrip_passed: int, roundtrip_failed: int, mutate_passed: int, mutate_failed: int, elapsed_ms: int, failures: list<FuzzFailure> }
   run {
     let start_ms = time.unix_ms()
     let is_win = env.os() == "windows"
-    let dado_cmd = str(dado_bin)
+    let bin_in = txt.trim(dado_bin)
+    let dado_cmd = if bin_in.len > 0 {
+      bin_in
+    } else if fs.exists("target/dado.exe") {
+      "target/dado.exe"
+    } else if fs.exists("target/dado") {
+      "target/dado"
+    } else {
+      "dado"
+    }
     let run_diff = (mode == "all") || (mode == "diff")
     let run_rt = (mode == "all") || (mode == "roundtrip")
     let run_mut = (mode == "all") || (mode == "mutate")

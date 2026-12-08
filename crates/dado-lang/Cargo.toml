@@ -1,9 +1,0 @@
-[package]
-name = "dado-lang"
-version.workspace = true
-edition.workspace = true
-description = "Pure Dado programming language core (zero FS/network/regex dependencies)"
-
-[dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
