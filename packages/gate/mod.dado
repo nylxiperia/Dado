@@ -249,7 +249,8 @@ fn has_any_pattern(text: str, patterns: list<str>) -> bool {
 }
 
 fn is_whitelisted_privacy_line(rel_path: str, line: str) -> bool {
-  if txt.ends_with(text: rel_path, suffix: "crates/dado-cli/tests/integration.rs") {
+  let norm = txt.replace(text: rel_path, from: "\\", to: "/")
+  if txt.contains(text: norm, sub: "crates/dado-cli/tests/") && txt.ends_with(text: norm, suffix: ".rs") {
     if txt.contains(text: line, sub: "!c_text.contains(") {
       ret true
     }

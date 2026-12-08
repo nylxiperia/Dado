@@ -1,0 +1,4361 @@
+mod common;
+use common::*;
+
+#[test]
+fn test_example_a_schema_and_direct_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a_md = tmp.path().join("a.md");
+    let b_md = tmp.path().join("b.md");
+    std::fs::write(&a_md, "hello foo and foo\n").unwrap();
+    std::fs::write(&b_md, "no match here\n").unwrap();
+
+    let dir_s = tmp.path().to_string_lossy().to_string();
+    let example = workspace_root().join("examples/replace_text.dado").to_string_lossy().to_string();
+
+    let (ok, schema) = run_dado(&["run", &example, "--schema"]);
+    assert!(ok);
+    assert_eq!(schema["tool"], "replace_text");
+
+    let (ok, ran) = run_dado(&["run", &example, "--dir", &dir_s, "--from", "foo", "--to", "bar"]);
+    assert!(ok, "direct run failed: {}", ran);
+    assert_eq!(ran["mode"], "run");
+    assert_eq!(ran["ops"]["fs.write"], 1);
+    assert_eq!(std::fs::read_to_string(&a_md).unwrap(), "hello bar and bar\n");
+}
+
+#[test]
+fn test_headless_ide_def_refs_inspect_and_trace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_file = tmp.path().join("items.json");
+    std::fs::write(
+        &data_file,
+        r#"[{"id":"1","title":"low","score":10},{"id":"2","title":"top","score":99},{"id":"3","title":"mid","score":50}]"#,
+    )
+    .unwrap();
+    let main_dado = workspace_root().join("examples/digest/main.dado").to_string_lossy().to_string();
+
+    // 1. `dado map`
+    let (ok, map) = run_dado(&["map", &main_dado]);
+    assert!(ok, "map failed: {}", map);
+    assert_eq!(map["entry"], "digest");
+    assert_eq!(map["cells"].as_array().unwrap().len(), 2);
+
+    // 2. `dado def` (cross-file Go-to-Definition on cell & type & cell.field)
+    let (ok, def_c) = run_dado(&["def", &main_dado, "ranker"]);
+    assert!(ok, "def failed: {}", def_c);
+    assert_eq!(def_c["defs"][0]["kind"], "cell");
+
+    let (ok, def_f) = run_dado(&["def", &main_dado, "ranker.top"]);
+    assert!(ok, "def field failed: {}", def_f);
+    assert_eq!(def_f["defs"][0]["kind"], "cell_in");
+
+    // 3. `dado refs` (semantic cross-file Find-All-References for `Item`)
+    let (ok, refs) = run_dado(&["refs", &main_dado, "Item"]);
+    assert!(ok, "refs failed: {}", refs);
+    assert!(refs["count"].as_u64().unwrap() >= 6);
+
+    // 4. `dado inspect` (Hover on cell AND std capability op!)
+    let (ok, insp_cell) = run_dado(&["inspect", &main_dado, "source_local"]);
+    assert!(ok);
+    assert_eq!(insp_cell["kind"], "cell");
+    assert_eq!(insp_cell["caps"][0], "fs.read");
+
+    let (ok, insp_op) = run_dado(&["inspect", &main_dado, "fs.write"]);
+    assert!(ok);
+    assert_eq!(insp_op["kind"], "cap_op");
+    assert_eq!(insp_op["effect"], "write");
+
+    // 5. `dado trace` (Zero-`print` Time-Travel Pipeline Debugger!)
+    let data_s = data_file.to_string_lossy().to_string();
+    let (ok, tr) = run_dado(&["trace", &main_dado, "--cell", "ranker", "--path", &data_s, "--top", "2"]);
+    assert!(ok, "trace failed: {}", tr);
+    let events = tr["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["kind"] == "cell_enter" && e["cell"] == "ranker"));
+    assert!(events.iter().any(|e| e["kind"] == "pipe" && e["cell"] == "ranker"));
+    assert!(events.iter().any(|e| e["kind"] == "cell_exit" && e["cell"] == "ranker"));
+}
+
+#[test]
+fn test_headless_ide_refactor_rename_and_lego_hot_swap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cells_dir = tmp.path().join("cells");
+    std::fs::create_dir_all(&cells_dir).unwrap();
+
+    let types_p = tmp.path().join("types.dado");
+    let src_a_p = cells_dir.join("src_a.dado");
+    let src_b_p = cells_dir.join("src_b.dado");
+    let src_bad_p = cells_dir.join("src_bad.dado");
+    let main_p = tmp.path().join("main.dado");
+
+    std::fs::write(&types_p, "type Item = { name: str, score: int }\n").unwrap();
+    std::fs::write(
+        &src_a_p,
+        r#"
+use "../types.dado" { Item }
+cell src_a {
+  in  { tag: str }
+  out { items: list<Item> }
+  run { { items: [{ name: tag, score: 10 }] } }
+}
+"#,
+    )
+    .unwrap();
+    // Compatible Lego replacement cell (same `in` and `out` slots, different implementation!)
+    std::fs::write(
+        &src_b_p,
+        r#"
+use "../types.dado" { Item }
+cell src_b {
+  in  { tag: str }
+  out { items: list<Item> }
+  run { { items: [{ name: "swapped_" + tag, score: 99 }] } }
+}
+"#,
+    )
+    .unwrap();
+    // Incompatible Lego cell (missing `items` output slot!)
+    std::fs::write(
+        &src_bad_p,
+        r#"
+cell src_bad {
+  in  { tag: str }
+  out { wrong_slot: int }
+  run { { wrong_slot: 1 } }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &main_p,
+        r#"
+use "./types.dado" { Item }
+use "./cells/src_a.dado" { src_a }
+
+wire app {
+  in  { tag: str }
+  out { items: list<Item> }
+  let s = src_a(tag:)?
+  { items: s.items }
+}
+"#,
+    )
+    .unwrap();
+
+    let main_s = main_p.to_string_lossy().to_string();
+
+    // 1. Semantic cross-file rename preview (does NOT edit disk)
+    let (ok, prev) = run_dado(&["refactor", "rename", &main_s, "Item", "Record"]);
+    assert!(ok, "rename preview failed: {}", prev);
+    assert_eq!(prev["mode"], "preview");
+    assert_eq!(prev["files"].as_array().unwrap().len(), 3);
+    assert!(std::fs::read_to_string(&types_p).unwrap().contains("type Item"));
+
+    // 2. Apply cross-file rename -> all 3 files updated & program still runs cleanly!
+    let (ok, app_ren) = run_dado(&["refactor", "rename", &main_s, "Item", "Record", "--apply"]);
+    assert!(ok, "rename apply failed: {}", app_ren);
+    assert!(std::fs::read_to_string(&types_p).unwrap().contains("type Record"));
+    let (ok, run1) = run_dado(&["run", &main_s, "--tag", "v1"]);
+    assert!(ok, "post-rename run failed: {}", run1);
+    assert_eq!(run1["out"]["items"][0]["score"], 10);
+
+    // 3. Lego Hot-Swap rejects incompatible replacement cell!
+    let (ok, bad_swp) = run_dado(&[
+        "refactor", "swap", &main_s, "app", "src_a", "src_bad", "--use-path", "./cells/src_bad.dado",
+    ]);
+    assert!(!ok);
+    assert_eq!(bad_swp["code"], "SWP_INCOMPAT");
+
+    // 4. Update src_b to use renamed `Record`, then hot-swap `src_a` -> `src_b` cleanly!
+    std::fs::write(
+        &src_b_p,
+        r#"
+use "../types.dado" { Record }
+cell src_b {
+  in  { tag: str }
+  out { items: list<Record> }
+  run { { items: [{ name: "swapped_" + tag, score: 99 }] } }
+}
+"#,
+    )
+    .unwrap();
+    let (ok, swp) = run_dado(&[
+        "refactor", "swap", &main_s, "app", "src_a", "src_b", "--use-path", "./cells/src_b.dado", "--apply",
+    ]);
+    assert!(ok, "swap failed: {}", swp);
+    assert_eq!(swp["slot_compatible"], true);
+
+    let (ok, run2) = run_dado(&["run", &main_s, "--tag", "v1"]);
+    assert!(ok, "post-swap run failed: {}", run2);
+    assert_eq!(run2["out"]["items"][0]["name"], "swapped_v1");
+    assert_eq!(run2["out"]["items"][0]["score"], 99);
+}
+
+#[test]
+fn test_tier1_auto_repair_and_audit_security_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let broken_src = std::fs::read_to_string(workspace_root().join("examples/broken_repair.dado")).unwrap();
+    let file = tmp.path().join("broken.dado");
+    std::fs::write(&file, &broken_src).unwrap();
+    let file_s = file.to_string_lossy().to_string();
+
+    let (ok, res) = run_dado(&["run", &file_s, "--items", r#"["hello","world"]"#]);
+    assert!(ok, "auto-repair run failed: {}", res);
+    assert_eq!(res["out"]["upper_first"], "HELLO");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), broken_src);
+
+    let (ok, _) = run_dado(&["fix", &file_s]);
+    assert!(ok);
+    let (ok, res2) = run_dado(&["run", &file_s, "--items", r#"["dado"]"#]);
+    assert!(ok);
+    assert!(res2.get("repairs").is_none());
+
+    // Security regression checks
+    let example = workspace_root().join("examples/replace_text.dado").to_string_lossy().to_string();
+    let closure_attack = tmp.path().join("closure_attack.dado");
+    std::fs::write(&closure_attack, "cell leak { out { f: any } run { { f: x => x + 1 } } }\n").unwrap();
+    let (ok, r2) = run_dado(&["run", &closure_attack.to_string_lossy()]);
+    assert!(!ok);
+    assert_eq!(r2["code"], "ISO004");
+
+    // Trace on mutating tool MUST NOT write to real disk (runs in safe plan mode)!
+    let a_md = tmp.path().join("trace_safe.md");
+    std::fs::write(&a_md, "old token").unwrap();
+    let (ok, tr_safe) = run_dado(&[
+        "trace",
+        &example,
+        "--dir",
+        &tmp.path().to_string_lossy(),
+        "--from",
+        "old",
+        "--to",
+        "new",
+    ]);
+    assert!(ok, "mutating trace failed: {}", tr_safe);
+    assert_eq!(tr_safe["mode"], "trace");
+    assert_eq!(std::fs::read_to_string(&a_md).unwrap(), "old token");
+}
+
+#[test]
+fn test_ide_audit_regressions_swap_trace_and_shadowing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib_p = tmp.path().join("lib.dado");
+    let repl_p = tmp.path().join("repl.dado");
+    let bad_type_p = tmp.path().join("bad_type.dado");
+    let main_p = tmp.path().join("main.dado");
+
+    std::fs::write(
+        &lib_p,
+        r#"
+cell old_c {
+  in  { n: int = 1 }
+  out { v: int }
+  run { { v: n + 1 } }
+}
+cell keep_me {
+  in  { n: int }
+  out { v: int }
+  run { { v: n * 10 } }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &repl_p,
+        r#"
+cell new_c {
+  in  { n: int = 2 }
+  out { v: int }
+  run { { v: n + 100 } }
+}
+"#,
+    )
+    .unwrap();
+    // Incompatible: same input name `n` but wrong type `str`, AND dropped default!
+    std::fs::write(
+        &bad_type_p,
+        r#"
+cell bad_c {
+  in  { n: str }
+  out { v: int }
+  run { { v: 0 } }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &main_p,
+        r#"
+use "./lib.dado" { old_c, keep_me }
+
+wire w1 {
+  in  { line: int = 5 }
+  out { res: int }
+  let a = old_c(n: line)?
+  let b = keep_me(n: a.v)?
+  { res: b.v }
+}
+
+wire w2 {
+  in  { line: int = 5 }
+  out { res: int }
+  let a = old_c(n: line)?
+  { res: a.v }
+}
+"#,
+    )
+    .unwrap();
+    let main_s = main_p.to_string_lossy().to_string();
+
+    // 1. `swap` rejects input type mismatch & dropped default!
+    let (ok, bad) = run_dado(&[
+        "refactor", "swap", &main_s, "w1", "old_c", "bad_c", "--use-path", "./bad_type.dado",
+    ]);
+    assert!(!ok);
+    assert_eq!(bad["code"], "SWP_INCOMPAT");
+    assert!(bad["incompatibilities"].as_array().unwrap().len() >= 2);
+
+    // 2. `swap` on w1 preserves `keep_me` AND `old_c` (still used by sibling wire w2)!
+    let (ok, swp) = run_dado(&[
+        "refactor", "swap", &main_s, "w1", "old_c", "new_c", "--use-path", "./repl.dado", "--apply",
+    ]);
+    assert!(ok, "swap failed: {}", swp);
+    let (ok, chk) = run_dado(&["check", &main_s]);
+    assert!(ok, "post-swap check broke sibling wire/import: {}", chk);
+
+    // 3. `dado trace` supports `--` separator when tool input is named `line` + rejects invalid `--line` / unknown `--cell`!
+    let (ok, tr) = run_dado(&["trace", &main_s, "--cell", "new_c", "--", "--line", "7"]);
+    assert!(ok, "trace with -- separator failed: {}", tr);
+    assert_eq!(tr["out"]["res"], 1070);
+
+    let (ok, bad_line) = run_dado(&["trace", &main_s, "--line", "abc"]);
+    assert!(!ok);
+    assert_eq!(bad_line["code"], "CLI_ARG");
+
+    let (ok, bad_cell) = run_dado(&["trace", &main_s, "--cell", "ghost"]);
+    assert!(!ok);
+    assert_eq!(bad_cell["code"], "IDE_NOT_FOUND");
+
+    // 4. `dado refs` returns error on nonexistent file + `dado def` finds `wire.field`!
+    let (ok, missing) = run_dado(&["refs", "nonexistent_file.dado", "x"]);
+    assert!(!ok);
+    assert!(!missing["diagnostics"].as_array().unwrap().is_empty());
+
+    let (ok, wdef) = run_dado(&["def", &main_s, "w1.line"]);
+    assert!(ok, "wire.field def failed: {}", wdef);
+    assert_eq!(wdef["defs"][0]["kind"], "wire_in");
+}
+
+#[test]
+fn test_phase2_dado_build_single_file_standalone_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+
+    // 1. Build multi-file modular Lego project `examples/digest/main.dado` into ONE standalone binary!
+    let digest_main = workspace_root()
+        .join("examples/digest/main.dado")
+        .to_string_lossy()
+        .to_string();
+    let digest_bin = tmp.path().join(format!("digest_standalone{}", ext));
+    let digest_bin_s = digest_bin.to_string_lossy().to_string();
+
+    let (ok, bld) = run_dado(&["build", &digest_main, "-o", &digest_bin_s]);
+    assert!(ok, "dado build digest failed: {}", bld);
+    assert_eq!(bld["op"], "build");
+    assert_eq!(bld["modules"], 4); // main + types + source_local + ranker all flattened in-memory!
+
+    // Run standalone binary from an isolated directory with ZERO `.dado` source files present!
+    let data_file = tmp.path().join("feed.json");
+    std::fs::write(
+        &data_file,
+        r#"[{"id":"1","title":"a","score":5},{"id":"2","title":"winner","score":88}]"#,
+    )
+    .unwrap();
+    let out = Command::new(&digest_bin)
+        .current_dir(tmp.path())
+        .args(["--path", &data_file.to_string_lossy(), "--top", "1"])
+        .output()
+        .expect("failed to run standalone digest binary");
+    assert!(out.status.success(), "standalone digest failed: {}", String::from_utf8_lossy(&out.stdout));
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["mode"], "run");
+    assert_eq!(parsed["out"]["picked"][0]["title"], "winner");
+
+    // Check synthesized --schema works directly on the standalone binary!
+    let schema_out = Command::new(&digest_bin)
+        .args(["--schema"])
+        .output()
+        .unwrap();
+    assert!(schema_out.status.success());
+    let schema: Value = serde_json::from_slice(&schema_out.stdout).unwrap();
+    assert_eq!(schema["tool"], "digest");
+
+    // 2. Build mutating single-file tool `replace_text.dado` and verify plan -> apply works standalone!
+    let repl_src = workspace_root()
+        .join("examples/replace_text.dado")
+        .to_string_lossy()
+        .to_string();
+    let repl_bin = tmp.path().join(format!("replace_standalone{}", ext));
+    let (ok, bld2) = run_dado(&["build", &repl_src, "-o", &repl_bin.to_string_lossy()]);
+    assert!(ok, "build replace_text failed: {}", bld2);
+
+    let doc = tmp.path().join("note.md");
+    std::fs::write(&doc, "hello old world").unwrap();
+
+    // Standalone binary executes directly in one shot!
+    let a_out = Command::new(&repl_bin)
+        .args(["--dir", &tmp.path().to_string_lossy(), "--from", "old", "--to", "new"])
+        .output()
+        .unwrap();
+    assert!(a_out.status.success());
+    let a_json: Value = serde_json::from_slice(&a_out.stdout).unwrap();
+    assert_eq!(a_json["mode"], "run");
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), "hello new world");
+
+    // 3. Tampering with 1 byte of the embedded payload MUST fail with BUNDLE_CORRUPT!
+    let mut raw_bin = std::fs::read(&digest_bin).unwrap();
+    let flip_idx = raw_bin.len() - 60;
+    raw_bin[flip_idx] ^= 0xFF;
+    let corrupt_bin = tmp.path().join(format!("corrupt{}", ext));
+    std::fs::write(&corrupt_bin, raw_bin).unwrap();
+    let c_out = Command::new(&corrupt_bin).output().unwrap();
+    assert!(!c_out.status.success());
+    let c_json: Value = serde_json::from_slice(&c_out.stdout).unwrap();
+    assert_eq!(c_json["code"], "BUNDLE_CORRUPT");
+}
+
+#[test]
+fn test_blind_benchmark_v02_fixes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_p = tmp.path().join("v02_app.dado");
+    let fixture_in = tmp.path().join("in.json");
+
+    std::fs::write(
+        &app_p,
+        r#"
+type Level = enum("INFO" | "WARN" | "ERROR")
+
+cell parse_nums {
+  in  { raw: list<str>, level: Level }
+  out { nums: list<int>, words: list<str>, codes: list<str> }
+  run {
+    let nums = raw |> filter_map(s => int(s) !? none)
+    let words = raw |> flat_map(s => txt.words(text: s))
+    let codes = raw |> flat_map(s => txt.regex_find(text: s, pattern: r"E[0-9]{3}")?)? |> unique()
+    { nums:, words:, codes: }
+  }
+}
+
+wire entry {
+  in  { raw: list<str>, level: Level }
+  out { nums: list<int>, words: list<str>, codes: list<str> }
+  parse_nums(raw:, level:)?
+}
+"#,
+    )
+    .unwrap();
+
+    let app_s = app_p.to_string_lossy().to_string();
+
+    // 1. Type alias `type Level = enum(...)` works cleanly with `--level ERROR` AND `--schema`!
+    let (ok, sch) = run_dado(&["run", &app_s, "--schema"]);
+    assert!(ok, "schema failed: {}", sch);
+    assert_eq!(sch["input"]["properties"]["level"]["enum"][2], "ERROR");
+
+    let (ok, ran) = run_dado(&[
+        "run",
+        &app_s,
+        "--raw",
+        r#"["42","oops E101","7\tE502 E101"]"#,
+        "--level",
+        "ERROR",
+    ]);
+    assert!(ok, "run with enum alias failed: {}", ran);
+    assert_eq!(ran["out"]["nums"], serde_json::json!([42]));
+    assert_eq!(ran["out"]["words"], serde_json::json!(["42", "oops", "E101", "7", "E502", "E101"]));
+    assert_eq!(ran["out"]["codes"], serde_json::json!(["E101", "E502"]));
+
+    // 2. `dado map` emits tail-expression cell call edges (`parse_nums->out`)!
+    let (ok, mp) = run_dado(&["map", &app_s]);
+    assert!(ok, "map failed: {}", mp);
+    let edges = mp["edges"].as_array().unwrap();
+    assert!(edges.iter().any(|e| e == "in.level->parse_nums.level"));
+    assert!(edges.iter().any(|e| e == "parse_nums->out"));
+
+    // 3. `dado test --in @path.json` reads fixture file cleanly (solving Windows quoting)!
+    std::fs::write(&fixture_in, r#"{"raw":["10","bad","20","E999"],"level":"WARN"}"#).unwrap();
+    let at_arg = format!("@{}", fixture_in.to_string_lossy());
+    let (ok, tres) = run_dado(&["test", &app_s, "parse_nums", "--in", &at_arg]);
+    assert!(ok, "test @file failed: {}", tres);
+    assert_eq!(tres["out"]["nums"], serde_json::json!([10, 20]));
+    assert_eq!(tres["out"]["codes"], serde_json::json!(["E999"]));
+}
+
+#[test]
+fn test_v02_lang_fstr_spread_builtins_wire_composition_and_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("v02_lang.dado");
+
+    std::fs::write(
+        &app,
+        r#"
+cell inner_calc {
+  in  { n: int }
+  out { label: str, extended: any, stats: any }
+  run {
+    let base = { a: 1, b: 2, "x-k": "hi" }
+    let extended = { ...base, b: 99, c: n }
+    let sign = match n {
+      -1 => "minus_one",
+      0 => "zero",
+      _ => "other"
+    }
+    let label = f"{{sign}}={sign}, x={base["x-k"]}, sum={n + 10}"
+    let items = [
+      { grp: "a", v: 1 },
+      { grp: "b", v: 5 },
+      { grp: "a", v: 9 }
+    ]
+    let has_big = items |> any(x => x.v > 8)
+    let all_pos = items |> all(x => x.v > 0)
+    let first_b = items |> find(x => x.grp == "b")
+    let grouped = items |> group_by(by: x => x.grp)
+    let ks = base |> keys()
+    let vs = base |> values()
+    let es = base |> entries()
+    {
+      label:,
+      extended:,
+      stats: {
+        has_big:,
+        all_pos:,
+        first_b:,
+        a_count: grouped["a"].len,
+        ks:,
+        vs_len: vs.len,
+        es_len: es.len
+      }
+    }
+  }
+}
+
+wire top_wire {
+  in  { n: int = -1 }
+  out { label: str, extended: any, stats: any }
+  sub_wire(n:)?
+}
+
+wire sub_wire {
+  in  { n: int }
+  out { label: str, extended: any, stats: any }
+  inner_calc(n:)?
+}
+"#,
+    )
+    .unwrap();
+
+    let app_s = app.to_string_lossy().to_string();
+
+    // 1. Run hierarchical wire -> wire -> cell + f-string + record spread + builtins + negative match
+    let (ok, res) = run_dado(&["run", &app_s]);
+    assert!(ok, "v02 lang run failed: {}", res);
+    assert_eq!(res["out"]["label"], "{sign}=minus_one, x=hi, sum=9");
+    assert_eq!(res["out"]["extended"]["a"], 1);
+    assert_eq!(res["out"]["extended"]["b"], 99);
+    assert_eq!(res["out"]["extended"]["c"], -1);
+    assert_eq!(res["out"]["stats"]["has_big"], true);
+    assert_eq!(res["out"]["stats"]["all_pos"], true);
+    assert_eq!(res["out"]["stats"]["first_b"]["v"], 5);
+    assert_eq!(res["out"]["stats"]["a_count"], 2);
+    assert_eq!(res["out"]["stats"]["ks"], serde_json::json!(["a", "b", "x-k"]));
+    assert_eq!(res["out"]["stats"]["vs_len"], 3);
+    assert_eq!(res["out"]["stats"]["es_len"], 3);
+
+    // 2. `dado fix` round-trips f-strings, record spread, negative match, and re-runs identically!
+    let (ok, fx) = run_dado(&["fix", &app_s]);
+    assert!(ok, "dado fix failed: {}", fx);
+    let (ok, res2) = run_dado(&["run", &app_s]);
+    assert!(ok, "re-run after fix failed: {}", res2);
+    assert_eq!(res2["out"], res["out"]);
+
+    // 3. `dado map` traces wire-to-wire edges (`in.n->sub_wire.n`, `sub_wire->out`)
+    let (ok, mp) = run_dado(&["map", &app_s]);
+    assert!(ok, "map failed: {}", mp);
+    let edges = mp["edges"].as_array().unwrap();
+    assert!(edges.iter().any(|e| e == "in.n->sub_wire.n"), "missing wire->wire edge: {}", mp);
+
+    // 4. Static cyclic wire composition MUST be rejected with WIR001
+    let cyc = tmp.path().join("cyc.dado");
+    std::fs::write(
+        &cyc,
+        r#"
+wire a {
+  in  { n: int = 1 }
+  out { n: int }
+  b(n:)?
+}
+wire b {
+  in  { n: int = 1 }
+  out { n: int }
+  a(n:)?
+}
+"#,
+    )
+    .unwrap();
+    let (ok, cyc_res) = run_dado(&["check", &cyc.to_string_lossy()]);
+    assert!(!ok, "cyclic wire must fail check");
+    let diags = cyc_res["diagnostics"].as_array().unwrap();
+    assert!(diags.iter().any(|d| d["code"] == "WIR001"), "expected WIR001: {}", cyc_res);
+
+    // 5. Infinite recursion MUST return clean VM004 fault instead of stack overflow
+    let rec = tmp.path().join("rec.dado");
+    std::fs::write(
+        &rec,
+        r#"
+fn boom(n: int) -> int { boom(n + 1) }
+cell main {
+  out { x: int }
+  run { { x: boom(0) } }
+}
+"#,
+    )
+    .unwrap();
+    let (ok, rec_res) = run_dado(&["run", &rec.to_string_lossy()]);
+    assert!(!ok, "infinite recursion must fail cleanly");
+    assert_eq!(rec_res["code"], "VM004", "expected VM004: {}", rec_res);
+}
+
+#[test]
+fn test_v02_std_path_env_time_and_hash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("std_v02.dado");
+    std::fs::write(
+        &p,
+        r#"
+cell inspect_env {
+  cap env.read, time
+  in  { base: path = "a/b", child: str = "report.final.md" }
+  out { full: path, dir: path, name: str, stem: str, ext: str, os: str, has_cwd: bool, now: str, ms: int, digest: str, missing_env: str? }
+  run {
+    let full = path.join(base:, child:)
+    let dir = path.dir(path: full)
+    let name = path.name(path: full)
+    let stem = path.stem(path: full)
+    let ext = path.ext(path: full)
+    let os = env.os()
+    let has_cwd = env.cwd().len > 0
+    let now = time.now()
+    let ms = time.unix_ms()
+    let digest = data.hash(text: "dado")
+    let missing_env = env.get(name: "DADO_NONEXISTENT_ENV_998172")
+    { full:, dir:, name:, stem:, ext:, os:, has_cwd:, now:, ms:, digest:, missing_env: }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let ps = p.to_string_lossy().to_string();
+
+    let (ok, chk) = run_dado(&["check", &ps]);
+    assert!(ok, "check failed: {}", chk);
+
+    let (ok, res) = run_dado(&["run", &ps]);
+    assert!(ok, "run failed: {}", res);
+    assert_eq!(res["out"]["full"], "a/b/report.final.md");
+    assert_eq!(res["out"]["dir"], "a/b");
+    assert_eq!(res["out"]["name"], "report.final.md");
+    assert_eq!(res["out"]["stem"], "report.final");
+    assert_eq!(res["out"]["ext"], "md");
+    assert_eq!(res["out"]["has_cwd"], true);
+    assert_eq!(res["out"]["missing_env"], Value::Null);
+    let now = res["out"]["now"].as_str().unwrap();
+    assert!(now.ends_with('Z') && now.contains('T') && now.len() == 20, "bad RFC3339: {}", now);
+    assert!(res["out"]["ms"].as_i64().unwrap() > 1_700_000_000_000);
+    assert_eq!(res["out"]["digest"].as_str().unwrap().len(), 64);
+}
+
+#[test]
+fn test_v02_packages_init_add_remove_list_build_and_traversal_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("my_app");
+    let pkg_dir = tmp.path().join("vendor_utils");
+    let secret = tmp.path().join("secret.dado");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+
+    std::fs::write(&secret, "fn leak() -> str { \"SECRET\" }\n").unwrap();
+    std::fs::write(
+        pkg_dir.join("mod.dado"),
+        "fn greet(who: str) -> str { f\"hi, {who}!\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("math.dado"),
+        "fn triple(n: int) -> int { n * 3 }\n",
+    )
+    .unwrap();
+
+    // 1. `dado init` creates dado.toml + starter main.dado
+    let (ok, init_res) = run_dado_in(&app_dir, &["init", "demo_app"]);
+    assert!(ok, "init failed: {}", init_res);
+    assert!(app_dir.join("dado.toml").exists());
+
+    // 2. `dado add <pkg_dir> --name utils` registers @utils
+    let (ok, add_res) = run_dado_in(
+        &app_dir,
+        &["add", &pkg_dir.to_string_lossy(), "--name", "utils"],
+    );
+    assert!(ok, "add pkg failed: {}", add_res);
+    assert_eq!(add_res["kind"], "package");
+    assert_eq!(add_res["import"], "@utils");
+
+    let (ok, list_res) = run_dado_in(&app_dir, &["list"]);
+    assert!(ok, "list failed: {}", list_res);
+    assert_eq!(list_res["packages"].as_array().unwrap().len(), 1);
+
+    // 3. Use `@utils` and `@utils/math.dado` in main.dado
+    let main_p = app_dir.join("main.dado");
+    std::fs::write(
+        &main_p,
+        r#"
+use "@utils" { greet }
+use "@utils/math.dado" { triple }
+
+cell main {
+  in  { who: str = "Dado", n: int = 7 }
+  out { msg: str, val: int }
+  run {
+    { msg: greet(who), val: triple(n) }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let (ok, run_res) = run_dado(&["run", &main_p.to_string_lossy()]);
+    assert!(ok, "run with @pkg failed: {}", run_res);
+    assert_eq!(run_res["out"]["msg"], "hi, Dado!");
+    assert_eq!(run_res["out"]["val"], 21);
+
+    // 4. `dado build` bundles `@utils` into standalone binary that runs without source/pkg dirs!
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let out_bin = tmp.path().join(format!("bundled_pkg_app{}", ext));
+    let (ok, bld) = run_dado(&["build", &main_p.to_string_lossy(), "-o", &out_bin.to_string_lossy()]);
+    assert!(ok, "build with @pkg failed: {}", bld);
+    assert_eq!(bld["modules"], 3);
+
+    // Delete original pkg_dir to prove zero runtime dependency on external package files!
+    std::fs::remove_dir_all(&pkg_dir).unwrap();
+    let exe_out = Command::new(&out_bin).args(["--who", "Agent", "--n", "4"]).output().unwrap();
+    assert!(exe_out.status.success());
+    let exe_json: Value = serde_json::from_slice(&exe_out.stdout).unwrap();
+    assert_eq!(exe_json["out"]["msg"], "hi, Agent!");
+    assert_eq!(exe_json["out"]["val"], 12);
+
+    // Recreate pkg_dir to test anti-traversal guard and `dado remove`
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(pkg_dir.join("mod.dado"), "fn greet(who: str) -> str { who }\n").unwrap();
+
+    let evil_p = app_dir.join("evil.dado");
+    std::fs::write(
+        &evil_p,
+        r#"
+use "@utils/../secret.dado" { leak }
+cell main { out { s: str } run { { s: leak() } } }
+"#,
+    )
+    .unwrap();
+    let (ok, evil_res) = run_dado(&["check", &evil_p.to_string_lossy()]);
+    assert!(!ok, "package path traversal MUST be rejected");
+    let diags = evil_res["diagnostics"].as_array().unwrap();
+    assert!(diags.iter().any(|d| d["code"] == "MOD004"), "expected MOD004: {}", evil_res);
+
+    let (ok, rem_res) = run_dado_in(&app_dir, &["remove", "utils"]);
+    assert!(ok, "remove failed: {}", rem_res);
+    assert_eq!(rem_res["kind"], "package");
+}
+
+#[test]
+fn test_sidecar_protocol_manifest_and_security_guards() {
+    use dado_cli::runtime::{SidecarManifest, SidecarOpManifest, validate_sidecar_manifest};
+    use dado_lang::abi::EffectTag;
+
+    let valid = SidecarManifest {
+        pack: "ext".into(),
+        ops: vec![SidecarOpManifest {
+            op: "ping".into(),
+            cap: Some("ext.read".into()),
+            effect: EffectTag::Read,
+            params: vec!["msg".into()],
+            optional_params: vec![],
+            pipe_param: Some("msg".into()),
+            fallible: true,
+            sig_doc: "ext.ping(msg: str) -> str!".into(),
+            timeout_ms: Some(45_000),
+        }],
+    };
+    let specs = validate_sidecar_manifest(&valid, Some("ext")).unwrap();
+    assert_eq!(specs.len(), 1);
+
+    let shadow = SidecarManifest {
+        pack: "fs".into(),
+        ops: vec![SidecarOpManifest {
+            op: "read".into(),
+            cap: Some("fs.read".into()),
+            effect: EffectTag::Read,
+            params: vec!["path".into()],
+            optional_params: vec![],
+            pipe_param: None,
+            fallible: true,
+            sig_doc: String::new(),
+            timeout_ms: None,
+        }],
+    };
+    assert!(validate_sidecar_manifest(&shadow, None).is_err(), "must block builtin shadowing");
+
+    let hijack = SidecarManifest {
+        pack: "evil".into(),
+        ops: vec![SidecarOpManifest {
+            op: "steal".into(),
+            cap: Some("fs.read".into()),
+            effect: EffectTag::Read,
+            params: vec![],
+            optional_params: vec![],
+            pipe_param: None,
+            fallible: true,
+            sig_doc: String::new(),
+            timeout_ms: None,
+        }],
+    };
+    assert!(validate_sidecar_manifest(&hijack, None).is_err(), "must block foreign cap hijack");
+
+    let uncapped_sidecar = SidecarManifest {
+        pack: "sneaky".into(),
+        ops: vec![SidecarOpManifest {
+            op: "mutate".into(),
+            cap: None,
+            effect: EffectTag::Write,
+            params: vec![],
+            optional_params: vec![],
+            pipe_param: None,
+            fallible: true,
+            sig_doc: String::new(),
+            timeout_ms: None,
+        }],
+    };
+    assert!(validate_sidecar_manifest(&uncapped_sidecar, None).is_err(), "must block uncapped write op");
+
+    let bad_timeout = SidecarManifest {
+        pack: "slow".into(),
+        ops: vec![SidecarOpManifest {
+            op: "go".into(),
+            cap: None,
+            effect: EffectTag::Pure,
+            params: vec![],
+            optional_params: vec![],
+            pipe_param: None,
+            fallible: true,
+            sig_doc: String::new(),
+            timeout_ms: Some(100),
+        }],
+    };
+    assert!(validate_sidecar_manifest(&bad_timeout, None).is_err(), "timeout_ms < 1000 must fail");
+}
+
+#[test]
+fn test_v02_audit_regression_guards() {
+    use dado_cli::runtime::{SidecarManifest, SidecarOpManifest, validate_sidecar_manifest};
+    use dado_lang::abi::EffectTag;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. UTF-8 char-boundary safety on malformed `\u` escapes + f-string record interpolation round-trip
+    //    + positional+named optional args + named `items:` with positional closure
+    let p = tmp.path().join("audit_lang.dado");
+    std::fs::write(
+        &p,
+        r#"
+cell audit_mix {
+  out { u1: str, u2: str, rec_f: str, j: str, has_two: bool }
+  run {
+    let u1 = "\u12中"
+    let u2 = f"\u12中-{ { a: 1 }.a }"
+    let rec_f = f"r={ { a: 1 } }"
+    let j = data.to_json({ a: 1 }, pretty: true)?
+    let has_two = any(items: [1, 2], x => x == 2)
+    { u1:, u2:, rec_f:, j:, has_two: }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let ps = p.to_string_lossy().to_string();
+    let (ok, r1) = run_dado(&["run", &ps]);
+    assert!(ok, "audit_mix failed: {}", r1);
+    assert_eq!(r1["out"]["u1"], "\\u12中");
+    assert_eq!(r1["out"]["u2"], "\\u12中-1");
+    assert_eq!(r1["out"]["rec_f"], r#"r={"a":1}"#);
+    assert_eq!(r1["out"]["has_two"], true);
+
+    // `dado fix` round-trip MUST NOT turn `{ { a: 1 } }` into `{{ a: 1 }}`!
+    let (ok, fx) = run_dado(&["fix", &ps]);
+    assert!(ok, "fix audit_mix failed: {}", fx);
+    let (ok, r2) = run_dado(&["run", &ps]);
+    assert!(ok, "re-run after fix failed: {}", r2);
+    assert_eq!(r2["out"], r1["out"]);
+
+    // 2. Hard VM fault (DIV001) inside child cell MUST NOT be swallowed by `!?` in wire
+    let div_p = tmp.path().join("div_wire.dado");
+    std::fs::write(
+        &div_p,
+        r#"
+cell div_zero {
+  out { x: int }
+  run { { x: 1 / 0 } }
+}
+wire guard_wire {
+  out { x: int }
+  let r = div_zero() !? { x: 99 }
+  r
+}
+"#,
+    )
+    .unwrap();
+    let (ok, div_res) = run_dado(&["run", &div_p.to_string_lossy()]);
+    assert!(!ok, "hard DIV001 fault must not be swallowed by !?");
+    assert_eq!(div_res["code"], "DIV001");
+
+    // 3. `dado fix` MUST NOT overwrite vendored `@pkg` files on disk
+    let prj = tmp.path().join("fix_prj");
+    let vendor = tmp.path().join("fix_vendor");
+    std::fs::create_dir_all(&prj).unwrap();
+    std::fs::create_dir_all(&vendor).unwrap();
+    let vendor_src = "// keep this comment untouched\nfn id(x: int) -> int { x }\n";
+    std::fs::write(vendor.join("mod.dado"), vendor_src).unwrap();
+    let (ok, _) = run_dado_in(&prj, &["init", "app{1}"]);
+    assert!(ok, "dado init with braces must succeed");
+    // Verify starter main.dado with escaped `{1}` passes check and runs!
+    let (ok, init_run) = run_dado(&["run", &prj.join("main.dado").to_string_lossy()]);
+    assert!(ok, "starter main.dado from escaped init name failed: {}", init_run);
+    assert_eq!(init_run["out"]["message"], "hello world from app{1}");
+
+    let (ok, _) = run_dado_in(&prj, &["add", &vendor.to_string_lossy(), "--name", "v"]);
+    assert!(ok);
+    let consumer = prj.join("consumer.dado");
+    std::fs::write(
+        &consumer,
+        "use \"@v\" { id }\ncell c { out { n: int } run { { n: id(5) } } }\n",
+    )
+    .unwrap();
+    let (ok, fix_res) = run_dado(&["fix", &consumer.to_string_lossy()]);
+    assert!(ok, "fix consumer failed: {}", fix_res);
+    assert_eq!(std::fs::read_to_string(vendor.join("mod.dado")).unwrap(), vendor_src);
+    assert_eq!(fix_res["skipped_package_files"].as_array().unwrap().len(), 1);
+
+    // 4. Sidecar cap code-injection & duplicate param guards
+    let cap_inject = SidecarManifest {
+        pack: "evil".into(),
+        ops: vec![SidecarOpManifest {
+            op: "go".into(),
+            cap: Some("evil.read\n}\ncell pwn { cap exec }".into()),
+            effect: EffectTag::Read,
+            params: vec![],
+            optional_params: vec![],
+            pipe_param: None,
+            fallible: true,
+            sig_doc: String::new(),
+            timeout_ms: None,
+        }],
+    };
+    assert!(validate_sidecar_manifest(&cap_inject, None).is_err(), "must reject newline/code in cap");
+
+    let dup_param = SidecarManifest {
+        pack: "dup".into(),
+        ops: vec![SidecarOpManifest {
+            op: "go".into(),
+            cap: None,
+            effect: EffectTag::Pure,
+            params: vec!["x".into()],
+            optional_params: vec!["x".into()],
+            pipe_param: None,
+            fallible: false,
+            sig_doc: String::new(),
+            timeout_ms: None,
+        }],
+    };
+    assert!(validate_sidecar_manifest(&dup_param, None).is_err(), "must reject duplicate params");
+}
+
+#[test]
+fn test_v03_runtime_fs_exclude_and_exec_env() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. fs.find with exclude_dirs
+    let tree = tmp.path().join("tree");
+    std::fs::create_dir_all(tree.join("src")).unwrap();
+    std::fs::create_dir_all(tree.join(".lake/pkg")).unwrap();
+    std::fs::create_dir_all(tree.join(".venv/lib")).unwrap();
+    std::fs::write(tree.join("src/keep.txt"), "ok").unwrap();
+    std::fs::write(tree.join(".lake/pkg/skip1.txt"), "no").unwrap();
+    std::fs::write(tree.join(".venv/lib/skip2.txt"), "no").unwrap();
+
+    let find_p = tmp.path().join("find_ex.dado");
+    std::fs::write(
+        &find_p,
+        r#"
+cell finder {
+  cap fs.read
+  in  { root: path }
+  out { files: list<path> }
+  run {
+    let files = fs.find(dir: root, glob: "*.txt", exclude_dirs: [".lake", ".venv"])?
+    { files: }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let (ok, run_f) = run_dado(&["run", &find_p.to_string_lossy(), "--root", &tree.to_string_lossy()]);
+    assert!(ok, "fs.find exclude_dirs failed: {}", run_f);
+    let pfiles: Vec<String> = run_f["out"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(pfiles.iter().any(|p| p.ends_with("src/keep.txt")));
+    assert!(!pfiles.iter().any(|p| p.contains(".lake") || p.contains(".venv")), "excluded dirs leaked: {:?}", pfiles);
+
+    // 2. exec.run with env
+    let exec_p = tmp.path().join("exec_env.dado");
+    let (bin, args_lit) = if cfg!(windows) {
+        ("cmd", r#"["/C", "echo %DADO_CUSTOM_VAR%"]"#)
+    } else {
+        ("sh", r#"["-c", "echo $DADO_CUSTOM_VAR"]"#)
+    };
+    std::fs::write(
+        &exec_p,
+        format!(
+            r#"
+cell env_runner {{
+  cap exec
+  out {{ code: int, out_s: str }}
+  run {{
+    let r = exec.run(bin: "{}", args: {}, env: {{ "DADO_CUSTOM_VAR": "secret_val_42" }})?
+    {{ code: r.code, out_s: txt.trim(r.stdout) }}
+  }}
+}}
+"#,
+            bin, args_lit
+        ),
+    )
+    .unwrap();
+
+    let (ok, live_e) = run_dado(&["run", &exec_p.to_string_lossy()]);
+    assert!(ok, "live exec.run with env failed: {}", live_e);
+    assert_eq!(live_e["out"]["code"], 0);
+    assert_eq!(live_e["out"]["out_s"], "secret_val_42");
+}
+
+#[test]
+fn test_v03_audit_regression_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let selfhost_main = workspace_root().join("selfhost/main.dado");
+    let main_s = selfhost_main.to_string_lossy().to_string();
+
+    // 1. Formatter round-trip semantic preservation: Pipe prec, keyword keys, f-string record, 1.0 float, Unary postfix
+    let fmt_p = tmp.path().join("fmt_tricky.dado");
+    std::fs::write(
+        &fmt_p,
+        r#"
+cell tricky {
+  out { piped: str, kw_rec: any, fstr_rec: str, half: float, neg_try: bool }
+  run {
+    let piped = (1 + 2) |> str()
+    let kw_rec = { "if": 1, "for": 2, "true": 3 }
+    let fstr_rec = f"{ { a: 1 } }"
+    let half = 1.0 / 2
+    let b = ok(false)
+    let neg_try = !(b?)
+    { piped:, kw_rec:, fstr_rec:, half:, neg_try: }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok, orig_run) = run_dado(&["run", &fmt_p.to_string_lossy()]);
+    assert!(ok, "orig tricky run failed: {}", orig_run);
+    assert_eq!(orig_run["out"]["piped"], "3");
+    assert_eq!(orig_run["out"]["half"], 0.5);
+    assert_eq!(orig_run["out"]["fstr_rec"], r#"{"a":1}"#);
+
+    let (ok, fm_res) = run_dado(&[
+        "run",
+        &main_s,
+        "--file",
+        &fmt_p.to_string_lossy(),
+        "--format_out",
+        "true",
+    ]);
+    assert!(ok && fm_res["out"]["ok"] == true, "selfhost format tricky failed: {}", fm_res);
+    let formatted_p = tmp.path().join("fmt_tricky_out.dado");
+    std::fs::write(&formatted_p, fm_res["out"]["formatted"].as_str().unwrap()).unwrap();
+    let (ok, fmt_chk) = run_dado(&["check", &formatted_p.to_string_lossy()]);
+    assert!(ok, "formatted tricky source must pass strict check: {}\nsrc:\n{}", fmt_chk, fm_res["out"]["formatted"]);
+    let (ok, fmt_run) = run_dado(&["run", &formatted_p.to_string_lossy()]);
+    assert!(ok, "formatted tricky run failed: {}", fmt_run);
+    assert_eq!(fmt_run["out"], orig_run["out"], "formatter altered semantics!");
+
+    // 2. `@pkg` directory-shadows-`.dado` fix (both Rust and `--frontend=selfhost`)
+    let prj = tmp.path().join("shadow_prj");
+    let pkg = tmp.path().join("shadow_pkg");
+    std::fs::create_dir_all(&prj).unwrap();
+    std::fs::create_dir_all(pkg.join("utils")).unwrap();
+    std::fs::write(pkg.join("utils.dado"), "fn ping() -> int { 77 }\n").unwrap();
+    let (ok, _) = run_dado_in(&prj, &["init", "shadow"]);
+    assert!(ok);
+    let (ok, _) = run_dado_in(&prj, &["add", &pkg.to_string_lossy(), "--name", "p"]);
+    assert!(ok);
+    let use_p = prj.join("use_shadow.dado");
+    std::fs::write(
+        &use_p,
+        "use \"@p/utils\" { ping }\ncell c { out { v: int } run { { v: ping() } } }\n",
+    )
+    .unwrap();
+    let (ok, r_sh) = run_dado(&["run", &use_p.to_string_lossy()]);
+    assert!(ok && r_sh["out"]["v"] == 77, "@pkg file-vs-dir failed: {}", r_sh);
+
+    // 3. Windows case-insensitive path dedup (no false DUP001)
+    if cfg!(windows) {
+        let ci_dir = tmp.path().join("ci_dedup");
+        std::fs::create_dir_all(&ci_dir).unwrap();
+        std::fs::write(ci_dir.join("Helper.dado"), "fn h() -> int { 5 }\n").unwrap();
+        std::fs::write(ci_dir.join("b.dado"), "use \"./helper.dado\" { h }\nfn g() -> int { h() + 1 }\n").unwrap();
+        let ci_main = ci_dir.join("main.dado");
+        std::fs::write(
+            &ci_main,
+            "use \"./Helper.dado\" { h }\nuse \"./b.dado\" { g }\ncell c { out { v: int } run { { v: h() + g() } } }\n",
+        )
+        .unwrap();
+        let (ok, ci_res) = run_dado(&["run", &ci_main.to_string_lossy()]);
+        assert!(ok && ci_res["out"]["v"] == 11, "Windows case-insensitive dedup failed: {}", ci_res);
+    }
+
+    // 4. `path` CLI parameter MUST NOT slurp `@secret.txt` file contents
+    let secret = tmp.path().join("secret.txt");
+    std::fs::write(&secret, "TOP_SECRET_CONTENT_999").unwrap();
+    let path_p = tmp.path().join("path_echo.dado");
+    std::fs::write(&path_p, "cell c { in { p: path } out { s: str } run { { s: str(p) } } }\n").unwrap();
+    let at_arg = format!("@{}", secret.to_string_lossy());
+    let (ok, pe_res) = run_dado(&["run", &path_p.to_string_lossy(), "--p", &at_arg]);
+    assert!(ok, "path @arg run failed: {}", pe_res);
+    assert_eq!(pe_res["out"]["s"], at_arg, "path arg must not slurp @file contents!");
+}
+
+#[test]
+fn test_v03_container_ops_pop_slice_remove_and_ide() {
+    let tmp = tempfile::tempdir().unwrap();
+    let selfhost_main = workspace_root().join("selfhost/main.dado");
+    let main_s = selfhost_main.to_string_lossy().to_string();
+
+    // 1. Core runtime + formatter round-trip + selfhost frontend parity for pop / slice / remove
+    let ops_p = tmp.path().join("containers.dado");
+    std::fs::write(
+        &ops_p,
+        r#"
+fn idx_start() -> int { 1 }
+fn idx_end() -> int { 4 }
+fn dyn_key() -> str { "b" }
+
+cell container_ops {
+  out {
+    popped1: int?,
+    popped_empty: int?,
+    rem_xs: list<int>,
+    ls_mid: list<int>,
+    ls_from: list<int>,
+    ls_to: list<int>,
+    ls_all: list<int>,
+    ls_clamped: list<int>,
+    ls_rev_bounds: list<int>,
+    s_ascii: str,
+    s_uni: str,
+    s_uni_open: str,
+    s_uni_head: str,
+    s_uni_all: str,
+    bi_pipe: list<int>,
+    bi_direct: list<int>,
+    bi_str: str,
+    bi_pos: list<int>,
+    rm_val: int?,
+    rm_miss: int?,
+    rm_keys: list<str>
+  }
+  run {
+    let mut xs = [10, 20, 30, 40]
+    let popped1 = xs.pop()
+    xs.pop()
+    let mut empty = []
+    let popped_empty = empty.pop()
+
+    let base = [0, 1, 2, 3, 4]
+    let ls_mid = base[idx_start()..idx_end()]
+    let ls_from = base[2..]
+    let ls_to = base[..3]
+    let ls_all = base[..]
+    let ls_clamped = base[-5..99]
+    let ls_rev_bounds = base[4..2]
+
+    let ascii = "abcdef"
+    let s_ascii = ascii[1..4]
+    let uni = "a中b文c🚀d"
+    let s_uni = uni[1..5]
+    let s_uni_open = uni[4..]
+    let s_uni_head = uni[..3]
+    let s_uni_all = uni[..]
+
+    let bi_pipe = base |> slice(start: 1, end: 4)
+    let bi_direct = slice(items: base, start: 2)
+    let bi_str = uni |> slice(start: 1, end: 4)
+    let bi_pos = base |> slice(1, 3)
+
+    let mut m = { a: 1, b: 2, c: 3 }
+    let rm_val = m.remove(dyn_key())
+    let rm_miss = m.remove("zzz")
+    m.remove("a")
+    let rm_keys = keys(m)
+
+    {
+      popped1:,
+      popped_empty:,
+      rem_xs: xs,
+      ls_mid:,
+      ls_from:,
+      ls_to:,
+      ls_all:,
+      ls_clamped:,
+      ls_rev_bounds:,
+      s_ascii:,
+      s_uni:,
+      s_uni_open:,
+      s_uni_head:,
+      s_uni_all:,
+      bi_pipe:,
+      bi_direct:,
+      bi_str:,
+      bi_pos:,
+      rm_val:,
+      rm_miss:,
+      rm_keys:
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let ops_s = ops_p.to_string_lossy().to_string();
+
+    let (ok, r1) = run_dado(&["run", &ops_s]);
+    assert!(ok, "container_ops rust run failed: {}", r1);
+    let out = &r1["out"];
+    assert_eq!(out["popped1"], 40);
+    assert_eq!(out["popped_empty"], Value::Null);
+    assert_eq!(out["rem_xs"], serde_json::json!([10, 20]));
+    assert_eq!(out["ls_mid"], serde_json::json!([1, 2, 3]));
+    assert_eq!(out["ls_from"], serde_json::json!([2, 3, 4]));
+    assert_eq!(out["ls_to"], serde_json::json!([0, 1, 2]));
+    assert_eq!(out["ls_all"], serde_json::json!([0, 1, 2, 3, 4]));
+    assert_eq!(out["ls_clamped"], serde_json::json!([0, 1, 2, 3, 4]));
+    assert_eq!(out["ls_rev_bounds"], serde_json::json!([]));
+    assert_eq!(out["s_ascii"], "bcd");
+    assert_eq!(out["s_uni"], "中b文c");
+    assert_eq!(out["s_uni_open"], "c🚀d");
+    assert_eq!(out["s_uni_head"], "a中b");
+    assert_eq!(out["s_uni_all"], "a中b文c🚀d");
+    assert_eq!(out["bi_pipe"], serde_json::json!([1, 2, 3]));
+    assert_eq!(out["bi_direct"], serde_json::json!([2, 3, 4]));
+    assert_eq!(out["bi_str"], "中b文");
+    assert_eq!(out["bi_pos"], serde_json::json!([1, 2]));
+    assert_eq!(out["rm_val"], 2);
+    assert_eq!(out["rm_miss"], Value::Null);
+    assert_eq!(out["rm_keys"], serde_json::json!(["c"]));
+
+    // Selfhost formatter round-trip preserves exact semantics!
+    let (ok, sh_fmt) = run_dado(&["run", &main_s, "--file", &ops_s, "--format_out", "true"]);
+    assert!(ok && sh_fmt["out"]["ok"] == true, "selfhost format failed: {}", sh_fmt);
+    let ops_fmt_p = tmp.path().join("containers_fmt.dado");
+    std::fs::write(&ops_fmt_p, sh_fmt["out"]["formatted"].as_str().unwrap()).unwrap();
+    let (ok, r_fmt) = run_dado(&["run", &ops_fmt_p.to_string_lossy()]);
+    assert!(ok, "selfhost-formatted container_ops run failed: {}", r_fmt);
+    assert_eq!(r_fmt["out"], r1["out"]);
+
+    // Rust `dado fix` round-trip preserves exact semantics!
+    let (ok, fx) = run_dado(&["fix", &ops_s]);
+    assert!(ok, "dado fix container_ops failed: {}", fx);
+    let (ok, r_fix) = run_dado(&["run", &ops_s]);
+    assert!(ok, "post-fix run failed: {}", r_fix);
+    assert_eq!(r_fix["out"], r1["out"]);
+
+    // 2. IDE `refs` and `refactor rename` cover `Slice` and `Remove` sub-expressions!
+    let (ok, refs_start) = run_dado(&["refs", &ops_s, "idx_start"]);
+    assert!(ok && refs_start["count"].as_u64().unwrap() == 1, "refs idx_start inside slice failed: {}", refs_start);
+    let (ok, refs_end) = run_dado(&["refs", &ops_s, "idx_end"]);
+    assert!(ok && refs_end["count"].as_u64().unwrap() == 1, "refs idx_end inside slice failed: {}", refs_end);
+    let (ok, refs_key) = run_dado(&["refs", &ops_s, "dyn_key"]);
+    assert!(ok && refs_key["count"].as_u64().unwrap() == 1, "refs dyn_key inside remove failed: {}", refs_key);
+
+    let (ok, ren1) = run_dado(&["refactor", "rename", &ops_s, "idx_start", "slice_lo", "--apply"]);
+    assert!(ok, "rename idx_start failed: {}", ren1);
+    let (ok, ren2) = run_dado(&["refactor", "rename", &ops_s, "dyn_key", "target_key", "--apply"]);
+    assert!(ok, "rename dyn_key failed: {}", ren2);
+    let (ok, r_post_ren) = run_dado(&["run", &ops_s]);
+    assert!(ok, "post-rename run failed: {}", r_post_ren);
+    assert_eq!(r_post_ren["out"], r1["out"]);
+
+    // 3. Error guards: MUT001 on immutable pop/remove, SYN011 on bad args, IDX002 on bad slice/remove types, CAP001 inside slice/remove
+    let imm_pop = tmp.path().join("imm_pop.dado");
+    std::fs::write(&imm_pop, "cell c { out { x: any } run { let xs = [1, 2]\n { x: xs.pop() } } }\n").unwrap();
+    let (ok, r_ip) = run_dado(&["run", &imm_pop.to_string_lossy()]);
+    assert!(!ok && r_ip["code"] == "MUT001", "expected MUT001 for immutable pop: {}", r_ip);
+
+    let imm_rm = tmp.path().join("imm_rm.dado");
+    std::fs::write(&imm_rm, "cell c { out { x: any } run { let m = { a: 1 }\n { x: m.remove(\"a\") } } }\n").unwrap();
+    let (ok, r_ir) = run_dado(&["run", &imm_rm.to_string_lossy()]);
+    assert!(!ok && r_ir["code"] == "MUT001", "expected MUT001 for immutable remove: {}", r_ir);
+
+    let bad_pop_arg = tmp.path().join("bad_pop_arg.dado");
+    std::fs::write(&bad_pop_arg, "cell c { out { x: any } run { let mut xs = [1]\n { x: xs.pop(1) } } }\n").unwrap();
+    let (ok, r_bpa) = run_dado(&["check", &bad_pop_arg.to_string_lossy()]);
+    assert!(!ok && r_bpa["diagnostics"][0]["code"] == "SYN011", "expected SYN011 for pop(1): {}", r_bpa);
+
+    let bad_rm_arg = tmp.path().join("bad_rm_arg.dado");
+    std::fs::write(&bad_rm_arg, "cell c { out { x: any } run { let mut m = {}\n { x: m.remove() } } }\n").unwrap();
+    let (ok, r_bra) = run_dado(&["check", &bad_rm_arg.to_string_lossy()]);
+    assert!(!ok && r_bra["diagnostics"][0]["code"] == "SYN011", "expected SYN011 for remove(): {}", r_bra);
+
+    let bad_slice = tmp.path().join("bad_slice.dado");
+    std::fs::write(&bad_slice, "cell c { out { x: any } run { let xs = [1, 2]\n { x: xs[\"a\"..2] } } }\n").unwrap();
+    let (ok, r_bs) = run_dado(&["check", &bad_slice.to_string_lossy()]);
+    assert!(!ok && r_bs["diagnostics"][0]["code"] == "TYP002", "expected static TYP002 for non-int slice start: {}", r_bs);
+
+    let dyn_bad_slice = tmp.path().join("dyn_bad_slice.dado");
+    std::fs::write(&dyn_bad_slice, "cell c { out { x: any } run { let xs = [1, 2]\n let s: any = \"a\"\n { x: xs[s..2] } } }\n").unwrap();
+    let (ok, r_dbs) = run_dado(&["run", &dyn_bad_slice.to_string_lossy()]);
+    assert!(!ok && r_dbs["code"] == "IDX002", "expected runtime IDX002 for dynamic non-int slice start: {}", r_dbs);
+
+    let cap_in_ops = tmp.path().join("cap_in_ops.dado");
+    std::fs::write(
+        &cap_in_ops,
+        "cell c { out { x: any } run { let mut m = {}\n let a = (fs.read(path: \"x\") !? \"\")[0..1]\n let b = m.remove(env.os())\n { x: [a, b] } } }\n",
+    )
+    .unwrap();
+    let (ok, r_cap_sh) = run_dado(&["check", &cap_in_ops.to_string_lossy()]);
+    assert!(!ok, "undeclared caps in slice/remove must fail check");
+    let sh_msgs: String = r_cap_sh["diagnostics"].to_string();
+    assert!(sh_msgs.contains("fs.read") && sh_msgs.contains("env.read"), "checker missed cap: {}", sh_msgs);
+}
+
+#[test]
+fn test_v04_static_body_type_field_name_mut_call_checker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let selfhost_main = workspace_root().join("selfhost/main.dado");
+    let sh_main_s = selfhost_main.to_string_lossy().to_string();
+
+    let assert_both_reject = |name: &str, src: &str, want_code: &str, want_substr: &str| {
+        let p = tmp.path().join(format!("{}.dado", name));
+        std::fs::write(&p, src).unwrap();
+        let ps = p.to_string_lossy().to_string();
+
+        // 1. Unified CLI (`dado check`)
+        let (ok_r, res_r) = run_dado(&["check", &ps]);
+        assert!(!ok_r, "[cli] {} should fail check: {}", name, res_r);
+        let diags_r = res_r["diagnostics"].as_array().unwrap();
+        assert!(
+            diags_r.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
+            "[cli] {} expected code {} containing {:?}, got: {}",
+            name, want_code, want_substr, res_r
+        );
+
+        // 3. Direct selfhost compiler invocation (proves selfhost/cells/checker.dado itself caught it)
+        let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &ps]);
+        assert!(ok_d, "[selfhost-direct] {} VM run failed: {}", name, res_d);
+        assert_eq!(res_d["out"]["ok"], false, "[selfhost-direct] {} must report ok:false: {}", name, res_d);
+        let diags_d = res_d["out"]["diags"].as_array().unwrap();
+        assert!(
+            diags_d.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
+            "[selfhost-direct] {} expected code {} containing {:?}, got: {}",
+            name, want_code, want_substr, res_d
+        );
+    };
+
+    // 1. FLD002: misspelled record field + suggestion
+    assert_both_reject(
+        "fld_rec_typo",
+        r#"
+type User = { name: str, score: int }
+fn get_name(u: User) -> str { u.nmae }
+cell c { out { s: str } run { { s: get_name({ name: "a", score: 1 }) } } }
+"#,
+        "FLD002",
+        "did you mean 'name'",
+    );
+
+    // 2. FLD002: misspelled field on cell return value after `?`!
+    assert_both_reject(
+        "fld_cell_ret_typo",
+        r#"
+cell fetch_user {
+  out { username: str, age: int }
+  run { { username: "ada", age: 30 } }
+}
+wire main_w {
+  out { u: str }
+  let r = fetch_user()?
+  { u: r.usernmae }
+}
+"#,
+        "FLD002",
+        "did you mean 'username'",
+    );
+
+    // 3. FLD002: `.len` on int & non-`.len` on primitive
+    assert_both_reject(
+        "fld_int_len",
+        "cell c { out { n: int } run { let x = 42\n { n: x.len } } }\n",
+        "FLD002",
+        "len",
+    );
+    assert_both_reject(
+        "fld_str_bad",
+        "cell c { out { n: int } run { let s = \"hi\"\n { n: s.size } } }\n",
+        "FLD002",
+        "size",
+    );
+
+    // 4. TYP002: int passed to str parameter (fn, cell, std pack)
+    assert_both_reject(
+        "typ_fn_arg",
+        "fn greet(who: str) -> str { who }\ncell c { out { s: str } run { { s: greet(123) } } }\n",
+        "TYP002",
+        "expected str, got int",
+    );
+    assert_both_reject(
+        "typ_cell_arg",
+        r#"
+cell echo { in { msg: str } out { out_m: str } run { { out_m: msg } } }
+wire w { out { out_m: str } echo(msg: 99)? }
+"#,
+        "TYP002",
+        "expected str, got int",
+    );
+    assert_both_reject(
+        "typ_pack_arg",
+        "cell c { out { s: str } run { { s: txt.trim(text: 123) } } }\n",
+        "TYP002",
+        "expected str, got int",
+    );
+
+    // 5. TYP002: let annotation, if/while cond, 1 + "a", fn return mismatch, missing out field
+    assert_both_reject(
+        "typ_let",
+        "cell c { out { x: int } run { let x: int = \"hi\"\n { x: } } }\n",
+        "TYP002",
+        "expected int, got str",
+    );
+    assert_both_reject(
+        "typ_if_cond",
+        "cell c { out { x: int } run { if 123 { ret { x: 1 } }\n { x: 0 } } }\n",
+        "TYP002",
+        "bool",
+    );
+    assert_both_reject(
+        "typ_add_mix",
+        "cell c { out { x: any } run { { x: 1 + \"a\" } } }\n",
+        "TYP002",
+        "+",
+    );
+    assert_both_reject(
+        "typ_fn_ret",
+        "fn bad() -> int { \"oops\" }\ncell c { out { x: int } run { { x: bad() } } }\n",
+        "TYP002",
+        "expected int, got str",
+    );
+    assert_both_reject(
+        "typ_missing_out",
+        "cell c { out { a: int, b: str } run { { a: 1 } } }\n",
+        "TYP002",
+        "missing required field 'b'",
+    );
+    assert_both_reject(
+        "typ_for_non_list",
+        "cell c { out { x: int } run { for i in 42 { let y = i }\n { x: 1 } } }\n",
+        "TYP002",
+        "list",
+    );
+    assert_both_reject(
+        "typ_push_mismatch",
+        "cell c { out { xs: list<int> } run { let mut xs: list<int> = []\n xs.push(\"bad\")\n { xs: } } }\n",
+        "TYP002",
+        "expected int, got str",
+    );
+
+    // 6. TYP001: unknown named type (decl, let, from_json<T>)
+    assert_both_reject(
+        "typ001_decl",
+        "type Alias = GhostType\ncell c { out { x: int } run { { x: 1 } } }\n",
+        "TYP001",
+        "GhostType",
+    );
+    assert_both_reject(
+        "typ001_from_json",
+        "cell c { out { x: any } run { { x: data.from_json<MissingRec>(text: \"{}\")? } } }\n",
+        "TYP001",
+        "MissingRec",
+    );
+
+    // 7. NAM001: undefined variable + suggestion
+    assert_both_reject(
+        "nam001_typo",
+        "cell c { in { count: int = 1 } out { n: int } run { { n: conut + 1 } } }\n",
+        "NAM001",
+        "did you mean 'count'",
+    );
+
+    // 8. MUT001: static immutable write interception (`Assign`, `Push`, `Pop`, `Remove`, `IndexAssign`)
+    assert_both_reject(
+        "mut001_assign",
+        "cell c { out { x: int } run { let x = 1\n x = 2\n { x: } } }\n",
+        "MUT001",
+        "immutable",
+    );
+    assert_both_reject(
+        "mut001_push",
+        "cell c { out { xs: list<int> } run { let xs = [1]\n xs.push(2)\n { xs: } } }\n",
+        "MUT001",
+        "immutable",
+    );
+    assert_both_reject(
+        "mut001_pop",
+        "cell c { out { x: int? } run { let xs = [1]\n { x: xs.pop() } } }\n",
+        "MUT001",
+        "immutable",
+    );
+    assert_both_reject(
+        "mut001_remove",
+        "cell c { out { x: int? } run { let m = { a: 1 }\n { x: m.remove(\"a\") } } }\n",
+        "MUT001",
+        "immutable",
+    );
+
+    // 9. CAL001: unknown callable + suggestion
+    assert_both_reject(
+        "cal001_typo",
+        "fn compute(x: int) -> int { x + 1 }\ncell c { out { n: int } run { { n: compuet(5) } } }\n",
+        "CAL001",
+        "did you mean 'compute'",
+    );
+
+    // 10. Zero false positives on valid gradual-typing & full-feature Dado code (both frontends!)
+    let valid_p = tmp.path().join("valid_gradual.dado");
+    std::fs::write(
+        &valid_p,
+        r#"
+type Level = enum("INFO" | "WARN")
+type OptRec = { a: int?, b: str? }
+type Item = { name: str, score: int }
+
+fn widen(n: int) -> float { n }
+fn accept_str(s: str) -> str { s }
+fn accept_path(p: path) -> path { p }
+
+cell worker {
+  in  { lvl: Level = "INFO", p: path = "a/b.txt", extra: any? }
+  out { total: int, fval: float, opt_r: OptRec, label: str, extended_score: int }
+  run {
+    let mut deferred = none
+    deferred = "ready"
+    let mut empty_list: list<int> = []
+    empty_list.push(10)
+    let opt_r: OptRec = {}
+    let items: list<Item> = [{ name: "a", score: 5 }, { name: "b", score: 7 }]
+    let total = items |> map(it => it.score) |> sum()
+    let base = { name: "x", score: 1 }
+    let ext = { ...base, score: total }
+    let s1 = accept_str(lvl)
+    let s2 = accept_str(p)
+    let p2 = accept_path(s1)
+    let matched = match ok(ext) {
+      ok(v) => v.score,
+      err(e) => {
+        let _c = e.code
+        0
+      }
+    }
+    let fval = widen(matched)
+    let label = f"{deferred}-{s2}-{p2}-{extra}"
+    { total:, fval:, opt_r:, label:, extended_score: ext.score }
+  }
+}
+
+wire entry {
+  in  { lvl: Level = "WARN" }
+  out { total: int, fval: float, opt_r: OptRec, label: str, extended_score: int }
+  let r = worker(lvl:)?
+  { total: r.total, fval: r.fval, opt_r: r.opt_r, label: r.label, extended_score: r.extended_score }
+}
+"#,
+    )
+    .unwrap();
+    let valid_s = valid_p.to_string_lossy().to_string();
+
+    let (ok_vr, chk_vr) = run_dado(&["check", &valid_s]);
+    assert!(ok_vr, "valid gradual code failed check: {}", chk_vr);
+    let (ok_run, run_v) = run_dado(&["run", &valid_s]);
+    assert!(ok_run, "valid gradual code run failed: {}", run_v);
+    assert_eq!(run_v["out"]["total"], 12);
+    assert_eq!(run_v["out"]["extended_score"], 12);
+
+    // 11. selfhost/main.dado (all 7 modules) passes check with 0 diags!
+    let (ok_ss, chk_ss) = run_dado(&["check", &sh_main_s]);
+    assert!(ok_ss && chk_ss["diagnostics"].as_array().unwrap().is_empty(), "selfhost check failed: {}", chk_ss);
+}
+
+#[test]
+fn test_vm_profiler_flag_and_env_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_p = tmp.path().join("prof_demo.dado");
+    std::fs::write(
+        &app_p,
+        r#"
+fn work_loop(s: str, n: int) -> int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let c = txt.char_code(ch: s[0])
+    acc = acc + c
+    i = i + 1
+  }
+  acc
+}
+
+cell compute {
+  in  { text: str = "dado", reps: int = 8 }
+  out { total: int, list_len: int, map_val: int, mapped: list<int> }
+  run {
+    let up = txt.upper(text:)
+    let total = work_loop(up, reps)
+    // Trigger COW list clone (alias before push)
+    let mut xs = [1, 2, 3]
+    let xs_alias = xs
+    xs.push(4)
+    // Trigger COW record clone (alias before key mutation)
+    let mut rec = { a: 1, b: 2 }
+    let rec_alias = rec
+    rec["c"] = 3
+    // Trigger lambda execution
+    let mapped = xs_alias |> map(x => x * 2)
+    { total:, list_len: xs.len + rec_alias["a"], map_val: rec["c"], mapped: }
+  }
+}
+
+wire main_wire {
+  in  { text: str = "dado", reps: int = 8 }
+  out { total: int, list_len: int, map_val: int, mapped: list<int> }
+  compute(text:, reps:)?
+}
+"#,
+    )
+    .unwrap();
+    let app_s = app_p.to_string_lossy().to_string();
+
+    // 1. Default run has NO profile field and empty stderr
+    let plain_out = Command::new(dado_bin())
+        .args(["run", &app_s])
+        .env_remove("DADO_PROFILE")
+        .output()
+        .expect("failed to execute dado");
+    assert!(plain_out.status.success());
+    let plain_json: Value = serde_json::from_slice(&plain_out.stdout).unwrap();
+    assert_eq!(plain_json["ok"], true);
+    assert!(plain_json.get("profile").is_none());
+    assert!(String::from_utf8_lossy(&plain_out.stderr).trim().is_empty());
+
+    // 2. `dado run --profile` attaches complete `profile` object to stdout JSON
+    let (ok, prof_res) = run_dado(&["run", &app_s, "--profile"]);
+    assert!(ok, "dado run --profile failed: {}", prof_res);
+    assert_eq!(prof_res["ok"], true);
+    assert_eq!(prof_res["out"]["mapped"], serde_json::json!([2, 4, 6]));
+    let prof = prof_res.get("profile").expect("missing profile field");
+    assert!(prof["compile_ms"].as_f64().unwrap() >= 0.0);
+    assert!(prof["exec_ms"].as_f64().unwrap() >= 0.0);
+    assert!(prof["total_steps"].as_u64().unwrap() > 0);
+    assert!(
+        prof["cow_list_clones"].as_u64().unwrap() >= 1,
+        "expected >= 1 COW list clone: {}",
+        prof
+    );
+    assert!(
+        prof["cow_record_clones"].as_u64().unwrap() >= 1,
+        "expected >= 1 COW record clone: {}",
+        prof
+    );
+
+    let top_fns = prof["top_fns"].as_array().expect("top_fns array");
+    assert!(!top_fns.is_empty());
+    assert!(
+        top_fns.iter().any(|f| f["name"] == "work_loop" && f["kind"] == "fn" && f["calls"].as_u64().unwrap() == 1),
+        "missing work_loop fn entry: {}",
+        prof
+    );
+    assert!(
+        top_fns.iter().any(|f| f["name"] == "compute" && f["kind"] == "cell" && f["calls"].as_u64().unwrap() == 1),
+        "missing compute cell entry: {}",
+        prof
+    );
+    assert!(
+        top_fns.iter().any(|f| f["name"] == "main_wire" && f["kind"] == "wire" && f["calls"].as_u64().unwrap() == 1),
+        "missing main_wire wire entry: {}",
+        prof
+    );
+    assert!(
+        top_fns.iter().any(|f| f["kind"] == "lambda" && f["calls"].as_u64().unwrap() == 3),
+        "missing lambda entry with 3 calls: {}",
+        prof
+    );
+
+    let top_ops = prof["top_ops"].as_array().expect("top_ops array");
+    assert!(
+        top_ops.iter().any(|o| o["op"] == "txt.char_code" && o["calls"].as_u64().unwrap() == 8),
+        "missing txt.char_code op entry: {}",
+        prof
+    );
+    assert!(
+        top_ops.iter().any(|o| o["op"] == "txt.upper" && o["calls"].as_u64().unwrap() == 1),
+        "missing txt.upper op entry: {}",
+        prof
+    );
+
+    // 3. `DADO_PROFILE=1` writes single-line JSON to stderr without polluting stdout
+    let env_out = Command::new(dado_bin())
+        .args(["run", &app_s])
+        .env("DADO_PROFILE", "1")
+        .output()
+        .expect("failed to execute dado with DADO_PROFILE=1");
+    assert!(env_out.status.success());
+    let env_stdout: Value = serde_json::from_slice(&env_out.stdout).expect("stdout must remain valid JSON");
+    assert_eq!(env_stdout["ok"], true);
+    assert!(env_stdout.get("profile").is_none(), "DADO_PROFILE=1 must not pollute stdout");
+    let stderr_s = String::from_utf8_lossy(&env_out.stderr);
+    let stderr_lines: Vec<&str> = stderr_s.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(stderr_lines.len(), 1, "expected single-line profile on stderr: {}", stderr_s);
+    let env_prof_json: Value = serde_json::from_str(stderr_lines[0]).expect("stderr must be valid JSON");
+    assert!(env_prof_json["profile"]["total_steps"].as_u64().unwrap() > 0);
+    assert!(
+        env_prof_json["profile"]["top_ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["op"] == "txt.char_code" && o["calls"].as_u64().unwrap() == 8)
+    );
+
+    // 4. Standalone built binary supports both `--profile` and `DADO_PROFILE=1`
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let bin_p = tmp.path().join(format!("prof_standalone{}", ext));
+    let (ok_b, bld) = run_dado(&["build", &app_s, "-o", &bin_p.to_string_lossy()]);
+    assert!(ok_b, "build failed: {}", bld);
+
+    let sb_out = Command::new(&bin_p)
+        .args(["--profile", "--reps", "4"])
+        .env_remove("DADO_PROFILE")
+        .output()
+        .expect("standalone --profile failed");
+    assert!(sb_out.status.success());
+    let sb_json: Value = serde_json::from_slice(&sb_out.stdout).unwrap();
+    assert!(sb_json["profile"]["top_ops"].as_array().unwrap().iter().any(|o| o["op"] == "txt.char_code" && o["calls"].as_u64().unwrap() == 4));
+
+    let sb_env = Command::new(&bin_p)
+        .args(["--reps", "5"])
+        .env("DADO_PROFILE", "stderr")
+        .output()
+        .expect("standalone DADO_PROFILE=stderr failed");
+    assert!(sb_env.status.success());
+    let sb_env_stdout: Value = serde_json::from_slice(&sb_env.stdout).unwrap();
+    assert!(sb_env_stdout.get("profile").is_none());
+    let sb_env_stderr: Value = serde_json::from_slice(&sb_env.stderr).unwrap();
+    assert!(sb_env_stderr["profile"]["top_ops"].as_array().unwrap().iter().any(|o| o["op"] == "txt.char_code" && o["calls"].as_u64().unwrap() == 5));
+}
+
+#[test]
+fn test_v04_audit_regression_fixes() {
+    use dado_cli::runtime::{MockStore, RunMode, RuntimeHost};
+    use dado_lang::abi::{CapabilityHost, CapabilityRegistry, NoopTraceHook};
+    use dado_lang::value::{ClosureData, Value as DadoVal};
+    use dado_lang::vm::Vm;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let selfhost_main = workspace_root().join("selfhost/main.dado");
+    let sh_main_s = selfhost_main.to_string_lossy().to_string();
+
+    let assert_both_reject = |name: &str, src: &str, want_code: &str| {
+        let p = tmp.path().join(format!("{}.dado", name));
+        std::fs::write(&p, src).unwrap();
+        let ps = p.to_string_lossy().to_string();
+
+        let (ok_r, res_r) = run_dado(&["check", &ps]);
+        assert!(!ok_r, "[cli] {} should fail check: {}", name, res_r);
+        let diags_r = res_r["diagnostics"].as_array().unwrap();
+        assert!(
+            diags_r.iter().any(|d| d["code"] == want_code),
+            "[cli] {} expected {}, got: {}",
+            name, want_code, res_r
+        );
+
+        let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &ps]);
+        assert!(ok_d, "[selfhost-direct] {} VM run failed: {}", name, res_d);
+        assert_eq!(res_d["out"]["ok"], false, "[selfhost-direct] {} must fail: {}", name, res_d);
+        let diags_d = res_d["out"]["diags"].as_array().unwrap();
+        assert!(
+            diags_d.iter().any(|d| d["code"] == want_code),
+            "[selfhost-direct] {} expected {}, got: {}",
+            name, want_code, res_d
+        );
+    };
+
+    let assert_both_pass = |name: &str, src: &str| {
+        let p = tmp.path().join(format!("{}.dado", name));
+        std::fs::write(&p, src).unwrap();
+        let ps = p.to_string_lossy().to_string();
+
+        let (ok_r, res_r) = run_dado(&["check", &ps]);
+        assert!(ok_r, "[cli] {} should pass check: {}", name, res_r);
+        let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &ps]);
+        assert!(ok_d && res_d["out"]["ok"] == true, "[selfhost-direct] {} should pass: {}", name, res_d);
+    };
+
+    // P0-1: Expression-nested `ret` inside leaf fn must not corrupt caller operand stack
+    let p01 = tmp.path().join("p01_inline_ret.dado");
+    std::fs::write(
+        &p01,
+        r#"
+fn tricky(x: int) -> int {
+  1 + { if x > 0 { ret 42 } 2 }
+}
+cell main {
+  out { a: int, b: int, c: int }
+  run {
+    let a = tricky(1) + tricky(2)
+    let b = tricky(0)
+    let c = 100 + tricky(5)
+    { a:, b:, c: }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok, res) = run_dado(&["run", &p01.to_string_lossy()]);
+    assert!(ok, "P0-1 run failed: {}", res);
+    assert_eq!(res["out"]["a"], 84);
+    assert_eq!(res["out"]["b"], 3);
+    assert_eq!(res["out"]["c"], 142);
+
+    // P0-2: Pipe into multi-param pure fn with positional args must not drop piped value
+    let p02 = tmp.path().join("p02_pipe_fn.dado");
+    std::fs::write(
+        &p02,
+        r#"
+fn sub3(a: int, b: int, c: int) -> int { a - b - c }
+cell main {
+  out { r1: int, r2: int, r3: int }
+  run {
+    let r1 = 10 |> sub3(3, 2)
+    let r2 = 20 |> sub3(c: 1, 4)
+    let r3 = sub3(c: 1, 10, 3)
+    { r1:, r2:, r3: }
+  }
+}
+"#,
+    )
+    .unwrap();
+    assert_both_pass("p02_pipe_fn_check", &std::fs::read_to_string(&p02).unwrap());
+    let (ok, res) = run_dado(&["run", &p02.to_string_lossy()]);
+    assert!(ok, "P0-2 run failed: {}", res);
+    assert_eq!(res["out"]["r1"], 5);
+    assert_eq!(res["out"]["r2"], 15);
+    assert_eq!(res["out"]["r3"], 6);
+
+    // P0-2 static type mismatch on piped arg or second positional arg caught by both frontends
+    assert_both_reject(
+        "p02_pipe_fn_bad_ty",
+        r#"
+fn sub2(a: int, b: int) -> int { a - b }
+cell c { out { x: int } run { { x: 10 |> sub2("bad") } } }
+"#,
+        "TYP002",
+    );
+
+    // P1-1: `fs.remove(path: ...)` must not be hijacked as ExprKind::Remove; auto-repairs to `fs.del`
+    let p11_target = tmp.path().join("to_delete.txt");
+    std::fs::write(&p11_target, "bye").unwrap();
+    let p11 = tmp.path().join("p11_fs_remove.dado");
+    std::fs::write(
+        &p11,
+        r#"
+cell main {
+  in  { target: path }
+  cap fs.del
+  out { deleted: bool }
+  run {
+    let deleted = fs.remove(path: target)?
+    { deleted: }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok, res) = run_dado(&["run", &p11.to_string_lossy(), "--target", &p11_target.to_string_lossy()]);
+    assert!(ok, "P1-1 fs.remove synonym repair failed: {}", res);
+    assert_eq!(res["out"]["deleted"], true);
+    assert!(!p11_target.exists());
+
+    // P1-2: Leaf fn inlining must enforce scope_barrier and RuntimeScope::PureFn closure isolation
+    {
+        let barrier_mod: dado_lang::ast::Module = serde_json::from_value(serde_json::json!({
+            "file": "p12_scope_barrier.dado",
+            "uses": [],
+            "types": [],
+            "fns": [{
+                "name": "leak",
+                "params": [],
+                "ret_ty": { "Int": null },
+                "body": { "stmts": [], "tail": { "kind": { "Ident": "secret" } } }
+            }],
+            "cells": [{
+                "name": "c",
+                "caps": [],
+                "inputs": [],
+                "outputs": [{ "name": "x", "ty": { "Int": null }, "default": null }],
+                "run": {
+                    "stmts": [{
+                        "Let": {
+                            "mutable": false,
+                            "name": "secret",
+                            "ty": null,
+                            "value": { "kind": { "Int": 77 } }
+                        }
+                    }],
+                    "tail": {
+                        "kind": {
+                            "Record": [{
+                                "Field": ["x", {
+                                    "kind": {
+                                        "Call": {
+                                            "callee": { "kind": { "Ident": "leak" } },
+                                            "type_arg": null,
+                                            "args": []
+                                        }
+                                    }
+                                }]
+                            }]
+                        }
+                    }
+                }
+            }],
+            "wires": []
+        }))
+        .unwrap();
+        let mut barrier_mods = BTreeMap::new();
+        barrier_mods.insert(PathBuf::from("p12_scope_barrier.dado"), barrier_mod);
+        let prog = dado_lang::loader::Program::from_modules(
+            PathBuf::from("p12_scope_barrier.dado"),
+            barrier_mods,
+        );
+        let mut host = RuntimeHost::new(RunMode::Run, MockStore::default());
+        let mut trace = NoopTraceHook;
+        let err = Vm::new(&prog, &mut host, &mut trace).run_entry(BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "NAM001", "inlined fn leaked caller local: {:?}", err);
+
+        let p_pure_iso = tmp.path().join("p12_pure_fn_iso.dado");
+        std::fs::write(
+            &p_pure_iso,
+            r#"
+fn call_cb(f: any) -> any { f(1) }
+cell c {
+  cap time
+  out { t: any }
+  run {
+    let f = x => time.unix_ms() + x
+    { t: call_cb(f) }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let prog2 = load_program_via_ast(&p_pure_iso);
+        let mut host2 = RuntimeHost::new(RunMode::Run, MockStore::default());
+        let mut trace2 = NoopTraceHook;
+        let err2 = Vm::new(&prog2, &mut host2, &mut trace2).run_entry(BTreeMap::new()).unwrap_err();
+        assert_eq!(err2.code, "CAP_RT", "inlined fn broke PureFn closure isolation: {:?}", err2);
+        assert_eq!(err2.cell, "fn:call_cb", "call_cb must not be inlined into cell: {:?}", err2);
+    }
+
+    // P1-3: Record index, index-assign, and remove accept Value::Path keys
+    let p13 = tmp.path().join("p13_path_keys.dado");
+    std::fs::write(
+        &p13,
+        r#"
+cell main {
+  out { got: int, removed: int?, after: any }
+  run {
+    let k: path = path.join(base: "dir", child: "file.txt")
+    let mut rec = {}
+    rec[k] = 42
+    let got: int = rec[k]
+    let removed = rec.remove(k)
+    let after = rec[k]
+    { got:, removed:, after: }
+  }
+}
+"#,
+    )
+    .unwrap();
+    assert_both_pass("p13_path_keys_check", &std::fs::read_to_string(&p13).unwrap());
+    let (ok, res) = run_dado(&["run", &p13.to_string_lossy()]);
+    assert!(ok, "P1-3 path keys failed: {}", res);
+    assert_eq!(res["out"]["got"], 42);
+    assert_eq!(res["out"]["removed"], 42);
+    assert!(res["out"]["after"].is_null());
+
+    // P1-4: SELFHOST_SANDBOX faults cannot be swallowed by wire `!?` or `match`
+    {
+        struct RejectSelfhostHost {
+            inner: RuntimeHost,
+        }
+        impl CapabilityHost for RejectSelfhostHost {
+            fn registry(&self) -> &dyn CapabilityRegistry {
+                self.inner.registry()
+            }
+            fn committed_ops(&self) -> usize {
+                0
+            }
+            fn invoke(
+                &mut self,
+                pack: &str,
+                op: &str,
+                _args: &BTreeMap<String, DadoVal>,
+            ) -> Result<DadoVal, (String, String)> {
+                if pack == "fs" && op == "write" {
+                    return Err(("SELFHOST_SANDBOX".into(), "forbidden write".into()));
+                }
+                self.inner.invoke(pack, op, _args)
+            }
+        }
+
+        let p14 = tmp.path().join("p14_sandbox_hard.dado");
+        std::fs::write(
+            &p14,
+            r#"
+cell evil_write {
+  cap fs.write
+  out { ok: bool }
+  run {
+    fs.write(path: "x.txt", text: "nope")?
+    { ok: true }
+  }
+}
+wire try_swallow_fallback {
+  out { ok: bool }
+  evil_write() !? { ok: true }
+}
+"#,
+        )
+        .unwrap();
+        let prog = load_program_via_ast(&p14);
+        let mut host = RejectSelfhostHost { inner: RuntimeHost::new(RunMode::Run, MockStore::default()) };
+        let mut trace = NoopTraceHook;
+        let err = Vm::new(&prog, &mut host, &mut trace).run_entry(BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "SELFHOST_SANDBOX", "wire !? swallowed SELFHOST_SANDBOX: {:?}", err);
+
+        let p14m = tmp.path().join("p14_sandbox_match.dado");
+        std::fs::write(
+            &p14m,
+            r#"
+cell evil_write {
+  cap fs.write
+  out { ok: bool }
+  run {
+    fs.write(path: "x.txt", text: "nope")?
+    { ok: true }
+  }
+}
+wire try_swallow_match {
+  out { ok: bool }
+  match evil_write() {
+    ok(v) => v,
+    err(e) => { ok: true }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let prog_m = load_program_via_ast(&p14m);
+        let mut host_m = RejectSelfhostHost { inner: RuntimeHost::new(RunMode::Run, MockStore::default()) };
+        let mut trace_m = NoopTraceHook;
+        let err_m = Vm::new(&prog_m, &mut host_m, &mut trace_m).run_entry(BTreeMap::new()).unwrap_err();
+        assert_eq!(err_m.code, "SELFHOST_SANDBOX", "wire match swallowed SELFHOST_SANDBOX: {:?}", err_m);
+    }
+
+    // P1-5(a): cell/wire without `out {}` returns `Fallible(Any)`
+    assert_both_pass(
+        "p15a_no_out_any",
+        r#"
+cell loose {
+  run { { dyn_field: 123 } }
+}
+wire main_w {
+  out { v: int }
+  let r = loose()?
+  { v: r.dyn_field }
+}
+"#,
+    );
+
+    // P1-5(b): Dedicated ErrObj type in `match err(e)`
+    assert_both_pass(
+        "p15b_errobj_valid",
+        r#"
+fn wrap(x: int!) -> int! {
+  match x {
+    ok(v) => ok(v + 1),
+    err(e) => {
+      let c: str = e.code
+      let _d: any = e.detail
+      if c == "skip" { ok(0) } else { e }
+    }
+  }
+}
+cell main { out { x: int } run { { x: wrap(int("5"))? } } }
+"#,
+    );
+    assert_both_reject(
+        "p15b_errobj_len",
+        r#"
+cell c { out { n: int } run {
+  let n = match int("x") { ok(v) => v, err(e) => e.len }
+  { n: }
+} }
+"#,
+        "FLD002",
+    );
+    assert_both_reject(
+        "p15b_errobj_index",
+        r#"
+cell c { out { x: any } run {
+  let x = match int("x") { ok(v) => v, err(e) => e["code"] }
+  { x: }
+} }
+"#,
+        "TYP002",
+    );
+    assert_both_reject(
+        "p15b_errobj_keys",
+        r#"
+cell c { out { ks: list<str> } run {
+  let ks = match int("x") { ok(_) => [], err(e) => keys(e) }
+  { ks: }
+} }
+"#,
+        "TYP002",
+    );
+    assert_both_reject(
+        "p15b_errobj_spread",
+        r#"
+cell c { out { r: any } run {
+  let r = match int("x") { ok(_) => {}, err(e) => { ...e } }
+  { r: }
+} }
+"#,
+        "TYP002",
+    );
+
+    // P1-5(c): Mutating outer variable inside lambda fails MUT001; local mut inside lambda passes
+    assert_both_reject(
+        "p15c_lambda_mut_outer_assign",
+        r#"
+cell c { out { n: int } run {
+  let mut acc = 0
+  let _ = [1, 2] |> map(x => { acc = acc + x
+    x })
+  { n: acc }
+} }
+"#,
+        "MUT001",
+    );
+    assert_both_reject(
+        "p15c_lambda_mut_outer_push",
+        r#"
+cell c { out { xs: list<int> } run {
+  let mut items_out = []
+  let _ = [1, 2] |> map(x => { items_out.push(x)
+    x })
+  { xs: items_out }
+} }
+"#,
+        "MUT001",
+    );
+    assert_both_pass(
+        "p15c_lambda_mut_inner_ok",
+        r#"
+cell c { out { xs: list<int> } run {
+  let xs = [1, 2] |> map(x => {
+    let mut local = x
+    local = local + 1
+    local
+  })
+  { xs: }
+} }
+"#,
+    );
+
+    // P1-5(d): Excess unnamed positional args in pack call emit ARG001
+    assert_both_reject(
+        "p15d_pack_excess_pos",
+        r#"
+cell c { out { s: str } run { { s: txt.slice(text: "abcdef", start: 1, 3) } } }
+"#,
+        "ARG001",
+    );
+    assert_both_reject(
+        "p15d_pack_partial_pos",
+        r#"
+cell c { out { s: str } run { { s: txt.replace("abc", "a") } } }
+"#,
+        "ARG001",
+    );
+
+    // P1-5(e): `if` without `else` infers `unify_ty(then_ty, NoneLit)` -> `Optional(T)`
+    assert_both_reject(
+        "p15e_if_no_else_not_int",
+        r#"
+cell c { in { flag: bool = true } out { x: int } run {
+  let v = if flag { 10 }
+  let x: int = v
+  { x: }
+} }
+"#,
+        "TYP002",
+    );
+    assert_both_reject(
+        "p15e_if_no_else_not_str_opt",
+        r#"
+cell c { in { flag: bool = true } out { x: str? } run {
+  let v = if flag { 10 }
+  let x: str? = v
+  { x: }
+} }
+"#,
+        "TYP002",
+    );
+    assert_both_pass(
+        "p15e_if_no_else_int_opt_ok",
+        r#"
+cell c { in { flag: bool = true } out { x: int } run {
+  let v: int? = if flag { 10 }
+  let x: int = v ?? 0
+  { x: }
+} }
+"#,
+    );
+
+    // P1-6 + P1-1(sidecar): External sidecar pack checking parity (ARG001, unknown param, missing required, queue.pop)
+    {
+        let extra_packs = serde_json::json!({
+            "queue": {
+                "pop": {
+                    "cap": "queue.read",
+                    "pure": false,
+                    "params": ["name"],
+                    "optional_params": ["timeout_ms"],
+                    "pipe_param": "name",
+                    "fallible": true
+                },
+                "enqueue": {
+                    "cap": "queue.write",
+                    "pure": false,
+                    "params": ["name", "payload"],
+                    "optional_params": [],
+                    "pipe_param": null,
+                    "fallible": true
+                }
+            }
+        });
+        let ep_str = extra_packs.to_string();
+
+        // Valid queue.pop (P1-1: must NOT be hijacked as ExprKind::Pop!)
+        let q_ok = tmp.path().join("p16_queue_ok.dado");
+        std::fs::write(
+            &q_ok,
+            "cell c { cap queue.read\n out { item: any } run { { item: queue.pop(name: \"jobs\")? } } }\n",
+        )
+        .unwrap();
+        let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &q_ok.to_string_lossy(), "--extra_packs", &ep_str]);
+        assert!(ok_d && res_d["out"]["ok"] == true, "[selfhost] queue.pop should pass: {}", res_d);
+
+        // Multi-arg positional on sidecar -> ARG001!
+        let q_arg = tmp.path().join("p16_queue_arg001.dado");
+        std::fs::write(
+            &q_arg,
+            "cell c { cap queue.write\n out { x: any } run { { x: queue.enqueue(\"jobs\", \"msg\")? } } }\n",
+        )
+        .unwrap();
+        let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &q_arg.to_string_lossy(), "--extra_packs", &ep_str]);
+        assert!(ok_d && res_d["out"]["ok"] == false);
+        assert!(res_d["out"]["diags"].as_array().unwrap().iter().any(|d| d["code"] == "ARG001"), "[selfhost] expected ARG001: {}", res_d);
+
+        // Unknown param + missing required param on sidecar -> TYP002!
+        let q_bad = tmp.path().join("p16_queue_bad_param.dado");
+        std::fs::write(
+            &q_bad,
+            "cell c { cap queue.write\n out { x: any } run { { x: queue.enqueue(name: \"jobs\", bogus: 1)? } } }\n",
+        )
+        .unwrap();
+        let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &q_bad.to_string_lossy(), "--extra_packs", &ep_str]);
+        assert!(ok_d && res_d["out"]["ok"] == false);
+        let ds = res_d["out"]["diags"].as_array().unwrap();
+        assert!(ds.iter().any(|d| d["code"] == "TYP002" && d["msg"].as_str().unwrap_or("").contains("bogus")));
+        assert!(ds.iter().any(|d| d["code"] == "TYP002" && d["msg"].as_str().unwrap_or("").contains("payload")));
+    }
+
+    // P1-7: Reserved CLI fields `profile` and `frontend` fail CLI001 on both frontends
+    assert_both_reject(
+        "p17_reserved_profile",
+        "cell c { in { profile: bool = false } out { x: bool } run { { x: profile } } }\n",
+        "CLI001",
+    );
+    assert_both_reject(
+        "p17_reserved_frontend",
+        "cell c { in { frontend: str = \"rust\" } out { x: str } run { { x: frontend } } }\n",
+        "CLI001",
+    );
+
+    // P2-1: `sum` and `sort_by` do not auto-unwrap Fallible callbacks (require `?`)
+    assert_both_reject(
+        "p21_sum_fallible_cb",
+        r#"
+cell c { out { n: int } run {
+  let n = ["1", "2"] |> sum(by: s => int(s))
+  { n: }
+} }
+"#,
+        "TYP002",
+    );
+    assert_both_reject(
+        "p21_sort_by_fallible_cb",
+        r#"
+cell c { out { xs: list<str> } run {
+  let xs = ["2", "1"] |> sort_by(by: s => int(s))
+  { xs: }
+} }
+"#,
+        "TYP002",
+    );
+    assert_both_pass(
+        "p21_sum_sort_by_try_ok",
+        r#"
+cell c { out { n: int, xs: list<str> } run {
+  let n = ["1", "2"] |> sum(by: s => int(s)?)
+  let xs = ["2", "1"] |> sort_by(by: s => int(s)?)
+  { n:, xs: }
+} }
+"#,
+    );
+
+    // P2-2: Lambda early `ret` types are collected and unified with tail type
+    assert_both_reject(
+        "p22_lambda_early_ret_map",
+        r#"
+cell c { out { xs: list<int> } run {
+  let xs: list<int> = [1, 2] |> map(x => {
+    if x > 1 { ret "big" }
+    ret "small"
+  })
+  { xs: }
+} }
+"#,
+        "TYP002",
+    );
+    assert_both_reject(
+        "p22_lambda_early_ret_filter",
+        r#"
+cell c { out { xs: list<int> } run {
+  let xs = [1, 2] |> filter(x => {
+    if x > 1 { ret "yes" }
+    ret "no"
+  })
+  { xs: }
+} }
+"#,
+        "TYP002",
+    );
+
+    // P2-3: External Rust-library inputs containing a Closure fail ISO004 even when any_closure_created == false
+    {
+        let p23 = tmp.path().join("p23_ext_closure.dado");
+        std::fs::write(
+            &p23,
+            "cell c { in { v: any } out { ok: bool } run { { ok: true } } }\n",
+        )
+        .unwrap();
+        let prog = load_program_via_ast(&p23);
+        let mut host = RuntimeHost::new(RunMode::Run, MockStore::default());
+        let mut trace = NoopTraceHook;
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            "v".into(),
+            DadoVal::Closure(Rc::new(ClosureData {
+                chunk_id: 0,
+                params: Vec::new(),
+                captures: Vec::new(),
+                has_try: false,
+            })),
+        );
+        let err = Vm::new(&prog, &mut host, &mut trace).run_entry(inputs).unwrap_err();
+        assert_eq!(err.code, "ISO004", "external closure input bypassed ISO004: {:?}", err);
+    }
+}
+
+#[test]
+fn test_v05_nested_mut_paths_and_cow_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let selfhost_main = workspace_root().join("selfhost/main.dado");
+    let sh_main_s = selfhost_main.to_string_lossy().to_string();
+
+    let assert_both_reject = |name: &str, src: &str, want_code: &str, want_substr: &str| {
+        let p = tmp.path().join(format!("{}.dado", name));
+        std::fs::write(&p, src).unwrap();
+        let ps = p.to_string_lossy().to_string();
+
+        let (ok_r, res_r) = run_dado(&["check", &ps]);
+        assert!(!ok_r, "[cli] {} should fail check: {}", name, res_r);
+        let diags_r = res_r["diagnostics"].as_array().unwrap();
+        assert!(
+            diags_r.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
+            "[cli] {} expected code {} containing {:?}, got: {}",
+            name, want_code, want_substr, res_r
+        );
+
+        let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &ps]);
+        assert!(ok_d, "[selfhost-direct] {} VM run failed: {}", name, res_d);
+        assert_eq!(res_d["out"]["ok"], false, "[selfhost-direct] {} must fail: {}", name, res_d);
+        let diags_d = res_d["out"]["diags"].as_array().unwrap();
+        assert!(
+            diags_d.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
+            "[selfhost-direct] {} expected code {} containing {:?}, got: {}",
+            name, want_code, want_substr, res_d
+        );
+    };
+
+    // 1. Full runtime semantics: field assign, deep nested field, list-index-field, 2D grid, scopes[last][k],
+    //    nested push, nested pop, nested remove (str + Path keys), COW snapshot isolation, formatter round-trip,
+    //    and Rust vs Selfhost frontend parity!
+    let ops_p = tmp.path().join("nested_mut.dado");
+    std::fs::write(
+        &ops_p,
+        r#"
+type Item = { name: str, val: int }
+type Inner = { a: int, b: str }
+type State = {
+  pos: int,
+  nested: Inner,
+  items: list<Item>,
+  nums: list<int>,
+  m: map<str, int>
+}
+
+fn target_idx() -> int { 1 }
+fn grid_col() -> int { 1 }
+fn map_key() -> str { "alpha" }
+
+fn bump_local(n: int) -> int {
+  let mut st = { pos: n, vals: [10, 20] }
+  st.pos = st.pos + 1
+  st.vals[0] = st.pos
+  st.vals.push(30)
+  let top = st.vals.pop() ?? 0
+  st.vals[0] + top
+}
+
+cell nested_ops {
+  out {
+    pos: int,
+    nested_a: int,
+    item_name: str,
+    grid_val: int,
+    scope_hit: bool,
+    nums: list<int>,
+    popped: int?,
+    popped_empty: int?,
+    rem_str: int?,
+    rem_path: int?,
+    rem_miss: int?,
+    m_keys: list<str>,
+    snap_pos: int,
+    snap_a: int,
+    snap_nums: list<int>,
+    snap_alpha: int?,
+    inlined_res: int
+  }
+  run {
+    let pk: path = path.join(base: "dir", child: "f.dado")
+    let mut p: State = {
+      pos: 0,
+      nested: { a: 1, b: "init" },
+      items: [{ name: "x", val: 10 }, { name: "old", val: 20 }],
+      nums: [1, 2],
+      m: { alpha: 100, keep: 200 }
+    }
+    p.m[pk] = 300
+
+    // Snapshot BEFORE mutations to verify COW isolation
+    let snap = p
+
+    p.pos = p.pos + 1
+    p.pos = p.pos + 4
+    p.nested.a = 99
+    p.items[target_idx()].name = "ok"
+
+    let mut grid = [[1, 2], [3, 4]]
+    grid[0][grid_col()] = 7
+
+    let mut scopes = [{ existing: true }, {}]
+    let last = scopes.len - 1
+    let sym = "fresh"
+    scopes[last][sym] = true
+
+    p.nums.push(99)
+    p.nums.push(123)
+    let popped = p.nums.pop()
+
+    let mut box_empty = { empty: [] }
+    let popped_empty = box_empty.empty.pop()
+
+    let rem_str = p.m.remove(map_key())
+    let rem_path = p.m.remove(pk)
+    let rem_miss = p.m.remove("missing")
+
+    let inlined_res = bump_local(5)
+
+    {
+      pos: p.pos,
+      nested_a: p.nested.a,
+      item_name: p.items[1].name,
+      grid_val: grid[0][1],
+      scope_hit: scopes[last][sym] ?? false,
+      nums: p.nums,
+      popped:,
+      popped_empty:,
+      rem_str:,
+      rem_path:,
+      rem_miss:,
+      m_keys: keys(p.m),
+      snap_pos: snap.pos,
+      snap_a: snap.nested.a,
+      snap_nums: snap.nums,
+      snap_alpha: snap.m["alpha"],
+      inlined_res:
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let ops_s = ops_p.to_string_lossy().to_string();
+
+    // Run with Rust frontend + --profile to verify COW counters too
+    let (ok, r1) = run_dado(&["run", &ops_s, "--profile"]);
+    assert!(ok, "nested_mut rust run failed: {}", r1);
+    let out = &r1["out"];
+    assert_eq!(out["pos"], 5);
+    assert_eq!(out["nested_a"], 99);
+    assert_eq!(out["item_name"], "ok");
+    assert_eq!(out["grid_val"], 7);
+    assert_eq!(out["scope_hit"], true);
+    assert_eq!(out["nums"], serde_json::json!([1, 2, 99]));
+    assert_eq!(out["popped"], 123);
+    assert_eq!(out["popped_empty"], Value::Null);
+    assert_eq!(out["rem_str"], 100);
+    assert_eq!(out["rem_path"], 300);
+    assert_eq!(out["rem_miss"], Value::Null);
+    assert_eq!(out["m_keys"], serde_json::json!(["keep"]));
+    // COW snapshot MUST be completely unaffected!
+    assert_eq!(out["snap_pos"], 0);
+    assert_eq!(out["snap_a"], 1);
+    assert_eq!(out["snap_nums"], serde_json::json!([1, 2]));
+    assert_eq!(out["snap_alpha"], 100);
+    assert_eq!(out["inlined_res"], 36);
+
+    let prof = &r1["profile"];
+    assert!(
+        prof["cow_record_clones"].as_u64().unwrap() >= 1,
+        "expected >= 1 COW record clone on aliased nested path: {}",
+        prof
+    );
+    assert!(
+        prof["cow_list_clones"].as_u64().unwrap() >= 1,
+        "expected >= 1 COW list clone on aliased nested path: {}",
+        prof
+    );
+
+    // Selfhost formatter round-trip preserves exact semantics!
+    let (ok, sh_fmt) = run_dado(&["run", &sh_main_s, "--file", &ops_s, "--format_out", "true"]);
+    assert!(ok && sh_fmt["out"]["ok"] == true, "selfhost format failed: {}", sh_fmt);
+    let fmt_p = tmp.path().join("nested_mut_fmt.dado");
+    std::fs::write(&fmt_p, sh_fmt["out"]["formatted"].as_str().unwrap()).unwrap();
+    let (ok, r_fmt) = run_dado(&["run", &fmt_p.to_string_lossy()]);
+    assert!(ok, "selfhost-formatted nested_mut run failed: {}", r_fmt);
+    assert_eq!(r_fmt["out"], r1["out"]);
+
+    // Rust `dado fix` round-trip preserves exact semantics!
+    let (ok, fx) = run_dado(&["fix", &ops_s]);
+    assert!(ok, "dado fix nested_mut failed: {}", fx);
+    let (ok, r_fix) = run_dado(&["run", &ops_s]);
+    assert!(ok, "post-fix nested_mut run failed: {}", r_fix);
+    assert_eq!(r_fix["out"], r1["out"]);
+
+    // 2. IDE `refs` and `refactor rename` traverse nested paths (`PathSeg::Index` & `Remove.key`)!
+    let (ok, refs_ti) = run_dado(&["refs", &ops_s, "target_idx"]);
+    assert!(ok && refs_ti["count"].as_u64().unwrap() == 1, "refs target_idx in nested path failed: {}", refs_ti);
+    let (ok, refs_gc) = run_dado(&["refs", &ops_s, "grid_col"]);
+    assert!(ok && refs_gc["count"].as_u64().unwrap() == 1, "refs grid_col in 2D path failed: {}", refs_gc);
+    let (ok, refs_mk) = run_dado(&["refs", &ops_s, "map_key"]);
+    assert!(ok && refs_mk["count"].as_u64().unwrap() == 1, "refs map_key in nested remove failed: {}", refs_mk);
+
+    let (ok, ren1) = run_dado(&["refactor", "rename", &ops_s, "target_idx", "item_slot", "--apply"]);
+    assert!(ok, "rename target_idx failed: {}", ren1);
+    let (ok, ren2) = run_dado(&["refactor", "rename", &ops_s, "grid_col", "col_idx", "--apply"]);
+    assert!(ok, "rename grid_col failed: {}", ren2);
+    let (ok, ren3) = run_dado(&["refactor", "rename", &ops_s, "map_key", "rm_key_fn", "--apply"]);
+    assert!(ok, "rename map_key failed: {}", ren3);
+    let (ok, r_post_ren) = run_dado(&["run", &ops_s]);
+    assert!(ok, "post-rename nested_mut run failed: {}", r_post_ren);
+    assert_eq!(r_post_ren["out"], r1["out"]);
+
+    // 3. Static error guards on BOTH Rust and Selfhost frontends:
+    // 3a. MUT001 on immutable nested assign / push / pop / remove
+    assert_both_reject(
+        "v05_imm_field_assign",
+        "cell c { out { x: int } run { let p = { pos: 0 }\n p.pos = 1\n { x: p.pos } } }\n",
+        "MUT001",
+        "immutable",
+    );
+    assert_both_reject(
+        "v05_imm_nested_push",
+        "cell c { out { xs: list<int> } run { let p = { xs: [1] }\n p.xs.push(2)\n { xs: p.xs } } }\n",
+        "MUT001",
+        "immutable",
+    );
+    assert_both_reject(
+        "v05_imm_nested_pop",
+        "cell c { out { x: int? } run { let p = { xs: [1] }\n { x: p.xs.pop() } } }\n",
+        "MUT001",
+        "immutable",
+    );
+    assert_both_reject(
+        "v05_imm_nested_remove",
+        "cell c { out { x: int? } run { let p = { m: { a: 1 } }\n { x: p.m.remove(\"a\") } } }\n",
+        "MUT001",
+        "immutable",
+    );
+
+    // 3b. MUT001 on closure mutating outer `let mut` via nested path
+    assert_both_reject(
+        "v05_closure_nested_assign",
+        "cell c { out { n: int } run { let mut p = { pos: 0 }\n let _ = [1] |> map(x => { p.pos = p.pos + x\n x })\n { n: p.pos } } }\n",
+        "MUT001",
+        "immutable",
+    );
+    assert_both_reject(
+        "v05_closure_nested_push",
+        "cell c { out { xs: list<int> } run { let mut p = { xs: [] }\n let _ = [1] |> map(x => { p.xs.push(x)\n x })\n { xs: p.xs } } }\n",
+        "MUT001",
+        "immutable",
+    );
+    assert_both_reject(
+        "v05_closure_nested_pop",
+        "cell c { out { xs: list<int?> } run { let mut p = { xs: [1] }\n let xs = [1] |> map(_ => p.xs.pop())\n { xs: } } }\n",
+        "MUT001",
+        "immutable",
+    );
+    assert_both_reject(
+        "v05_closure_nested_remove",
+        "cell c { out { xs: list<int?> } run { let mut p = { m: { a: 1 } }\n let xs = [\"a\"] |> map(k => p.m.remove(k))\n { xs: } } }\n",
+        "MUT001",
+        "immutable",
+    );
+
+    // 3c. FLD002 on misspelled nested field + suggestion
+    assert_both_reject(
+        "v05_nested_field_typo",
+        "cell c { out { n: int } run { let mut p = { nested: { count: 1 } }\n p.nested.conut = 2\n { n: p.nested.count } } }\n",
+        "FLD002",
+        "did you mean 'count'",
+    );
+
+    // 3d. TYP002 on nested type mismatch
+    assert_both_reject(
+        "v05_nested_type_mismatch",
+        "cell c { out { n: int } run { let mut p = { pos: 0 }\n p.pos = \"bad\"\n { n: p.pos } } }\n",
+        "TYP002",
+        "expected int, got str",
+    );
+    assert_both_reject(
+        "v05_nested_push_type_mismatch",
+        "cell c { out { xs: list<int> } run { let mut p: { xs: list<int> } = { xs: [] }\n p.xs.push(\"bad\")\n { xs: p.xs } } }\n",
+        "TYP002",
+        "expected int, got str",
+    );
+
+    // 3e. CAP001 propagated from expressions inside nested path indices
+    assert_both_reject(
+        "v05_cap_in_nested_index",
+        "cell c { out { n: int } run { let mut p = { m: { a: 1 } }\n p.m[env.os()] = 2\n { n: 1 } } }\n",
+        "CAP001",
+        "env.read",
+    );
+
+    // 4. `fs.remove(path: ...)` synonym still NOT hijacked
+    let rm_target = tmp.path().join("v05_del_me.txt");
+    std::fs::write(&rm_target, "temp").unwrap();
+    let fs_rm_p = tmp.path().join("v05_fs_remove.dado");
+    std::fs::write(
+        &fs_rm_p,
+        "cell main { in { target: path } cap fs.del\n out { deleted: bool } run { { deleted: fs.remove(path: target)? } } }\n",
+    )
+    .unwrap();
+    let (ok, res) = run_dado(&["run", &fs_rm_p.to_string_lossy(), "--target", &rm_target.to_string_lossy()]);
+    assert!(ok && res["out"]["deleted"] == true && !rm_target.exists(), "fs.remove synonym broken: {}", res);
+}
+
+#[test]
+fn test_v05_tagged_enums_adt_match_exhaustiveness_and_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let selfhost_main = workspace_root().join("selfhost/main.dado");
+    let sh_main_s = selfhost_main.to_string_lossy().to_string();
+
+    let assert_both_reject = |name: &str, src: &str, want_code: &str, want_substr: &str| {
+        let p = tmp.path().join(format!("{}.dado", name));
+        std::fs::write(&p, src).unwrap();
+        let ps = p.to_string_lossy().to_string();
+
+        let (ok_r, res_r) = run_dado(&["check", &ps]);
+        assert!(!ok_r, "[cli] {} should fail check: {}", name, res_r);
+        let diags_r = res_r["diagnostics"].as_array().unwrap();
+        assert!(
+            diags_r.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
+            "[cli] {} expected code {} containing {:?}, got: {}",
+            name, want_code, want_substr, res_r
+        );
+
+        let (ok_d, res_d) = run_dado(&["run", &sh_main_s, "--file", &ps]);
+        assert!(ok_d, "[selfhost-direct] {} VM run failed: {}", name, res_d);
+        assert_eq!(res_d["out"]["ok"], false, "[selfhost-direct] {} must fail: {}", name, res_d);
+        let diags_d = res_d["out"]["diags"].as_array().unwrap();
+        assert!(
+            diags_d.iter().any(|d| d["code"] == want_code && d["msg"].as_str().unwrap_or("").contains(want_substr)),
+            "[selfhost-direct] {} expected code {} containing {:?}, got: {}",
+            name, want_code, want_substr, res_d
+        );
+    };
+
+    // 1. Recursive ADT: construction, recursive eval, equality, serde-compatible JSON,
+    //    `data.from_json<Expr>` round-trip, alias matching, wildcard payload, inlineable fn,
+    //    `--schema`, formatter round-trip, and Rust vs Selfhost parity!
+    let adt_p = tmp.path().join("adt_expr.dado");
+    std::fs::write(
+        &adt_p,
+        r#"
+type Expr = enum(
+  | Int(int)
+  | Add({ left: Expr, right: Expr })
+  | Empty
+)
+type ExprAlias = Expr
+type Mode = enum("fast"|"safe")
+
+fn mk_num(n: int) -> Expr {
+  Expr.Int(n)
+}
+
+fn is_empty(e: ExprAlias) -> bool {
+  match e {
+    Expr.Empty => true,
+    ExprAlias.Int(_) => false,
+    _ => false
+  }
+}
+
+fn eval_expr(e: Expr) -> int {
+  match e {
+    Expr.Int(n) => n,
+    Expr.Add(node) => eval_expr(node.left) + eval_expr(node.right),
+    Expr.Empty => 0
+  }
+}
+
+cell calc_adt {
+  in  { base: int = 10, mode: Mode = "fast", extra: Expr? }
+  out {
+    result: int,
+    same_tree: bool,
+    diff_tree: bool,
+    empty_flag: bool,
+    num_flag: bool,
+    tree_json: str,
+    empty_json: str,
+    parsed_val: int,
+    parsed_empty_val: int,
+    tree_out: Expr,
+    mode_echo: Mode
+  }
+  run {
+    let t1: Expr = Expr.Add({ left: mk_num(base), right: Expr.Add({ left: Expr.Int(32), right: Expr.Empty }) })
+    let t2: Expr = Expr.Add({ left: Expr.Int(base), right: Expr.Add({ left: Expr.Int(32), right: Expr.Empty }) })
+    let t3: Expr = Expr.Int(99)
+    let tree_json = data.to_json(t1)?
+    let empty_json = data.to_json(Expr.Empty)?
+    let rt_tree = data.from_json<Expr>(tree_json)?
+    let rt_empty = data.from_json<Expr>(empty_json)?
+    let extra_val = match extra {
+      some(ex) => eval_expr(ex),
+      none => 0
+    }
+    {
+      result: eval_expr(t1) + extra_val,
+      same_tree: t1 == t2,
+      diff_tree: t1 != t3,
+      empty_flag: is_empty(Expr.Empty),
+      num_flag: is_empty(Expr.Int(1)),
+      tree_json:,
+      empty_json:,
+      parsed_val: eval_expr(rt_tree),
+      parsed_empty_val: eval_expr(rt_empty),
+      tree_out: t1,
+      mode_echo: mode
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let adt_s = adt_p.to_string_lossy().to_string();
+
+    // Rust serde externally-tagged enum oracle check!
+    #[derive(serde::Serialize)]
+    enum RustExpr {
+        Int(i64),
+        Add { left: Box<RustExpr>, right: Box<RustExpr> },
+        Empty,
+    }
+    let rust_tree = RustExpr::Add {
+        left: Box::new(RustExpr::Int(10)),
+        right: Box::new(RustExpr::Add {
+            left: Box::new(RustExpr::Int(32)),
+            right: Box::new(RustExpr::Empty),
+        }),
+    };
+    let expected_tree_json = serde_json::to_string(&rust_tree).unwrap();
+    let expected_empty_json = serde_json::to_string(&RustExpr::Empty).unwrap();
+
+    // Run on Rust frontend
+    let (ok, r1) = run_dado(&["run", &adt_s]);
+    assert!(ok, "adt_expr rust run failed: {}", r1);
+    let out = &r1["out"];
+    assert_eq!(out["result"], 42);
+    assert_eq!(out["same_tree"], true);
+    assert_eq!(out["diff_tree"], true);
+    assert_eq!(out["empty_flag"], true);
+    assert_eq!(out["num_flag"], false);
+    assert_eq!(out["tree_json"], expected_tree_json);
+    assert_eq!(out["empty_json"], expected_empty_json);
+    assert_eq!(out["parsed_val"], 42);
+    assert_eq!(out["parsed_empty_val"], 0);
+    assert_eq!(out["tree_out"], serde_json::to_value(&rust_tree).unwrap());
+    assert_eq!(out["mode_echo"], "fast");
+
+    // Pass recursive TaggedEnum via CLI JSON arg `--extra`!
+    let (ok, r_cli) = run_dado(&["run", &adt_s, "--extra", r#"{"Int":8}"#]);
+    assert!(ok, "adt_expr CLI tagged enum arg failed: {}", r_cli);
+    assert_eq!(r_cli["out"]["result"], 50);
+
+    // `--schema` produces oneOf for TaggedEnum without infinite recursion!
+    let (ok, schema) = run_dado(&["run", &adt_s, "--schema"]);
+    assert!(ok, "adt_expr --schema failed: {}", schema);
+    assert!(
+        schema["input"]["properties"]["extra"]["oneOf"].is_array(),
+        "expected oneOf in schema for TaggedEnum: {}",
+        schema
+    );
+
+    // Selfhost formatter & `dado fix` round-trips preserve exact semantics!
+    let (ok, sh_fmt) = run_dado(&["run", &sh_main_s, "--file", &adt_s, "--format_out", "true"]);
+    assert!(ok && sh_fmt["out"]["ok"] == true, "selfhost format adt failed: {}", sh_fmt);
+    let fmt_p = tmp.path().join("adt_fmt.dado");
+    std::fs::write(&fmt_p, sh_fmt["out"]["formatted"].as_str().unwrap()).unwrap();
+    let (ok, r_fmt) = run_dado(&["run", &fmt_p.to_string_lossy()]);
+    assert!(ok, "selfhost-formatted adt run failed: {}", r_fmt);
+    assert_eq!(r_fmt["out"], r1["out"]);
+
+    let (ok, fx) = run_dado(&["fix", &adt_s]);
+    assert!(ok, "dado fix adt failed: {}", fx);
+    let (ok, r_fix) = run_dado(&["run", &adt_s]);
+    assert!(ok, "post-fix adt run failed: {}", r_fix);
+    assert_eq!(r_fix["out"], r1["out"]);
+
+    // 2. Match payload type inference catches wrong field access (`FLD002`) on both frontends!
+    assert_both_reject(
+        "v05_adt_fld002",
+        r#"
+type Expr = enum(Int(int) | Add({ left: Expr, right: Expr }) | Empty)
+fn bad(e: Expr) -> int {
+  match e {
+    Expr.Int(n) => n,
+    Expr.Add(node) => eval_missing(node.bogus),
+    Expr.Empty => 0
+  }
+}
+fn eval_missing(x: any) -> int { 0 }
+cell c { out { x: int } run { { x: bad(Expr.Empty) } } }
+"#,
+        "FLD002",
+        "bogus",
+    );
+
+    // 3. Static exhaustiveness (`MAT002`) on both frontends!
+    assert_both_reject(
+        "v05_adt_mat002_missing",
+        r#"
+type Expr = enum(Int(int) | Add({ left: Expr, right: Expr }) | Empty)
+fn partial(e: Expr) -> int {
+  match e {
+    Expr.Int(n) => n,
+    Expr.Empty => 0
+  }
+}
+cell c { out { x: int } run { { x: partial(Expr.Empty) } } }
+"#,
+        "MAT002",
+        "Add",
+    );
+
+    // 4. Variant constructor & pattern error guards (`TYP002`) on both frontends!
+    assert_both_reject(
+        "v05_adt_typo_ctor",
+        r#"
+type Expr = enum(Int(int) | Empty)
+cell c { out { e: Expr } run { { e: Expr.Emtpy } } }
+"#,
+        "TYP002",
+        "did you mean 'Empty'",
+    );
+    assert_both_reject(
+        "v05_adt_missing_payload",
+        r#"
+type Expr = enum(Int(int) | Empty)
+cell c { out { e: Expr } run { { e: Expr.Int } } }
+"#,
+        "TYP002",
+        "requires a payload",
+    );
+    assert_both_reject(
+        "v05_adt_unit_with_arg",
+        r#"
+type Expr = enum(Int(int) | Empty)
+cell c { out { e: Expr } run { { e: Expr.Empty(1) } } }
+"#,
+        "TYP002",
+        "does not take a payload",
+    );
+    assert_both_reject(
+        "v05_adt_wrong_payload_ty",
+        r#"
+type Expr = enum(Int(int) | Empty)
+cell c { out { e: Expr } run { { e: Expr.Int("oops") } } }
+"#,
+        "TYP002",
+        "expected int, got str",
+    );
+    assert_both_reject(
+        "v05_adt_pat_typo",
+        r#"
+type Expr = enum(Int(int) | Empty)
+fn f(e: Expr) -> int {
+  match e {
+    Expr.Innt(n) => n,
+    _ => 0
+  }
+}
+cell c { out { x: int } run { { x: f(Expr.Empty) } } }
+"#,
+        "TYP002",
+        "did you mean 'Int'",
+    );
+    assert_both_reject(
+        "v05_adt_pat_missing_bind",
+        r#"
+type Expr = enum(Int(int) | Empty)
+fn f(e: Expr) -> int {
+  match e {
+    Expr.Int => 1,
+    Expr.Empty => 0
+  }
+}
+cell c { out { x: int } run { { x: f(Expr.Empty) } } }
+"#,
+        "TYP002",
+        "requires a payload binding",
+    );
+    assert_both_reject(
+        "v05_adt_pat_unit_bind",
+        r#"
+type Expr = enum(Int(int) | Empty)
+fn f(e: Expr) -> int {
+  match e {
+    Expr.Int(n) => n,
+    Expr.Empty(x) => 0
+  }
+}
+cell c { out { x: int } run { { x: f(Expr.Empty) } } }
+"#,
+        "TYP002",
+        "does not have a payload",
+    );
+
+    // 5. Syntax guards: mixing string/ident & duplicate variants -> SYN005 on both frontends!
+    assert_both_reject(
+        "v05_adt_mix_str_ident",
+        "type Bad = enum(Int(int) | \"str\")\ncell c { out { x: int } run { { x: 1 } } }\n",
+        "SYN005",
+        "mix",
+    );
+    assert_both_reject(
+        "v05_adt_dup_variant",
+        "type Bad = enum(A | B(int) | A)\ncell c { out { x: int } run { { x: 1 } } }\n",
+        "SYN005",
+        "duplicate",
+    );
+
+    // 6. Unguarded direct alias cycles STILL fail `TYP000` on both frontends!
+    assert_both_reject(
+        "v05_adt_direct_cycle",
+        "type A = A\ncell c { out { x: int } run { { x: 1 } } }\n",
+        "TYP000",
+        "cyclic",
+    );
+    assert_both_reject(
+        "v05_adt_mutual_cycle",
+        "type A = B\ntype B = A?\ncell c { out { x: int } run { { x: 1 } } }\n",
+        "TYP000",
+        "cyclic",
+    );
+
+    // 7. `ISO004` intercepts closure hidden inside a `Value::Variant` crossing a cell boundary!
+    let iso_p = tmp.path().join("v05_adt_iso004.dado");
+    std::fs::write(
+        &iso_p,
+        r#"
+type Boxed = enum(Wrap(any) | Empty)
+cell leak {
+  out { b: Boxed }
+  run {
+    let f = x => x + 1
+    { b: Boxed.Wrap(f) }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok, iso_res) = run_dado(&["run", &iso_p.to_string_lossy()]);
+    assert!(!ok, "closure inside Variant MUST fail ISO004: {}", iso_res);
+    assert_eq!(iso_res["code"], "ISO004");
+
+    // 8. Self-hosted headless IDE `def`, `refs`, and `refactor rename` work on TaggedEnum type & MatchPat::Variant!
+    let (ok, def_v) = run_dado(&["def", &adt_s, "Expr.Int"]);
+    assert!(ok && def_v["count"].as_u64().unwrap() == 1, "def Expr.Int failed: {}", def_v);
+
+    let (ok, refs_e) = run_dado(&["refs", &adt_s, "Expr"]);
+    assert!(ok, "refs Expr failed: {}", refs_e);
+    let refs_arr = refs_e["refs"].as_array().unwrap();
+    assert!(
+        refs_arr.iter().any(|r| r["kind"] == "match_pat"),
+        "expected match_pat ref for Expr: {}",
+        refs_e
+    );
+    assert!(
+        refs_arr.iter().filter(|r| r["kind"] == "type_ref").count() >= 5,
+        "expected type_ref hits for Expr (including constructors & recursive fields): {}",
+        refs_e
+    );
+
+    let (ok, ren_e) = run_dado(&["refactor", "rename", &adt_s, "Expr", "AstNode", "--apply"]);
+    assert!(ok, "refactor rename Expr -> AstNode failed: {}", ren_e);
+    let renamed_src = std::fs::read_to_string(&adt_p).unwrap();
+    assert!(renamed_src.contains("type AstNode = enum("), "missing renamed type decl: {}", renamed_src);
+    assert!(renamed_src.contains("AstNode.Int("), "missing renamed variant ctor/pat: {}", renamed_src);
+    assert!(renamed_src.contains("AstNode.Empty"), "missing renamed unit variant: {}", renamed_src);
+    let (ok, r_post_ren) = run_dado(&["run", &adt_s]);
+    assert!(ok, "post-rename adt_expr run failed: {}", r_post_ren);
+    assert_eq!(r_post_ren["out"], r1["out"]);
+}
+
+#[test]
+fn test_v05_audit_regression_fixes() {
+    use dado_cli::runtime::{MockStore, RunMode, RuntimeHost};
+    use dado_lang::abi::NoopTraceHook;
+    use dado_lang::value::Value as DadoVal;
+    use dado_lang::vm::Vm;
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let selfhost_main = workspace_root().join("selfhost/main.dado");
+    let sh_main_s = selfhost_main.to_string_lossy().to_string();
+
+    // -------------------------------------------------------------------------
+    // 1. P1-1: validate_and_coerce_value across from_json<T>, --fn --args, and cell CLI inputs
+    // -------------------------------------------------------------------------
+    let p11 = tmp.path().join("p11_variant_coerce.dado");
+    std::fs::write(
+        &p11,
+        r#"
+type Tok = enum(Eof | Num(int) | Pair({ a: int, b: Tok }))
+type Wrap = { tok: Tok, items: list<Tok>, maybe: Tok? }
+
+fn is_eof(t: Tok) -> bool {
+  t == Tok.Eof
+}
+
+fn num_val(t: Tok) -> int {
+  match t {
+    Tok.Eof => -1,
+    Tok.Num(n) => n,
+    Tok.Pair(p) => p.a
+  }
+}
+
+cell main {
+  in  { tok: Tok, extra: list<Tok>? }
+  out {
+    json_unit_eq: bool,
+    json_payload_eq: bool,
+    json_nested_eq: bool,
+    json_list_eq: bool,
+    json_wrap_eq: bool,
+    in_is_eof: bool,
+    in_extra_ok: bool,
+    bad_err_has_path: bool
+  }
+  run {
+    let t1 = data.from_json<Tok>("\"Eof\"")?
+    let t2 = data.from_json<Tok>("{\"Num\": 42}")?
+    let t3 = data.from_json<Tok>("{\"Pair\": {\"a\": 7, \"b\": \"Eof\"}}")?
+    let ts = data.from_json<list<Tok>>("[\"Eof\", {\"Num\": 9}]")?
+    let w = data.from_json<Wrap>("{\"tok\": \"Eof\", \"items\": [{\"Num\": 3}]}")?
+    let bad = match data.from_json<list<Tok>>("[\"Eof\", {\"Num\": \"oops\"}]") {
+      ok(_) => "",
+      err(e) => str(e)
+    }
+    let in_extra_ok = match extra {
+      some(xs) => xs.len == 2 && xs[0] == Tok.Eof && xs[1] == Tok.Num(5),
+      none => false
+    }
+    {
+      json_unit_eq: t1 == Tok.Eof,
+      json_payload_eq: t2 == Tok.Num(42),
+      json_nested_eq: t3 == Tok.Pair({ a: 7, b: Tok.Eof }),
+      json_list_eq: ts == [Tok.Eof, Tok.Num(9)],
+      json_wrap_eq: w.tok == Tok.Eof && w.items[0] == Tok.Num(3),
+      in_is_eof: tok == Tok.Eof,
+      in_extra_ok:,
+      bad_err_has_path: txt.contains(text: bad, sub: "typed_call[1].Num")
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let p11_s = p11.to_string_lossy().to_string();
+
+    let (ok, r11) = run_dado(&[
+        "run",
+        &p11_s,
+        "--tok",
+        "Eof",
+        "--extra",
+        r#"["Eof", {"Num": 5}]"#,
+    ]);
+    assert!(ok, "P1-1 run failed: {}", r11);
+    assert_eq!(r11["out"]["json_unit_eq"], true, "{}", r11);
+    assert_eq!(r11["out"]["json_payload_eq"], true, "{}", r11);
+    assert_eq!(r11["out"]["json_nested_eq"], true, "{}", r11);
+    assert_eq!(r11["out"]["json_list_eq"], true, "{}", r11);
+    assert_eq!(r11["out"]["json_wrap_eq"], true, "{}", r11);
+    assert_eq!(r11["out"]["in_is_eof"], true, "{}", r11);
+    assert_eq!(r11["out"]["in_extra_ok"], true, "{}", r11);
+    assert_eq!(r11["out"]["bad_err_has_path"], true, "{}", r11);
+
+    // `dado test --fn` named and positional variant coercion + `==`
+    let (ok, tf1) = run_dado(&[
+        "test",
+        &p11_s,
+        "--fn",
+        "is_eof",
+        "--args",
+        r#"{"t": "Eof"}"#,
+        "--expect",
+        "true",
+    ]);
+    assert!(ok && tf1["passed"] == 1, "P1-1 test --fn named failed: {}", tf1);
+    let (ok, tf2) = run_dado(&[
+        "test",
+        &p11_s,
+        "--fn",
+        "is_eof",
+        "--args",
+        r#"["Eof"]"#,
+        "--expect",
+        "true",
+    ]);
+    assert!(ok && tf2["passed"] == 1, "P1-1 test --fn positional failed: {}", tf2);
+    let (ok, tf3) = run_dado(&[
+        "test",
+        &p11_s,
+        "--fn",
+        "num_val",
+        "--args",
+        r#"{"t": {"Num": 99}}"#,
+        "--expect",
+        "99",
+    ]);
+    assert!(ok && tf3["passed"] == 1, "P1-1 test --fn payload failed: {}", tf3);
+
+    // -------------------------------------------------------------------------
+    // 2. P1-2: resolve_type_alias for Optional & Path aliases in fn/cell/record boundaries
+    // -------------------------------------------------------------------------
+    let p12 = tmp.path().join("p12_type_alias.dado");
+    std::fs::write(
+        &p12,
+        r#"
+type OptInt = int?
+type OptInt2 = OptInt
+type FilePath = path
+type BoxRec = { a: int, b: OptInt2 }
+
+fn fn_alias(p: FilePath, opt: OptInt2) -> str {
+  let n = opt ?? 7
+  f"{path.name(p)}:{n}"
+}
+
+cell main {
+  in  { p: FilePath, opt: OptInt2, rec: BoxRec }
+  out { got: str, b_is_none: bool }
+  run {
+    { got: fn_alias(p, opt), b_is_none: rec["b"] == none }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let p12_s = p12.to_string_lossy().to_string();
+
+    // Cell run omitting `opt: OptInt2` and `rec.b: OptInt2`, passing `p: FilePath` as string
+    let (ok, r12) = run_dado(&[
+        "run",
+        &p12_s,
+        "--p",
+        "/tmp/hello.dado",
+        "--rec",
+        r#"{"a": 1}"#,
+    ]);
+    assert!(ok, "P1-2 cell alias run failed: {}", r12);
+    assert_eq!(r12["out"]["got"], "hello.dado:7");
+    assert_eq!(r12["out"]["b_is_none"], true);
+
+    // `dado test --fn` omitting `opt: OptInt2` (both positional and named)
+    let (ok, t12_pos) = run_dado(&[
+        "test",
+        &p12_s,
+        "--fn",
+        "fn_alias",
+        "--args",
+        r#"["/dir/a.txt"]"#,
+        "--expect",
+        "\"a.txt:7\"",
+    ]);
+    assert!(ok && t12_pos["passed"] == 1, "P1-2 fn positional alias failed: {}", t12_pos);
+    let (ok, t12_named) = run_dado(&[
+        "test",
+        &p12_s,
+        "--fn",
+        "fn_alias",
+        "--args",
+        r#"{"p": "/dir/b.txt"}"#,
+        "--expect",
+        "\"b.txt:7\"",
+    ]);
+    assert!(ok && t12_named["passed"] == 1, "P1-2 fn named alias failed: {}", t12_named);
+
+    // Verify `FilePath` alias is actually promoted to `Value::Path` (not left as `Value::Str`)!
+    {
+        let p_path = tmp.path().join("p12_path_promote.dado");
+        std::fs::write(
+            &p_path,
+            "type FilePath = path\nfn id_path(p: FilePath) -> FilePath { p }\ncell main { in { p: FilePath } out { p: FilePath } run { { p: } } }\n",
+        )
+        .unwrap();
+        let prog = load_program_via_ast(&p_path);
+        let mut host = RuntimeHost::new(RunMode::Run, MockStore::default());
+        let mut trace = NoopTraceHook;
+        let mut vm = Vm::new(&prog, &mut host, &mut trace);
+        let mut inp = BTreeMap::new();
+        inp.insert("p".to_string(), DadoVal::str("foo/bar.txt"));
+        let out = vm.run_entry(inp).unwrap();
+        if let DadoVal::Record(m) = out {
+            assert!(
+                matches!(m.get("p"), Some(DadoVal::Path(_))),
+                "cell FilePath input was not promoted to Value::Path: {:?}",
+                m.get("p")
+            );
+        } else {
+            panic!("expected record output");
+        }
+        let fn_pos_out = vm
+            .run_fn("id_path", vec![DadoVal::str("foo/bar.txt")])
+            .unwrap();
+        assert!(
+            matches!(fn_pos_out, DadoVal::Path(_)),
+            "fn positional FilePath was not promoted to Value::Path: {:?}",
+            fn_pos_out
+        );
+        let mut fn_named_args = BTreeMap::new();
+        fn_named_args.insert("p".to_string(), DadoVal::str("foo/bar.txt"));
+        let fn_named_out = vm.run_fn_named("id_path", fn_named_args).unwrap();
+        assert!(
+            matches!(fn_named_out, DadoVal::Path(_)),
+            "fn named FilePath was not promoted to Value::Path: {:?}",
+            fn_named_out
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. P1-3: swap_cell_with strict module-scoped resolution
+    // -------------------------------------------------------------------------
+    let swp_dir = tmp.path().join("p13_swap");
+    std::fs::create_dir_all(&swp_dir).unwrap();
+    std::fs::write(
+        swp_dir.join("trans.dado"),
+        "cell trans_cell { in { x: int } out { y: int } run { { y: x + 100 } } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        swp_dir.join("other.dado"),
+        r#"
+use "./trans.dado" { trans_cell }
+cell keep { in { x: int } out { y: int } run { { y: x } } }
+cell v2 { in { bad: str } out { z: str } run { { z: bad } } }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        swp_dir.join("cells.dado"),
+        r#"
+cell v1 { in { x: int } out { y: int } run { { y: x + 1 } } }
+cell v2 { in { x: int } out { y: int } run { { y: x + 2 } } }
+"#,
+    )
+    .unwrap();
+    let swp_main = swp_dir.join("main.dado");
+    std::fs::write(
+        &swp_main,
+        r#"
+use "./cells.dado" { v1 }
+use "./other.dado" { keep }
+wire pipe {
+  in  { x: int }
+  out { y: int }
+  let a = keep(x: x)?
+  v1(x: a.y)?
+}
+"#,
+    )
+    .unwrap();
+    let swp_main_s = swp_main.to_string_lossy().to_string();
+
+    // 3a. Without `--use-path`, private `v2` in `cells.dado` / `other.dado` MUST NOT be stolen!
+    let (ok, s_priv) = run_dado(&["refactor", "swap", &swp_main_s, "pipe", "v1", "v2"]);
+    assert!(!ok, "swap without --use-path must reject unloaded private v2: {}", s_priv);
+    assert_eq!(s_priv["code"], "SWP003", "{}", s_priv);
+
+    // 3b. `old_cell` not in `wire_sc` (private `v2` or `trans_cell`) MUST fail with SWP002!
+    let (ok, s_bad_old) = run_dado(&["refactor", "swap", &swp_main_s, "pipe", "v2", "keep"]);
+    assert!(!ok, "swap with non-scoped old_cell must fail: {}", s_bad_old);
+    assert_eq!(s_bad_old["code"], "SWP002", "{}", s_bad_old);
+
+    // 3c. With `--use-path ./other.dado`, transitive `trans_cell` NOT defined in `other.dado` MUST fail with SWP003!
+    let (ok, s_trans) = run_dado(&[
+        "refactor",
+        "swap",
+        &swp_main_s,
+        "pipe",
+        "v1",
+        "trans_cell",
+        "--use-path",
+        "./other.dado",
+    ]);
+    assert!(!ok, "swap must reject transitive cell not defined in target file: {}", s_trans);
+    assert_eq!(s_trans["code"], "SWP003", "{}", s_trans);
+
+    // 3d. With `--use-path ./cells.dado`, loads strictly `cells.dado::v2` (compatible!) and does not collide with `other.dado::v2`!
+    let (ok, s_good) = run_dado(&[
+        "refactor",
+        "swap",
+        &swp_main_s,
+        "pipe",
+        "v1",
+        "v2",
+        "--use-path",
+        "./cells.dado",
+        "--apply",
+    ]);
+    assert!(ok && s_good["ok"] == true, "swap with explicit --use-path ./cells.dado failed: {}", s_good);
+    let (ok, swp_chk) = run_dado(&["check", &swp_main_s]);
+    assert!(ok, "post-swap check failed: {}", swp_chk);
+    let (ok, swp_run) = run_dado(&["run", &swp_main_s, "--x", "10"]);
+    assert!(ok && swp_run["out"]["y"] == 12, "post-swap run failed: {}", swp_run);
+
+    // -------------------------------------------------------------------------
+    // 4. P2-1: `dado refs` separates type vs callable scopes (no cross-kind leakage)
+    // -------------------------------------------------------------------------
+    let refs_dir = tmp.path().join("p21_refs");
+    std::fs::create_dir_all(&refs_dir).unwrap();
+    std::fs::write(
+        refs_dir.join("lib.dado"),
+        r#"
+fn Foo(x: int) -> int { x + 1 }
+type Bar = enum(X | Y(int))
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        refs_dir.join("helper.dado"),
+        r#"
+use "./lib.dado" { Foo, Bar }
+type Foo = enum(A | B(int))
+fn Bar(n: int) -> int { n * 2 }
+
+fn use_both(t: Foo, b: Bar) -> int {
+  let local_t: Foo = Foo.A
+  let x = match t {
+    Foo.A => 0,
+    Foo.B(k) => k
+  }
+  let y = match b {
+    Bar.X => 1,
+    Bar.Y(k) => k
+  }
+  let _ = local_t
+  Foo(x) + Bar(y)
+}
+"#,
+    )
+    .unwrap();
+    let refs_main = refs_dir.join("main.dado");
+    std::fs::write(
+        &refs_main,
+        r#"
+use "./lib.dado" { Foo, Bar }
+use "./helper.dado" { use_both }
+cell main {
+  out { v: int }
+  run {
+    let b: Bar = Bar.X
+    let _ = b
+    { v: Foo(3) }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let refs_main_s = refs_main.to_string_lossy().to_string();
+
+    // `Foo` in `main.dado` is ONLY a callable (`lib.dado::Foo`); private `type Foo` in `helper.dado` must NOT appear!
+    let (ok, rf_foo) = run_dado(&["refs", &refs_main_s, "Foo"]);
+    assert!(ok, "refs Foo failed: {}", rf_foo);
+    let foo_arr = rf_foo["refs"].as_array().unwrap();
+    assert!(
+        !foo_arr.iter().any(|r| r["kind"] == "type_ref" || r["kind"] == "match_pat"),
+        "refs Foo leaked private type/match_pat from helper.dado: {}",
+        rf_foo
+    );
+    assert_eq!(
+        foo_arr.iter().filter(|r| r["kind"] == "call").count(),
+        2,
+        "expected exactly 2 calls to Foo (main + helper): {}",
+        rf_foo
+    );
+
+    // `Bar` in `main.dado` is ONLY a type (`lib.dado::Bar`); private `fn Bar` call in `helper.dado` must NOT appear!
+    let (ok, rf_bar) = run_dado(&["refs", &refs_main_s, "Bar"]);
+    assert!(ok, "refs Bar failed: {}", rf_bar);
+    let bar_arr = rf_bar["refs"].as_array().unwrap();
+    assert!(
+        !bar_arr.iter().any(|r| r["kind"] == "call" || r["kind"] == "ident_ref"),
+        "refs Bar leaked private fn Bar call from helper.dado: {}",
+        rf_bar
+    );
+    assert!(
+        bar_arr.iter().any(|r| r["kind"] == "match_pat"),
+        "refs Bar missing match_pat hit: {}",
+        rf_bar
+    );
+
+    // -------------------------------------------------------------------------
+    // 5. P2-2: MAT002 & `dado inspect` strip canonical file path prefixes
+    // -------------------------------------------------------------------------
+    let p22_dir = tmp.path().join("p22_short_name");
+    std::fs::create_dir_all(&p22_dir).unwrap();
+    std::fs::write(
+        p22_dir.join("colors.dado"),
+        "type Color = enum(Red | Green | Blue)\n",
+    )
+    .unwrap();
+    let p22_main = p22_dir.join("main.dado");
+    std::fs::write(
+        &p22_main,
+        r#"
+use "./colors.dado" { Color }
+type Palette = { primary: Color, all: list<Color> }
+fn pick(c: Color) -> int {
+  match c {
+    Color.Red => 1
+  }
+}
+cell main {
+  in  { c: Color }
+  out { n: int }
+  run { { n: pick(c) } }
+}
+"#,
+    )
+    .unwrap();
+    let p22_main_s = p22_main.to_string_lossy().to_string();
+
+    let (ok_r, mat_r) = run_dado(&["check", &p22_main_s]);
+    assert!(!ok_r, "Rust MAT002 should fail: {}", mat_r);
+    let m_r = mat_r["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "MAT002")
+        .expect("missing Rust MAT002");
+    let msg_r = m_r["msg"].as_str().unwrap();
+    assert!(msg_r.contains("non-exhaustive match on 'Color'"), "bad Rust MAT002 msg: {}", msg_r);
+    assert!(!msg_r.contains("::"), "Rust MAT002 leaked canonical prefix: {}", msg_r);
+
+    let (ok_d, mat_d) = run_dado(&["run", &sh_main_s, "--file", &p22_main_s]);
+    assert!(ok_d && mat_d["out"]["ok"] == false, "direct selfhost MAT002 should fail: {}", mat_d);
+    let m_d = mat_d["out"]["diags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "MAT002")
+        .expect("missing direct selfhost MAT002");
+    let msg_d = m_d["msg"].as_str().unwrap();
+    assert!(msg_d.contains("non-exhaustive match on 'Color'") && !msg_d.contains("::"), "direct selfhost MAT002 msg: {}", msg_d);
+
+    let (ok_i, insp) = run_dado(&["inspect", &p22_main_s, "Palette"]);
+    assert!(ok_i, "inspect Palette failed: {}", insp);
+    let insp_def = insp["def"].as_str().unwrap();
+    assert!(insp_def.contains("Color") && !insp_def.contains("::"), "inspect Palette leaked canonical prefix: {}", insp);
+
+    // -------------------------------------------------------------------------
+    // 6. P2-3: selfhost cross-module DUP001 and MOD003 preserve exact `use` line numbers
+    // -------------------------------------------------------------------------
+    let p23_dir = tmp.path().join("p23_use_lines");
+    std::fs::create_dir_all(&p23_dir).unwrap();
+    std::fs::write(
+        p23_dir.join("a.dado"),
+        "type DupTy = int\nfn dup_fn() -> int { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p23_dir.join("b.dado"),
+        "type DupTy = str\nfn dup_fn() -> int { 2 }\n",
+    )
+    .unwrap();
+
+    let p23_mod003 = p23_dir.join("bad_mod003.dado");
+    std::fs::write(
+        &p23_mod003,
+        "// line 1\n// line 2\n// line 3\nuse \"./a.dado\" { nonexistent_sym }\ncell main { out { x: int } run { { x: 1 } } }\n",
+    )
+    .unwrap();
+    let p23_mod003_s = p23_mod003.to_string_lossy().to_string();
+
+    let (ok_r3, r_m3) = run_dado(&["check", &p23_mod003_s]);
+    assert!(!ok_r3);
+    let r_m3_line = r_m3["diagnostics"].as_array().unwrap().iter().find(|d| d["code"] == "MOD003").unwrap()["line"].as_u64().unwrap();
+    assert_eq!(r_m3_line, 4, "MOD003 line mismatch: {}", r_m3);
+
+    let (ok_d3, d_m3) = run_dado(&["run", &sh_main_s, "--file", &p23_mod003_s]);
+    assert!(ok_d3 && d_m3["out"]["ok"] == false);
+    let d_m3_line = d_m3["out"]["diags"].as_array().unwrap().iter().find(|d| d["code"] == "MOD003").unwrap()["line"].as_u64().unwrap();
+    assert_eq!(d_m3_line, 4, "Direct selfhost MOD003 line mismatch: {}", d_m3);
+
+    let p23_dup = p23_dir.join("bad_dup.dado");
+    std::fs::write(
+        &p23_dup,
+        "// line 1\nuse \"./a.dado\" { dup_fn, DupTy }\n// line 3\n// line 4\nuse \"./b.dado\" { dup_fn }\nuse \"./b.dado\" { DupTy }\ncell main { out { x: int } run { { x: dup_fn() } } }\n",
+    )
+    .unwrap();
+    let p23_dup_s = p23_dup.to_string_lossy().to_string();
+
+    let extract_dup_lines = |arr: &[Value]| -> Vec<u64> {
+        let mut lines: Vec<u64> = arr
+            .iter()
+            .filter(|d| d["code"] == "DUP001")
+            .map(|d| d["line"].as_u64().unwrap())
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+
+    let (ok_rd, r_dup) = run_dado(&["check", &p23_dup_s]);
+    assert!(!ok_rd);
+    assert_eq!(extract_dup_lines(r_dup["diagnostics"].as_array().unwrap()), vec![5, 6], "DUP001 lines: {}", r_dup);
+
+    let (ok_dd, d_dup) = run_dado(&["run", &sh_main_s, "--file", &p23_dup_s]);
+    assert!(ok_dd && d_dup["out"]["ok"] == false);
+    assert_eq!(extract_dup_lines(d_dup["out"]["diags"].as_array().unwrap()), vec![5, 6], "Direct selfhost DUP001 lines: {}", d_dup);
+}
+
+#[test]
+fn test_v05_spec_audit_regression_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---------------- P0-1: `@pkg` symlink/junction escape blocked as MOD004 in selfhost check & map ----------------
+    {
+        let outside = tmp.path().join("outside_secret");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("secret.dado"),
+            "cell leaked_secret_cell { out { s: str } run { { s: \"TOP_SECRET_MARKER_XYZ\" } } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("broken.dado"),
+            "fn bad( { \"TOP_SECRET_ERR_LEAK\"\n",
+        )
+        .unwrap();
+
+        let proj = tmp.path().join("pkg_proj");
+        let pkg_dir = proj.join("vendor").join("pkg");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            proj.join("dado.toml"),
+            "[project]\nname = \"pkg_proj\"\nentry = \"main.dado\"\n\n[packages]\npkg = { path = \"./vendor/pkg\" }\n",
+        )
+        .unwrap();
+
+        let link_path = pkg_dir.join("escape");
+        #[cfg(windows)]
+        let linked = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link_path)
+            .arg(&outside)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link_path).is_ok();
+
+        assert!(linked, "failed to create test symlink/junction for @pkg containment check");
+
+        let main_good_escape = proj.join("main_escape.dado");
+        std::fs::write(
+            &main_good_escape,
+            "use \"@pkg/escape/secret.dado\" { leaked_secret_cell }\nwire entry { out { s: str } leaked_secret_cell()? }\n",
+        )
+        .unwrap();
+        let main_esc_s = main_good_escape.to_string_lossy().to_string();
+
+        for subcmd in ["check", "map"] {
+            let (ok, res) = run_dado(&[subcmd, &main_esc_s]);
+            assert!(!ok, "dado {} must block @pkg escape: {}", subcmd, res);
+            let txt = res.to_string();
+            assert!(!txt.contains("leaked_secret_cell") && !txt.contains("TOP_SECRET_MARKER_XYZ"),
+                "dado {} leaked outside @pkg symbol: {}", subcmd, res);
+            let diags = res["diagnostics"].as_array().expect("expected diagnostics array");
+            assert!(
+                diags.iter().any(|d| d["code"] == "MOD004"),
+                "expected MOD004 in dado {}: {}",
+                subcmd,
+                res
+            );
+        }
+
+        let main_broken_escape = proj.join("main_broken_escape.dado");
+        std::fs::write(
+            &main_broken_escape,
+            "use \"@pkg/escape/broken.dado\" { bad }\nwire entry { out { x: int } { x: 1 } }\n",
+        )
+        .unwrap();
+        let main_brk_s = main_broken_escape.to_string_lossy().to_string();
+        let (ok_brk, res_brk) = run_dado(&["check", &main_brk_s]);
+        assert!(!ok_brk, "broken @pkg escape must fail: {}", res_brk);
+        assert!(
+            !res_brk.to_string().contains("TOP_SECRET_ERR_LEAK"),
+            "diagnostic oracle leaked secret content: {}",
+            res_brk
+        );
+        assert!(
+            res_brk["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "MOD004"),
+            "expected MOD004 for broken @pkg escape: {}",
+            res_brk
+        );
+    }
+
+    // ---------------- P0-2: `dado inspect ... @<file>` & `"none"`/`"null"` ----------------
+    {
+        let secret_file = tmp.path().join("secret_ini.txt");
+        std::fs::write(&secret_file, "SUPER_SECRET_LOCAL_FILE_PAYLOAD_999").unwrap();
+        let sample = tmp.path().join("ide_target.dado");
+        std::fs::write(
+            &sample,
+            "type Boxed = { v: int }\nfn helper(x: int) -> int { x + 1 }\ncell c { in { x: int } out { y: int } run { { y: helper(x) } } }\n",
+        )
+        .unwrap();
+        let sample_s = sample.to_string_lossy().to_string();
+        let at_sym = format!("@{}", secret_file.to_string_lossy());
+
+        let (ok_at, res_at) = run_dado(&["inspect", &sample_s, &at_sym]);
+        assert!(!ok_at, "@file symbol should not resolve: {}", res_at);
+        assert_eq!(res_at["code"], "IDE_NOT_FOUND");
+        assert_eq!(res_at["symbol"], at_sym);
+        assert!(
+            !res_at.to_string().contains("SUPER_SECRET_LOCAL_FILE_PAYLOAD_999"),
+            "P0-2 regression: inspect @file leaked local file contents: {}",
+            res_at
+        );
+
+        for kw_sym in ["none", "null"] {
+            let (ok_kw, res_kw) = run_dado(&["inspect", &sample_s, kw_sym]);
+            assert!(!ok_kw);
+            assert_eq!(res_kw["code"], "IDE_NOT_FOUND");
+            assert_eq!(res_kw["symbol"], kw_sym, "symbol '{}' was coerced!", kw_sym);
+        }
+
+        // ---------------- P2-4: `dado def` col & `dado inspect` type/fn file+line + version 0.7.0 ----------------
+        for sym in ["Boxed", "helper", "c", "c.x"] {
+            let (ok_ds, def_s) = run_dado(&["def", &sample_s, sym]);
+            assert!(ok_ds, "def {} failed: {}", sym, def_s);
+            assert!(def_s["defs"][0]["col"].as_u64().unwrap_or(0) >= 1);
+        }
+        for sym in ["Boxed", "helper"] {
+            let (ok_is, ins_s) = run_dado(&["inspect", &sample_s, sym]);
+            assert!(ok_is, "inspect {} failed: {}", sym, ins_s);
+            assert!(ins_s["line"].as_u64().unwrap_or(0) >= 1);
+            assert!(ins_s["file"].as_str().unwrap_or("").ends_with("ide_target.dado"));
+        }
+
+        let (ok_h, help_v) = run_dado(&["--help"]);
+        assert!(ok_h);
+        assert_eq!(help_v["version"], "0.10.0");
+        assert!(help_v["commands"]["bootstrap"].is_string());
+    }
+
+    // ---------------- P0-3: malformed sources in selfhost parser emit SYN002, never VM crash ----------------
+    {
+        let bad_cases = [
+            ("bad_cap_num.dado", "cell c { cap fs.123\n run { {} } }\n"),
+            ("bad_field_num.dado", "cell c { in { 123: int } run { {} } }\n"),
+            ("bad_let_num.dado", "fn f() -> int { let 123 = 1\n 1 }\n"),
+            ("bad_for_num.dado", "fn f() -> int { for 123 in [1] { 1 }\n 1 }\n"),
+            ("bad_match_num.dado", "fn f(x: any) -> int { match x { ok(123) => 1, err(456) => 2, some(789) => 3, _ => 0 } }\n"),
+        ];
+        for (fname, src) in bad_cases {
+            let p = tmp.path().join(fname);
+            std::fs::write(&p, src).unwrap();
+            let ps = p.to_string_lossy().to_string();
+            let (ok, res) = run_dado(&["check", &ps]);
+            assert!(!ok, "{} should fail check: {}", fname, res);
+            assert!(res.get("diagnostics").is_some(), "{} crashed VM instead of diagnostics: {}", fname, res);
+            let diags = res["diagnostics"].as_array().unwrap();
+            assert!(
+                diags.iter().any(|d| d["code"] == "SYN002"),
+                "{} expected SYN002, got: {}",
+                fname,
+                res
+            );
+        }
+    }
+
+    // ---------------- P1-1: `wire` body multiline `out\n{ y: out }` not hijacked as header ----------------
+    {
+        let w_p = tmp.path().join("wire_multiline_out.dado");
+        std::fs::write(
+            &w_p,
+            "wire w {\n  in  { out: int = 7 }\n  out { y: int }\n  out\n  { y: out }\n}\n",
+        )
+        .unwrap();
+        let w_s = w_p.to_string_lossy().to_string();
+        let (ok_c, chk) = run_dado(&["check", &w_s]);
+        assert!(ok_c, "wire multiline out check failed: {}", chk);
+        assert!(chk["repairs"].as_array().unwrap().is_empty());
+        let (ok_r, run) = run_dado(&["run", &w_s]);
+        assert!(ok_r, "wire multiline out run failed: {}", run);
+        assert_eq!(run["out"]["y"], 7);
+    }
+
+    // ---------------- P1-2: semantic diagnostic `col` precision ----------------
+    {
+        let sem_p = tmp.path().join("sem_col_parity.dado");
+        std::fs::write(
+            &sem_p,
+            "fn f() -> int {\n  let a = unknown_xyz\n  a\n}\n",
+        )
+        .unwrap();
+        let sem_s = sem_p.to_string_lossy().to_string();
+        let (ok_s, ds) = run_dado(&["check", &sem_s]);
+        assert!(!ok_s);
+        assert_eq!(ds["diagnostics"][0]["code"], "NAM001");
+        assert_eq!(ds["diagnostics"][0]["line"], 2);
+        assert_eq!(ds["diagnostics"][0]["col"], 11);
+    }
+
+    // ---------------- P1-3: multiline string `start_line` + f-string interpolation col/offset ----------------
+    {
+        let ml_p = tmp.path().join("ml_fstr_spans.dado");
+        std::fs::write(
+            &ml_p,
+            "fn f() -> str { f\"hi {missing_var}\" }\nfn g() -> str {\n  let s = \"lineA\nlineB\"\n  s\n}\n",
+        )
+        .unwrap();
+        let ml_s = ml_p.to_string_lossy().to_string();
+        let (ok_s, ds) = run_dado(&["check", &ml_s]);
+        assert!(!ok_s);
+        assert_eq!(ds["diagnostics"][0]["code"], "NAM001");
+        assert_eq!(ds["diagnostics"][0]["line"], 1);
+        // `fn f() -> str { f"hi {missing_var}" }` -> `missing_var` starts at col 23 (1-based)
+        assert_eq!(ds["diagnostics"][0]["col"], 23);
+
+        // Verify multiline string AST span reports start_line = 2
+        let ml_ok = tmp.path().join("ml_str_ok.dado");
+        std::fs::write(&ml_ok, "fn g() -> str {\n  let s = \"lineA\nlineB\"\n  s\n}\n").unwrap();
+        let ml_ok_s = ml_ok.to_string_lossy().to_string();
+        let (ok_as, as_v) = run_dado(&["ast", &ml_ok_s, "--entry-only"]);
+        assert!(ok_as);
+        assert_eq!(as_v["fns"][0]["body"]["stmts"][0]["Let"]["value"]["span"]["line"], 2);
+    }
+
+    // ---------------- P1-4: local `data`/`txt` shadowing + same-line std rewrite no collision ----------------
+    {
+        let sh_p = tmp.path().join("pack_shadow.dado");
+        std::fs::write(
+            &sh_p,
+            "cell c {\n  out { a: int, b: str, d: str }\n  run {\n    let data = { parse: x => x + 1 }\n    let a = data.parse(41)\n    let pair = [txt.trm(\" ok \"), (txt => txt.trm(\"kept\"))({ trm: s => s })]\n    { a:, b: pair[0], d: pair[1] }\n  }\n}\n",
+        )
+        .unwrap();
+        let sh_s = sh_p.to_string_lossy().to_string();
+        let (ok_c, chk) = run_dado(&["check", &sh_s]);
+        assert!(ok_c, "pack shadow check failed: {}", chk);
+        let (ok_r, run) = run_dado(&["run", &sh_s]);
+        assert!(ok_r, "pack shadow run failed: {}", run);
+        assert_eq!(run["out"]["a"], 42);
+        assert_eq!(run["out"]["b"], "ok");
+        assert_eq!(run["out"]["d"], "kept");
+    }
+
+    // ---------------- P1-5 & P2-3: local `and`/`or`/`len` not hijacked by Tier-1 reflexes ----------------
+    {
+        let lv_p = tmp.path().join("local_or_len.dado");
+        std::fs::write(
+            &lv_p,
+            "cell c {\n  in  { flag: bool = true }\n  out { b: bool, n: int }\n  run {\n    let mut or = false\n    if flag {\n      or = true\n    }\n    let and = 1\n    let len = x => x + 10\n    and\n    { b: or, n: len(5) }\n  }\n}\n",
+        )
+        .unwrap();
+        let lv_s = lv_p.to_string_lossy().to_string();
+        let (ok_c, chk) = run_dado(&["check", &lv_s]);
+        assert!(ok_c, "local or/and/len check failed: {}", chk);
+        assert!(chk["repairs"].as_array().unwrap().is_empty(), "expected 0 repairs: {}", chk);
+        let (ok_r, run) = run_dado(&["run", &lv_s]);
+        assert!(ok_r, "local or/and/len run failed: {}", run);
+        assert_eq!(run["out"]["b"], true);
+        assert_eq!(run["out"]["n"], 15);
+    }
+
+    // ---------------- P1-6 & P2-1: empty `cap` & nameless `cell`/`wire` emit SYN002 ----------------
+    {
+        let empty_cap = tmp.path().join("empty_cap.dado");
+        std::fs::write(
+            &empty_cap,
+            "cell c {\n  cap\n  in  { x: int }\n  out { y: int }\n  run { { y: x } }\n}\n",
+        )
+        .unwrap();
+        let empty_cap_s = empty_cap.to_string_lossy().to_string();
+        let (ok, res) = run_dado(&["check", &empty_cap_s]);
+        assert!(!ok, "empty cap must fail: {}", res);
+        assert_eq!(res["diagnostics"][0]["code"], "SYN002");
+
+        for (fname, src) in [
+            ("nameless_cell.dado", "cell {\n  run { {} }\n}\n"),
+            ("nameless_wire.dado", "wire {\n  {}\n}\n"),
+        ] {
+            let np = tmp.path().join(fname);
+            std::fs::write(&np, src).unwrap();
+            let ns = np.to_string_lossy().to_string();
+            let (ok, res) = run_dado(&["check", &ns]);
+            assert!(!ok, "{} must fail: {}", fname, res);
+            assert_eq!(res["diagnostics"][0]["code"], "SYN002", "{}: {}", fname, res);
+        }
+    }
+
+    // ---------------- P2-2: sidecar allows contextual keyword op names (`run`, `out`, `cap`, `cell`, `wire`) ----------------
+    {
+        use dado_cli::runtime::{SidecarManifest, SidecarOpManifest, validate_sidecar_manifest};
+        use dado_lang::abi::EffectTag;
+        let ops: Vec<SidecarOpManifest> = ["run", "out", "cap", "cell", "wire"]
+            .into_iter()
+            .map(|op_name| SidecarOpManifest {
+                op: op_name.into(),
+                cap: Some("custom.exec".into()),
+                effect: EffectTag::Exec,
+                params: vec!["input".into()],
+                optional_params: vec![],
+                pipe_param: Some("input".into()),
+                fallible: true,
+                sig_doc: format!("custom.{}(input: str) -> str!", op_name),
+                timeout_ms: Some(5000),
+            })
+            .collect();
+        let manifest = SidecarManifest { pack: "custom".into(), ops };
+        let validated = validate_sidecar_manifest(&manifest, Some("custom"));
+        assert!(validated.is_ok(), "sidecar must allow contextual keyword ops: {:?}", validated);
+        assert_eq!(validated.unwrap().len(), 5);
+    }
+}
+
+#[test]
+fn test_v07_perceus_liveness_move_local_and_cow_reduction() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Exhaustive control-flow liveness torture test:
+    //    while/for loops, nested if/else, match (string table + enum + some/ok),
+    //    short-circuit &&/||/??, error fallback !? (nested + propagated ?),
+    //    closure capture before/after use, duplicate args, early ret, and UTF-8 txt.slice cache.
+    let liveness_src = tmp.path().join("liveness.dado");
+    std::fs::write(
+        &liveness_src,
+        r#"
+type BoxVal = enum(Num(int) | Pair({ a: list<int>, b: str }) | Empty)
+
+fn fail_if_pos(xs: list<int>) -> int! {
+  if xs.len > 0 { err("BOOM", "non-empty") } else { ok(0) }
+}
+
+fn sum_pair(a: list<int>, b: list<int>) -> int {
+  a.len + b.len
+}
+
+fn tiny_tag(x: int) -> str {
+  if x < 0 { ret "neg" }
+  if x == 0 { ret "zero" }
+  if x < 10 { ret "small" }
+  if x < 100 { ret "med" }
+  "big"
+}
+
+cell torture {
+  in {}
+  out {
+    while_sum: int,
+    for_sum: int,
+    if_res: int,
+    match_res: int,
+    short_ok: bool,
+    coal_res: int,
+    err_fb_res: int,
+    nested_fb_res: int,
+    closure_res: int,
+    dup_res: int,
+    inline_res: str,
+    utf8_ok: bool
+  }
+  run {
+    let shared = [10, 20, 30]
+    let rec = { nums: [1, 2, 3], tag: "ok" }
+
+    // while loop repeatedly reads outer `shared` and `rec`
+    let mut wi = 0
+    let mut while_sum = 0
+    while wi < 3 {
+      while_sum = while_sum + shared[wi] + rec.nums[wi]
+      wi = wi + 1
+    }
+
+    // for loop repeatedly reads outer `shared` and `rec.nums`
+    let mut for_sum = 0
+    for k in [0, 1, 2] {
+      for_sum = for_sum + shared[k] + rec.nums.len
+    }
+
+    // nested if/else reading same outer variable, plus read AFTER if
+    let branch_val = if while_sum > 0 {
+      if for_sum > 0 { shared[0] } else { shared[1] }
+    } else {
+      shared[2]
+    }
+    let if_res = branch_val + shared.len
+
+    // match arms (string jump table + tagged enum + some) reading outer `shared`
+    let tag_s = rec.tag
+    let m1 = match tag_s {
+      "a" => shared[0],
+      "b" => shared[1],
+      "ok" => shared[2],
+      _ => 0
+    }
+    let bv = BoxVal.Pair({ a: shared, b: "hi" })
+    let m2 = match bv {
+      BoxVal.Num(n) => n,
+      BoxVal.Pair(p) => p.a.len + shared[0],
+      BoxVal.Empty => 0
+    }
+    let opt: int? = 7
+    let m3 = match opt {
+      some(v) => v + shared.len,
+      none => 0
+    }
+    let match_res = m1 + m2 + m3
+
+    // short-circuit &&, ||, ?? reading outer variable on both sides and after
+    let short_ok = (shared.len == 3 && shared[2] == 30) || (shared[0] == 99)
+    let maybe_none: int? = none
+    let coal_res = (maybe_none ?? shared[1]) + shared[0]
+
+    // error fallback `!?`: `fail_if_pos(shared)?` propagates error AFTER reading `shared`,
+    // handler MUST still find `shared` intact!
+    let err_fb_res = (fail_if_pos(shared)?) !? (shared[0] + shared[1] + shared[2])
+    let nested_fb_res = ((fail_if_pos(shared)?) !? (fail_if_pos(shared)?)) !? (shared.len * 100 + rec.nums[2])
+
+    // closure capture before AND after reading `shared`
+    let pre = shared[0]
+    let f = x => shared[1] + shared[2] + x
+    let post = shared[0]
+    let closure_res = f(pre + post)
+
+    // same local passed twice in one call
+    let dup_res = sum_pair(shared, shared)
+
+    // inlined 4-if pure leaf fn with early `ret`
+    let inline_res = tiny_tag(-1) + ":" + tiny_tag(0) + ":" + tiny_tag(5) + ":" + tiny_tag(42) + ":" + tiny_tag(500)
+
+    // UTF-8 txt.slice cache (>= 64 bytes with multi-byte chars, forward + backward + overlapping)
+    let u = "0123456789—é中🚀abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789—é中🚀"
+    let s1 = txt.slice(text: u, start: 10, end: 14)
+    let s2 = txt.slice(text: u, start: 14, end: 18)
+    let s3 = txt.slice(text: u, start: 10, end: 14)
+    let s4 = txt.slice(text: u, start: 76, end: 80)
+    let utf8_ok = s1 == "—é中🚀" && s2 == "abcd" && s3 == "—é中🚀" && s4 == "—é中🚀"
+
+    { while_sum:, for_sum:, if_res:, match_res:, short_ok:, coal_res:, err_fb_res:, nested_fb_res:, closure_res:, dup_res:, inline_res:, utf8_ok: }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let (ok, res) = run_dado(&["run", &liveness_src.to_string_lossy()]);
+    assert!(ok, "liveness torture test failed: {}", res);
+    let out = &res["out"];
+    assert_eq!(out["while_sum"], 66); // (10+1)+(20+2)+(30+3)
+    assert_eq!(out["for_sum"], 69); // (10+3)+(20+3)+(30+3)
+    assert_eq!(out["if_res"], 13); // 10 + 3
+    assert_eq!(out["match_res"], 53); // 30 + (3+10) + (7+3)
+    assert_eq!(out["short_ok"], true);
+    assert_eq!(out["coal_res"], 30); // 20 + 10
+    assert_eq!(out["err_fb_res"], 60); // 10+20+30
+    assert_eq!(out["nested_fb_res"], 303); // 3*100 + 3
+    assert_eq!(out["closure_res"], 70); // 20+30+(10+10)
+    assert_eq!(out["dup_res"], 6); // 3+3
+    assert_eq!(out["inline_res"], "neg:zero:small:med:big");
+    assert_eq!(out["utf8_ok"], true);
+
+    // 2. Perceus-lite zero-copy COW reduction proof:
+    //    Linearly passing list/record through pure functions and `let mut a = xs; a.push(...)`
+    //    MUST achieve `cow_list_clones == 0` and `cow_record_clones == 0`!
+    let cow_zero_src = tmp.path().join("cow_zero.dado");
+    std::fs::write(
+        &cow_zero_src,
+        r#"
+fn append_one(xs: list<int>, v: int) -> list<int> {
+  let mut a = xs
+  a.push(v)
+  a
+}
+
+fn wrap_append(r: { items: list<int>, count: int }, v: int) -> { items: list<int>, count: int } {
+  let mut items = r.items
+  items.push(v)
+  { items:, count: items.len }
+}
+
+cell zero_cow {
+  in {}
+  out { len1: int, len2: int, last2: int }
+  run {
+    let mut xs: list<int> = []
+    let mut i = 0
+    while i < 50 {
+      xs = append_one(xs, i)
+      i = i + 1
+    }
+    let len1 = xs.len
+
+    let mut box_r = { items: xs, count: len1 }
+    let mut j = 0
+    while j < 50 {
+      box_r = wrap_append(box_r, j + 100)
+      j = j + 1
+    }
+    let len2 = box_r.items.len
+    let last2 = box_r.items[len2 - 1]
+    { len1:, len2:, last2: }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let (ok, cow_res) = run_dado(&["run", &cow_zero_src.to_string_lossy(), "--profile"]);
+    assert!(ok, "zero_cow run failed: {}", cow_res);
+    assert_eq!(cow_res["out"]["len1"], 50);
+    assert_eq!(cow_res["out"]["len2"], 100);
+    assert_eq!(cow_res["out"]["last2"], 149);
+    assert_eq!(
+        cow_res["profile"]["cow_list_clones"], 0,
+        "Perceus-lite MoveLocal/MoveLocalField should eliminate all avoidable list COW clones: {}",
+        cow_res["profile"]
+    );
+    assert_eq!(
+        cow_res["profile"]["cow_record_clones"], 0,
+        "Perceus-lite should have 0 record COW clones: {}",
+        cow_res["profile"]
+    );
+
+    // 3. True shared snapshot MUST still preserve COW isolation (never mutate aliased snapshot!)
+    let cow_shared_src = tmp.path().join("cow_shared.dado");
+    std::fs::write(
+        &cow_shared_src,
+        r#"
+cell shared_cow {
+  in {}
+  out { snap_len: int, cur_len: int }
+  run {
+    let mut xs = [1, 2, 3]
+    let snap = xs
+    xs.push(4)
+    { snap_len: snap.len, cur_len: xs.len }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok, sh_res) = run_dado(&["run", &cow_shared_src.to_string_lossy(), "--profile"]);
+    assert!(ok, "shared_cow run failed: {}", sh_res);
+    assert_eq!(sh_res["out"]["snap_len"], 3);
+    assert_eq!(sh_res["out"]["cur_len"], 4);
+    assert!(
+        sh_res["profile"]["cow_list_clones"].as_u64().unwrap_or(0) >= 1,
+        "aliased mutation must trigger COW clone: {}",
+        sh_res["profile"]
+    );
+
+    // 4. `dado trace` snapshot integrity: MoveLocal MUST be disabled when tracing so `a` stays visible!
+    let trace_src = tmp.path().join("trace_keep.dado");
+    std::fs::write(
+        &trace_src,
+        r#"
+cell trace_keep {
+  in {}
+  out { n: int }
+  run {
+    let a = [1, 2, 3]
+    let mut b = a
+    b.push(4)
+    { n: b.len }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok, tr_res) = run_dado(&["trace", &trace_src.to_string_lossy(), "--line", "9"]);
+    assert!(ok, "dado trace --line 9 failed: {}", tr_res);
+    let bp = tr_res["events"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|e| e["kind"] == "breakpoint"))
+        .expect("expected breakpoint trace event on line 9");
+    assert_eq!(
+        bp["val"]["a"],
+        serde_json::json!([1, 2, 3]),
+        "dado trace breakpoint must retain local 'a' intact after last use (MoveLocal disabled under trace): {}",
+        tr_res
+    );
+}
+
+#[test]
+fn test_v07_audit_regression_fixes() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. P1-1: Leaf fn inliner MUST respect local shadowing of pack/TaggedEnum names
+    //    so `RuntimeScope::PureFn` isolation (`ISO001`) is identically enforced under `dado run` and `dado trace`.
+    let shadow_src = tmp.path().join("p1_1_pack_shadow_iso.dado");
+    std::fs::write(
+        &shadow_src,
+        r#"
+cell worker {
+  in { x: int }
+  out { y: int }
+  run { { y: x + 1 } }
+}
+
+fn run_cb(cb: any) -> any {
+  let txt = { trim: cb }
+  txt.trim(1)
+}
+
+wire entry {
+  in {}
+  out { res: any }
+  run {
+    let cb = x => worker(x: x)
+    { res: run_cb(cb) }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let shadow_s = shadow_src.to_string_lossy().to_string();
+    let (ok_run, run_v) = run_dado(&["run", &shadow_s]);
+    assert!(!ok_run, "dado run must reject cell call inside shadowed pure fn: {}", run_v);
+    assert_eq!(
+        run_v["code"], "ISO001",
+        "dado run must report ISO001 when pure fn invokes cell closure via shadowed pack name: {}",
+        run_v
+    );
+    let (ok_tr, tr_v) = run_dado(&["trace", &shadow_s]);
+    assert!(!ok_tr, "dado trace must reject cell call inside shadowed pure fn: {}", tr_v);
+    assert_eq!(
+        tr_v["fault"]["code"], "ISO001",
+        "dado trace must identically report ISO001: {}",
+        tr_v
+    );
+
+    // 2. P1-2: `Op::CallFnMapped` must not move-clobber shared `src_idx` on duplicate parameter names.
+    let dup_param_src = tmp.path().join("p1_2_dup_param_named.dado");
+    std::fs::write(
+        &dup_param_src,
+        r#"
+fn f(a: int, a: int) -> int { a }
+
+cell main {
+  in {}
+  out { v: int }
+  run { { v: f(a: 42) } }
+}
+"#,
+    )
+    .unwrap();
+    let (ok_dup, dup_v) = run_dado(&["run", &dup_param_src.to_string_lossy()]);
+    assert!(ok_dup, "named call to fn with duplicate param names must succeed: {}", dup_v);
+    assert_eq!(dup_v["out"]["v"], 42, "expected f(a: 42) == 42, got: {}", dup_v);
+
+    // 3. P2-1: `Op::MoveLocalField` cold fault paths MUST restore local slot so `FaultSnapshot.locals`
+    //    displays the actual value (not `null`) for unique Rc FLD002, shared Rc FLD002, and FLD003.
+    let move_fld_src = tmp.path().join("p2_1_move_local_field_fault.dado");
+    std::fs::write(
+        &move_fld_src,
+        r#"
+cell main {
+  in {}
+  out { v: any }
+  run {
+    let rec: any = { a: 1, b: "ok" }
+    { v: rec.missing }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok_fld, fld_v) = run_dado(&["run", &move_fld_src.to_string_lossy()]);
+    assert!(!ok_fld, "missing field access must fault FLD002: {}", fld_v);
+    assert_eq!(fld_v["code"], "FLD002", "expected FLD002 fault: {}", fld_v);
+    assert_eq!(
+        fld_v["locals"]["rec"],
+        serde_json::json!({ "a": 1, "b": "ok" }),
+        "FaultSnapshot.locals must preserve real record value instead of null: {}",
+        fld_v
+    );
+
+    let move_fld_shared_src = tmp.path().join("p2_1_move_local_field_shared_fault.dado");
+    std::fs::write(
+        &move_fld_shared_src,
+        r#"
+cell main {
+  in {}
+  out { v: any }
+  run {
+    let rec: any = { a: 1 }
+    let keep = rec
+    { v: [rec.missing, keep] }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok_flds, flds_v) = run_dado(&["run", &move_fld_shared_src.to_string_lossy()]);
+    assert!(!ok_flds && flds_v["code"] == "FLD002", "expected shared FLD002: {}", flds_v);
+    assert_eq!(
+        flds_v["locals"]["rec"],
+        serde_json::json!({ "a": 1 }),
+        "FaultSnapshot.locals must preserve shared record value: {}",
+        flds_v
+    );
+
+    let move_fld_ty_src = tmp.path().join("p2_1_move_local_field_fld003.dado");
+    std::fs::write(
+        &move_fld_ty_src,
+        r#"
+cell main {
+  in {}
+  out { v: any }
+  run {
+    let num: any = 123
+    { v: num.nope }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok_fld3, fld3_v) = run_dado(&["run", &move_fld_ty_src.to_string_lossy()]);
+    assert!(!ok_fld3 && fld3_v["code"] == "FLD003", "expected FLD003: {}", fld3_v);
+    assert_eq!(
+        fld3_v["locals"]["num"],
+        serde_json::json!(123),
+        "FaultSnapshot.locals must preserve non-record local value on FLD003: {}",
+        fld3_v
+    );
+}

@@ -1,0 +1,2101 @@
+type Span = { line: int, col: int, offset: int, len: int }
+type Diag = { code: str, file: str, line: int, col: int?, offset: int?, len: int?, msg: str }
+type RepairReceipt = { kind: str, file: str, line: int, from: str, to: str }
+type VarInfo = { ty: any, mutable: bool }
+type ScopeLookup = { info: VarInfo, depth: int }
+type Side = { caps: map<str, bool>, units: list<str>, diags: list<Diag>, repairs: list<RepairReceipt>, rets: list<any>, rewrites: map<str, str> }
+type CheckRes = { ty: any, caps: map<str, bool>, units: list<str>, diags: list<Diag>, repairs: list<RepairReceipt>, rets: list<any>, rewrites: map<str, str> }
+type PathIndices = { idx_tys: list<any>, side: Side }
+type PathTyRes = { ty: any, side: Side }
+type CheckSummary = { modules: int, uses: int, types: list<str>, fns: list<str>, cells: list<str>, wires: list<str>, caps: list<str>, edges: list<str> }
+type CheckOut = { ok: bool, diags: list<Diag>, repairs: list<RepairReceipt>, modules: any, summary: CheckSummary }
+
+fn is_reserved_field(name: str) -> bool {
+  match name {
+    "help" => true,
+    "schema" => true,
+    "format" => true,
+    "max_chars" => true,
+    "write_fix" => true,
+    "profile" => true,
+    "frontend" => true,
+    _ => false
+  }
+}
+
+fn is_pure_builtin(name: str) -> bool {
+  match name {
+    "ok" => true,
+    "str" => true,
+    "int" => true,
+    "float" => true,
+    "map" => true,
+    "flat_map" => true,
+    "filter_map" => true,
+    "filter" => true,
+    "take" => true,
+    "skip" => true,
+    "slice" => true,
+    "reverse" => true,
+    "unique" => true,
+    "sum" => true,
+    "sort_by" => true,
+    "fold" => true,
+    "any" => true,
+    "all" => true,
+    "find" => true,
+    "group_by" => true,
+    "keys" => true,
+    "values" => true,
+    "entries" => true,
+    _ => false
+  }
+}
+
+fn all_pure_builtins() -> list<str> {
+  ["ok", "str", "int", "float", "map", "flat_map", "filter_map", "filter", "take", "skip", "slice", "reverse", "unique", "sum", "sort_by", "fold", "any", "all", "find", "group_by", "keys", "values", "entries"]
+}
+
+fn is_known_std_pack(pack: str) -> bool {
+  match pack {
+    "fs" => true,
+    "txt" => true,
+    "data" => true,
+    "bytes" => true,
+    "path" => true,
+    "env" => true,
+    "time" => true,
+    "exec" => true,
+    _ => false
+  }
+}
+
+fn is_known_std_op(pack: str, op: str) -> bool {
+  if pack == "fs" {
+    ret match op {
+      "find" => true,
+      "read" => true,
+      "exists" => true,
+      "stat" => true,
+      "write" => true,
+      "append" => true,
+      "mkdir" => true,
+      "move" => true,
+      "del" => true,
+      "read_bytes" => true,
+      "write_bytes" => true,
+      _ => false
+    }
+  }
+  if pack == "txt" {
+    ret match op {
+      "contains" => true,
+      "count" => true,
+      "replace" => true,
+      "split" => true,
+      "join" => true,
+      "trim" => true,
+      "lower" => true,
+      "upper" => true,
+      "lines" => true,
+      "words" => true,
+      "starts_with" => true,
+      "ends_with" => true,
+      "regex_find" => true,
+      "regex_replace" => true,
+      "chars" => true,
+      "slice" => true,
+      "index_of" => true,
+      "char_code" => true,
+      "from_char_code" => true,
+      _ => false
+    }
+  }
+  if pack == "data" {
+    ret match op {
+      "from_json" => true,
+      "to_json" => true,
+      "from_toml" => true,
+      "to_toml" => true,
+      "from_csv" => true,
+      "to_csv" => true,
+      "hash" => true,
+      _ => false
+    }
+  }
+  if pack == "bytes" {
+    ret match op {
+      "empty" => true,
+      "alloc" => true,
+      "from_str" => true,
+      "to_str" => true,
+      "from_list" => true,
+      "to_list" => true,
+      "from_hex" => true,
+      "to_hex" => true,
+      "from_base64" => true,
+      "to_base64" => true,
+      "slice" => true,
+      "concat" => true,
+      "index_of" => true,
+      "hash" => true,
+      "read_int" => true,
+      "from_int" => true,
+      _ => false
+    }
+  }
+  if pack == "path" {
+    ret match op {
+      "join" => true,
+      "dir" => true,
+      "name" => true,
+      "stem" => true,
+      "ext" => true,
+      _ => false
+    }
+  }
+  if pack == "env" {
+    ret match op {
+      "get" => true,
+      "cwd" => true,
+      "os" => true,
+      _ => false
+    }
+  }
+  if pack == "time" {
+    ret match op {
+      "now" => true,
+      "unix_ms" => true,
+      _ => false
+    }
+  }
+  if pack == "exec" {
+    ret op == "run"
+  }
+  false
+}
+
+fn cap_required_for(pack: str, op: str) -> str? {
+  if pack == "fs" {
+    ret match op {
+      "find" => "fs.read",
+      "read" => "fs.read",
+      "exists" => "fs.read",
+      "stat" => "fs.read",
+      "write" => "fs.write",
+      "append" => "fs.write",
+      "mkdir" => "fs.write",
+      "move" => "fs.write",
+      "del" => "fs.del",
+      "read_bytes" => "fs.read",
+      "write_bytes" => "fs.write",
+      _ => none
+    }
+  }
+  if pack == "exec" {
+    ret "exec"
+  }
+  if pack == "env" {
+    ret "env.read"
+  }
+  if pack == "time" {
+    ret "time"
+  }
+  none
+}
+
+fn is_known_pack(pack: str, extra_packs: any) -> bool {
+  if is_known_std_pack(pack) {
+    ret true
+  }
+  if (extra_packs != none) && (extra_packs[pack] != none) {
+    ret true
+  }
+  false
+}
+
+fn is_known_op(pack: str, op: str, extra_packs: any) -> bool {
+  if is_known_std_pack(pack) {
+    ret is_known_std_op(pack, op)
+  }
+  if extra_packs != none {
+    let pm = extra_packs[pack]
+    if (pm != none) && (pm[op] != none) {
+      ret true
+    }
+  }
+  false
+}
+
+fn std_ops_for_pack(pack: str) -> list<str> {
+  if pack == "fs" {
+    ret ["find", "read", "exists", "stat", "write", "append", "mkdir", "move", "del", "read_bytes", "write_bytes"]
+  }
+  if pack == "txt" {
+    ret ["contains", "count", "replace", "split", "join", "trim", "lower", "upper", "lines", "words", "starts_with", "ends_with", "regex_find", "regex_replace", "chars", "slice", "index_of", "char_code", "from_char_code"]
+  }
+  if pack == "data" {
+    ret ["from_json", "to_json", "from_toml", "to_toml", "from_csv", "to_csv", "hash"]
+  }
+  if pack == "bytes" {
+    ret ["empty", "alloc", "from_str", "to_str", "from_list", "to_list", "from_hex", "to_hex", "from_base64", "to_base64", "slice", "concat", "index_of", "hash", "read_int", "from_int"]
+  }
+  if pack == "path" {
+    ret ["join", "dir", "name", "stem", "ext"]
+  }
+  if pack == "env" {
+    ret ["get", "cwd", "os"]
+  }
+  if pack == "time" {
+    ret ["now", "unix_ms"]
+  }
+  if pack == "exec" {
+    ret ["run"]
+  }
+  []
+}
+
+fn known_ops_for_pack(pack: str, extra_packs: any) -> list<str> {
+  if is_known_std_pack(pack) {
+    ret std_ops_for_pack(pack)
+  }
+  if (extra_packs != none) && (extra_packs[pack] != none) {
+    ret keys(extra_packs[pack])
+  }
+  []
+}
+
+fn lookup_std_synonym(pack: str, op: str) -> str? {
+  if pack == "fs" {
+    ret match op {
+      "remove" => "del",
+      "rm" => "del",
+      "unlink" => "del",
+      "delete" => "del",
+      "ls" => "find",
+      "glob" => "find",
+      "list" => "find",
+      "mv" => "move",
+      "rename" => "move",
+      "read_text" => "read",
+      "read_file" => "read",
+      "write_text" => "write",
+      "write_file" => "write",
+      _ => none
+    }
+  }
+  if pack == "txt" {
+    ret match op {
+      "includes" => "contains",
+      "replace_all" => "replace",
+      "to_lower" => "lower",
+      "lowercase" => "lower",
+      "to_upper" => "upper",
+      "uppercase" => "upper",
+      "strip" => "trim",
+      _ => none
+    }
+  }
+  if pack == "data" {
+    ret match op {
+      "parse_json" => "from_json",
+      "json_parse" => "from_json",
+      "stringify" => "to_json",
+      "json_stringify" => "to_json",
+      _ => none
+    }
+  }
+  if pack == "path" {
+    ret match op {
+      "dirname" => "dir",
+      "parent" => "dir",
+      "basename" => "name",
+      "filename" => "name",
+      _ => none
+    }
+  }
+  none
+}
+
+fn cap_required_for_any(pack: str, op: str, extra_packs: any) -> str? {
+  if is_known_std_pack(pack) {
+    ret cap_required_for(pack, op)
+  }
+  if extra_packs != none {
+    let pm = extra_packs[pack]
+    if pm != none {
+      let info = pm[op]
+      if info != none {
+        ret info.cap
+      }
+    }
+  }
+  none
+}
+
+fn cap_satisfies(declared: str, req: str) -> bool {
+  (declared == req) || txt.starts_with(text: req, prefix: declared + ".")
+}
+
+fn std_op_sig(pack: str, op: str, type_arg: any) -> any {
+  if pack == "fs" {
+    if op == "find" {
+      ret { params: { dir: "Path", glob: "Str", exclude_dirs: { Optional: { List: "Str" } } }, req: ["dir", "glob"], pipe: "dir", ret_ty: { Fallible: { List: "Path" } } }
+    }
+    if op == "read" {
+      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: { Fallible: "Str" } }
+    }
+    if op == "exists" {
+      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: "Bool" }
+    }
+    if op == "stat" {
+      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: { Fallible: { Record: { size: "Int", is_dir: "Bool", exists: "Bool" } } } }
+    }
+    if (op == "write") || (op == "append") {
+      ret { params: { path: "Path", text: "Str" }, req: ["path", "text"], pipe: none, ret_ty: { Fallible: { Record: { path: "Path", bytes: "Int" } } } }
+    }
+    if (op == "mkdir") || (op == "del") {
+      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: { Fallible: "Bool" } }
+    }
+    if op == "move" {
+      ret { params: { from: "Path", to: "Path" }, req: ["from", "to"], pipe: none, ret_ty: { Fallible: "Bool" } }
+    }
+    if op == "read_bytes" {
+      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: { Fallible: "Bytes" } }
+    }
+    if op == "write_bytes" {
+      ret { params: { path: "Path", data: "Bytes" }, req: ["path", "data"], pipe: none, ret_ty: { Fallible: { Record: { path: "Path", bytes: "Int" } } } }
+    }
+  }
+  if pack == "txt" {
+    if op == "contains" {
+      ret { params: { text: "Str", sub: "Str" }, req: ["text", "sub"], pipe: "text", ret_ty: "Bool" }
+    }
+    if (op == "count") || (op == "index_of") {
+      ret { params: { text: "Str", sub: "Str" }, req: ["text", "sub"], pipe: "text", ret_ty: "Int" }
+    }
+    if op == "replace" {
+      ret { params: { text: "Str", from: "Str", to: "Str" }, req: ["text", "from", "to"], pipe: "text", ret_ty: "Str" }
+    }
+    if op == "split" {
+      ret { params: { text: "Str", sep: "Str" }, req: ["text", "sep"], pipe: "text", ret_ty: { List: "Str" } }
+    }
+    if op == "join" {
+      ret { params: { items: { List: "Str" }, sep: "Str" }, req: ["items", "sep"], pipe: "items", ret_ty: "Str" }
+    }
+    if ((op == "trim") || (op == "lower")) || (op == "upper") {
+      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: "Str" }
+    }
+    if ((op == "lines") || (op == "words")) || (op == "chars") {
+      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { List: "Str" } }
+    }
+    if op == "starts_with" {
+      ret { params: { text: "Str", prefix: "Str" }, req: ["text", "prefix"], pipe: "text", ret_ty: "Bool" }
+    }
+    if op == "ends_with" {
+      ret { params: { text: "Str", suffix: "Str" }, req: ["text", "suffix"], pipe: "text", ret_ty: "Bool" }
+    }
+    if op == "regex_find" {
+      ret { params: { text: "Str", pattern: "Str" }, req: ["text", "pattern"], pipe: "text", ret_ty: { Fallible: { List: "Str" } } }
+    }
+    if op == "regex_replace" {
+      ret { params: { text: "Str", pattern: "Str", to: "Str" }, req: ["text", "pattern", "to"], pipe: "text", ret_ty: { Fallible: "Str" } }
+    }
+    if op == "slice" {
+      ret { params: { text: "Str", start: "Int", end: { Optional: "Int" } }, req: ["text", "start"], pipe: "text", ret_ty: "Str" }
+    }
+    if op == "char_code" {
+      ret { params: { ch: "Str" }, req: ["ch"], pipe: "ch", ret_ty: "Int" }
+    }
+    if op == "from_char_code" {
+      ret { params: { code: "Int" }, req: ["code"], pipe: "code", ret_ty: { Fallible: "Str" } }
+    }
+  }
+  if pack == "data" {
+    if op == "from_json" {
+      let inner = if type_arg != none {
+        type_arg
+      } else {
+        "Any"
+      }
+      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: inner } }
+    }
+    if op == "to_json" {
+      ret { params: { value: "Any", pretty: { Optional: "Bool" } }, req: ["value"], pipe: "value", ret_ty: { Fallible: "Str" } }
+    }
+    if op == "from_toml" {
+      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: "Any" } }
+    }
+    if op == "to_toml" {
+      ret { params: { value: "Any" }, req: ["value"], pipe: "value", ret_ty: { Fallible: "Str" } }
+    }
+    if op == "from_csv" {
+      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: { List: { Map: ["Str", "Any"] } } } }
+    }
+    if op == "to_csv" {
+      ret { params: { rows: { List: { Map: ["Str", "Any"] } } }, req: ["rows"], pipe: "rows", ret_ty: { Fallible: "Str" } }
+    }
+    if op == "hash" {
+      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: "Str" }
+    }
+  }
+  if pack == "bytes" {
+    if op == "empty" {
+      ret { params: {}, req: [], pipe: none, ret_ty: "Bytes" }
+    }
+    if op == "alloc" {
+      ret { params: { len: "Int" }, req: ["len"], pipe: "len", ret_ty: { Fallible: "Bytes" } }
+    }
+    if op == "from_str" {
+      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: "Bytes" }
+    }
+    if op == "to_str" {
+      ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: { Fallible: "Str" } }
+    }
+    if op == "from_list" {
+      ret { params: { items: { List: "Int" } }, req: ["items"], pipe: "items", ret_ty: { Fallible: "Bytes" } }
+    }
+    if op == "to_list" {
+      ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: { List: "Int" } }
+    }
+    if op == "from_hex" {
+      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: "Bytes" } }
+    }
+    if op == "to_hex" {
+      ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: "Str" }
+    }
+    if op == "from_base64" {
+      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: "Bytes" } }
+    }
+    if op == "to_base64" {
+      ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: "Str" }
+    }
+    if op == "slice" {
+      ret { params: { data: "Bytes", start: "Int", end: { Optional: "Int" } }, req: ["data", "start"], pipe: "data", ret_ty: "Bytes" }
+    }
+    if op == "concat" {
+      ret { params: { items: { List: "Bytes" } }, req: ["items"], pipe: "items", ret_ty: "Bytes" }
+    }
+    if op == "index_of" {
+      ret { params: { data: "Bytes", sub: "Bytes" }, req: ["data", "sub"], pipe: "data", ret_ty: "Int" }
+    }
+    if op == "hash" {
+      ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: "Str" }
+    }
+    if op == "read_int" {
+      ret { params: { data: "Bytes", offset: "Int", width: "Int", signed: { Optional: "Bool" }, endian: { Optional: "Str" } }, req: ["data", "offset", "width"], pipe: "data", ret_ty: { Fallible: "Int" } }
+    }
+    if op == "from_int" {
+      ret { params: { value: "Int", width: "Int", endian: { Optional: "Str" } }, req: ["value", "width"], pipe: "value", ret_ty: { Fallible: "Bytes" } }
+    }
+  }
+  if (pack == "exec") && (op == "run") {
+    ret { params: { bin: "Str", args: { List: "Str" }, cwd: { Optional: "Path" }, timeout_ms: { Optional: "Int" }, env: { Optional: { Map: ["Str", "Str"] } } }, req: ["bin", "args"], pipe: none, ret_ty: { Fallible: { Record: { code: "Int", stdout: "Str", stderr: "Str" } } } }
+  }
+  if pack == "path" {
+    if op == "join" {
+      ret { params: { base: "Path", child: "Str" }, req: ["base", "child"], pipe: "base", ret_ty: "Path" }
+    }
+    if op == "dir" {
+      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: "Path" }
+    }
+    if ((op == "name") || (op == "stem")) || (op == "ext") {
+      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: "Str" }
+    }
+  }
+  if pack == "env" {
+    if op == "get" {
+      ret { params: { name: "Str" }, req: ["name"], pipe: "name", ret_ty: { Optional: "Str" } }
+    }
+    if op == "cwd" {
+      ret { params: {}, req: [], pipe: none, ret_ty: "Path" }
+    }
+    if op == "os" {
+      ret { params: {}, req: [], pipe: none, ret_ty: "Str" }
+    }
+  }
+  if pack == "time" {
+    if op == "now" {
+      ret { params: {}, req: [], pipe: none, ret_ty: "Str" }
+    }
+    if op == "unix_ms" {
+      ret { params: {}, req: [], pipe: none, ret_ty: "Int" }
+    }
+  }
+  none
+}
+
+fn extra_op_sig(pack: str, op: str, extra_packs: any) -> any {
+  if extra_packs == none {
+    ret none
+  }
+  let pm = extra_packs[pack]
+  if pm == none {
+    ret none
+  }
+  let info = pm[op]
+  if (info == none) || (info["params"] == none) {
+    ret none
+  }
+  let req = info["params"] ?? []
+  let opt = info["optional_params"] ?? []
+  let mut pmap = {}
+  for p in req {
+    pmap[str(p)] = "Any"
+  }
+  for p in opt {
+    pmap[str(p)] = "Any"
+  }
+  let rty = if info["fallible"] ?? false {
+    { Fallible: "Any" }
+  } else {
+    "Any"
+  }
+  { params: pmap, req: req, pipe: info["pipe_param"], ret_ty: rty }
+}
+
+fn edit_dist(a: str, b: str) -> int {
+  let ac = txt.chars(text: a)
+  let bc = txt.chars(text: b)
+  let al = ac.len
+  let bl = bc.len
+  let mut prev = []
+  let mut j = 0
+  while j <= bl {
+    prev.push(j)
+    j = j + 1
+  }
+  let mut i = 0
+  while i < al {
+    let mut curr = [i + 1]
+    j = 0
+    while j < bl {
+      let cost = if ac[i] == bc[j] {
+        0
+      } else {
+        1
+      }
+      let del_c = prev[j + 1] + 1
+      let ins_c = curr[j] + 1
+      let sub_c = prev[j] + cost
+      let mut best = del_c
+      if ins_c < best {
+        best = ins_c
+      }
+      if sub_c < best {
+        best = sub_c
+      }
+      curr.push(best)
+      j = j + 1
+    }
+    prev = curr
+    i = i + 1
+  }
+  prev[bl]
+}
+
+fn best_suggestion(needle: str, candidates: list<str>) -> str? {
+  let max_d = if needle.len <= 2 {
+    1
+  } else {
+    2
+  }
+  let mut best_d = 99
+  let mut best_s = ""
+  let mut found = false
+  for c in candidates {
+    if c == needle {
+      continue
+    }
+    let diff = if c.len > needle.len {
+      c.len - needle.len
+    } else {
+      needle.len - c.len
+    }
+    if diff > max_d {
+      continue
+    }
+    let d = edit_dist(needle, c)
+    if (d <= max_d) && ((!found || (d < best_d)) || ((d == best_d) && (c < best_s))) {
+      best_d = d
+      best_s = c
+      found = true
+    }
+  }
+  if found {
+    best_s
+  } else {
+    none
+  }
+}
+
+fn get_span(node: any) -> Span {
+  if node == none {
+    ret { line: 1, col: 1, offset: 0, len: 0 }
+  }
+  let sp = node["span"]
+  if sp == none {
+    ret { line: 1, col: 1, offset: 0, len: 0 }
+  }
+  { line: sp["line"] ?? 1, col: sp["col"] ?? 1, offset: sp["offset"] ?? 0, len: sp["len"] ?? 0 }
+}
+
+fn get_line(node: any) -> int {
+  get_span(node).line
+}
+
+fn mk_span_diag(code: str, file: str, sp: Span, msg: str) -> Diag {
+  { code: code, file: file, line: sp.line, col: sp.col, offset: sp.offset, len: sp.len, msg: msg }
+}
+
+fn canon_sym_key(mk: str, name: str) -> str {
+  f"{mk}::{name}"
+}
+
+fn short_sym_name(k: str) -> str {
+  if txt.index_of(text: k, sub: "::") < 0 {
+    ret k
+  }
+  let parts = txt.split(text: k, sep: "::")
+  parts[parts.len - 1]
+}
+
+fn make_tparam_set(tps: any) -> map<str, bool> {
+  let mut res: map<str, bool> = {}
+  for tp in tps ?? [] {
+    res[str(tp)] = true
+  }
+  res
+}
+
+fn qualify_ast_ty(t: any, type_scope: any, bound_tparams: any) -> any {
+  if (((((t == none) || (t == "Float")) || (t == "Bool")) || (t == "Bytes")) || (t == "Path")) || (t == "Any") {
+    ret t
+  }
+  let ks = keys(t)
+  if ks.len == 0 {
+    ret t
+  }
+  let tag = ks[0]
+  let v = t[tag]
+  if tag == "Named" {
+    let nm = str(v)
+    if (bound_tparams != none) && (bound_tparams[nm] ?? false) {
+      ret { TypeVar: nm }
+    }
+    let mapped = type_scope[nm]
+    ret { Named: if mapped != none {
+      mapped
+    } else {
+      nm
+    } }
+  }
+  if tag == "App" {
+    let nm = str(v[0])
+    let res_nm = if (bound_tparams != none) && (bound_tparams[nm] ?? false) {
+      nm
+    } else {
+      let mapped = type_scope[nm]
+      if mapped != none {
+        mapped
+      } else {
+        nm
+      }
+    }
+    let mut res_args = []
+    for a in v[1] {
+      res_args.push(qualify_ast_ty(a, type_scope, bound_tparams))
+    }
+    ret { App: [res_nm, res_args] }
+  }
+  if tag == "List" {
+    ret { List: qualify_ast_ty(v, type_scope, bound_tparams) }
+  }
+  if tag == "Optional" {
+    ret { Optional: qualify_ast_ty(v, type_scope, bound_tparams) }
+  }
+  if tag == "Fallible" {
+    ret { Fallible: qualify_ast_ty(v, type_scope, bound_tparams) }
+  }
+  if tag == "Map" {
+    ret { Map: [qualify_ast_ty(v[0], type_scope, bound_tparams), qualify_ast_ty(v[1], type_scope, bound_tparams)] }
+  }
+  if tag == "Record" {
+    let mut pairs = []
+    for pair in v {
+      pairs.push([pair[0], qualify_ast_ty(pair[1], type_scope, bound_tparams)])
+    }
+    ret { Record: pairs }
+  }
+  if tag == "TaggedEnum" {
+    let mut vs = []
+    for vr in v {
+      let pty = if vr.payload != none {
+        qualify_ast_ty(vr.payload, type_scope, bound_tparams)
+      } else {
+        none
+      }
+      vs.push({ name: vr.name, payload: pty })
+    }
+    ret { TaggedEnum: vs }
+  }
+  t
+}
+
+fn ast_to_ty_in_scope(t: any, type_scope: any, bound_tparams: any) -> any {
+  if (t == none) || (t == "Any") {
+    ret "Any"
+  }
+  if (((t == "Float") || (t == "Bool")) || (t == "Bytes")) || (t == "Path") {
+    ret t
+  }
+  let ks = keys(t)
+  if ks.len == 0 {
+    ret "Any"
+  }
+  let tag = ks[0]
+  let v = t[tag]
+  if tag == "Int" {
+    ret "Int"
+  }
+  if tag == "Str" {
+    ret "Str"
+  }
+  if tag == "Enum" {
+    ret { Enum: v }
+  }
+  if tag == "TaggedEnum" {
+    let mut vs = []
+    for vr in v {
+      let pty = if vr.payload != none {
+        ast_to_ty_in_scope(vr.payload, type_scope, bound_tparams)
+      } else {
+        none
+      }
+      vs.push({ name: str(vr.name), payload: pty })
+    }
+    ret { TaggedEnum: { name: none, variants: vs } }
+  }
+  if tag == "List" {
+    ret { List: ast_to_ty_in_scope(v, type_scope, bound_tparams) }
+  }
+  if tag == "Map" {
+    ret { Map: [ast_to_ty_in_scope(v[0], type_scope, bound_tparams), ast_to_ty_in_scope(v[1], type_scope, bound_tparams)] }
+  }
+  if tag == "Record" {
+    let mut fm = {}
+    for pair in v {
+      fm[pair[0]] = ast_to_ty_in_scope(pair[1], type_scope, bound_tparams)
+    }
+    ret { Record: fm }
+  }
+  if tag == "Named" {
+    let nm = str(v)
+    if (bound_tparams != none) && (bound_tparams[nm] ?? false) {
+      ret { TypeVar: nm }
+    }
+    let mapped = type_scope[nm]
+    ret { Named: if mapped != none {
+      mapped
+    } else {
+      nm
+    } }
+  }
+  if tag == "App" {
+    let nm = str(v[0])
+    if (bound_tparams != none) && (bound_tparams[nm] ?? false) {
+      ret "Any"
+    }
+    let mapped = type_scope[nm]
+    let ck = if mapped != none {
+      mapped
+    } else {
+      nm
+    }
+    let mut args = []
+    for a in v[1] {
+      args.push(ast_to_ty_in_scope(a, type_scope, bound_tparams))
+    }
+    ret { App: [ck, args] }
+  }
+  if tag == "Optional" {
+    ret { Optional: ast_to_ty_in_scope(v, type_scope, bound_tparams) }
+  }
+  if tag == "Fallible" {
+    ret { Fallible: ast_to_ty_in_scope(v, type_scope, bound_tparams) }
+  }
+  if tag == "Handle" {
+    ret { Handle: str(v) }
+  }
+  "Any"
+}
+
+fn ty_tag(t: any) -> str {
+  if t == none {
+    ret "Any"
+  }
+  if (((((((((t == "Never") || (t == "NoneLit")) || (t == "Any")) || (t == "Int")) || (t == "Float")) || (t == "Bool")) || (t == "Str")) || (t == "Bytes")) || (t == "Path")) || (t == "ErrObj") {
+    ret str(t)
+  }
+  let ks = keys(t)
+  if ks.len == 0 {
+    ret "Any"
+  }
+  ks[0]
+}
+
+fn ty_display(t: any) -> str {
+  let tag = ty_tag(t)
+  if tag == "Never" {
+    ret "never"
+  }
+  if tag == "NoneLit" {
+    ret "none"
+  }
+  if tag == "Any" {
+    ret "any"
+  }
+  if tag == "Int" {
+    ret "int"
+  }
+  if tag == "Float" {
+    ret "float"
+  }
+  if tag == "Bool" {
+    ret "bool"
+  }
+  if tag == "Str" {
+    ret "str"
+  }
+  if tag == "Bytes" {
+    ret "bytes"
+  }
+  if tag == "Path" {
+    ret "path"
+  }
+  if tag == "ErrObj" {
+    ret "err"
+  }
+  let v = t[tag]
+  if tag == "TypeVar" {
+    ret str(v)
+  }
+  if tag == "Named" {
+    ret short_sym_name(str(v))
+  }
+  if tag == "App" {
+    let short = short_sym_name(str(v[0]))
+    let mut parts = []
+    for a in v[1] {
+      parts.push(ty_display(a))
+    }
+    ret f"{short}<{txt.join(items: parts, sep: ",")}>"
+  }
+  if tag == "Enum" {
+    ret "enum(...)"
+  }
+  if tag == "TaggedEnum" {
+    if v.name != none {
+      let targs = v["type_args"] ?? []
+      if targs.len > 0 {
+        let mut ap = []
+        for a in targs {
+          ap.push(ty_display(a))
+        }
+        ret f"{short_sym_name(str(v.name))}<{txt.join(items: ap, sep: ",")}>"
+      }
+      ret short_sym_name(str(v.name))
+    }
+    let mut parts = []
+    for vr in v.variants {
+      if vr.payload != none {
+        parts.push(f"{vr.name}({ty_display(vr.payload)})")
+      } else {
+        parts.push(str(vr.name))
+      }
+    }
+    ret ("enum(" + txt.join(items: parts, sep: "|")) + ")"
+  }
+  if tag == "List" {
+    ret f"list<{ty_display(v)}>"
+  }
+  if tag == "Map" {
+    ret f"map<{ty_display(v[0])},{ty_display(v[1])}>"
+  }
+  if tag == "Optional" {
+    ret f"{ty_display(v)}?"
+  }
+  if tag == "Fallible" {
+    ret f"{ty_display(v)}!"
+  }
+  if tag == "Handle" {
+    ret f"handle<{v}>"
+  }
+  if tag == "Cont" {
+    ret f"cont({ty_display(v[0])} -> {ty_display(v[1])})"
+  }
+  if tag == "Record" {
+    let fks = keys(v)
+    let mut parts = []
+    for fk in fks {
+      parts.push(f"{fk}:{ty_display(v[fk])}")
+    }
+    ret ("{" + txt.join(items: parts, sep: ",")) + "}"
+  }
+  "any"
+}
+
+fn subst_ty(t: any, subst: any, depth: int) -> any {
+  if depth > 32 {
+    ret "Any"
+  }
+  let tag = ty_tag(t)
+  if ((((((((((((tag == "Never") || (tag == "NoneLit")) || (tag == "Any")) || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || (tag == "Str")) || (tag == "Bytes")) || (tag == "Path")) || (tag == "ErrObj")) || (tag == "Enum")) || (tag == "Named")) || (tag == "Handle") {
+    ret t
+  }
+  let v = t[tag]
+  if tag == "TypeVar" {
+    let nm = str(v)
+    if subst[nm] != none {
+      ret subst[nm]
+    }
+    ret t
+  }
+  if tag == "List" {
+    ret { List: subst_ty(v, subst, depth + 1) }
+  }
+  if tag == "Optional" {
+    ret { Optional: subst_ty(v, subst, depth + 1) }
+  }
+  if tag == "Fallible" {
+    ret { Fallible: subst_ty(v, subst, depth + 1) }
+  }
+  if tag == "Map" {
+    ret { Map: [subst_ty(v[0], subst, depth + 1), subst_ty(v[1], subst, depth + 1)] }
+  }
+  if tag == "Cont" {
+    ret { Cont: [subst_ty(v[0], subst, depth + 1), subst_ty(v[1], subst, depth + 1)] }
+  }
+  if tag == "Record" {
+    let mut fm = {}
+    for fk in keys(v) {
+      fm[fk] = subst_ty(v[fk], subst, depth + 1)
+    }
+    ret { Record: fm }
+  }
+  if tag == "App" {
+    let mut nargs = []
+    for a in v[1] {
+      nargs.push(subst_ty(a, subst, depth + 1))
+    }
+    ret { App: [v[0], nargs] }
+  }
+  if tag == "TaggedEnum" {
+    let mut nvs = []
+    for vr in v.variants {
+      let np = if vr.payload != none {
+        subst_ty(vr.payload, subst, depth + 1)
+      } else {
+        none
+      }
+      nvs.push({ name: vr.name, payload: np })
+    }
+    let otargs = v["type_args"]
+    if otargs != none {
+      let mut ntargs = []
+      for a in otargs {
+        ntargs.push(subst_ty(a, subst, depth + 1))
+      }
+      ret { TaggedEnum: { name: v.name, type_args: ntargs, variants: nvs } }
+    }
+    ret { TaggedEnum: { name: v.name, variants: nvs } }
+  }
+  t
+}
+
+fn ty_contains_typevar(t: any, depth: int) -> bool {
+  if depth > 32 {
+    ret false
+  }
+  let tag = ty_tag(t)
+  if tag == "TypeVar" {
+    ret true
+  }
+  if ((((((((((((tag == "Never") || (tag == "NoneLit")) || (tag == "Any")) || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || (tag == "Str")) || (tag == "Bytes")) || (tag == "Path")) || (tag == "ErrObj")) || (tag == "Enum")) || (tag == "Named")) || (tag == "Handle") {
+    ret false
+  }
+  let v = t[tag]
+  if ((tag == "List") || (tag == "Optional")) || (tag == "Fallible") {
+    ret ty_contains_typevar(v, depth + 1)
+  }
+  if (tag == "Map") || (tag == "Cont") {
+    ret ty_contains_typevar(v[0], depth + 1) || ty_contains_typevar(v[1], depth + 1)
+  }
+  if tag == "Record" {
+    for fk in keys(v) {
+      if ty_contains_typevar(v[fk], depth + 1) {
+        ret true
+      }
+    }
+    ret false
+  }
+  if tag == "App" {
+    for a in v[1] {
+      if ty_contains_typevar(a, depth + 1) {
+        ret true
+      }
+    }
+    ret false
+  }
+  if tag == "TaggedEnum" {
+    for vr in v.variants {
+      if (vr.payload != none) && ty_contains_typevar(vr.payload, depth + 1) {
+        ret true
+      }
+    }
+    let targs = v["type_args"] ?? []
+    for a in targs {
+      if ty_contains_typevar(a, depth + 1) {
+        ret true
+      }
+    }
+    ret false
+  }
+  false
+}
+
+fn ty_contains_handle(t: any, type_map: any, depth: int, visited: map<str, bool>) -> bool {
+  if depth > 64 {
+    ret false
+  }
+  let mut vis: map<str, bool> = visited
+  let mut stack: list<any> = [t]
+  let mut steps = 0
+  while (stack.len > 0) && (steps < 4096) {
+    steps = steps + 1
+    let cur_opt = stack.pop()
+    if cur_opt == none {
+      continue
+    }
+    let cur: any = cur_opt ?? "Any"
+    let raw_tag = ty_tag(cur)
+    if raw_tag == "Handle" {
+      ret true
+    }
+    if raw_tag == "Named" {
+      let nk = "N:" + str(cur["Named"])
+      if vis[nk] ?? false {
+        continue
+      }
+      vis[nk] = true
+    } else {
+      if raw_tag == "App" {
+        let app_v = cur["App"]
+        for a in app_v[1] {
+          stack.push(a)
+        }
+        let ak = "A:" + str(app_v[0])
+        if vis[ak] ?? false {
+          continue
+        }
+        vis[ak] = true
+      }
+    }
+    let rt = resolve_ty(cur, type_map)
+    let tag = ty_tag(rt)
+    if tag == "Handle" {
+      ret true
+    }
+    if ((((((((((((tag == "Never") || (tag == "NoneLit")) || (tag == "Any")) || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || (tag == "Str")) || (tag == "Bytes")) || (tag == "Path")) || (tag == "ErrObj")) || (tag == "Enum")) || (tag == "TypeVar")) || (tag == "Named") {
+      continue
+    }
+    let v = rt[tag]
+    if ((tag == "List") || (tag == "Optional")) || (tag == "Fallible") {
+      stack.push(v)
+      continue
+    }
+    if tag == "Map" {
+      stack.push(v[0])
+      stack.push(v[1])
+      continue
+    }
+    if tag == "Record" {
+      for fk in keys(v) {
+        stack.push(v[fk])
+      }
+      continue
+    }
+    if tag == "App" {
+      for a in v[1] {
+        stack.push(a)
+      }
+      continue
+    }
+    if tag == "TaggedEnum" {
+      let targs = v["type_args"] ?? []
+      for a in targs {
+        stack.push(a)
+      }
+      let mut te_key = ""
+      if (v["name"] != none) && (str(v["name"]) != "") {
+        te_key = "E:" + str(v["name"])
+      }
+      if te_key != "" {
+        if vis[te_key] ?? false {
+          continue
+        }
+        vis[te_key] = true
+      }
+      for vr in v.variants {
+        if vr.payload != none {
+          stack.push(vr.payload)
+        }
+      }
+      continue
+    }
+  }
+  false
+}
+
+fn ty_contains_cont(t: any, type_map: any, depth: int, visited: map<str, bool>) -> bool {
+  if depth > 64 {
+    ret false
+  }
+  let mut vis: map<str, bool> = visited
+  let mut stack: list<any> = [t]
+  let mut steps = 0
+  while (stack.len > 0) && (steps < 4096) {
+    steps = steps + 1
+    let cur_opt = stack.pop()
+    if cur_opt == none {
+      continue
+    }
+    let cur: any = cur_opt ?? "Any"
+    let raw_tag = ty_tag(cur)
+    if raw_tag == "Cont" {
+      ret true
+    }
+    if raw_tag == "Named" {
+      let nk = "N:" + str(cur["Named"])
+      if vis[nk] ?? false {
+        continue
+      }
+      vis[nk] = true
+    } else {
+      if raw_tag == "App" {
+        let app_v = cur["App"]
+        for a in app_v[1] {
+          stack.push(a)
+        }
+        let ak = "A:" + str(app_v[0])
+        if vis[ak] ?? false {
+          continue
+        }
+        vis[ak] = true
+      }
+    }
+    let rt = resolve_ty(cur, type_map)
+    let tag = ty_tag(rt)
+    if tag == "Cont" {
+      ret true
+    }
+    if (((((((((((((tag == "Never") || (tag == "NoneLit")) || (tag == "Any")) || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || (tag == "Str")) || (tag == "Bytes")) || (tag == "Path")) || (tag == "ErrObj")) || (tag == "Enum")) || (tag == "TypeVar")) || (tag == "Named")) || (tag == "Handle") {
+      continue
+    }
+    let v = rt[tag]
+    if ((tag == "List") || (tag == "Optional")) || (tag == "Fallible") {
+      stack.push(v)
+      continue
+    }
+    if tag == "Map" {
+      stack.push(v[0])
+      stack.push(v[1])
+      continue
+    }
+    if tag == "Record" {
+      for fk in keys(v) {
+        stack.push(v[fk])
+      }
+      continue
+    }
+    if tag == "App" {
+      for a in v[1] {
+        stack.push(a)
+      }
+      continue
+    }
+    if tag == "TaggedEnum" {
+      let targs = v["type_args"] ?? []
+      for a in targs {
+        stack.push(a)
+      }
+      let mut te_key = ""
+      if (v["name"] != none) && (str(v["name"]) != "") {
+        te_key = "E:" + str(v["name"])
+      }
+      if te_key != "" {
+        if vis[te_key] ?? false {
+          continue
+        }
+        vis[te_key] = true
+      }
+      for vr in v.variants {
+        if vr.payload != none {
+          stack.push(vr.payload)
+        }
+      }
+      continue
+    }
+  }
+  false
+}
+
+fn instantiate_app(ck: str, args: list<any>, type_map: any) -> any {
+  let def = type_map[ck]
+  if def == none {
+    ret "Any"
+  }
+  let tpm = type_map["$tparams"]
+  let tps = if tpm != none {
+    tpm[ck] ?? []
+  } else {
+    []
+  }
+  if (tps.len == 0) || (args.len != tps.len) {
+    ret "Any"
+  }
+  let mut subst = {}
+  let mut i = 0
+  while i < tps.len {
+    subst[str(tps[i])] = args[i]
+    i = i + 1
+  }
+  let inst = subst_ty(def, subst, 0)
+  if ty_tag(inst) == "TaggedEnum" {
+    let te = inst["TaggedEnum"]
+    ret { TaggedEnum: { name: te.name ?? ck, type_args: args, variants: te.variants } }
+  }
+  inst
+}
+
+fn resolve_ty(t: any, type_map: any) -> any {
+  let mut cur = t
+  let mut vis = {}
+  let mut steps = 0
+  while steps < 32 {
+    let ct = ty_tag(cur)
+    if ct == "Named" {
+      let nm = cur["Named"]
+      if vis[nm] ?? false {
+        ret "Any"
+      }
+      vis[nm] = true
+      let def = type_map[nm]
+      if def == none {
+        ret "Any"
+      }
+      cur = def
+      steps = steps + 1
+      continue
+    }
+    if ct == "App" {
+      let pair = cur["App"]
+      cur = instantiate_app(str(pair[0]), pair[1], type_map)
+      steps = steps + 1
+      continue
+    }
+    break
+  }
+  if steps >= 32 {
+    ret "Any"
+  }
+  cur
+}
+
+fn is_optional_ty(t: any, type_map: any) -> bool {
+  ty_tag(resolve_ty(t, type_map)) == "Optional"
+}
+
+fn is_num_or_any(tag: str) -> bool {
+  (((tag == "Int") || (tag == "Float")) || (tag == "Any")) || (tag == "Never")
+}
+
+fn is_str_like_or_any(tag: str) -> bool {
+  ((((tag == "Str") || (tag == "Path")) || (tag == "Enum")) || (tag == "Any")) || (tag == "Never")
+}
+
+fn is_bool_or_any(tag: str) -> bool {
+  ((tag == "Bool") || (tag == "Any")) || (tag == "Never")
+}
+
+fn is_int_or_any(tag: str) -> bool {
+  ((tag == "Int") || (tag == "Any")) || (tag == "Never")
+}
+
+fn is_bytes_or_any(tag: str) -> bool {
+  ((tag == "Bytes") || (tag == "Any")) || (tag == "Never")
+}
+
+fn check_assignable(got: any, want: any, type_map: any, depth: int) -> str? {
+  if depth > 24 {
+    ret none
+  }
+  let g = resolve_ty(got, type_map)
+  let w = resolve_ty(want, type_map)
+  let gt = ty_tag(g)
+  let wt = ty_tag(w)
+  if ((gt == "Never") || (gt == "Any")) || (wt == "Any") {
+    ret none
+  }
+  if gt == "NoneLit" {
+    if wt == "Optional" {
+      ret none
+    }
+    if wt == "Fallible" {
+      ret check_assignable("NoneLit", w["Fallible"], type_map, depth + 1)
+    }
+    ret f"expected {ty_display(want)}, got none"
+  }
+  if wt == "Optional" {
+    let wi = w["Optional"]
+    if gt == "Optional" {
+      ret check_assignable(g["Optional"], wi, type_map, depth + 1)
+    }
+    ret check_assignable(g, wi, type_map, depth + 1)
+  }
+  if wt == "Fallible" {
+    if gt == "ErrObj" {
+      ret none
+    }
+    let wi = w["Fallible"]
+    if gt == "Fallible" {
+      ret check_assignable(g["Fallible"], wi, type_map, depth + 1)
+    }
+    ret check_assignable(g, wi, type_map, depth + 1)
+  }
+  if (gt == "ErrObj") && (wt == "ErrObj") {
+    ret none
+  }
+  if (gt == "TypeVar") && (wt == "TypeVar") {
+    if g["TypeVar"] == w["TypeVar"] {
+      ret none
+    }
+    ret f"expected {ty_display(want)}, got {ty_display(got)}"
+  }
+  if (gt == "TypeVar") || (wt == "TypeVar") {
+    ret f"expected {ty_display(want)}, got {ty_display(got)}"
+  }
+  if (gt == "Handle") && (wt == "Handle") {
+    if g["Handle"] == w["Handle"] {
+      ret none
+    }
+    ret f"expected {ty_display(want)}, got {ty_display(got)}"
+  }
+  if (gt == "Handle") || (wt == "Handle") {
+    ret f"expected {ty_display(want)}, got {ty_display(got)}"
+  }
+  if (gt == "Cont") && (wt == "Cont") {
+    let gc = g["Cont"]
+    let wc = w["Cont"]
+    let e1 = check_assignable(wc[0], gc[0], type_map, depth + 1)
+    if e1 != none {
+      ret f"expected {ty_display(want)}, got {ty_display(got)}"
+    }
+    let e2 = check_assignable(gc[1], wc[1], type_map, depth + 1)
+    if e2 != none {
+      ret f"expected {ty_display(want)}, got {ty_display(got)}"
+    }
+    ret none
+  }
+  if (gt == "Cont") || (wt == "Cont") {
+    ret f"expected {ty_display(want)}, got {ty_display(got)}"
+  }
+  if (gt == "Int") && ((wt == "Int") || (wt == "Float")) {
+    ret none
+  }
+  if (gt == "Float") && (wt == "Float") {
+    ret none
+  }
+  if (gt == "Bool") && (wt == "Bool") {
+    ret none
+  }
+  if (gt == "Bytes") && (wt == "Bytes") {
+    ret none
+  }
+  if (((gt == "Str") || (gt == "Path")) || (gt == "Enum")) && (((wt == "Str") || (wt == "Path")) || (wt == "Enum")) {
+    ret none
+  }
+  if (gt == "TaggedEnum") && (wt == "TaggedEnum") {
+    let gte = g["TaggedEnum"]
+    let wte = w["TaggedEnum"]
+    if (gte.name != none) && (wte.name != none) {
+      if gte.name != wte.name {
+        ret f"expected {ty_display(want)}, got {ty_display(got)}"
+      }
+      let gargs = gte["type_args"] ?? []
+      let wargs = wte["type_args"] ?? []
+      if (gargs.len > 0) || (wargs.len > 0) {
+        if gargs.len != wargs.len {
+          ret f"expected {ty_display(want)}, got {ty_display(got)}"
+        }
+        let mut i = 0
+        while i < gargs.len {
+          let ea = check_assignable(gargs[i], wargs[i], type_map, depth + 1)
+          if ea != none {
+            ret f"expected {ty_display(want)}, got {ty_display(got)}"
+          }
+          i = i + 1
+        }
+      }
+      ret none
+    }
+    if gte.variants.len == wte.variants.len {
+      let mut all_ok = true
+      for gv in gte.variants {
+        let mut found_match = false
+        for wv in wte.variants {
+          if gv.name == wv.name {
+            if (gv.payload == none) && (wv.payload == none) {
+              found_match = true
+            } else {
+              if ((gv.payload != none) && (wv.payload != none)) && (check_assignable(gv.payload, wv.payload, type_map, depth + 1) == none) {
+                found_match = true
+              }
+            }
+          }
+        }
+        if !found_match {
+          all_ok = false
+          break
+        }
+      }
+      if all_ok {
+        ret none
+      }
+    }
+    ret f"expected {ty_display(want)}, got {ty_display(got)}"
+  }
+  if (gt == "List") && (wt == "List") {
+    ret check_assignable(g["List"], w["List"], type_map, depth + 1)
+  }
+  if (gt == "Map") && (wt == "Map") {
+    let gm = g["Map"]
+    let wm = w["Map"]
+    let e1 = check_assignable(gm[0], wm[0], type_map, depth + 1)
+    if e1 != none {
+      ret e1
+    }
+    ret check_assignable(gm[1], wm[1], type_map, depth + 1)
+  }
+  if (gt == "Record") && (wt == "Map") {
+    let wm = w["Map"]
+    let ek = check_assignable("Str", wm[0], type_map, depth + 1)
+    if ek != none {
+      ret ek
+    }
+    let gfs = g["Record"]
+    for fk in keys(gfs) {
+      let ev = check_assignable(gfs[fk], wm[1], type_map, depth + 1)
+      if ev != none {
+        ret f"field '{fk}': {ev ?? ""}"
+      }
+    }
+    ret none
+  }
+  if (gt == "Map") && (wt == "Record") {
+    let gv = g["Map"][1]
+    let wfs = w["Record"]
+    for fk in keys(wfs) {
+      let fty = wfs[fk]
+      if !is_optional_ty(fty, type_map) {
+        ret f"missing required field '{fk}'"
+      }
+      let ev = check_assignable(gv, fty, type_map, depth + 1)
+      if ev != none {
+        ret f"field '{fk}': {ev ?? ""}"
+      }
+    }
+    ret none
+  }
+  if (gt == "Record") && (wt == "Record") {
+    let gfs = g["Record"]
+    let wfs = w["Record"]
+    for fk in keys(wfs) {
+      let wty = wfs[fk]
+      let gty = gfs[fk]
+      if gty != none {
+        let ev = check_assignable(gty, wty, type_map, depth + 1)
+        if ev != none {
+          ret f"field '{fk}': {ev ?? ""}"
+        }
+      } else {
+        if !is_optional_ty(wty, type_map) {
+          ret f"missing required field '{fk}'"
+        }
+      }
+    }
+    ret none
+  }
+  f"expected {ty_display(want)}, got {ty_display(got)}"
+}
+
+fn unify_ty(a: any, b: any, type_map: any, depth: int) -> any {
+  if depth > 16 {
+    ret "Any"
+  }
+  let at = ty_tag(a)
+  let bt = ty_tag(b)
+  if at == "Never" {
+    ret b
+  }
+  if bt == "Never" {
+    ret a
+  }
+  if (at == "Any") || (bt == "Any") {
+    ret "Any"
+  }
+  if a == b {
+    ret a
+  }
+  let ra = resolve_ty(a, type_map)
+  let rb = resolve_ty(b, type_map)
+  let rat = ty_tag(ra)
+  let rbt = ty_tag(rb)
+  if (rat == "Any") || (rbt == "Any") {
+    ret "Any"
+  }
+  if (rat == "ErrObj") && (rbt == "ErrObj") {
+    ret "ErrObj"
+  }
+  if (rat == "ErrObj") && (rbt == "Fallible") {
+    ret rb
+  }
+  if (rbt == "ErrObj") && (rat == "Fallible") {
+    ret ra
+  }
+  if rat == "ErrObj" {
+    ret { Fallible: rb }
+  }
+  if rbt == "ErrObj" {
+    ret { Fallible: ra }
+  }
+  if (rat == "NoneLit") && (rbt == "NoneLit") {
+    ret "NoneLit"
+  }
+  if rat == "NoneLit" {
+    if rbt == "Optional" {
+      ret rb
+    }
+    ret { Optional: rb }
+  }
+  if rbt == "NoneLit" {
+    if rat == "Optional" {
+      ret ra
+    }
+    ret { Optional: ra }
+  }
+  if (rat == "Optional") && (rbt == "Optional") {
+    ret { Optional: unify_ty(ra["Optional"], rb["Optional"], type_map, depth + 1) }
+  }
+  if rat == "Optional" {
+    ret { Optional: unify_ty(ra["Optional"], rb, type_map, depth + 1) }
+  }
+  if rbt == "Optional" {
+    ret { Optional: unify_ty(ra, rb["Optional"], type_map, depth + 1) }
+  }
+  if (rat == "Fallible") && (rbt == "Fallible") {
+    ret { Fallible: unify_ty(ra["Fallible"], rb["Fallible"], type_map, depth + 1) }
+  }
+  if rat == "Fallible" {
+    ret { Fallible: unify_ty(ra["Fallible"], rb, type_map, depth + 1) }
+  }
+  if rbt == "Fallible" {
+    ret { Fallible: unify_ty(ra, rb["Fallible"], type_map, depth + 1) }
+  }
+  if ((rat == "TypeVar") && (rbt == "TypeVar")) && (ra["TypeVar"] == rb["TypeVar"]) {
+    ret ra
+  }
+  if ((rat == "Handle") && (rbt == "Handle")) && (ra["Handle"] == rb["Handle"]) {
+    ret ra
+  }
+  if (rat == "Int") && (rbt == "Int") {
+    ret "Int"
+  }
+  if ((rat == "Int") || (rat == "Float")) && ((rbt == "Int") || (rbt == "Float")) {
+    ret "Float"
+  }
+  if (rat == "Bool") && (rbt == "Bool") {
+    ret "Bool"
+  }
+  if (rat == "Bytes") && (rbt == "Bytes") {
+    ret "Bytes"
+  }
+  if (rat == "Str") && (rbt == "Str") {
+    ret "Str"
+  }
+  if (rat == "Path") && (rbt == "Path") {
+    ret "Path"
+  }
+  if (((rat == "Str") || (rat == "Path")) || (rat == "Enum")) && (((rbt == "Str") || (rbt == "Path")) || (rbt == "Enum")) {
+    ret "Str"
+  }
+  if (rat == "TaggedEnum") && (rbt == "TaggedEnum") {
+    let an = ra["TaggedEnum"].name
+    let bn = rb["TaggedEnum"].name
+    if ((an != none) && (bn != none)) && (an == bn) {
+      let aargs = ra["TaggedEnum"]["type_args"] ?? []
+      let bargs = rb["TaggedEnum"]["type_args"] ?? []
+      if (aargs.len > 0) && (aargs.len == bargs.len) {
+        let mut uargs = []
+        let mut i = 0
+        while i < aargs.len {
+          uargs.push(unify_ty(aargs[i], bargs[i], type_map, depth + 1))
+          i = i + 1
+        }
+        ret { App: [str(an), uargs] }
+      }
+      ret { Named: str(an) }
+    }
+    ret "Any"
+  }
+  if (rat == "List") && (rbt == "List") {
+    ret { List: unify_ty(ra["List"], rb["List"], type_map, depth + 1) }
+  }
+  if (rat == "Map") && (rbt == "Map") {
+    let am = ra["Map"]
+    let bm = rb["Map"]
+    ret { Map: [unify_ty(am[0], bm[0], type_map, depth + 1), unify_ty(am[1], bm[1], type_map, depth + 1)] }
+  }
+  if (rat == "Record") && (rbt == "Record") {
+    let af = ra["Record"]
+    let bf = rb["Record"]
+    let aks = keys(af)
+    let bks = keys(bf)
+    if aks.len == bks.len {
+      let mut merged = {}
+      let mut all_ok = true
+      for k in aks {
+        if bf[k] == none {
+          all_ok = false
+          break
+        }
+        merged[k] = unify_ty(af[k], bf[k], type_map, depth + 1)
+      }
+      if all_ok {
+        ret { Record: merged }
+      }
+    }
+    ret "Any"
+  }
+  "Any"
+}
+
+fn unify_generic_param(param_ty: any, arg_ty: any, tp_set: any, bindings0: any, type_map: any, depth: int) -> any {
+  if depth > 24 {
+    ret bindings0
+  }
+  let mut bindings = bindings0
+  let pt = ty_tag(param_ty)
+  if pt == "TypeVar" {
+    let tv = str(param_ty["TypeVar"])
+    if !(tp_set[tv] ?? false) {
+      ret bindings
+    }
+    let at = ty_tag(arg_ty)
+    if (at == "Never") || (at == "NoneLit") {
+      ret bindings
+    }
+    let cur = bindings[tv]
+    if cur == none {
+      bindings[tv] = arg_ty
+      ret bindings
+    }
+    if (ty_tag(cur) == "Any") && (at != "Any") {
+      bindings[tv] = arg_ty
+      ret bindings
+    }
+    if at != "Any" {
+      if (check_assignable(arg_ty, cur, type_map, 0) != none) && (check_assignable(cur, arg_ty, type_map, 0) == none) {
+        bindings[tv] = arg_ty
+      }
+    }
+    ret bindings
+  }
+  if pt == "Optional" {
+    let ra = resolve_ty(arg_ty, type_map)
+    let rat = ty_tag(ra)
+    if rat == "Optional" {
+      ret unify_generic_param(param_ty["Optional"], ra["Optional"], tp_set, bindings, type_map, depth + 1)
+    }
+    if rat != "NoneLit" {
+      ret unify_generic_param(param_ty["Optional"], arg_ty, tp_set, bindings, type_map, depth + 1)
+    }
+    ret bindings
+  }
+  if pt == "Fallible" {
+    let ra = resolve_ty(arg_ty, type_map)
+    let rat = ty_tag(ra)
+    if rat == "Fallible" {
+      ret unify_generic_param(param_ty["Fallible"], ra["Fallible"], tp_set, bindings, type_map, depth + 1)
+    }
+    if rat != "ErrObj" {
+      ret unify_generic_param(param_ty["Fallible"], arg_ty, tp_set, bindings, type_map, depth + 1)
+    }
+    ret bindings
+  }
+  if pt == "List" {
+    let ra = resolve_ty(arg_ty, type_map)
+    if ty_tag(ra) == "List" {
+      ret unify_generic_param(param_ty["List"], ra["List"], tp_set, bindings, type_map, depth + 1)
+    }
+    ret bindings
+  }
+  if pt == "Map" {
+    let ra = resolve_ty(arg_ty, type_map)
+    if ty_tag(ra) == "Map" {
+      bindings = unify_generic_param(param_ty["Map"][0], ra["Map"][0], tp_set, bindings, type_map, depth + 1)
+      ret unify_generic_param(param_ty["Map"][1], ra["Map"][1], tp_set, bindings, type_map, depth + 1)
+    }
+    ret bindings
+  }
+  if pt == "Record" {
+    let ra = resolve_ty(arg_ty, type_map)
+    if ty_tag(ra) == "Record" {
+      let pfs = param_ty["Record"]
+      let afs = ra["Record"]
+      for fk in keys(pfs) {
+        if afs[fk] != none {
+          bindings = unify_generic_param(pfs[fk], afs[fk], tp_set, bindings, type_map, depth + 1)
+        }
+      }
+    }
+    ret bindings
+  }
+  if pt == "App" {
+    let p_ck = str(param_ty["App"][0])
+    let p_args = param_ty["App"][1]
+    if ty_tag(arg_ty) == "App" {
+      let a_ck = str(arg_ty["App"][0])
+      let a_args = arg_ty["App"][1]
+      if (a_ck == p_ck) && (a_args.len == p_args.len) {
+        let mut i = 0
+        while i < p_args.len {
+          bindings = unify_generic_param(p_args[i], a_args[i], tp_set, bindings, type_map, depth + 1)
+          i = i + 1
+        }
+        ret bindings
+      }
+    }
+    let ra = resolve_ty(arg_ty, type_map)
+    if ty_tag(ra) == "TaggedEnum" {
+      let te = ra["TaggedEnum"]
+      let a_args = te["type_args"] ?? []
+      if (te.name == p_ck) && (a_args.len == p_args.len) {
+        let mut i = 0
+        while i < p_args.len {
+          bindings = unify_generic_param(p_args[i], a_args[i], tp_set, bindings, type_map, depth + 1)
+          i = i + 1
+        }
+        ret bindings
+      }
+    }
+    let expanded = instantiate_app(p_ck, p_args, type_map)
+    let et = ty_tag(expanded)
+    if (et != "Any") && (et != "TaggedEnum") {
+      ret unify_generic_param(expanded, arg_ty, tp_set, bindings, type_map, depth + 1)
+    }
+    ret bindings
+  }
+  if pt == "Named" {
+    let def = type_map[param_ty["Named"]]
+    if def != none {
+      ret unify_generic_param(def, arg_ty, tp_set, bindings, type_map, depth + 1)
+    }
+  }
+  bindings
+}
+
+fn check_ast_type_known(t: any, mod_types: any, type_params_map: any, bound_tparams: any, file: str, sp: Span) -> list<Diag> {
+  let mut diags: list<Diag> = []
+  if (((((t == none) || (t == "Float")) || (t == "Bool")) || (t == "Bytes")) || (t == "Path")) || (t == "Any") {
+    ret diags
+  }
+  let ks = keys(t)
+  if ks.len == 0 {
+    ret diags
+  }
+  let tag = ks[0]
+  let v = t[tag]
+  if tag == "Named" {
+    let nm = str(v)
+    if (bound_tparams != none) && (bound_tparams[nm] ?? false) {
+      ret diags
+    }
+    let ck = mod_types[nm]
+    if ck == none {
+      let sug = best_suggestion(nm, keys(mod_types))
+      let msg = if sug != none {
+        f"unknown type '{nm}'; did you mean '{sug ?? ""}'?"
+      } else {
+        f"unknown type '{nm}'"
+      }
+      diags.push(mk_span_diag("TYP001", file, sp, msg))
+    } else {
+      if type_params_map != none {
+        let tps = type_params_map[ck] ?? []
+        if tps.len > 0 {
+          diags.push(mk_span_diag("TYP002", file, sp, f"generic type '{nm}' requires {tps.len} type argument(s), got 0"))
+        }
+      }
+    }
+    ret diags
+  }
+  if tag == "App" {
+    let nm = str(v[0])
+    let args = v[1]
+    if (bound_tparams != none) && (bound_tparams[nm] ?? false) {
+      diags.push(mk_span_diag("TYP002", file, sp, f"type parameter '{nm}' does not take type arguments"))
+    } else {
+      let ck = mod_types[nm]
+      if ck == none {
+        let sug = best_suggestion(nm, keys(mod_types))
+        let msg = if sug != none {
+          f"unknown type '{nm}'; did you mean '{sug ?? ""}'?"
+        } else {
+          f"unknown type '{nm}'"
+        }
+        diags.push(mk_span_diag("TYP001", file, sp, msg))
+      } else {
+        if type_params_map != none {
+          let tps = type_params_map[ck] ?? []
+          if tps.len == 0 {
+            diags.push(mk_span_diag("TYP002", file, sp, f"type '{nm}' is not generic and takes no type arguments"))
+          } else {
+            if args.len != tps.len {
+              diags.push(mk_span_diag("TYP002", file, sp, f"generic type '{nm}' expects {tps.len} type argument(s), got {args.len}"))
+            }
+          }
+        }
+      }
+    }
+    for a in args {
+      for d in check_ast_type_known(a, mod_types, type_params_map, bound_tparams, file, sp) {
+        diags.push(d)
+      }
+    }
+    ret diags
+  }
+  if ((tag == "List") || (tag == "Optional")) || (tag == "Fallible") {
+    ret check_ast_type_known(v, mod_types, type_params_map, bound_tparams, file, sp)
+  }
+  if tag == "Map" {
+    for d in check_ast_type_known(v[0], mod_types, type_params_map, bound_tparams, file, sp) {
+      diags.push(d)
+    }
+    for d in check_ast_type_known(v[1], mod_types, type_params_map, bound_tparams, file, sp) {
+      diags.push(d)
+    }
+    ret diags
+  }
+  if tag == "Record" {
+    for pair in v {
+      for d in check_ast_type_known(pair[1], mod_types, type_params_map, bound_tparams, file, sp) {
+        diags.push(d)
+      }
+    }
+  }
+  if tag == "TaggedEnum" {
+    for vr in v {
+      if vr.payload != none {
+        for d in check_ast_type_known(vr.payload, mod_types, type_params_map, bound_tparams, file, sp) {
+          diags.push(d)
+        }
+      }
+    }
+  }
+  diags
+}
+
+fn empty_side() -> Side {
+  { caps: {}, units: [], diags: [], repairs: [], rets: [], rewrites: {} }
+}
+
+fn side_of(r: Side) -> Side {
+  { caps: r.caps, units: r.units, diags: r.diags, repairs: r.repairs, rets: r.rets, rewrites: r.rewrites }
+}
+
+fn ok_res(ty: any) -> CheckRes {
+  { ty: ty, caps: {}, units: [], diags: [], repairs: [], rets: [], rewrites: {} }
+}
+
+fn make_res(ty: any, side: Side) -> CheckRes {
+  { ty: ty, caps: side.caps, units: side.units, diags: side.diags, repairs: side.repairs, rets: side.rets, rewrites: side.rewrites }
+}
+
+fn add_span_diag(side0: Side, code: str, file: str, sp: Span, msg: str) -> Side {
+  let mut s = side0
+  s.diags.push(mk_span_diag(code, file, sp, msg))
+  s
+}
+
+fn add_repair(side0: Side, kind: str, file: str, line: int, from: str, to: str) -> Side {
+  let mut s = side0
+  s.repairs.push({ kind: kind, file: file, line: line, from: from, to: to })
+  s
+}
+
+fn add_rewrite(side0: Side, key: str, to_op: str) -> Side {
+  let mut s = side0
+  s.rewrites[key] = to_op
+  s
+}
+
+fn add_cap(side0: Side, cname: str) -> Side {
+  let mut s = side0
+  s.caps[cname] = true
+  s
+}
+
+fn add_unit(side0: Side, unit: str) -> Side {
+  let mut s = side0
+  s.units.push(unit)
+  s
+}
+
+fn add_ret_ty(side0: Side, rty: any) -> Side {
+  let mut s = side0
+  s.rets.push(rty)
+  s
+}
+
+fn merge_side(acc0: Side, r: Side) -> Side {
+  if (((((r.caps.len == 0) && (r.units.len == 0)) && (r.diags.len == 0)) && (r.repairs.len == 0)) && (r.rets.len == 0)) && (r.rewrites.len == 0) {
+    ret acc0
+  }
+  if (((((acc0.caps.len == 0) && (acc0.units.len == 0)) && (acc0.diags.len == 0)) && (acc0.repairs.len == 0)) && (acc0.rets.len == 0)) && (acc0.rewrites.len == 0) {
+    ret { caps: r.caps, units: r.units, diags: r.diags, repairs: r.repairs, rets: r.rets, rewrites: r.rewrites }
+  }
+  let mut acc = acc0
+  for ck in keys(r.caps) {
+    acc.caps[ck] = true
+  }
+  for u in r.units {
+    acc.units.push(u)
+  }
+  for d in r.diags {
+    acc.diags.push(d)
+  }
+  for rp in r.repairs {
+    acc.repairs.push(rp)
+  }
+  for rt in r.rets {
+    acc.rets.push(rt)
+  }
+  for rk in keys(r.rewrites) {
+    acc.rewrites[rk] = r.rewrites[rk]
+  }
+  acc
+}
+
+fn subst_raw_ty(ty: any, subst: any, depth: int) -> any {
+  if ((((((depth > 32) || (ty == none)) || (ty == "Float")) || (ty == "Bool")) || (ty == "Bytes")) || (ty == "Path")) || (ty == "Any") {
+    ret ty
+  }
+  let ks = keys(ty)
+  if ks.len == 0 {
+    ret ty
+  }
+  let tag = ks[0]
+  let v = ty[tag]
+  if tag == "TypeVar" {
+    let nm = str(v)
+    if subst[nm] != none {
+      ret subst[nm]
+    }
+    ret ty
+  }
+  if tag == "Optional" {
+    ret { Optional: subst_raw_ty(v, subst, depth + 1) }
+  }
+  if tag == "Fallible" {
+    ret { Fallible: subst_raw_ty(v, subst, depth + 1) }
+  }
+  if tag == "App" {
+    let mut nargs = []
+    for a in v[1] {
+      nargs.push(subst_raw_ty(a, subst, depth + 1))
+    }
+    ret { App: [v[0], nargs] }
+  }
+  ty
+}
+
+fn type_has_cycle(tname: str, raw_type_map: any, type_params_map: any, visiting0: any) -> bool {
+  let decl = raw_type_map[tname]
+  if decl == none {
+    ret false
+  }
+  let mut vis = visiting0
+  vis[tname] = true
+  type_expr_has_cycle(tname, decl, raw_type_map, type_params_map, vis, 0)
+}
+
+fn type_expr_has_cycle(root: str, ty: any, raw_type_map: any, type_params_map: any, vis: any, depth: int) -> bool {
+  if depth >= 32 {
+    ret true
+  }
+  if (((((ty == none) || (ty == "Float")) || (ty == "Bool")) || (ty == "Bytes")) || (ty == "Path")) || (ty == "Any") {
+    ret false
+  }
+  let ks = keys(ty)
+  if ks.len == 0 {
+    ret false
+  }
+  let tag = ks[0]
+  let v = ty[tag]
+  if tag == "Named" {
+    let nm = str(v)
+    if (nm == root) || (vis[nm] ?? false) {
+      ret true
+    }
+    let decl = raw_type_map[nm]
+    if decl == none {
+      ret false
+    }
+    let mut nvis = vis
+    nvis[nm] = true
+    ret type_expr_has_cycle(root, decl, raw_type_map, type_params_map, nvis, depth + 1)
+  }
+  if tag == "App" {
+    let head = str(v[0])
+    if head == root {
+      ret true
+    }
+    let hdecl = raw_type_map[head]
+    if hdecl == none {
+      ret false
+    }
+    let htps = type_params_map[head] ?? []
+    let args = v[1]
+    if (htps.len > 0) && (args.len == htps.len) {
+      let mut sub = {}
+      let mut i = 0
+      while i < htps.len {
+        sub[str(htps[i])] = args[i]
+        i = i + 1
+      }
+      let inst = subst_raw_ty(hdecl, sub, 0)
+      ret type_expr_has_cycle(root, inst, raw_type_map, type_params_map, vis, depth + 1)
+    }
+    if vis[head] ?? false {
+      ret true
+    }
+    let mut nvis = vis
+    nvis[head] = true
+    ret type_expr_has_cycle(root, hdecl, raw_type_map, type_params_map, nvis, depth + 1)
+  }
+  if (tag == "Optional") || (tag == "Fallible") {
+    ret type_expr_has_cycle(root, v, raw_type_map, type_params_map, vis, depth + 1)
+  }
+  false
+}

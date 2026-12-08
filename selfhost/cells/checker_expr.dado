@@ -1,0 +1,3119 @@
+use "./checker_types.dado" { Span, VarInfo, ScopeLookup, Side, CheckRes, PathIndices, PathTyRes, is_pure_builtin, all_pure_builtins, is_known_pack, is_known_op, known_ops_for_pack, lookup_std_synonym, cap_required_for_any, std_op_sig, extra_op_sig, edit_dist, best_suggestion, get_span, short_sym_name, make_tparam_set, ast_to_ty_in_scope, ty_tag, ty_display, subst_ty, ty_contains_typevar, ty_contains_handle, ty_contains_cont, resolve_ty, is_optional_ty, is_num_or_any, is_str_like_or_any, is_bool_or_any, is_int_or_any, is_bytes_or_any, check_assignable, unify_ty, unify_generic_param, check_ast_type_known, empty_side, side_of, ok_res, make_res, add_span_diag, add_repair, add_rewrite, merge_side }
+
+fn scope_lookup(scopes: list<any>, name: str) -> VarInfo? {
+  let mut idx = scopes.len - 1
+  while idx >= 0 {
+    let sc = scopes[idx]
+    let info = sc[name]
+    if info != none {
+      ret info
+    }
+    idx = idx - 1
+  }
+  none
+}
+
+fn scope_lookup_with_depth(scopes: list<any>, name: str) -> ScopeLookup? {
+  let mut idx = scopes.len - 1
+  while idx >= 0 {
+    let sc = scopes[idx]
+    let info = sc[name]
+    if info != none {
+      ret { info: info, depth: idx }
+    }
+    idx = idx - 1
+  }
+  none
+}
+
+fn scope_define(scopes: list<any>, name: str, ty: any, mutable: bool) -> list<any> {
+  if scopes.len == 0 {
+    ret scopes
+  }
+  let mut res = scopes
+  res[res.len - 1][name] = { ty: ty, mutable: mutable }
+  res
+}
+
+fn scope_push(scopes: list<any>, frame: any) -> list<any> {
+  let mut res = scopes
+  res.push(frame)
+  res
+}
+
+fn collect_local_names(scopes: list<any>) -> list<str> {
+  let mut res = []
+  for sc in scopes {
+    for k in keys(sc) {
+      res.push(k)
+    }
+  }
+  res
+}
+
+fn collect_ident_candidates(scopes: list<any>, env: any, include_packs: bool) -> list<str> {
+  let mut res = collect_local_names(scopes)
+  for k in keys(env.mod_scope.fns) {
+    res.push(k)
+  }
+  for k in keys(env.mod_scope.cells) {
+    res.push(k)
+  }
+  for k in keys(env.mod_scope.wires) {
+    res.push(k)
+  }
+  for b in all_pure_builtins() {
+    res.push(b)
+  }
+  if include_packs {
+    for p in ["fs", "txt", "data", "bytes", "path", "env", "time", "exec"] {
+      res.push(p)
+    }
+    if env.extra_packs != none {
+      for ep in keys(env.extra_packs) {
+        res.push(ep)
+      }
+    }
+  }
+  res
+}
+
+fn path_contains_try(path: any) -> bool {
+  let segs = path ?? []
+  for seg in segs {
+    let ks = keys(seg)
+    if ((ks.len > 0) && (ks[0] == "Index")) && expr_contains_try(seg["Index"]) {
+      ret true
+    }
+  }
+  false
+}
+
+fn expr_contains_try(e: any) -> bool {
+  if e == none {
+    ret false
+  }
+  let k = e.kind
+  if k == "None" {
+    ret false
+  }
+  let ks = keys(k)
+  if ks.len == 0 {
+    ret false
+  }
+  let tag = ks[0]
+  let v = k[tag]
+  if tag == "Try" {
+    ret true
+  }
+  if (((((tag == "Int") || (tag == "Float")) || (tag == "Bool")) || (tag == "Str")) || (tag == "Ident")) || (tag == "Lambda") {
+    ret false
+  }
+  if tag == "Pop" {
+    ret path_contains_try(v["path"])
+  }
+  if tag == "Unary" {
+    ret expr_contains_try(v.expr)
+  }
+  if tag == "Field" {
+    ret expr_contains_try(v.target)
+  }
+  if tag == "Remove" {
+    ret path_contains_try(v["path"]) || expr_contains_try(v.key)
+  }
+  if tag == "Binary" {
+    if v.op == "ErrFallback" {
+      ret expr_contains_try(v.right)
+    }
+    ret expr_contains_try(v.left) || expr_contains_try(v.right)
+  }
+  if tag == "Index" {
+    ret expr_contains_try(v.target) || expr_contains_try(v.index)
+  }
+  if tag == "Slice" {
+    ret (expr_contains_try(v.target) || ((v.start != none) && expr_contains_try(v.start))) || ((v.end != none) && expr_contains_try(v.end))
+  }
+  if tag == "Call" {
+    if expr_contains_try(v.callee) {
+      ret true
+    }
+    for a in v.args {
+      if expr_contains_try(a.value) {
+        ret true
+      }
+    }
+    ret false
+  }
+  if tag == "ErrVal" {
+    ret expr_contains_try(v.code) || ((v.detail != none) && expr_contains_try(v.detail))
+  }
+  if tag == "List" {
+    for x in v {
+      if expr_contains_try(x) {
+        ret true
+      }
+    }
+    ret false
+  }
+  if tag == "Record" {
+    for ent in v {
+      let ek = keys(ent)[0]
+      let sub = if ek == "Spread" {
+        ent["Spread"]
+      } else {
+        ent["Field"][1]
+      }
+      if expr_contains_try(sub) {
+        ret true
+      }
+    }
+    ret false
+  }
+  if tag == "FStr" {
+    for p in v {
+      if (keys(p)[0] == "Expr") && expr_contains_try(p["Expr"]) {
+        ret true
+      }
+    }
+    ret false
+  }
+  if tag == "If" {
+    ret (expr_contains_try(v.cond) || block_contains_try(v.then_block)) || ((v.else_block != none) && block_contains_try(v.else_block))
+  }
+  if tag == "Match" {
+    if expr_contains_try(v.subject) {
+      ret true
+    }
+    for a in v.arms {
+      if expr_contains_try(a.body) {
+        ret true
+      }
+    }
+    ret false
+  }
+  if tag == "Handle" {
+    if block_contains_try(v.body) {
+      ret true
+    }
+    for cl in v.clauses {
+      if expr_contains_try(cl.body) {
+        ret true
+      }
+    }
+    ret false
+  }
+  if tag == "Block" {
+    ret block_contains_try(v)
+  }
+  false
+}
+
+fn block_contains_try(b: any) -> bool {
+  for st in b.stmts {
+    let ks = keys(st)
+    if ks.len == 0 {
+      continue
+    }
+    let sk = ks[0]
+    let p = st[sk]
+    if (sk == "Let") || (sk == "Ret") {
+      if expr_contains_try(p.value) {
+        ret true
+      }
+    } else {
+      if (sk == "Assign") || (sk == "Push") {
+        if path_contains_try(p["path"]) || expr_contains_try(p.value) {
+          ret true
+        }
+      } else {
+        if sk == "IndexAssign" {
+          if expr_contains_try(p.index) || expr_contains_try(p.value) {
+            ret true
+          }
+        } else {
+          if sk == "For" {
+            if expr_contains_try(p.iter) || block_contains_try(p.body) {
+              ret true
+            }
+          } else {
+            if sk == "While" {
+              if expr_contains_try(p.cond) || block_contains_try(p.body) {
+                ret true
+              }
+            } else {
+              if sk == "Expr" {
+                if expr_contains_try(p) {
+                  ret true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  (b.tail != none) && expr_contains_try(b.tail)
+}
+
+fn emit_nam001(side: Side, name: str, scopes: list<any>, env: any, sp: Span, locals_only: bool) -> Side {
+  let cands = if locals_only {
+    collect_local_names(scopes)
+  } else {
+    collect_ident_candidates(scopes, env, true)
+  }
+  let sug = best_suggestion(name, cands)
+  let msg = if sug != none {
+    f"undefined identifier '{name}'; did you mean '{sug ?? ""}'?"
+  } else {
+    f"undefined identifier '{name}'"
+  }
+  add_span_diag(side, "NAM001", env.file, sp, msg)
+}
+
+fn emit_mut001(side: Side, name: str, env: any, sp: Span, action: str) -> Side {
+  add_span_diag(side, "MUT001", env.file, sp, f"cannot {action} immutable variable '{name}'; declare with 'let mut {name} = ...'")
+}
+
+fn is_effect_op_allowed(allowed: any, eff_canon: str, op_name: str) -> bool {
+  if allowed == none {
+    ret false
+  }
+  if allowed[eff_canon] ?? false {
+    ret true
+  }
+  if (op_name != "") && (allowed[f"{eff_canon}::{op_name}"] ?? false) {
+    ret true
+  }
+  false
+}
+
+fn is_effect_allowed_all_ops(allowed: any, eff_canon: str, effect_map: any) -> bool {
+  if allowed == none {
+    ret false
+  }
+  if allowed[eff_canon] ?? false {
+    ret true
+  }
+  let edef = effect_map[eff_canon]
+  if edef == none {
+    ret false
+  }
+  let op_names = keys(edef.ops)
+  if op_names.len == 0 {
+    ret true
+  }
+  for on in op_names {
+    if !(allowed[f"{eff_canon}::{on}"] ?? false) {
+      ret false
+    }
+  }
+  true
+}
+
+fn emit_unhandled_effect(side: Side, env: any, sp: Span, label: str) -> Side {
+  if env.scope == "default" {
+    ret add_span_diag(side, "ISO003", env.file, sp, f"input default cannot perform effect '{label}'")
+  }
+  if ((env.scope == "fn") && !(env.fn_has_effects ?? false)) && ((env.in_handle_depth ?? 0) == 0) {
+    ret add_span_diag(side, "ISO003", env.file, sp, f"pure fn cannot perform effect '{label}' without 'with' or 'handle'")
+  }
+  if (env.scope == "wire") && ((env.in_handle_depth ?? 0) == 0) {
+    ret add_span_diag(side, "ISO002", env.file, sp, f"wire cannot perform unhandled effect '{label}' directly")
+  }
+  add_span_diag(side, "EFF001", env.file, sp, f"unhandled effect '{label}' (declare with 'with'/'cap' or wrap in 'handle {{ ... }} with {{ ... }}')")
+}
+
+fn walk_path_indices(path: any, scopes: list<any>, env: any, loop_depth: int) -> PathIndices {
+  let segs = path ?? []
+  let mut idx_tys = []
+  let mut side = empty_side()
+  for seg in segs {
+    let sk = keys(seg)[0]
+    if sk == "Index" {
+      let idx_e = seg["Index"]
+      let r = check_expr(idx_e, scopes, env, loop_depth, none)
+      side = merge_side(side, r)
+      idx_tys.push({ ty: r.ty, span: get_span(idx_e) })
+    } else {
+      idx_tys.push(none)
+    }
+  }
+  { idx_tys: idx_tys, side: side }
+}
+
+fn resolve_mut_path_ty(root_ty: any, path: any, idx_tys: list<any>, side0: Side, env: any, sp: Span) -> PathTyRes {
+  let segs = path ?? []
+  let mut cur = root_ty
+  let mut side = side0
+  let mut si = 0
+  while si < segs.len {
+    let seg = segs[si]
+    let sk = keys(seg)[0]
+    let rt = resolve_ty(cur, env.type_map)
+    let rtt = ty_tag(rt)
+    if sk == "Field" {
+      let fname = str(seg["Field"])
+      if (rtt == "Any") || (rtt == "Never") {
+        cur = "Any"
+      } else {
+        if rtt == "Map" {
+          cur = rt["Map"][1]
+        } else {
+          if rtt == "Record" {
+            let rfs = rt["Record"]
+            if rfs[fname] != none {
+              cur = rfs[fname]
+            } else {
+              let fkeys = keys(rfs)
+              let sug = best_suggestion(fname, fkeys)
+              let msg = if sug != none {
+                f"record has no field '{fname}'; did you mean '{sug ?? ""}'?"
+              } else {
+                f"record has no field '{fname}'"
+              }
+              side = add_span_diag(side, "FLD002", env.file, sp, msg)
+              cur = "Any"
+            }
+          } else {
+            if rtt == "Fallible" {
+              side = add_span_diag(side, "FLD002", env.file, sp, f"cannot access '.{fname}' on fallible type '{ty_display(cur)}' (unwrap with '?' or '!?')")
+              cur = "Any"
+            } else {
+              if rtt == "Optional" {
+                side = add_span_diag(side, "FLD002", env.file, sp, f"cannot access '.{fname}' on optional type '{ty_display(cur)}' (unwrap with '??')")
+                cur = "Any"
+              } else {
+                if rtt == "TypeVar" {
+                  side = add_span_diag(side, "TYP002", env.file, sp, f"cannot access field '.{fname}' on unconstrained type parameter '{ty_display(cur)}'")
+                  cur = "Any"
+                } else {
+                  if rtt == "Handle" {
+                    side = add_span_diag(side, "TYP002", env.file, sp, f"cannot access field '.{fname}' on opaque handle type '{ty_display(cur)}'")
+                    cur = "Any"
+                  } else {
+                    side = add_span_diag(side, "FLD002", env.file, sp, f"type '{ty_display(cur)}' has no field '{fname}'")
+                    cur = "Any"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      let idx_e = seg["Index"]
+      let info = idx_tys[si]
+      let ri_ty = info.ty
+      let ri_sp = info.span
+      let rit = ty_tag(resolve_ty(ri_ty, env.type_map))
+      if (rtt == "Any") || (rtt == "Never") {
+        cur = "Any"
+      } else {
+        if rtt == "List" {
+          if !is_int_or_any(rit) {
+            side = add_span_diag(side, "TYP002", env.file, ri_sp, f"list index must be int, got {ty_display(ri_ty)}")
+          }
+          cur = rt["List"]
+        } else {
+          if rtt == "Bytes" {
+            if !is_int_or_any(rit) {
+              side = add_span_diag(side, "TYP002", env.file, ri_sp, f"bytes index must be int, got {ty_display(ri_ty)}")
+            }
+            cur = "Int"
+          } else {
+            if rtt == "Map" {
+              let mt = rt["Map"]
+              if !is_str_like_or_any(rit) && (check_assignable(ri_ty, mt[0], env.type_map, 0) != none) {
+                side = add_span_diag(side, "TYP002", env.file, ri_sp, f"map key must be str, got {ty_display(ri_ty)}")
+              }
+              cur = mt[1]
+            } else {
+              if rtt == "Record" {
+                if !is_str_like_or_any(rit) {
+                  side = add_span_diag(side, "TYP002", env.file, ri_sp, f"record key must be str, got {ty_display(ri_ty)}")
+                  cur = "Any"
+                } else {
+                  if (idx_e.kind != "None") && (keys(idx_e.kind)[0] == "Str") {
+                    let lit = idx_e.kind["Str"]
+                    let fty = rt["Record"][lit]
+                    cur = if fty != none {
+                      fty
+                    } else {
+                      "Any"
+                    }
+                  } else {
+                    cur = "Any"
+                  }
+                }
+              } else {
+                side = add_span_diag(side, "TYP002", env.file, ri_sp, f"cannot index-assign into type {ty_display(rt)}")
+                cur = "Any"
+              }
+            }
+          }
+        }
+      }
+    }
+    si = si + 1
+  }
+  { ty: cur, side: side }
+}
+
+fn check_block(b: any, scopes0: list<any>, env: any, loop_depth: int, piped_ty: any) -> CheckRes {
+  let mut scopes = scopes0
+  scopes.push({})
+  let mut side = empty_side()
+  let mut diverged = false
+  for st in b.stmts {
+    let ks = keys(st)
+    if ks.len == 0 {
+      continue
+    }
+    let sk = ks[0]
+    let p = st[sk]
+    let ssp = get_span(p)
+    if (sk == "Break") || (sk == "Continue") {
+      if loop_depth == 0 {
+        side = add_span_diag(side, "CTL001", env.file, ssp, f"'{sk}' is only valid inside a 'while' or 'for' loop")
+      }
+      diverged = true
+      continue
+    }
+    if sk == "Let" {
+      if p.ty != none {
+        for d in check_ast_type_known(p.ty, env.mod_scope.types, env.type_params_map, env.bound_tparams, env.file, ssp) {
+          side.diags.push(d)
+        }
+      }
+      let rv = check_expr(p.value, scopes, env, loop_depth, none)
+      side = merge_side(side, rv)
+      let mut bound_ty = rv.ty
+      if p.ty != none {
+        let want = ast_to_ty_in_scope(p.ty, env.mod_scope.types, env.bound_tparams)
+        let err_s = check_assignable(rv.ty, want, env.type_map, 0)
+        if err_s != none {
+          side = add_span_diag(side, "TYP002", env.file, ssp, f"let '{p.name}': {err_s ?? ""}")
+        }
+        bound_ty = want
+      } else {
+        if p.mutable && (p.value.kind == "None") {
+          bound_ty = "Any"
+        }
+      }
+      scopes[scopes.len - 1][p.name] = { ty: bound_ty, mutable: p.mutable }
+      continue
+    }
+    if sk == "Assign" {
+      let segs = p["path"] ?? []
+      let wp = walk_path_indices(segs, scopes, env, loop_depth)
+      side = merge_side(side, wp.side)
+      let rv = check_expr(p.value, scopes, env, loop_depth, none)
+      side = merge_side(side, rv)
+      match scope_lookup_with_depth(scopes, p.name) {
+        none => {
+          side = emit_nam001(side, p.name, scopes, env, ssp, true)
+        },
+        some(found) => {
+          if !found.info.mutable || (found.depth < (env.lambda_floor ?? 0)) {
+            let act = if segs.len == 0 {
+              "reassign"
+            } else {
+              "mutate"
+            }
+            side = emit_mut001(side, p.name, env, ssp, act)
+          } else {
+            let mut leaf_ty = found.info.ty
+            if segs.len > 0 {
+              let pr = resolve_mut_path_ty(found.info.ty, segs, wp.idx_tys, side, env, ssp)
+              leaf_ty = pr.ty
+              side = pr.side
+            }
+            let err_s = check_assignable(rv.ty, leaf_ty, env.type_map, 0)
+            if err_s != none {
+              side = add_span_diag(side, "TYP002", env.file, ssp, f"assignment to '{p.name}': {err_s ?? ""}")
+            }
+          }
+        }
+      }
+      continue
+    }
+    if sk == "IndexAssign" {
+      let ri = check_expr(p.index, scopes, env, loop_depth, none)
+      let rv = check_expr(p.value, scopes, env, loop_depth, none)
+      side = merge_side(side, ri)
+      side = merge_side(side, rv)
+      match scope_lookup_with_depth(scopes, p.target) {
+        none => {
+          side = emit_nam001(side, p.target, scopes, env, ssp, true)
+        },
+        some(found) => {
+          if !found.info.mutable || (found.depth < (env.lambda_floor ?? 0)) {
+            side = emit_mut001(side, p.target, env, ssp, "mutate")
+          } else {
+            let rt = resolve_ty(found.info.ty, env.type_map)
+            let rtt = ty_tag(rt)
+            let rit = ty_tag(resolve_ty(ri.ty, env.type_map))
+            if rtt == "List" {
+              if !is_int_or_any(rit) {
+                side = add_span_diag(side, "TYP002", env.file, get_span(p.index), f"list index must be int, got {ty_display(ri.ty)}")
+              }
+              let ev = check_assignable(rv.ty, rt["List"], env.type_map, 0)
+              if ev != none {
+                side = add_span_diag(side, "TYP002", env.file, get_span(p.value), f"list element assignment: {ev ?? ""}")
+              }
+            } else {
+              if rtt == "Bytes" {
+                if !is_int_or_any(rit) {
+                  side = add_span_diag(side, "TYP002", env.file, get_span(p.index), f"bytes index must be int, got {ty_display(ri.ty)}")
+                }
+                let ev = check_assignable(rv.ty, "Int", env.type_map, 0)
+                if ev != none {
+                  side = add_span_diag(side, "TYP002", env.file, get_span(p.value), f"bytes element assignment: {ev ?? ""}")
+                }
+              } else {
+                if rtt == "Map" {
+                  let mt = rt["Map"]
+                  if !is_str_like_or_any(rit) && (check_assignable(ri.ty, mt[0], env.type_map, 0) != none) {
+                    side = add_span_diag(side, "TYP002", env.file, get_span(p.index), f"map key must be str, got {ty_display(ri.ty)}")
+                  }
+                  let ev = check_assignable(rv.ty, mt[1], env.type_map, 0)
+                  if ev != none {
+                    side = add_span_diag(side, "TYP002", env.file, get_span(p.value), f"map value assignment: {ev ?? ""}")
+                  }
+                } else {
+                  if rtt == "Record" {
+                    if !is_str_like_or_any(rit) {
+                      side = add_span_diag(side, "TYP002", env.file, get_span(p.index), f"record key must be str, got {ty_display(ri.ty)}")
+                    } else {
+                      if (p.index.kind != "None") && (keys(p.index.kind)[0] == "Str") {
+                        let lit = p.index.kind["Str"]
+                        let fty = rt["Record"][lit]
+                        if fty != none {
+                          let ev = check_assignable(rv.ty, fty, env.type_map, 0)
+                          if ev != none {
+                            side = add_span_diag(side, "TYP002", env.file, get_span(p.value), f"field '{lit}': {ev ?? ""}")
+                          }
+                        }
+                      }
+                    }
+                  } else {
+                    if (rtt != "Any") && (rtt != "Never") {
+                      side = add_span_diag(side, "TYP002", env.file, ssp, f"cannot index-assign into type {ty_display(rt)}")
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      continue
+    }
+    if sk == "Push" {
+      let segs = p["path"] ?? []
+      let wp = walk_path_indices(segs, scopes, env, loop_depth)
+      side = merge_side(side, wp.side)
+      let rv = check_expr(p.value, scopes, env, loop_depth, none)
+      side = merge_side(side, rv)
+      match scope_lookup_with_depth(scopes, p.target) {
+        none => {
+          side = emit_nam001(side, p.target, scopes, env, ssp, true)
+        },
+        some(found) => {
+          if !found.info.mutable || (found.depth < (env.lambda_floor ?? 0)) {
+            side = emit_mut001(side, p.target, env, ssp, "push to")
+          } else {
+            let mut leaf_ty = found.info.ty
+            if segs.len > 0 {
+              let pr = resolve_mut_path_ty(found.info.ty, segs, wp.idx_tys, side, env, ssp)
+              leaf_ty = pr.ty
+              side = pr.side
+            }
+            let rt = resolve_ty(leaf_ty, env.type_map)
+            let rtt = ty_tag(rt)
+            if rtt == "List" {
+              let ev = check_assignable(rv.ty, rt["List"], env.type_map, 0)
+              if ev != none {
+                side = add_span_diag(side, "TYP002", env.file, get_span(p.value), f"push to '{p.target}': {ev ?? ""}")
+              }
+            } else {
+              if rtt == "Bytes" {
+                let ev = check_assignable(rv.ty, "Int", env.type_map, 0)
+                if ev != none {
+                  side = add_span_diag(side, "TYP002", env.file, get_span(p.value), f"push to '{p.target}': {ev ?? ""}")
+                }
+              } else {
+                if (rtt != "Any") && (rtt != "Never") {
+                  side = add_span_diag(side, "TYP002", env.file, ssp, f"cannot call '.push()' on type {ty_display(rt)}")
+                }
+              }
+            }
+          }
+        }
+      }
+      continue
+    }
+    if sk == "Ret" {
+      let rv = check_expr(p.value, scopes, env, loop_depth, none)
+      side = merge_side(side, rv)
+      if (((env.scope == "cell") || (env.scope == "wire")) && !(env.in_lambda ?? false)) && ty_contains_cont(rv.ty, env.type_map, 0, {}) {
+        side = add_span_diag(side, "EFF003", env.file, ssp, "effect continuation cannot cross cell/wire boundary")
+      }
+      if env.expected_ret != none {
+        let err_s = check_assignable(rv.ty, env.expected_ret, env.type_map, 0)
+        if err_s != none {
+          side = add_span_diag(side, "TYP002", env.file, ssp, f"return type mismatch in ret: {err_s ?? ""}")
+        }
+      } else {
+        if env.in_lambda ?? false {
+          side.rets.push(rv.ty)
+        }
+      }
+      diverged = true
+      continue
+    }
+    if sk == "For" {
+      let ri = check_expr(p.iter, scopes, env, loop_depth, none)
+      side = merge_side(side, ri)
+      let r_it = resolve_ty(ri.ty, env.type_map)
+      let rit_tag = ty_tag(r_it)
+      let mut elem_ty = "Any"
+      if rit_tag == "List" {
+        elem_ty = r_it["List"]
+      } else {
+        if rit_tag == "Bytes" {
+          elem_ty = "Int"
+        } else {
+          if (rit_tag != "Any") && (rit_tag != "Never") {
+            side = add_span_diag(side, "TYP002", env.file, ssp, f"for-loop iterable must be list or bytes, got {ty_display(r_it)}")
+          }
+        }
+      }
+      let mut fframe = {}
+      fframe[p.var] = { ty: elem_ty, mutable: false }
+      let rb = check_block(p.body, scope_push(scopes, fframe), env, loop_depth + 1, none)
+      side = merge_side(side, rb)
+      continue
+    }
+    if sk == "While" {
+      let rc = check_expr(p.cond, scopes, env, loop_depth, none)
+      side = merge_side(side, rc)
+      let rct = ty_tag(resolve_ty(rc.ty, env.type_map))
+      if !is_bool_or_any(rct) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(p.cond), f"while condition must be bool, got {ty_display(rc.ty)}")
+      }
+      let rb = check_block(p.body, scopes, env, loop_depth + 1, none)
+      side = merge_side(side, rb)
+      continue
+    }
+    if sk == "Expr" {
+      let re = check_expr(p, scopes, env, loop_depth, none)
+      side = merge_side(side, re)
+      if ty_tag(re.ty) == "Never" {
+        diverged = true
+      }
+    }
+  }
+  let mut res_ty = if diverged {
+    "Never"
+  } else {
+    "NoneLit"
+  }
+  if b.tail != none {
+    let rt = check_expr(b.tail, scopes, env, loop_depth, piped_ty)
+    side = merge_side(side, rt)
+    res_ty = rt.ty
+  }
+  make_res(res_ty, side)
+}
+
+fn check_lambda_with_params(params: list<str>, body: any, param_tys: list<any>, scopes: list<any>, env: any) -> CheckRes {
+  let mut lframe = {}
+  let mut idx = 0
+  while idx < params.len {
+    let pty = if idx < param_tys.len {
+      param_tys[idx]
+    } else {
+      "Any"
+    }
+    lframe[params[idx]] = { ty: pty, mutable: false }
+    idx = idx + 1
+  }
+  let lenv = { ...env, expected_ret: none, lambda_floor: scopes.len, in_lambda: true }
+  let r = check_expr(body, scope_push(scopes, lframe), lenv, 0, none)
+  let mut out_ty = r.ty
+  for rt in r.rets {
+    out_ty = unify_ty(out_ty, rt, env.type_map, 0)
+  }
+  { ty: out_ty, caps: r.caps, units: r.units, diags: r.diags, repairs: r.repairs, rets: [], rewrites: r.rewrites }
+}
+
+fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: any) -> CheckRes {
+  if e == none {
+    ret ok_res("NoneLit")
+  }
+  let k = e.kind
+  if k == "None" {
+    ret ok_res("NoneLit")
+  }
+  let ks = keys(k)
+  if ks.len == 0 {
+    ret ok_res("Any")
+  }
+  let tag = ks[0]
+  let val = k[tag]
+  let sp = get_span(e)
+  if tag == "Int" {
+    ret ok_res("Int")
+  }
+  if tag == "Float" {
+    ret ok_res("Float")
+  }
+  if tag == "Bool" {
+    ret ok_res("Bool")
+  }
+  if tag == "Str" {
+    ret ok_res("Str")
+  }
+  if tag == "Ident" {
+    let name = str(val)
+    match scope_lookup(scopes, name) {
+      some(info) => {
+        ret ok_res(info.ty)
+      },
+      none => {}
+    }
+    if ((((env.mod_scope.fns[name] != none) || (env.mod_scope.cells[name] != none)) || (env.mod_scope.wires[name] != none)) || is_pure_builtin(name)) || is_known_pack(name, env.extra_packs) {
+      ret ok_res("Any")
+    }
+    let side = emit_nam001(empty_side(), name, scopes, env, sp, false)
+    ret make_res("Any", side)
+  }
+  if tag == "Pop" {
+    let segs = val["path"] ?? []
+    let wp = walk_path_indices(segs, scopes, env, loop_depth)
+    let mut side = wp.side
+    let tname = str(val.target)
+    let found = match scope_lookup_with_depth(scopes, tname) {
+      some(f) => f,
+      none => {
+        ret make_res("Any", emit_nam001(side, tname, scopes, env, sp, true))
+      }
+    }
+    if !found.info.mutable || (found.depth < (env.lambda_floor ?? 0)) {
+      ret make_res("Any", emit_mut001(side, tname, env, sp, "pop from"))
+    }
+    let mut leaf_ty = found.info.ty
+    if segs.len > 0 {
+      let pr = resolve_mut_path_ty(found.info.ty, segs, wp.idx_tys, side, env, sp)
+      leaf_ty = pr.ty
+      side = pr.side
+    }
+    let rt = resolve_ty(leaf_ty, env.type_map)
+    let rtt = ty_tag(rt)
+    if rtt == "List" {
+      ret make_res({ Optional: rt["List"] }, side)
+    }
+    if rtt == "Bytes" {
+      ret make_res({ Optional: "Int" }, side)
+    }
+    if (rtt == "Any") || (rtt == "Never") {
+      ret make_res("Any", side)
+    }
+    ret make_res("Any", add_span_diag(side, "TYP002", env.file, sp, f"cannot call '.pop()' on type {ty_display(rt)}"))
+  }
+  if tag == "Remove" {
+    let segs = val["path"] ?? []
+    let wp = walk_path_indices(segs, scopes, env, loop_depth)
+    let mut side = wp.side
+    let rk = check_expr(val.key, scopes, env, loop_depth, none)
+    side = merge_side(side, rk)
+    let rkt = ty_tag(resolve_ty(rk.ty, env.type_map))
+    if !is_str_like_or_any(rkt) {
+      side = add_span_diag(side, "TYP002", env.file, get_span(val.key), f"remove key must be str, got {ty_display(rk.ty)}")
+    }
+    let tname = str(val.target)
+    let found = match scope_lookup_with_depth(scopes, tname) {
+      some(f) => f,
+      none => {
+        ret make_res("Any", emit_nam001(side, tname, scopes, env, sp, true))
+      }
+    }
+    if !found.info.mutable || (found.depth < (env.lambda_floor ?? 0)) {
+      ret make_res("Any", emit_mut001(side, tname, env, sp, "remove from"))
+    }
+    let mut leaf_ty = found.info.ty
+    if segs.len > 0 {
+      let pr = resolve_mut_path_ty(found.info.ty, segs, wp.idx_tys, side, env, sp)
+      leaf_ty = pr.ty
+      side = pr.side
+    }
+    let rt = resolve_ty(leaf_ty, env.type_map)
+    let rtt = ty_tag(rt)
+    if rtt == "Map" {
+      let vt = rt["Map"][1]
+      if ty_tag(vt) == "Any" {
+        ret make_res("Any", side)
+      }
+      ret make_res({ Optional: vt }, side)
+    }
+    if rtt == "Record" {
+      let rfs = rt["Record"]
+      if (val.key.kind != "None") && (keys(val.key.kind)[0] == "Str") {
+        let lit = val.key.kind["Str"]
+        if rfs[lit] != none {
+          ret make_res({ Optional: rfs[lit] }, side)
+        }
+      }
+      let mut unif = none
+      for fk in keys(rfs) {
+        unif = if unif == none {
+          rfs[fk]
+        } else {
+          unify_ty(unif, rfs[fk], env.type_map, 0)
+        }
+      }
+      ret make_res({ Optional: unif ?? "Any" }, side)
+    }
+    if (rtt == "Any") || (rtt == "Never") {
+      ret make_res("Any", side)
+    }
+    side = add_span_diag(side, "TYP002", env.file, sp, f"cannot call '.remove()' on type {ty_display(rt)}")
+    ret make_res("Any", side)
+  }
+  if tag == "FStr" {
+    let mut side = empty_side()
+    for p in val {
+      if keys(p)[0] == "Expr" {
+        let r = check_expr(p["Expr"], scopes, env, loop_depth, none)
+        side = merge_side(side, r)
+      }
+    }
+    ret make_res("Str", side)
+  }
+  if tag == "List" {
+    if val.len == 0 {
+      ret ok_res({ List: "Any" })
+    }
+    let mut side = empty_side()
+    let mut elem = none
+    for x in val {
+      let r = check_expr(x, scopes, env, loop_depth, none)
+      side = merge_side(side, r)
+      elem = if elem == none {
+        r.ty
+      } else {
+        unify_ty(elem, r.ty, env.type_map, 0)
+      }
+    }
+    ret make_res({ List: elem ?? "Any" }, side)
+  }
+  if tag == "Record" {
+    if val.len == 0 {
+      ret ok_res({ Map: ["Str", "Any"] })
+    }
+    let mut side = empty_side()
+    let mut fmap = {}
+    let mut dyn_spread = false
+    for ent in val {
+      let ek = keys(ent)[0]
+      if ek == "Field" {
+        let pair = ent["Field"]
+        let r = check_expr(pair[1], scopes, env, loop_depth, none)
+        side = merge_side(side, r)
+        fmap[pair[0]] = r.ty
+      } else {
+        let sp_e = ent["Spread"]
+        let r = check_expr(sp_e, scopes, env, loop_depth, none)
+        side = merge_side(side, r)
+        let rs = resolve_ty(r.ty, env.type_map)
+        let rst = ty_tag(rs)
+        if rst == "Record" {
+          let sfs = rs["Record"]
+          for sk in keys(sfs) {
+            fmap[sk] = sfs[sk]
+          }
+        } else {
+          if ((rst == "Map") || (rst == "Any")) || (rst == "Never") {
+            dyn_spread = true
+          } else {
+            side = add_span_diag(side, "TYP002", env.file, get_span(sp_e), f"record spread expects record or map, got {ty_display(rs)}")
+            dyn_spread = true
+          }
+        }
+      }
+    }
+    let out_ty = if dyn_spread {
+      "Any"
+    } else {
+      { Record: fmap }
+    }
+    ret make_res(out_ty, side)
+  }
+  if tag == "Unary" {
+    let r = check_expr(val.expr, scopes, env, loop_depth, none)
+    let mut side = side_of(r)
+    let rt = ty_tag(resolve_ty(r.ty, env.type_map))
+    if val.op == "Not" {
+      if !is_bool_or_any(rt) {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"operator '!' requires bool, got {ty_display(r.ty)}")
+      }
+      ret make_res("Bool", side)
+    }
+    if val.op == "BitNot" {
+      if !is_int_or_any(rt) {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"operator '~' requires int, got {ty_display(r.ty)}")
+      }
+      ret make_res("Int", side)
+    }
+    if !is_num_or_any(rt) {
+      side = add_span_diag(side, "TYP002", env.file, sp, f"unary '-' requires int or float, got {ty_display(r.ty)}")
+      ret make_res("Any", side)
+    }
+    let res_t = if rt == "Float" {
+      "Float"
+    } else {
+      if rt == "Int" {
+        "Int"
+      } else {
+        "Any"
+      }
+    }
+    ret make_res(res_t, side)
+  }
+  if tag == "Binary" {
+    let op = val.op
+    if op == "Pipe" {
+      let rl = check_expr(val.left, scopes, env, loop_depth, none)
+      let rr = check_expr(val.right, scopes, env, loop_depth, rl.ty)
+      let side = merge_side(side_of(rl), rr)
+      ret make_res(rr.ty, side)
+    }
+    let rl = check_expr(val.left, scopes, env, loop_depth, none)
+    let rr = check_expr(val.right, scopes, env, loop_depth, none)
+    let mut side = merge_side(side_of(rl), rr)
+    let rlt_ty = resolve_ty(rl.ty, env.type_map)
+    let rrt_ty = resolve_ty(rr.ty, env.type_map)
+    let ltag = ty_tag(rlt_ty)
+    let rtag = ty_tag(rrt_ty)
+    if (op == "And") || (op == "Or") {
+      if !is_bool_or_any(ltag) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(val.left), f"operator '{op}' requires bool operands, got {ty_display(rl.ty)}")
+      }
+      if !is_bool_or_any(rtag) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(val.right), f"operator '{op}' requires bool operands, got {ty_display(rr.ty)}")
+      }
+      ret make_res("Bool", side)
+    }
+    if (op == "Eq") || (op == "Ne") {
+      ret make_res("Bool", side)
+    }
+    if (((op == "Lt") || (op == "Le")) || (op == "Gt")) || (op == "Ge") {
+      let both_num = is_num_or_any(ltag) && is_num_or_any(rtag)
+      let both_str = is_str_like_or_any(ltag) && is_str_like_or_any(rtag)
+      let both_bytes = is_bytes_or_any(ltag) && is_bytes_or_any(rtag)
+      if (!both_num && !both_str) && !both_bytes {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"operator '{op}' cannot compare {ty_display(rl.ty)} and {ty_display(rr.ty)}")
+      }
+      ret make_res("Bool", side)
+    }
+    if ((((op == "BitAnd") || (op == "BitOr")) || (op == "BitXor")) || (op == "Shl")) || (op == "Shr") {
+      if !is_int_or_any(ltag) || !is_int_or_any(rtag) {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"operator '{op}' requires int operands, got {ty_display(rl.ty)} and {ty_display(rr.ty)}")
+      }
+      ret make_res("Int", side)
+    }
+    if (((op == "Sub") || (op == "Mul")) || (op == "Div")) || (op == "Mod") {
+      if !is_num_or_any(ltag) || !is_num_or_any(rtag) {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"operator '{op}' requires numeric operands, got {ty_display(rl.ty)} and {ty_display(rr.ty)}")
+        ret make_res("Any", side)
+      }
+      if (ltag == "Float") || (rtag == "Float") {
+        ret make_res("Float", side)
+      }
+      if (((ltag == "Any") || (ltag == "Never")) || (rtag == "Any")) || (rtag == "Never") {
+        ret make_res("Any", side)
+      }
+      ret make_res("Int", side)
+    }
+    if op == "Add" {
+      if (ltag == "Int") && (rtag == "Int") {
+        ret make_res("Int", side)
+      }
+      if ((ltag == "Int") || (ltag == "Float")) && ((rtag == "Int") || (rtag == "Float")) {
+        ret make_res("Float", side)
+      }
+      if (((ltag == "Str") || (ltag == "Path")) || (ltag == "Enum")) && (((rtag == "Str") || (rtag == "Path")) || (rtag == "Enum")) {
+        ret make_res("Str", side)
+      }
+      if (ltag == "List") && (rtag == "List") {
+        ret make_res({ List: unify_ty(rlt_ty["List"], rrt_ty["List"], env.type_map, 0) }, side)
+      }
+      if (ltag == "Bytes") && (rtag == "Bytes") {
+        ret make_res("Bytes", side)
+      }
+      if ((ltag == "Any") || (ltag == "Never")) && ((rtag == "Any") || (rtag == "Never")) {
+        ret make_res("Any", side)
+      }
+      if ((ltag == "Any") || (ltag == "Never")) && ((rtag == "Int") || (rtag == "Float")) {
+        ret make_res(if rtag == "Float" {
+          "Float"
+        } else {
+          "Any"
+        }, side)
+      }
+      if ((rtag == "Any") || (rtag == "Never")) && ((ltag == "Int") || (ltag == "Float")) {
+        ret make_res(if ltag == "Float" {
+          "Float"
+        } else {
+          "Any"
+        }, side)
+      }
+      if ((ltag == "Any") || (ltag == "Never")) && (((rtag == "Str") || (rtag == "Path")) || (rtag == "Enum")) {
+        ret make_res("Str", side)
+      }
+      if ((rtag == "Any") || (rtag == "Never")) && (((ltag == "Str") || (ltag == "Path")) || (ltag == "Enum")) {
+        ret make_res("Str", side)
+      }
+      if ((ltag == "Any") || (ltag == "Never")) && (rtag == "List") {
+        ret make_res(rrt_ty, side)
+      }
+      if ((rtag == "Any") || (rtag == "Never")) && (ltag == "List") {
+        ret make_res(rlt_ty, side)
+      }
+      if ((ltag == "Any") || (ltag == "Never")) && (rtag == "Bytes") {
+        ret make_res("Bytes", side)
+      }
+      if ((rtag == "Any") || (rtag == "Never")) && (ltag == "Bytes") {
+        ret make_res("Bytes", side)
+      }
+      side = add_span_diag(side, "TYP002", env.file, sp, f"operator '+' cannot combine {ty_display(rl.ty)} and {ty_display(rr.ty)}")
+      ret make_res("Any", side)
+    }
+    if op == "Coalesce" {
+      if ltag == "Optional" {
+        let inner = rlt_ty["Optional"]
+        if (ty_tag(inner) == "Any") && (rtag != "NoneLit") {
+          ret make_res(rr.ty, side)
+        }
+        ret make_res(unify_ty(inner, rr.ty, env.type_map, 0), side)
+      }
+      if ltag == "NoneLit" {
+        ret make_res(rr.ty, side)
+      }
+      if ltag == "Any" {
+        ret make_res(if rtag == "NoneLit" {
+          "Any"
+        } else {
+          rr.ty
+        }, side)
+      }
+      ret make_res(unify_ty(rl.ty, rr.ty, env.type_map, 0), side)
+    }
+    if op == "ErrFallback" {
+      if ltag == "Fallible" {
+        let inner = rlt_ty["Fallible"]
+        let it = ty_tag(inner)
+        if (it == "Any") || (it == "Never") {
+          ret make_res(rr.ty, side)
+        }
+        ret make_res(unify_ty(inner, rr.ty, env.type_map, 0), side)
+      }
+      if ltag == "Any" {
+        ret make_res(rr.ty, side)
+      }
+      ret make_res(unify_ty(rl.ty, rr.ty, env.type_map, 0), side)
+    }
+    ret make_res("Any", side)
+  }
+  if tag == "Field" {
+    let tk_map = val.target.kind
+    let tk_ks = if tk_map == "None" {
+      []
+    } else {
+      keys(tk_map)
+    }
+    if (tk_ks.len > 0) && (tk_ks[0] == "Ident") {
+      let tname = str(tk_map["Ident"])
+      let tkey = env.mod_scope.types[tname]
+      if (((scope_lookup(scopes, tname) == none) && !is_known_pack(tname, env.extra_packs)) && !(env.bound_tparams[tname] ?? false)) && (tkey != none) {
+        let tps = env.type_params_map[tkey] ?? []
+        let mut any_args = []
+        for _tp in tps {
+          any_args.push("Any")
+        }
+        let unit_res_ty = if tps.len > 0 {
+          { App: [tkey, any_args] }
+        } else {
+          { Named: tkey }
+        }
+        let resolved_te = resolve_ty(unit_res_ty, env.type_map)
+        if ty_tag(resolved_te) == "TaggedEnum" {
+          let mut side = empty_side()
+          let vname = str(val.field)
+          let variants = resolved_te["TaggedEnum"].variants
+          let mut found_v = none
+          let mut vnames = []
+          for vr in variants {
+            vnames.push(str(vr.name))
+            if vr.name == vname {
+              found_v = vr
+            }
+          }
+          if found_v != none {
+            if found_v.payload != none {
+              side = add_span_diag(side, "TYP002", env.file, sp, f"variant '{tname}.{vname}' requires a payload argument")
+            }
+          } else {
+            let sug = best_suggestion(vname, vnames)
+            let msg = if sug != none {
+              f"enum '{tname}' has no variant '{vname}'; did you mean '{sug ?? ""}'?"
+            } else {
+              f"enum '{tname}' has no variant '{vname}'"
+            }
+            side = add_span_diag(side, "TYP002", env.file, sp, msg)
+          }
+          ret make_res(unit_res_ty, side)
+        }
+      }
+    }
+    let rt_res = check_expr(val.target, scopes, env, loop_depth, none)
+    let mut side = side_of(rt_res)
+    let rt = resolve_ty(rt_res.ty, env.type_map)
+    let rtt = ty_tag(rt)
+    let fname = str(val.field)
+    if (rtt == "Any") || (rtt == "Never") {
+      ret make_res(if fname == "len" {
+        "Int"
+      } else {
+        "Any"
+      }, side)
+    }
+    if rtt == "Map" {
+      if fname == "len" {
+        ret make_res("Int", side)
+      }
+      let vt = rt["Map"][1]
+      ret make_res(if ty_tag(vt) == "Any" {
+        "Any"
+      } else {
+        { Optional: vt }
+      }, side)
+    }
+    if rtt == "Record" {
+      let rfs = rt["Record"]
+      if rfs[fname] != none {
+        ret make_res(rfs[fname], side)
+      }
+      if fname == "len" {
+        ret make_res("Int", side)
+      }
+      let fkeys = keys(rfs)
+      let sug = best_suggestion(fname, fkeys)
+      let msg = if sug != none {
+        f"record has no field '{fname}'; did you mean '{sug ?? ""}'?"
+      } else {
+        f"record has no field '{fname}'"
+      }
+      side = add_span_diag(side, "FLD002", env.file, sp, msg)
+      ret make_res("Any", side)
+    }
+    if ((((rtt == "List") || (rtt == "Str")) || (rtt == "Path")) || (rtt == "Enum")) || (rtt == "Bytes") {
+      if fname == "len" {
+        ret make_res("Int", side)
+      }
+      side = add_span_diag(side, "FLD002", env.file, sp, f"type '{ty_display(rt_res.ty)}' has no field '{fname}'")
+      ret make_res("Any", side)
+    }
+    if rtt == "ErrObj" {
+      if fname == "code" {
+        ret make_res("Str", side)
+      }
+      if fname == "detail" {
+        ret make_res("Any", side)
+      }
+      side = add_span_diag(side, "FLD002", env.file, sp, f"type 'err' has no field '{fname}' (available: code, detail)")
+      ret make_res("Any", side)
+    }
+    if rtt == "Fallible" {
+      side = add_span_diag(side, "FLD002", env.file, sp, f"cannot access '.{fname}' on fallible type '{ty_display(rt_res.ty)}' (unwrap with '?' or '!?')")
+      ret make_res("Any", side)
+    }
+    if rtt == "Optional" {
+      side = add_span_diag(side, "FLD002", env.file, sp, f"cannot access '.{fname}' on optional type '{ty_display(rt_res.ty)}' (unwrap with '??')")
+      ret make_res("Any", side)
+    }
+    if rtt == "TypeVar" {
+      side = add_span_diag(side, "TYP002", env.file, sp, f"cannot access field '.{fname}' on unconstrained type parameter '{ty_display(rt_res.ty)}'")
+      ret make_res("Any", side)
+    }
+    if rtt == "Handle" {
+      side = add_span_diag(side, "TYP002", env.file, sp, f"cannot access field '.{fname}' on opaque handle type '{ty_display(rt_res.ty)}'")
+      ret make_res("Any", side)
+    }
+    if rtt == "Cont" {
+      side = add_span_diag(side, "TYP002", env.file, sp, f"cannot access field '.{fname}' on continuation type '{ty_display(rt_res.ty)}'")
+      ret make_res("Any", side)
+    }
+    side = add_span_diag(side, "FLD002", env.file, sp, f"type '{ty_display(rt_res.ty)}' has no field '{fname}'")
+    ret make_res("Any", side)
+  }
+  if tag == "Index" {
+    let rt_res = check_expr(val.target, scopes, env, loop_depth, none)
+    let ri_res = check_expr(val.index, scopes, env, loop_depth, none)
+    let mut side = merge_side(side_of(rt_res), ri_res)
+    let rt = resolve_ty(rt_res.ty, env.type_map)
+    let rtt = ty_tag(rt)
+    let rit = ty_tag(resolve_ty(ri_res.ty, env.type_map))
+    if (rtt == "Any") || (rtt == "Never") {
+      ret make_res("Any", side)
+    }
+    if rtt == "List" {
+      if !is_int_or_any(rit) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(val.index), f"list index must be int, got {ty_display(ri_res.ty)}")
+      }
+      ret make_res(rt["List"], side)
+    }
+    if ((rtt == "Str") || (rtt == "Path")) || (rtt == "Enum") {
+      if !is_int_or_any(rit) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(val.index), f"string index must be int, got {ty_display(ri_res.ty)}")
+      }
+      ret make_res("Str", side)
+    }
+    if rtt == "Bytes" {
+      if !is_int_or_any(rit) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(val.index), f"bytes index must be int, got {ty_display(ri_res.ty)}")
+      }
+      ret make_res("Int", side)
+    }
+    if rtt == "Map" {
+      let mt = rt["Map"]
+      if !is_str_like_or_any(rit) && (check_assignable(ri_res.ty, mt[0], env.type_map, 0) != none) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(val.index), f"map key must be str, got {ty_display(ri_res.ty)}")
+      }
+      ret make_res(mt[1], side)
+    }
+    if rtt == "Record" {
+      if !is_str_like_or_any(rit) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(val.index), f"record index must be str, got {ty_display(ri_res.ty)}")
+        ret make_res("Any", side)
+      }
+      if (val.index.kind != "None") && (keys(val.index.kind)[0] == "Str") {
+        let lit = val.index.kind["Str"]
+        let fty = rt["Record"][lit]
+        if fty != none {
+          ret make_res(fty, side)
+        }
+      }
+      ret make_res("Any", side)
+    }
+    side = add_span_diag(side, "TYP002", env.file, sp, f"cannot index into type {ty_display(rt)}")
+    ret make_res("Any", side)
+  }
+  if tag == "Slice" {
+    let rt_res = check_expr(val.target, scopes, env, loop_depth, none)
+    let mut side = side_of(rt_res)
+    if val.start != none {
+      let rs = check_expr(val.start, scopes, env, loop_depth, none)
+      side = merge_side(side, rs)
+      if !is_int_or_any(ty_tag(resolve_ty(rs.ty, env.type_map))) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(val.start), f"slice start must be int, got {ty_display(rs.ty)}")
+      }
+    }
+    if val.end != none {
+      let re = check_expr(val.end, scopes, env, loop_depth, none)
+      side = merge_side(side, re)
+      if !is_int_or_any(ty_tag(resolve_ty(re.ty, env.type_map))) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(val.end), f"slice end must be int, got {ty_display(re.ty)}")
+      }
+    }
+    let rt = resolve_ty(rt_res.ty, env.type_map)
+    let rtt = ty_tag(rt)
+    if rtt == "List" {
+      ret make_res(rt, side)
+    }
+    if ((rtt == "Str") || (rtt == "Path")) || (rtt == "Enum") {
+      ret make_res("Str", side)
+    }
+    if rtt == "Bytes" {
+      ret make_res("Bytes", side)
+    }
+    if (rtt == "Any") || (rtt == "Never") {
+      ret make_res("Any", side)
+    }
+    side = add_span_diag(side, "TYP002", env.file, sp, f"cannot slice type {ty_display(rt)} (expected list, str, or bytes)")
+    ret make_res("Any", side)
+  }
+  if tag == "Try" {
+    let r = check_expr(val, scopes, env, loop_depth, piped_ty)
+    let rt = resolve_ty(r.ty, env.type_map)
+    let rtt = ty_tag(rt)
+    let out_t = if rtt == "Fallible" {
+      rt["Fallible"]
+    } else {
+      if rtt == "ErrObj" {
+        "Never"
+      } else {
+        if (rtt == "Any") || (rtt == "Never") {
+          "Any"
+        } else {
+          r.ty
+        }
+      }
+    }
+    ret { ty: out_t, caps: r.caps, units: r.units, diags: r.diags, repairs: r.repairs, rets: r.rets, rewrites: r.rewrites }
+  }
+  if tag == "ErrVal" {
+    let rc = check_expr(val.code, scopes, env, loop_depth, none)
+    let mut side = side_of(rc)
+    if !is_str_like_or_any(ty_tag(resolve_ty(rc.ty, env.type_map))) {
+      side = add_span_diag(side, "TYP002", env.file, get_span(val.code), f"err code must be str, got {ty_display(rc.ty)}")
+    }
+    if val.detail != none {
+      let rd = check_expr(val.detail, scopes, env, loop_depth, none)
+      side = merge_side(side, rd)
+    }
+    ret make_res({ Fallible: "Never" }, side)
+  }
+  if tag == "Lambda" {
+    let r = check_lambda_with_params(val.params, val.body, [], scopes, env)
+    ret { ty: "Any", caps: r.caps, units: r.units, diags: r.diags, repairs: r.repairs, rets: [], rewrites: r.rewrites }
+  }
+  if tag == "If" {
+    let rc = check_expr(val.cond, scopes, env, loop_depth, none)
+    let mut side = side_of(rc)
+    if !is_bool_or_any(ty_tag(resolve_ty(rc.ty, env.type_map))) {
+      side = add_span_diag(side, "TYP002", env.file, get_span(val.cond), f"if condition must be bool, got {ty_display(rc.ty)}")
+    }
+    let rt = check_block(val.then_block, scopes, env, loop_depth, none)
+    side = merge_side(side, rt)
+    if val.else_block != none {
+      let re = check_block(val.else_block, scopes, env, loop_depth, none)
+      side = merge_side(side, re)
+      ret make_res(unify_ty(rt.ty, re.ty, env.type_map, 0), side)
+    }
+    ret make_res(unify_ty(rt.ty, "NoneLit", env.type_map, 0), side)
+  }
+  if tag == "Match" {
+    let rs = check_expr(val.subject, scopes, env, loop_depth, none)
+    let mut side = side_of(rs)
+    let subj_ty = resolve_ty(rs.ty, env.type_map)
+    let subj_tag = ty_tag(subj_ty)
+    let mut acc = none
+    let mut has_wild = false
+    let mut covered = {}
+    for arm in val.arms {
+      let mut aframe = {}
+      let pat = arm.pat
+      let asp = get_span(arm)
+      if pat == "Wild" {
+        has_wild = true
+      } else {
+        if pat != "None" {
+          let pks = keys(pat)
+          if pks.len > 0 {
+            let ptag = pks[0]
+            let pv = pat[ptag]
+            if ptag == "Ok" {
+              let inner = if subj_tag == "Fallible" {
+                subj_ty["Fallible"]
+              } else {
+                "Any"
+              }
+              aframe[pv] = { ty: inner, mutable: false }
+            }
+            if ptag == "Err" {
+              aframe[pv] = { ty: "ErrObj", mutable: false }
+            }
+            if ptag == "Some" {
+              let inner = if subj_tag == "Optional" {
+                subj_ty["Optional"]
+              } else {
+                if subj_tag == "Any" {
+                  "Any"
+                } else {
+                  subj_ty
+                }
+              }
+              aframe[pv] = { ty: inner, mutable: false }
+            }
+            if ptag == "Variant" {
+              let ename = str(pv.enum_name)
+              let vname = str(pv.variant)
+              let bind = pv.bind
+              if env.bound_tparams[ename] ?? false {
+                side = add_span_diag(side, "TYP002", env.file, asp, f"type parameter '{ename}' is not a tagged enum")
+                if (bind != none) && (bind != "_") {
+                  aframe[str(bind)] = { ty: "Any", mutable: false }
+                }
+              } else {
+                let ekey = env.mod_scope.types[ename]
+                if ekey == none {
+                  let sug = best_suggestion(ename, keys(env.mod_scope.types))
+                  let msg = if sug != none {
+                    f"unknown type '{ename}'; did you mean '{sug ?? ""}'?"
+                  } else {
+                    f"unknown type '{ename}'"
+                  }
+                  side = add_span_diag(side, "TYP001", env.file, asp, msg)
+                  if (bind != none) && (bind != "_") {
+                    aframe[str(bind)] = { ty: "Any", mutable: false }
+                  }
+                } else {
+                  let etps = env.type_params_map[ekey] ?? []
+                  let base_pat_ty = if etps.len > 0 {
+                    let mut any_args = []
+                    for _tp in etps {
+                      any_args.push("Any")
+                    }
+                    resolve_ty({ App: [ekey, any_args] }, env.type_map)
+                  } else {
+                    resolve_ty({ Named: ekey }, env.type_map)
+                  }
+                  let pat_ty = if (((etps.len > 0) && (ty_tag(base_pat_ty) == "TaggedEnum")) && (subj_tag == "TaggedEnum")) && (subj_ty["TaggedEnum"].name == base_pat_ty["TaggedEnum"].name) {
+                    subj_ty
+                  } else {
+                    base_pat_ty
+                  }
+                  if ty_tag(pat_ty) == "TaggedEnum" {
+                    let pte = pat_ty["TaggedEnum"]
+                    let mut subj_matches = true
+                    if subj_tag == "TaggedEnum" {
+                      if subj_ty["TaggedEnum"].name != pte.name {
+                        subj_matches = false
+                        side = add_span_diag(side, "TYP002", env.file, asp, f"match pattern '{ename}.{vname}' does not match subject type '{ty_display(rs.ty)}'")
+                      }
+                    } else {
+                      if (subj_tag != "Any") && (subj_tag != "Never") {
+                        subj_matches = false
+                        side = add_span_diag(side, "TYP002", env.file, asp, f"match pattern '{ename}.{vname}' cannot match subject of type '{ty_display(rs.ty)}'")
+                      }
+                    }
+                    let mut found_v = none
+                    let mut vnames = []
+                    for vr in pte.variants {
+                      vnames.push(str(vr.name))
+                      if vr.name == vname {
+                        found_v = vr
+                      }
+                    }
+                    if found_v != none {
+                      if (found_v.payload != none) && (bind != none) {
+                        if bind != "_" {
+                          aframe[str(bind)] = { ty: found_v.payload, mutable: false }
+                        }
+                      }
+                      if (found_v.payload != none) && (bind == none) {
+                        side = add_span_diag(side, "TYP002", env.file, asp, f"variant pattern '{ename}.{vname}' requires a payload binding, e.g. '{ename}.{vname}(x)'")
+                      }
+                      if (found_v.payload == none) && (bind != none) {
+                        side = add_span_diag(side, "TYP002", env.file, asp, f"unit variant pattern '{ename}.{vname}' does not have a payload")
+                        if bind != "_" {
+                          aframe[str(bind)] = { ty: "Any", mutable: false }
+                        }
+                      }
+                      if subj_matches {
+                        covered[vname] = true
+                      }
+                    } else {
+                      let sug = best_suggestion(vname, vnames)
+                      let msg = if sug != none {
+                        f"enum '{ename}' has no variant '{vname}'; did you mean '{sug ?? ""}'?"
+                      } else {
+                        f"enum '{ename}' has no variant '{vname}'"
+                      }
+                      side = add_span_diag(side, "TYP002", env.file, asp, msg)
+                      if (bind != none) && (bind != "_") {
+                        aframe[str(bind)] = { ty: "Any", mutable: false }
+                      }
+                    }
+                  } else {
+                    side = add_span_diag(side, "TYP002", env.file, asp, f"type '{ename}' is not a tagged enum")
+                    if (bind != none) && (bind != "_") {
+                      aframe[str(bind)] = { ty: "Any", mutable: false }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      let ra = check_expr(arm.body, scope_push(scopes, aframe), env, loop_depth, none)
+      side = merge_side(side, ra)
+      acc = if acc == none {
+        ra.ty
+      } else {
+        unify_ty(acc, ra.ty, env.type_map, 0)
+      }
+    }
+    if !has_wild && (subj_tag == "TaggedEnum") {
+      let ste = subj_ty["TaggedEnum"]
+      let mut missing = []
+      for vr in ste.variants {
+        if !(covered[vr.name] ?? false) {
+          missing.push(str(vr.name))
+        }
+      }
+      if missing.len > 0 {
+        let label = if ste.name != none {
+          short_sym_name(str(ste.name))
+        } else {
+          ty_display(rs.ty)
+        }
+        let miss_s = txt.join(items: missing, sep: ", ")
+        side = add_span_diag(side, "MAT002", env.file, sp, f"non-exhaustive match on '{label}': missing variant(s): {miss_s}")
+      }
+    }
+    ret make_res(acc ?? "NoneLit", side)
+  }
+  if tag == "Handle" {
+    let mut side = empty_side()
+    let mut seen_cl: map<str, bool> = {}
+    let mut body_allowed = {}
+    for ak in keys(env.allowed_effects ?? {}) {
+      body_allowed[ak] = true
+    }
+    let mut resolved_clauses = []
+    for cl in val.clauses {
+      let csp = get_span(cl)
+      let eff_name = str(cl.effect)
+      let op_name = str(cl.op)
+      let eck = env.mod_scope.effects[eff_name]
+      if eck == none {
+        side = add_span_diag(side, "EFF001", env.file, csp, f"unknown effect '{eff_name}' in handle clause")
+        resolved_clauses.push({ cl: cl, op_sig: none, eff_canon: none })
+        continue
+      }
+      let eff_canon = str(eck)
+      let edef = env.effect_map[eff_canon]
+      let op_sig = if edef != none {
+        edef.ops[op_name]
+      } else {
+        none
+      }
+      if op_sig == none {
+        side = add_span_diag(side, "EFF001", env.file, csp, f"effect '{eff_name}' has no operation '{op_name}'")
+        resolved_clauses.push({ cl: cl, op_sig: none, eff_canon: eff_canon })
+        continue
+      }
+      let cl_key = f"{eff_canon}::{op_name}"
+      if seen_cl[cl_key] ?? false {
+        side = add_span_diag(side, "DUP001", env.file, csp, f"duplicate handle clause for '{eff_name}.{op_name}'")
+      } else {
+        seen_cl[cl_key] = true
+      }
+      body_allowed[cl_key] = true
+      let cl_params = cl["params"] ?? []
+      if cl_params.len != op_sig.params.len {
+        side = add_span_diag(side, "TYP002", env.file, csp, f"handle clause '{eff_name}.{op_name}' expects {op_sig.params.len} operation parameter(s) plus resume, got {cl_params.len}")
+      }
+      resolved_clauses.push({ cl: cl, op_sig: op_sig, eff_canon: eff_canon })
+    }
+    let body_env = { ...env, allowed_effects: body_allowed, lambda_floor: scopes.len, in_lambda: true, expected_ret: none, in_handle_depth: (env.in_handle_depth ?? 0) + 1 }
+    let rb = check_block(val.body, scopes, body_env, 0, none)
+    let mut body_ty = rb.ty
+    for rt in rb.rets {
+      body_ty = unify_ty(body_ty, rt, env.type_map, 0)
+    }
+    side = merge_side(side, { ...rb, rets: [] })
+    let mut out_ty = body_ty
+    let clause_env = { ...env, expected_ret: none, in_lambda: true }
+    for rc_item in resolved_clauses {
+      let cl = rc_item.cl
+      let op_sig = rc_item.op_sig
+      let csp = get_span(cl)
+      let mut cframe = {}
+      let mut seen_params: map<str, bool> = {}
+      let cl_params = cl["params"] ?? []
+      let mut pi = 0
+      while pi < cl_params.len {
+        let pn = str(cl_params[pi])
+        let pty = if (op_sig != none) && (pi < op_sig.params.len) {
+          op_sig.params[pi].ty
+        } else {
+          "Any"
+        }
+        if pn != "_" {
+          if seen_params[pn] ?? false {
+            side = add_span_diag(side, "DUP001", env.file, csp, f"duplicate parameter '{pn}' in handle clause '{cl.effect}.{cl.op}'")
+          } else {
+            seen_params[pn] = true
+          }
+          cframe[pn] = { ty: pty, mutable: false }
+        }
+        pi = pi + 1
+      }
+      let rname = str(cl.resume)
+      if rname != "_" {
+        if seen_params[rname] ?? false {
+          side = add_span_diag(side, "DUP001", env.file, csp, f"duplicate parameter '{rname}' in handle clause '{cl.effect}.{cl.op}'")
+        }
+        let resume_in_ty = if op_sig != none {
+          op_sig.ret_ty
+        } else {
+          "Any"
+        }
+        let resume_out_ty = if ty_tag(body_ty) == "Never" {
+          "Any"
+        } else {
+          body_ty
+        }
+        cframe[rname] = { ty: { Cont: [resume_in_ty, resume_out_ty] }, mutable: false }
+      }
+      let r_cl = check_expr(cl.body, scope_push(scopes, cframe), clause_env, 0, none)
+      let mut cl_ty = r_cl.ty
+      for rt in r_cl.rets {
+        cl_ty = unify_ty(cl_ty, rt, env.type_map, 0)
+      }
+      side = merge_side(side, { ...r_cl, rets: [] })
+      if (ty_tag(body_ty) != "Never") && (ty_tag(cl_ty) != "Never") {
+        let ev = check_assignable(cl_ty, body_ty, env.type_map, 0)
+        if ev != none {
+          let ev_rev = check_assignable(body_ty, cl_ty, env.type_map, 0)
+          if ev_rev != none {
+            side = add_span_diag(side, "TYP002", env.file, csp, f"handle clause '{cl.effect}.{cl.op}' return type mismatch: {ev ?? ""}")
+          }
+        }
+      }
+      out_ty = unify_ty(out_ty, cl_ty, env.type_map, 0)
+    }
+    ret make_res(out_ty, side)
+  }
+  if tag == "Block" {
+    ret check_block(val, scopes, env, loop_depth, none)
+  }
+  if tag == "Call" {
+    ret check_call(val, scopes, env, loop_depth, piped_ty, sp)
+  }
+  ok_res("Any")
+}
+
+fn check_builtin_call(name: str, args: list<any>, scopes: list<any>, env: any, loop_depth: int, piped_ty: any, sp: Span) -> CheckRes {
+  let has_pipe = piped_ty != none
+  let mut side = empty_side()
+  let mut named_idx = {}
+  let mut pos_idxs = []
+  let mut ai = 0
+  while ai < args.len {
+    let a = args[ai]
+    if a.name != none {
+      named_idx[a.name] = ai
+    } else {
+      pos_idxs.push(ai)
+    }
+    ai = ai + 1
+  }
+  let list_explicit = has_pipe || (named_idx["items"] != none)
+  let list_arg_idx = if has_pipe {
+    none
+  } else {
+    if named_idx["items"] != none {
+      named_idx["items"]
+    } else {
+      if pos_idxs.len > 0 {
+        pos_idxs[0]
+      } else {
+        none
+      }
+    }
+  }
+  let second_idx = if list_explicit {
+    if pos_idxs.len > 0 {
+      pos_idxs[0]
+    } else {
+      none
+    }
+  } else {
+    if pos_idxs.len > 1 {
+      pos_idxs[1]
+    } else {
+      none
+    }
+  }
+  if name == "ok" {
+    let mut vt = if has_pipe {
+      piped_ty
+    } else {
+      "NoneLit"
+    }
+    let mut i = 0
+    while i < args.len {
+      let r = check_expr(args[i].value, scopes, env, loop_depth, none)
+      side = merge_side(side, r)
+      if !has_pipe && (i == 0) {
+        vt = r.ty
+      }
+      i = i + 1
+    }
+    ret make_res({ Fallible: vt }, side)
+  }
+  if ((name == "str") || (name == "int")) || (name == "float") {
+    for a in args {
+      side = merge_side(side, check_expr(a.value, scopes, env, loop_depth, none))
+    }
+    let rt = if name == "str" {
+      "Str"
+    } else {
+      if name == "int" {
+        { Fallible: "Int" }
+      } else {
+        { Fallible: "Float" }
+      }
+    }
+    ret make_res(rt, side)
+  }
+  if (((name == "reverse") || (name == "unique")) || (name == "take")) || (name == "skip") {
+    let n_idx = if named_idx["n"] != none {
+      named_idx["n"]
+    } else {
+      second_idx
+    }
+    let mut item_ty = piped_ty
+    let mut n_ty = none
+    let mut n_sp = sp
+    let mut i = 0
+    while i < args.len {
+      let r = check_expr(args[i].value, scopes, env, loop_depth, none)
+      side = merge_side(side, r)
+      if (list_arg_idx != none) && (i == (list_arg_idx ?? -1)) {
+        item_ty = r.ty
+      }
+      if (((name == "take") || (name == "skip")) && (n_idx != none)) && (i == (n_idx ?? -1)) {
+        n_ty = r.ty
+        n_sp = get_span(args[i])
+      }
+      i = i + 1
+    }
+    let mut elem = "Any"
+    if item_ty != none {
+      let rit = resolve_ty(item_ty, env.type_map)
+      let rtag = ty_tag(rit)
+      if rtag == "List" {
+        elem = rit["List"]
+      } else {
+        if (rtag != "Any") && (rtag != "Never") {
+          side = add_span_diag(side, "TYP002", env.file, sp, f"{name} expects list, got {ty_display(rit)}")
+        }
+      }
+    }
+    if (n_ty != none) && !is_int_or_any(ty_tag(resolve_ty(n_ty, env.type_map))) {
+      side = add_span_diag(side, "TYP002", env.file, n_sp, f"{name} 'n' must be int, got {ty_display(n_ty)}")
+    }
+    ret make_res({ List: elem }, side)
+  }
+  if name == "slice" {
+    let start_pos_k = if list_explicit {
+      0
+    } else {
+      1
+    }
+    let has_named_start = named_idx["start"] != none
+    let start_idx = if has_named_start {
+      named_idx["start"]
+    } else {
+      if pos_idxs.len > start_pos_k {
+        pos_idxs[start_pos_k]
+      } else {
+        none
+      }
+    }
+    let end_pos_k = if has_named_start {
+      start_pos_k
+    } else {
+      start_pos_k + 1
+    }
+    let end_idx = if named_idx["end"] != none {
+      named_idx["end"]
+    } else {
+      if pos_idxs.len > end_pos_k {
+        pos_idxs[end_pos_k]
+      } else {
+        none
+      }
+    }
+    let mut target_ty = piped_ty
+    let mut i = 0
+    while i < args.len {
+      let r = check_expr(args[i].value, scopes, env, loop_depth, none)
+      side = merge_side(side, r)
+      if (list_arg_idx != none) && (i == (list_arg_idx ?? -1)) {
+        target_ty = r.ty
+      }
+      if (start_idx != none) && (i == (start_idx ?? -1)) {
+        let rb = resolve_ty(r.ty, env.type_map)
+        let rbt = ty_tag(rb)
+        let ok_b = (is_int_or_any(rbt) || (rbt == "NoneLit")) || ((rbt == "Optional") && is_int_or_any(ty_tag(resolve_ty(rb["Optional"], env.type_map))))
+        if !ok_b {
+          side = add_span_diag(side, "TYP002", env.file, get_span(args[i]), f"slice 'start' must be int, got {ty_display(r.ty)}")
+        }
+      }
+      if (end_idx != none) && (i == (end_idx ?? -1)) {
+        let rb = resolve_ty(r.ty, env.type_map)
+        let rbt = ty_tag(rb)
+        let ok_b = (is_int_or_any(rbt) || (rbt == "NoneLit")) || ((rbt == "Optional") && is_int_or_any(ty_tag(resolve_ty(rb["Optional"], env.type_map))))
+        if !ok_b {
+          side = add_span_diag(side, "TYP002", env.file, get_span(args[i]), f"slice 'end' must be int, got {ty_display(r.ty)}")
+        }
+      }
+      i = i + 1
+    }
+    if target_ty == none {
+      ret make_res("Any", side)
+    }
+    let rt = resolve_ty(target_ty, env.type_map)
+    let rtt = ty_tag(rt)
+    if rtt == "List" {
+      ret make_res(rt, side)
+    }
+    if ((rtt == "Str") || (rtt == "Path")) || (rtt == "Enum") {
+      ret make_res("Str", side)
+    }
+    if rtt == "Bytes" {
+      ret make_res("Bytes", side)
+    }
+    if (rtt == "Any") || (rtt == "Never") {
+      ret make_res("Any", side)
+    }
+    side = add_span_diag(side, "TYP002", env.file, sp, f"slice expects list, str, or bytes, got {ty_display(rt)}")
+    ret make_res("Any", side)
+  }
+  if ((name == "keys") || (name == "values")) || (name == "entries") {
+    let rec_idx = if has_pipe {
+      none
+    } else {
+      if named_idx["rec"] != none {
+        named_idx["rec"]
+      } else {
+        if pos_idxs.len > 0 {
+          pos_idxs[0]
+        } else {
+          none
+        }
+      }
+    }
+    let mut rec_ty = piped_ty
+    let mut i = 0
+    while i < args.len {
+      let r = check_expr(args[i].value, scopes, env, loop_depth, none)
+      side = merge_side(side, r)
+      if (rec_idx != none) && (i == (rec_idx ?? -1)) {
+        rec_ty = r.ty
+      }
+      i = i + 1
+    }
+    let mut vt = "Any"
+    if rec_ty != none {
+      let rt = resolve_ty(rec_ty, env.type_map)
+      let rtt = ty_tag(rt)
+      if rtt == "Map" {
+        vt = rt["Map"][1]
+      } else {
+        if ((rtt != "Record") && (rtt != "Any")) && (rtt != "Never") {
+          side = add_span_diag(side, "TYP002", env.file, sp, f"{name} expects record or map, got {ty_display(rt)}")
+        }
+      }
+    }
+    if name == "keys" {
+      ret make_res({ List: "Str" }, side)
+    }
+    if name == "values" {
+      ret make_res({ List: vt }, side)
+    }
+    ret make_res({ List: { Record: { key: "Str", value: vt } } }, side)
+  }
+  if name == "fold" {
+    let init_idx = named_idx["init"]
+    let fn_idx = named_idx["fn"]
+    let mut item_ty = piped_ty
+    let mut init_ty = "Any"
+    let mut i = 0
+    while i < args.len {
+      if (fn_idx != none) && (i == (fn_idx ?? -1)) {
+        i = i + 1
+        continue
+      }
+      let r = check_expr(args[i].value, scopes, env, loop_depth, none)
+      side = merge_side(side, r)
+      if (list_arg_idx != none) && (i == (list_arg_idx ?? -1)) {
+        item_ty = r.ty
+      }
+      if (init_idx != none) && (i == (init_idx ?? -1)) {
+        init_ty = if ty_tag(r.ty) == "NoneLit" {
+          "Any"
+        } else {
+          r.ty
+        }
+      }
+      i = i + 1
+    }
+    let mut elem = "Any"
+    if item_ty != none {
+      let rit = resolve_ty(item_ty, env.type_map)
+      let rtag = ty_tag(rit)
+      if rtag == "List" {
+        elem = rit["List"]
+      } else {
+        if (rtag != "Any") && (rtag != "Never") {
+          side = add_span_diag(side, "TYP002", env.file, sp, f"fold expects list, got {ty_display(rit)}")
+        }
+      }
+    }
+    let mut cb_ret = none
+    let mut cb_fall = false
+    if fn_idx != none {
+      let fa = args[fn_idx ?? 0]
+      let fk = fa.value.kind
+      if (fk != "None") && (keys(fk)[0] == "Lambda") {
+        let lam = fk["Lambda"]
+        cb_fall = expr_contains_try(lam.body)
+        let lr = check_lambda_with_params(lam.params, lam.body, [init_ty, elem], scopes, env)
+        side = merge_side(side, lr)
+        let lrt = resolve_ty(lr.ty, env.type_map)
+        if ty_tag(lrt) == "Fallible" {
+          cb_fall = true
+          cb_ret = lrt["Fallible"]
+        } else {
+          cb_ret = lr.ty
+        }
+      } else {
+        side = merge_side(side, check_expr(fa.value, scopes, env, loop_depth, none))
+      }
+    }
+    let out_t = if cb_ret != none {
+      unify_ty(init_ty, cb_ret, env.type_map, 0)
+    } else {
+      init_ty
+    }
+    ret make_res(if cb_fall {
+      { Fallible: out_t }
+    } else {
+      out_t
+    }, side)
+  }
+  let fn_key = if ((name == "group_by") || (name == "sort_by")) || (name == "sum") {
+    "by"
+  } else {
+    "fn"
+  }
+  let cb_idx = if named_idx[fn_key] != none {
+    named_idx[fn_key]
+  } else {
+    second_idx
+  }
+  let desc_idx = if name == "sort_by" {
+    named_idx["desc"]
+  } else {
+    none
+  }
+  let mut item_ty = piped_ty
+  let mut i = 0
+  while i < args.len {
+    if (cb_idx != none) && (i == (cb_idx ?? -1)) {
+      i = i + 1
+      continue
+    }
+    let r = check_expr(args[i].value, scopes, env, loop_depth, none)
+    side = merge_side(side, r)
+    if (list_arg_idx != none) && (i == (list_arg_idx ?? -1)) {
+      item_ty = r.ty
+    }
+    if (desc_idx != none) && (i == (desc_idx ?? -1)) {
+      if !is_bool_or_any(ty_tag(resolve_ty(r.ty, env.type_map))) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(args[i]), f"sort_by 'desc' must be bool, got {ty_display(r.ty)}")
+      }
+    }
+    i = i + 1
+  }
+  let mut elem = "Any"
+  if item_ty != none {
+    let rit = resolve_ty(item_ty, env.type_map)
+    let rtag = ty_tag(rit)
+    if rtag == "List" {
+      elem = rit["List"]
+    } else {
+      if (rtag != "Any") && (rtag != "Never") {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"{name} expects list, got {ty_display(rit)}")
+      }
+    }
+  }
+  let mut cb_ret = none
+  let mut cb_fall = false
+  let mut cb_sp = sp
+  if cb_idx != none {
+    let ca = args[cb_idx ?? 0]
+    cb_sp = get_span(ca)
+    let ck = ca.value.kind
+    if (ck != "None") && (keys(ck)[0] == "Lambda") {
+      let lam = ck["Lambda"]
+      cb_fall = expr_contains_try(lam.body)
+      let lr = check_lambda_with_params(lam.params, lam.body, [elem], scopes, env)
+      side = merge_side(side, lr)
+      let lrt = resolve_ty(lr.ty, env.type_map)
+      if (name == "sum") || (name == "sort_by") {
+        cb_ret = lr.ty
+      } else {
+        if ty_tag(lrt) == "Fallible" {
+          cb_fall = true
+          cb_ret = lrt["Fallible"]
+        } else {
+          cb_ret = lr.ty
+        }
+      }
+    } else {
+      side = merge_side(side, check_expr(ca.value, scopes, env, loop_depth, none))
+    }
+  }
+  if name == "map" {
+    let t = { List: cb_ret ?? "Any" }
+    ret make_res(if cb_fall {
+      { Fallible: t }
+    } else {
+      t
+    }, side)
+  }
+  if name == "flat_map" {
+    let mut inner_e = "Any"
+    if cb_ret != none {
+      let rc = resolve_ty(cb_ret, env.type_map)
+      let rct = ty_tag(rc)
+      if rct == "List" {
+        inner_e = rc["List"]
+      } else {
+        if (rct != "Any") && (rct != "Never") {
+          side = add_span_diag(side, "TYP002", env.file, cb_sp, f"flat_map closure must return list, got {ty_display(rc)}")
+        }
+      }
+    }
+    let t = { List: inner_e }
+    ret make_res(if cb_fall {
+      { Fallible: t }
+    } else {
+      t
+    }, side)
+  }
+  if name == "filter_map" {
+    let mut kept = "Any"
+    if cb_ret != none {
+      let rc = resolve_ty(cb_ret, env.type_map)
+      let rct = ty_tag(rc)
+      kept = if rct == "Optional" {
+        rc["Optional"]
+      } else {
+        if rct == "NoneLit" {
+          "Any"
+        } else {
+          rc
+        }
+      }
+    }
+    let t = { List: kept }
+    ret make_res(if cb_fall {
+      { Fallible: t }
+    } else {
+      t
+    }, side)
+  }
+  if name == "filter" {
+    if (cb_ret != none) && !is_bool_or_any(ty_tag(resolve_ty(cb_ret, env.type_map))) {
+      side = add_span_diag(side, "TYP002", env.file, cb_sp, f"filter predicate must return bool, got {ty_display(cb_ret)}")
+    }
+    let t = { List: elem }
+    ret make_res(if cb_fall {
+      { Fallible: t }
+    } else {
+      t
+    }, side)
+  }
+  if (name == "any") || (name == "all") {
+    if (cb_ret != none) && !is_bool_or_any(ty_tag(resolve_ty(cb_ret, env.type_map))) {
+      side = add_span_diag(side, "TYP002", env.file, cb_sp, f"{name} predicate must return bool, got {ty_display(cb_ret)}")
+    }
+    ret make_res(if cb_fall {
+      { Fallible: "Bool" }
+    } else {
+      "Bool"
+    }, side)
+  }
+  if name == "find" {
+    if (cb_ret != none) && !is_bool_or_any(ty_tag(resolve_ty(cb_ret, env.type_map))) {
+      side = add_span_diag(side, "TYP002", env.file, cb_sp, f"find predicate must return bool, got {ty_display(cb_ret)}")
+    }
+    let t = { Optional: elem }
+    ret make_res(if cb_fall {
+      { Fallible: t }
+    } else {
+      t
+    }, side)
+  }
+  if name == "group_by" {
+    let t = { Map: ["Str", { List: elem }] }
+    ret make_res(if cb_fall {
+      { Fallible: t }
+    } else {
+      t
+    }, side)
+  }
+  if name == "sort_by" {
+    if (cb_ret != none) && (ty_tag(resolve_ty(cb_ret, env.type_map)) == "Fallible") {
+      side = add_span_diag(side, "TYP002", env.file, cb_sp, f"sort_by key cannot be fallible type {ty_display(cb_ret)} (unwrap with '?' or '!?')")
+    }
+    ret make_res({ List: elem }, side)
+  }
+  if name == "sum" {
+    let nt = cb_ret ?? elem
+    let rnt = ty_tag(resolve_ty(nt, env.type_map))
+    if !is_num_or_any(rnt) {
+      side = add_span_diag(side, "TYP002", env.file, cb_sp, f"sum expects numeric values, got {ty_display(nt)}")
+      ret make_res("Any", side)
+    }
+    ret make_res(if rnt == "Float" {
+      "Float"
+    } else {
+      if rnt == "Int" {
+        "Int"
+      } else {
+        "Any"
+      }
+    }, side)
+  }
+  make_res("Any", side)
+}
+
+fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: any, sp: Span) -> CheckRes {
+  let mut side = empty_side()
+  let raw_targs = if (val["type_args"] ?? []).len > 0 {
+    val["type_args"]
+  } else {
+    if val.type_arg != none {
+      [val.type_arg]
+    } else {
+      []
+    }
+  }
+  let mut explicit_targs = []
+  for ta in raw_targs {
+    for d in check_ast_type_known(ta, env.mod_scope.types, env.type_params_map, env.bound_tparams, env.file, sp) {
+      side.diags.push(d)
+    }
+    explicit_targs.push(ast_to_ty_in_scope(ta, env.mod_scope.types, env.bound_tparams))
+  }
+  let type_arg_ty = if explicit_targs.len > 0 {
+    explicit_targs[0]
+  } else {
+    none
+  }
+  let ck_map = val.callee.kind
+  let ck_keys = if ck_map == "None" {
+    []
+  } else {
+    keys(ck_map)
+  }
+  if (ck_keys.len > 0) && (ck_keys[0] == "Ident") {
+    let cname = str(ck_map["Ident"])
+    if is_pure_builtin(cname) {
+      if explicit_targs.len > 0 {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"function '{cname}' does not take type arguments")
+      }
+      let rb = check_builtin_call(cname, val.args, scopes, env, loop_depth, piped_ty, sp)
+      side = merge_side(side, rb)
+      ret make_res(rb.ty, side)
+    }
+    let mut arg_info = []
+    for a in val.args {
+      let ra = check_expr(a.value, scopes, env, loop_depth, none)
+      side = merge_side(side, ra)
+      arg_info.push({ name: a.name, ty: ra.ty, span: get_span(a) })
+    }
+    let ckey = env.mod_scope.cells[cname]
+    let wkey = env.mod_scope.wires[cname]
+    let is_cell = ckey != none
+    let is_wire = wkey != none
+    if is_cell || is_wire {
+      if explicit_targs.len > 0 {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"'{cname}' does not take type arguments")
+      }
+      if env.scope == "cell" {
+        side = add_span_diag(side, "ISO001", env.file, sp, f"cell cannot call cell/wire '{cname}'")
+      } else {
+        if env.scope == "fn" {
+          side = add_span_diag(side, "ISO003", env.file, sp, f"pure fn cannot call cell/wire '{cname}'")
+        } else {
+          side.units.push(str(if is_wire {
+            wkey
+          } else {
+            ckey
+          }))
+        }
+      }
+      let usig = if is_cell {
+        env.cell_map[ckey]
+      } else {
+        env.wire_map[wkey]
+      }
+      let mut provided = {}
+      let mut inp_names = []
+      let mut inp_map = {}
+      for inp in usig.inputs {
+        inp_names.push(inp.name)
+        inp_map[inp.name] = inp
+      }
+      for ai in arg_info {
+        if ty_contains_cont(ai.ty, env.type_map, 0, {}) {
+          side = add_span_diag(side, "EFF003", env.file, ai.span, "effect continuation cannot cross cell/wire boundary")
+        }
+        if ai.name == none {
+          side = add_span_diag(side, "TYP002", env.file, ai.span, f"call to '{cname}' requires named arguments")
+          continue
+        }
+        let aname = str(ai.name)
+        let spec = inp_map[aname]
+        if spec == none {
+          let sug = best_suggestion(aname, inp_names)
+          let msg = if sug != none {
+            f"'{cname}' has no input '{aname}'; did you mean '{sug ?? ""}'?"
+          } else {
+            f"'{cname}' has no input '{aname}'"
+          }
+          side = add_span_diag(side, "TYP002", env.file, ai.span, msg)
+        } else {
+          provided[aname] = true
+          let ev = check_assignable(ai.ty, spec.ty, env.type_map, 0)
+          if ev != none {
+            side = add_span_diag(side, "TYP002", env.file, ai.span, f"call '{cname}' argument '{aname}': {ev ?? ""}")
+          }
+        }
+      }
+      for inp in usig.inputs {
+        if (!(provided[inp.name] ?? false) && !inp.has_default) && !is_optional_ty(inp.ty, env.type_map) {
+          side = add_span_diag(side, "TYP002", env.file, sp, f"missing required input '{inp.name}' for '{cname}'")
+        }
+      }
+      let out_inner = if keys(usig.out_map).len == 0 {
+        "Any"
+      } else {
+        { Record: usig.out_map }
+      }
+      ret make_res({ Fallible: out_inner }, side)
+    }
+    let fkey = env.mod_scope.fns[cname]
+    let fsig = if fkey != none {
+      env.fn_map[fkey]
+    } else {
+      none
+    }
+    if fsig != none {
+      let ext = fsig["extern_spec"]
+      if ext != none {
+        let ecap = str(ext.cap)
+        if ecap != "" {
+          side.caps[ecap] = true
+        }
+      }
+      let req_effs = fsig["effects"] ?? []
+      for reff in req_effs {
+        let reff_s = str(reff)
+        if !is_effect_allowed_all_ops(env.allowed_effects, reff_s, env.effect_map) {
+          side = emit_unhandled_effect(side, env, sp, short_sym_name(reff_s))
+        }
+      }
+      let ftps = fsig["type_params"] ?? []
+      let total = arg_info.len + if piped_ty != none {
+        1
+      } else {
+        0
+      }
+      if total > fsig.params.len {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"fn '{cname}' expects at most {fsig.params.len} argument(s), got {total}")
+      }
+      let mut pnames = []
+      let mut pset = {}
+      for p in fsig.params {
+        pnames.push(p.name)
+        pset[p.name] = true
+      }
+      let mut named_args = {}
+      let mut pos_args = []
+      for ai in arg_info {
+        if ai.name != none {
+          let an = str(ai.name)
+          if !(pset[an] ?? false) {
+            let sug = best_suggestion(an, pnames)
+            let msg = if sug != none {
+              f"fn '{cname}' has no parameter '{an}'; did you mean '{sug ?? ""}'?"
+            } else {
+              f"fn '{cname}' has no parameter '{an}'"
+            }
+            side = add_span_diag(side, "TYP002", env.file, ai.span, msg)
+          } else {
+            named_args[an] = ai
+          }
+        } else {
+          pos_args.push(ai)
+        }
+      }
+      let mut bound_list = []
+      let mut pidx = 0
+      let mut pos_cursor = 0
+      while pidx < fsig.params.len {
+        let p = fsig.params[pidx]
+        let mut bound = named_args[p.name]
+        if ((bound == none) && (pidx == 0)) && (piped_ty != none) {
+          bound = { name: none, ty: piped_ty, span: sp }
+        }
+        if (bound == none) && (pos_cursor < pos_args.len) {
+          bound = pos_args[pos_cursor]
+          pos_cursor = pos_cursor + 1
+        }
+        bound_list.push(bound)
+        pidx = pidx + 1
+      }
+      let mut subst = {}
+      if ftps.len == 0 {
+        if explicit_targs.len > 0 {
+          side = add_span_diag(side, "TYP002", env.file, sp, f"function '{cname}' does not take type arguments")
+        }
+      } else {
+        if explicit_targs.len > 0 {
+          if explicit_targs.len != ftps.len {
+            side = add_span_diag(side, "TYP002", env.file, sp, f"generic fn '{cname}' expects {ftps.len} type argument(s), got {explicit_targs.len}")
+          }
+          let mut ti = 0
+          while ti < ftps.len {
+            subst[str(ftps[ti])] = if ti < explicit_targs.len {
+              explicit_targs[ti]
+            } else {
+              "Any"
+            }
+            ti = ti + 1
+          }
+        } else {
+          let tp_set = make_tparam_set(ftps)
+          let mut bindings = {}
+          pidx = 0
+          while pidx < fsig.params.len {
+            let bound = bound_list[pidx]
+            if bound != none {
+              bindings = unify_generic_param(fsig.params[pidx].ty, bound.ty, tp_set, bindings, env.type_map, 0)
+            }
+            pidx = pidx + 1
+          }
+          for tp in ftps {
+            let tps = str(tp)
+            if bindings[tps] == none {
+              side = add_span_diag(side, "TYP002", env.file, sp, f"cannot infer type argument '{tps}' for generic fn '{cname}'; specify explicit type arguments")
+              bindings[tps] = "Any"
+            }
+          }
+          subst = bindings
+        }
+      }
+      pidx = 0
+      while pidx < fsig.params.len {
+        let p = fsig.params[pidx]
+        let bound = bound_list[pidx]
+        let exp_ty = if ftps.len > 0 {
+          subst_ty(p.ty, subst, 0)
+        } else {
+          p.ty
+        }
+        if bound != none {
+          let ev = check_assignable(bound.ty, exp_ty, env.type_map, 0)
+          if ev != none {
+            side = add_span_diag(side, "TYP002", env.file, bound.span, f"fn '{cname}' parameter '{p.name}': {ev ?? ""}")
+          }
+        } else {
+          if !is_optional_ty(exp_ty, env.type_map) {
+            side = add_span_diag(side, "TYP002", env.file, sp, f"missing required argument '{p.name}' for fn '{cname}'")
+          }
+        }
+        pidx = pidx + 1
+      }
+      let out_ret = if fsig.ret_ty != none {
+        if ftps.len > 0 {
+          subst_ty(fsig.ret_ty, subst, 0)
+        } else {
+          fsig.ret_ty
+        }
+      } else {
+        "Any"
+      }
+      ret make_res(out_ret, side)
+    }
+    match scope_lookup(scopes, cname) {
+      some(lvar) => {
+        if explicit_targs.len > 0 {
+          side = add_span_diag(side, "TYP002", env.file, sp, f"function '{cname}' does not take type arguments")
+        }
+        let lrt = resolve_ty(lvar.ty, env.type_map)
+        if ty_tag(lrt) == "Cont" {
+          let cont_pair = lrt["Cont"]
+          let total = arg_info.len + if piped_ty != none {
+            1
+          } else {
+            0
+          }
+          if total != 1 {
+            side = add_span_diag(side, "TYP002", env.file, sp, f"continuation '{cname}' expects 1 argument, got {total}")
+          } else {
+            let arg_ty = if piped_ty != none {
+              piped_ty
+            } else {
+              arg_info[0].ty
+            }
+            let arg_sp = if piped_ty != none {
+              sp
+            } else {
+              arg_info[0].span
+            }
+            if (piped_ty == none) && (arg_info[0].name != none) {
+              side = add_span_diag(side, "TYP002", env.file, arg_sp, f"continuation '{cname}' expects 1 positional argument")
+            }
+            let ev = check_assignable(arg_ty, cont_pair[0], env.type_map, 0)
+            if ev != none {
+              side = add_span_diag(side, "TYP002", env.file, arg_sp, f"continuation '{cname}' argument: {ev ?? ""}")
+            }
+          }
+          ret make_res(cont_pair[1], side)
+        }
+        ret make_res("Any", side)
+      },
+      none => {}
+    }
+    let cands = collect_ident_candidates(scopes, env, false)
+    let sug = best_suggestion(cname, cands)
+    let msg = if sug != none {
+      f"unknown function, cell, or wire '{cname}'; did you mean '{sug ?? ""}'?"
+    } else {
+      f"unknown function, cell, or wire '{cname}'"
+    }
+    side = add_span_diag(side, "CAL001", env.file, sp, msg)
+    ret make_res("Any", side)
+  }
+  if (ck_keys.len > 0) && (ck_keys[0] == "Field") {
+    let fld = ck_map["Field"]
+    let tk = fld.target.kind
+    let tk_keys = if tk == "None" {
+      []
+    } else {
+      keys(tk)
+    }
+    if (tk_keys.len > 0) && (tk_keys[0] == "Ident") {
+      let pack = str(tk["Ident"])
+      if (scope_lookup(scopes, pack) == none) && is_known_pack(pack, env.extra_packs) {
+        let raw_op = str(fld.field)
+        let mut arg_info = []
+        for a in val.args {
+          let ra = check_expr(a.value, scopes, env, loop_depth, none)
+          side = merge_side(side, ra)
+          arg_info.push({ name: a.name, ty: ra.ty, span: get_span(a) })
+        }
+        let mut op = raw_op
+        if !is_known_op(pack, op, env.extra_packs) {
+          let mut repaired = false
+          if env.allow_repairs ?? true {
+            let syn = lookup_std_synonym(pack, op)
+            if syn != none {
+              let ro = syn ?? ""
+              side = add_repair(side, "std_synonym", env.file, sp.line, f"{pack}.{op}", f"{pack}.{ro}")
+              side = add_rewrite(side, f"{sp.offset}:{sp.len}:{pack}.{op}", ro)
+              op = ro
+              repaired = true
+            } else {
+              let mut cands: list<str> = []
+              for cand in known_ops_for_pack(pack, env.extra_packs) {
+                if edit_dist(op, cand) == 1 {
+                  cands.push(cand)
+                }
+              }
+              if cands.len == 1 {
+                let fixed = cands[0]
+                side = add_repair(side, "std_typo", env.file, sp.line, f"{pack}.{op}", f"{pack}.{fixed}")
+                side = add_rewrite(side, f"{sp.offset}:{sp.len}:{pack}.{op}", fixed)
+                op = fixed
+                repaired = true
+              }
+            }
+          }
+          if !repaired {
+            side = add_span_diag(side, "STD001", env.file, sp, f"unknown capability operation '{pack}.{raw_op}'")
+            ret make_res("Any", side)
+          }
+        }
+        let req_cap = cap_required_for_any(pack, op, env.extra_packs)
+        if req_cap != none {
+          side.caps[req_cap ?? ""] = true
+        }
+        if (pack == "data") && (op == "from_json") {
+          if explicit_targs.len > 1 {
+            side = add_span_diag(side, "TYP002", env.file, sp, f"data.from_json expects 1 type argument, got {explicit_targs.len}")
+          } else {
+            if (explicit_targs.len == 1) && ty_contains_typevar(explicit_targs[0], 0) {
+              side = add_span_diag(side, "TYP002", env.file, sp, "data.from_json requires a concrete type argument without generic type parameters")
+            }
+          }
+        } else {
+          if explicit_targs.len > 0 {
+            side = add_span_diag(side, "TYP002", env.file, sp, f"function '{pack}.{op}' does not take type arguments")
+          }
+        }
+        let osig = std_op_sig(pack, op, type_arg_ty) ?? extra_op_sig(pack, op, env.extra_packs)
+        if osig == none {
+          ret make_res("Any", side)
+        }
+        let valid_pnames = keys(osig.params)
+        let mut provided = {}
+        let mut named_set = {}
+        let mut unnamed_idxs = []
+        let mut i = 0
+        while i < arg_info.len {
+          if arg_info[i].name != none {
+            named_set[str(arg_info[i].name)] = true
+          } else {
+            unnamed_idxs.push(i)
+          }
+          i = i + 1
+        }
+        if (piped_ty != none) && (osig.pipe != none) {
+          let pp = str(osig.pipe)
+          if !(named_set[pp] ?? false) {
+            provided[pp] = true
+            let wty = osig.params[pp]
+            if wty != none {
+              let ev = check_assignable(piped_ty, wty, env.type_map, 0)
+              if ev != none {
+                side = add_span_diag(side, "TYP002", env.file, sp, f"call '{pack}.{op}' piped argument '{pp}': {ev ?? ""}")
+              }
+            }
+          }
+        }
+        let mut miss_req = []
+        for rp in osig.req {
+          if !(named_set[rp] ?? false) && !(provided[rp] ?? false) {
+            miss_req.push(rp)
+          }
+        }
+        let mut emitted_arg001 = false
+        let mut filled_pos = {}
+        if unnamed_idxs.len > 0 {
+          if (miss_req.len == 1) && (unnamed_idxs.len == 1) {
+            filled_pos[str(unnamed_idxs[0])] = miss_req[0]
+          } else {
+            let msg = if miss_req.len > 1 {
+              f"multi-arg call '{pack}.{op}' requires named arguments"
+            } else {
+              f"call '{pack}.{op}' has unexpected positional argument(s); use named arguments"
+            }
+            side = add_span_diag(side, "ARG001", env.file, sp, msg)
+            emitted_arg001 = true
+          }
+        }
+        i = 0
+        while i < arg_info.len {
+          let ai = arg_info[i]
+          let eff_name = if ai.name != none {
+            ai.name
+          } else {
+            filled_pos[str(i)]
+          }
+          if eff_name != none {
+            let en = str(eff_name)
+            let wty = osig.params[en]
+            if wty == none {
+              let sug = best_suggestion(en, valid_pnames)
+              let msg = if sug != none {
+                f"'{pack}.{op}' has no parameter '{en}'; did you mean '{sug ?? ""}'?"
+              } else {
+                f"'{pack}.{op}' has no parameter '{en}'"
+              }
+              side = add_span_diag(side, "TYP002", env.file, ai.span, msg)
+            } else {
+              provided[en] = true
+              let ev = check_assignable(ai.ty, wty, env.type_map, 0)
+              if ev != none {
+                side = add_span_diag(side, "TYP002", env.file, ai.span, f"call '{pack}.{op}' parameter '{en}': {ev ?? ""}")
+              }
+            }
+          }
+          i = i + 1
+        }
+        if !emitted_arg001 {
+          for rp in osig.req {
+            if !(provided[rp] ?? false) {
+              side = add_span_diag(side, "TYP002", env.file, sp, f"missing required parameter '{rp}' for '{pack}.{op}'")
+            }
+          }
+        }
+        if (pack == "data") && (((op == "to_json") || (op == "to_toml")) || (op == "to_csv")) {
+          if (piped_ty != none) && ty_contains_handle(piped_ty, env.type_map, 0, {}) {
+            side = add_span_diag(side, "ISO005", env.file, sp, f"opaque handle cannot be serialized via '{pack}.{op}'")
+          }
+          if (piped_ty != none) && ty_contains_cont(piped_ty, env.type_map, 0, {}) {
+            side = add_span_diag(side, "EFF003", env.file, sp, f"effect continuation cannot be serialized via '{pack}.{op}'")
+          }
+          for ai in arg_info {
+            if ty_contains_handle(ai.ty, env.type_map, 0, {}) {
+              side = add_span_diag(side, "ISO005", env.file, ai.span, f"opaque handle cannot be serialized via '{pack}.{op}'")
+            }
+            if ty_contains_cont(ai.ty, env.type_map, 0, {}) {
+              side = add_span_diag(side, "EFF003", env.file, ai.span, f"effect continuation cannot be serialized via '{pack}.{op}'")
+            }
+          }
+        }
+        ret make_res(osig.ret_ty, side)
+      }
+      let ekey = env.mod_scope.effects[pack]
+      if (scope_lookup(scopes, pack) == none) && (ekey != none) {
+        let eff_canon = str(ekey)
+        let op_name = str(fld.field)
+        let mut arg_info = []
+        for a in val.args {
+          let ra = check_expr(a.value, scopes, env, loop_depth, none)
+          side = merge_side(side, ra)
+          arg_info.push({ name: a.name, ty: ra.ty, span: get_span(a) })
+        }
+        if explicit_targs.len > 0 {
+          side = add_span_diag(side, "TYP002", env.file, sp, f"effect operation '{pack}.{op_name}' does not take type arguments")
+        }
+        let edef = env.effect_map[eff_canon]
+        let op_sig = if edef != none {
+          edef.ops[op_name]
+        } else {
+          none
+        }
+        if op_sig == none {
+          side = add_span_diag(side, "EFF001", env.file, sp, f"effect '{pack}' has no operation '{op_name}'")
+          ret make_res("Any", side)
+        }
+        if !is_effect_op_allowed(env.allowed_effects, eff_canon, op_name) {
+          side = emit_unhandled_effect(side, env, sp, f"{pack}.{op_name}")
+        }
+        let total = arg_info.len + if piped_ty != none {
+          1
+        } else {
+          0
+        }
+        if total > op_sig.params.len {
+          side = add_span_diag(side, "TYP002", env.file, sp, f"effect op '{pack}.{op_name}' expects at most {op_sig.params.len} argument(s), got {total}")
+        }
+        let mut pnames = []
+        let mut pset = {}
+        for p in op_sig.params {
+          pnames.push(p.name)
+          pset[p.name] = true
+        }
+        let mut named_args = {}
+        let mut pos_args = []
+        for ai in arg_info {
+          if ai.name != none {
+            let an = str(ai.name)
+            if !(pset[an] ?? false) {
+              let sug = best_suggestion(an, pnames)
+              let msg = if sug != none {
+                f"effect op '{pack}.{op_name}' has no parameter '{an}'; did you mean '{sug ?? ""}'?"
+              } else {
+                f"effect op '{pack}.{op_name}' has no parameter '{an}'"
+              }
+              side = add_span_diag(side, "TYP002", env.file, ai.span, msg)
+            } else {
+              named_args[an] = ai
+            }
+          } else {
+            pos_args.push(ai)
+          }
+        }
+        let mut pidx = 0
+        let mut pos_cursor = 0
+        while pidx < op_sig.params.len {
+          let p = op_sig.params[pidx]
+          let mut bound = named_args[p.name]
+          if ((bound == none) && (pidx == 0)) && (piped_ty != none) {
+            bound = { name: none, ty: piped_ty, span: sp }
+          }
+          if (bound == none) && (pos_cursor < pos_args.len) {
+            bound = pos_args[pos_cursor]
+            pos_cursor = pos_cursor + 1
+          }
+          if bound != none {
+            let ev = check_assignable(bound.ty, p.ty, env.type_map, 0)
+            if ev != none {
+              side = add_span_diag(side, "TYP002", env.file, bound.span, f"effect op '{pack}.{op_name}' parameter '{p.name}': {ev ?? ""}")
+            }
+          } else {
+            if !is_optional_ty(p.ty, env.type_map) {
+              side = add_span_diag(side, "TYP002", env.file, sp, f"missing required argument '{p.name}' for effect op '{pack}.{op_name}'")
+            }
+          }
+          pidx = pidx + 1
+        }
+        ret make_res(op_sig.ret_ty, side)
+      }
+      let pkey = env.mod_scope.types[pack]
+      if ((scope_lookup(scopes, pack) == none) && !(env.bound_tparams[pack] ?? false)) && (pkey != none) {
+        let ptps = env.type_params_map[pkey] ?? []
+        let mut tv_args = []
+        for tp in ptps {
+          tv_args.push({ TypeVar: str(tp) })
+        }
+        let tmpl_ty = if ptps.len > 0 {
+          { App: [pkey, tv_args] }
+        } else {
+          { Named: pkey }
+        }
+        let resolved_te = resolve_ty(tmpl_ty, env.type_map)
+        if ty_tag(resolved_te) == "TaggedEnum" {
+          let vname = str(fld.field)
+          let mut arg_info = []
+          for a in val.args {
+            let ra = check_expr(a.value, scopes, env, loop_depth, none)
+            side = merge_side(side, ra)
+            arg_info.push({ name: a.name, ty: ra.ty, span: get_span(a) })
+          }
+          let variants = resolved_te["TaggedEnum"].variants
+          let mut found_v = none
+          let mut vnames = []
+          for vr in variants {
+            vnames.push(str(vr.name))
+            if vr.name == vname {
+              found_v = vr
+            }
+          }
+          let mut res_ty = if ptps.len > 0 {
+            let mut any_a = []
+            for _tp in ptps {
+              any_a.push("Any")
+            }
+            { App: [pkey, any_a] }
+          } else {
+            { Named: pkey }
+          }
+          if found_v != none {
+            if found_v.payload == none {
+              side = add_span_diag(side, "TYP002", env.file, sp, f"unit variant '{pack}.{vname}' does not take a payload argument")
+            } else {
+              if ((piped_ty != none) || (arg_info.len != 1)) || (arg_info[0].name != none) {
+                side = add_span_diag(side, "TYP002", env.file, sp, f"variant '{pack}.{vname}' expects 1 positional payload argument")
+              } else {
+                if ptps.len > 0 {
+                  let tp_set = make_tparam_set(ptps)
+                  let mut bindings = {}
+                  if explicit_targs.len > 0 {
+                    if explicit_targs.len != ptps.len {
+                      side = add_span_diag(side, "TYP002", env.file, sp, f"generic enum '{pack}' expects {ptps.len} type argument(s), got {explicit_targs.len}")
+                    }
+                    let mut ti = 0
+                    while ti < ptps.len {
+                      bindings[str(ptps[ti])] = if ti < explicit_targs.len {
+                        explicit_targs[ti]
+                      } else {
+                        "Any"
+                      }
+                      ti = ti + 1
+                    }
+                  } else {
+                    bindings = unify_generic_param(found_v.payload, arg_info[0].ty, tp_set, bindings, env.type_map, 0)
+                  }
+                  let mut inf_args = []
+                  for tp in ptps {
+                    let tps = str(tp)
+                    let bv = bindings[tps] ?? "Any"
+                    bindings[tps] = bv
+                    inf_args.push(bv)
+                  }
+                  let exp_payload = subst_ty(found_v.payload, bindings, 0)
+                  let ev = check_assignable(arg_info[0].ty, exp_payload, env.type_map, 0)
+                  if ev != none {
+                    side = add_span_diag(side, "TYP002", env.file, arg_info[0].span, f"variant '{pack}.{vname}' payload: {ev ?? ""}")
+                  }
+                  res_ty = { App: [pkey, inf_args] }
+                } else {
+                  let ev = check_assignable(arg_info[0].ty, found_v.payload, env.type_map, 0)
+                  if ev != none {
+                    side = add_span_diag(side, "TYP002", env.file, arg_info[0].span, f"variant '{pack}.{vname}' payload: {ev ?? ""}")
+                  }
+                }
+              }
+            }
+          } else {
+            let sug = best_suggestion(vname, vnames)
+            let msg = if sug != none {
+              f"enum '{pack}' has no variant '{vname}'; did you mean '{sug ?? ""}'?"
+            } else {
+              f"enum '{pack}' has no variant '{vname}'"
+            }
+            side = add_span_diag(side, "TYP002", env.file, sp, msg)
+          }
+          ret make_res(res_ty, side)
+        }
+      }
+    }
+  }
+  let rc = check_expr(val.callee, scopes, env, loop_depth, none)
+  side = merge_side(side, rc)
+  let mut dyn_args = []
+  for a in val.args {
+    let ra = check_expr(a.value, scopes, env, loop_depth, none)
+    side = merge_side(side, ra)
+    dyn_args.push({ name: a.name, ty: ra.ty, span: get_span(a) })
+  }
+  let rct = resolve_ty(rc.ty, env.type_map)
+  if ty_tag(rct) == "Cont" {
+    let cont_pair = rct["Cont"]
+    let total = dyn_args.len + if piped_ty != none {
+      1
+    } else {
+      0
+    }
+    if total != 1 {
+      side = add_span_diag(side, "TYP002", env.file, sp, f"continuation expects 1 argument, got {total}")
+    } else {
+      let arg_ty = if piped_ty != none {
+        piped_ty
+      } else {
+        dyn_args[0].ty
+      }
+      let arg_sp = if piped_ty != none {
+        sp
+      } else {
+        dyn_args[0].span
+      }
+      let ev = check_assignable(arg_ty, cont_pair[0], env.type_map, 0)
+      if ev != none {
+        side = add_span_diag(side, "TYP002", env.file, arg_sp, f"continuation argument: {ev ?? ""}")
+      }
+    }
+    ret make_res(cont_pair[1], side)
+  }
+  make_res("Any", side)
+}
+
+fn rewrite_path_std_ops(path: any, rw: any) -> any {
+  let segs = path ?? []
+  if segs.len == 0 {
+    ret segs
+  }
+  let mut res = []
+  for seg in segs {
+    let sk = keys(seg)[0]
+    if sk == "Index" {
+      res.push({ Index: rewrite_expr_std_ops(seg["Index"], rw) })
+    } else {
+      res.push(seg)
+    }
+  }
+  res
+}
+
+fn rewrite_block_std_ops(b: any, rw: any) -> any {
+  let mut stmts = []
+  for st in b.stmts {
+    let sk = keys(st)[0]
+    let p = st[sk]
+    if sk == "Let" {
+      stmts.push({ Let: { ...p, value: rewrite_expr_std_ops(p.value, rw) } })
+    } else {
+      if sk == "Assign" {
+        stmts.push({ Assign: { ...p, path: rewrite_path_std_ops(p["path"], rw), value: rewrite_expr_std_ops(p.value, rw) } })
+      } else {
+        if sk == "IndexAssign" {
+          stmts.push({ IndexAssign: { ...p, index: rewrite_expr_std_ops(p.index, rw), value: rewrite_expr_std_ops(p.value, rw) } })
+        } else {
+          if sk == "Push" {
+            stmts.push({ Push: { ...p, path: rewrite_path_std_ops(p["path"], rw), value: rewrite_expr_std_ops(p.value, rw) } })
+          } else {
+            if sk == "Ret" {
+              stmts.push({ Ret: { ...p, value: rewrite_expr_std_ops(p.value, rw) } })
+            } else {
+              if sk == "For" {
+                stmts.push({ For: { ...p, iter: rewrite_expr_std_ops(p.iter, rw), body: rewrite_block_std_ops(p.body, rw) } })
+              } else {
+                if sk == "While" {
+                  stmts.push({ While: { ...p, cond: rewrite_expr_std_ops(p.cond, rw), body: rewrite_block_std_ops(p.body, rw) } })
+                } else {
+                  if sk == "Expr" {
+                    stmts.push({ Expr: rewrite_expr_std_ops(p, rw) })
+                  } else {
+                    stmts.push(st)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  let tail = if b.tail != none {
+    rewrite_expr_std_ops(b.tail, rw)
+  } else {
+    none
+  }
+  { ...b, stmts: stmts, tail: tail }
+}
+
+fn rewrite_expr_std_ops(e: any, rw: any) -> any {
+  if (e == none) || (e.kind == "None") {
+    ret e
+  }
+  let ks = keys(e.kind)
+  if ks.len == 0 {
+    ret e
+  }
+  let tag = ks[0]
+  let v = e.kind[tag]
+  if tag == "FStr" {
+    let mut parts = []
+    for p in v {
+      if keys(p)[0] == "Expr" {
+        parts.push({ Expr: rewrite_expr_std_ops(p["Expr"], rw) })
+      } else {
+        parts.push(p)
+      }
+    }
+    ret { kind: { FStr: parts }, span: e.span }
+  }
+  if tag == "List" {
+    let mut xs = []
+    for x in v {
+      xs.push(rewrite_expr_std_ops(x, rw))
+    }
+    ret { kind: { List: xs }, span: e.span }
+  }
+  if tag == "Record" {
+    let mut es = []
+    for en in v {
+      let ek = keys(en)[0]
+      if ek == "Field" {
+        let fv = en["Field"]
+        es.push({ Field: [fv[0], rewrite_expr_std_ops(fv[1], rw)] })
+      } else {
+        if ek == "Spread" {
+          es.push({ Spread: rewrite_expr_std_ops(en["Spread"], rw) })
+        } else {
+          es.push(en)
+        }
+      }
+    }
+    ret { kind: { Record: es }, span: e.span }
+  }
+  if tag == "Unary" {
+    ret { kind: { Unary: { op: v.op, expr: rewrite_expr_std_ops(v.expr, rw) } }, span: e.span }
+  }
+  if tag == "Try" {
+    ret { kind: { Try: rewrite_expr_std_ops(v, rw) }, span: e.span }
+  }
+  if tag == "Field" {
+    ret { kind: { Field: { target: rewrite_expr_std_ops(v.target, rw), field: v.field } }, span: e.span }
+  }
+  if tag == "Binary" {
+    ret { kind: { Binary: { op: v.op, left: rewrite_expr_std_ops(v.left, rw), right: rewrite_expr_std_ops(v.right, rw) } }, span: e.span }
+  }
+  if tag == "Index" {
+    ret { kind: { Index: { target: rewrite_expr_std_ops(v.target, rw), index: rewrite_expr_std_ops(v.index, rw) } }, span: e.span }
+  }
+  if tag == "Slice" {
+    let st = if v.start != none {
+      rewrite_expr_std_ops(v.start, rw)
+    } else {
+      none
+    }
+    let en = if v.end != none {
+      rewrite_expr_std_ops(v.end, rw)
+    } else {
+      none
+    }
+    ret { kind: { Slice: { target: rewrite_expr_std_ops(v.target, rw), start: st, end: en } }, span: e.span }
+  }
+  if tag == "Pop" {
+    ret { kind: { Pop: { target: v.target, path: rewrite_path_std_ops(v["path"], rw) } }, span: e.span }
+  }
+  if tag == "Remove" {
+    ret { kind: { Remove: { target: v.target, path: rewrite_path_std_ops(v["path"], rw), key: rewrite_expr_std_ops(v.key, rw) } }, span: e.span }
+  }
+  if tag == "Call" {
+    let mut new_callee = rewrite_expr_std_ops(v.callee, rw)
+    let mut new_args = []
+    for a in v.args {
+      new_args.push({ ...a, value: rewrite_expr_std_ops(a.value, rw) })
+    }
+    if (new_callee.kind != "None") && (keys(new_callee.kind)[0] == "Field") {
+      let fld = new_callee.kind["Field"]
+      if (fld.target.kind != "None") && (keys(fld.target.kind)[0] == "Ident") {
+        let pk = str(fld.target.kind["Ident"])
+        let op = str(fld.field)
+        let esp = get_span(e)
+        let rkey = f"{esp.offset}:{esp.len}:{pk}.{op}"
+        let repl = rw[rkey]
+        if repl != none {
+          new_callee = { kind: { Field: { target: fld.target, field: str(repl) } }, span: new_callee.span }
+        }
+      }
+    }
+    ret { kind: { Call: { callee: new_callee, type_arg: v.type_arg, type_args: v["type_args"] ?? [], args: new_args } }, span: e.span }
+  }
+  if tag == "ErrVal" {
+    let det = if v.detail != none {
+      rewrite_expr_std_ops(v.detail, rw)
+    } else {
+      none
+    }
+    ret { kind: { ErrVal: { code: rewrite_expr_std_ops(v.code, rw), detail: det } }, span: e.span }
+  }
+  if tag == "Lambda" {
+    ret { kind: { Lambda: { params: v.params, body: rewrite_expr_std_ops(v.body, rw) } }, span: e.span }
+  }
+  if tag == "If" {
+    let eb = if v.else_block != none {
+      rewrite_block_std_ops(v.else_block, rw)
+    } else {
+      none
+    }
+    ret { kind: { If: { cond: rewrite_expr_std_ops(v.cond, rw), then_block: rewrite_block_std_ops(v.then_block, rw), else_block: eb } }, span: e.span }
+  }
+  if tag == "Match" {
+    let mut arms = []
+    for a in v.arms {
+      arms.push({ ...a, body: rewrite_expr_std_ops(a.body, rw) })
+    }
+    ret { kind: { Match: { subject: rewrite_expr_std_ops(v.subject, rw), arms: arms } }, span: e.span }
+  }
+  if tag == "Handle" {
+    let mut clauses = []
+    for cl in v.clauses {
+      clauses.push({ ...cl, body: rewrite_expr_std_ops(cl.body, rw) })
+    }
+    ret { kind: { Handle: { body: rewrite_block_std_ops(v.body, rw), clauses: clauses } }, span: e.span }
+  }
+  if tag == "Block" {
+    ret { kind: { Block: rewrite_block_std_ops(v, rw) }, span: e.span }
+  }
+  e
+}
+
+fn rewrite_fields_std_ops(fs: list<any>, rw: any) -> list<any> {
+  let mut res = []
+  for f in fs {
+    if f.default != none {
+      res.push({ ...f, default: rewrite_expr_std_ops(f.default, rw) })
+    } else {
+      res.push(f)
+    }
+  }
+  res
+}
+
+fn rewrite_module_std_ops(m: any, rw: any) -> any {
+  let mut new_fns = []
+  for f in m.fns {
+    new_fns.push({ ...f, body: rewrite_block_std_ops(f.body, rw) })
+  }
+  let mut new_cells = []
+  for c in m.cells {
+    new_cells.push({ ...c, inputs: rewrite_fields_std_ops(c.inputs, rw), run: rewrite_block_std_ops(c.run, rw) })
+  }
+  let mut new_wires = []
+  for w in m.wires {
+    new_wires.push({ ...w, inputs: rewrite_fields_std_ops(w.inputs, rw), body: rewrite_block_std_ops(w.body, rw) })
+  }
+  { ...m, fns: new_fns, cells: new_cells, wires: new_wires }
+}

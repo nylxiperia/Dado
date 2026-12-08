@@ -33,7 +33,8 @@ use std::sync::OnceLock;
 
 const EMBEDDED_BOOTSTRAP_AST_BIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.ast.bin"));
-const EMBEDDED_DADO_RT_H: &str = include_str!("runtime_c/dado_rt.h");
+const EMBEDDED_DADO_RT_H: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/dado_rt_amalgamated.h"));
 const EMBEDDED_DADO_EXTERN_H: &str = include_str!("runtime_c/dado_extern.h");
 const MAX_BOOTSTRAP_AST_BYTES: u64 = 64 * 1024 * 1024;
 

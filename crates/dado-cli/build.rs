@@ -277,13 +277,67 @@ fn detect_gnu_or_unix_toolchain(
     })
 }
 
-fn try_build_native_selfhost(manifest_dir: &Path, out_dir: &Path) -> Result<(), String> {
+fn amalgamate_dado_rt_h(manifest_dir: &Path, out_dir: &Path) -> Vec<u8> {
+    let parts_dir = manifest_dir.join("src/runtime_c/parts");
+    println!("cargo:rerun-if-changed={}", parts_dir.display());
+
+    let mut part_entries: Vec<(String, PathBuf)> = std::fs::read_dir(&parts_dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", parts_dir.display(), e))
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            if !name.ends_with(".h") {
+                return None;
+            }
+            Some((name, path))
+        })
+        .collect();
+
+    part_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        !part_entries.is_empty(),
+        "no *.h parts found in {}",
+        parts_dir.display()
+    );
+
+    let mut amalgamated = Vec::with_capacity(512 * 1024);
+    for (_, path) in &part_entries {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = std::fs::read(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", path.display(), e));
+        amalgamated.extend_from_slice(&bytes);
+    }
+
+    std::str::from_utf8(&amalgamated)
+        .unwrap_or_else(|e| panic!("amalgamated dado_rt header is not valid UTF-8: {}", e));
+
+    let amalgamated_path = out_dir.join("dado_rt_amalgamated.h");
+    let unchanged = std::fs::read(&amalgamated_path)
+        .map(|existing| existing == amalgamated)
+        .unwrap_or(false);
+    if !unchanged {
+        std::fs::write(&amalgamated_path, &amalgamated).unwrap_or_else(|e| {
+            panic!("failed to write {}: {}", amalgamated_path.display(), e)
+        });
+    }
+
+    amalgamated
+}
+
+fn try_build_native_selfhost(
+    manifest_dir: &Path,
+    out_dir: &Path,
+    rt_h: &[u8],
+) -> Result<(), String> {
     if std::env::var("DADO_DISABLE_NATIVE_SELFHOST").ok().as_deref() == Some("1") {
         return Ok(());
     }
 
     let c_gz_path = manifest_dir.join("../../selfhost/bootstrap.c.gz");
-    let rt_h_path = manifest_dir.join("src/runtime_c/dado_rt.h");
     if !c_gz_path.is_file() {
         // Bootstrap C snapshot not yet generated; silently use Rust VM.
         return Ok(());
@@ -320,12 +374,9 @@ fn try_build_native_selfhost(manifest_dir: &Path, out_dir: &Path) -> Result<(), 
     dec.read_to_end(&mut c_src)
         .map_err(|e| format!("failed to gunzip {}: {}", c_gz_path.display(), e))?;
 
-    let rt_h = std::fs::read(&rt_h_path)
-        .map_err(|e| format!("failed to read {}: {}", rt_h_path.display(), e))?;
-
     let mut embed_c = Vec::with_capacity(rt_h.len() + c_src.len() + 64);
     embed_c.extend_from_slice(b"#define DADO_EMBED_SELFHOST 1\n");
-    embed_c.extend_from_slice(&rt_h);
+    embed_c.extend_from_slice(rt_h);
     embed_c.push(b'\n');
     embed_c.extend_from_slice(&c_src);
 
@@ -432,11 +483,9 @@ fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let gz_path = manifest_dir.join("../../selfhost/bootstrap.ast.json.gz");
     let c_gz_path = manifest_dir.join("../../selfhost/bootstrap.c.gz");
-    let rt_h_path = manifest_dir.join("src/runtime_c/dado_rt.h");
 
     println!("cargo:rerun-if-changed={}", gz_path.display());
     println!("cargo:rerun-if-changed={}", c_gz_path.display());
-    println!("cargo:rerun-if-changed={}", rt_h_path.display());
     println!("cargo:rerun-if-env-changed=DADO_DISABLE_NATIVE_SELFHOST");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=AR");
@@ -456,7 +505,9 @@ fn main() {
     std::fs::write(&out_path, &bin)
         .unwrap_or_else(|e| panic!("failed to write {}: {}", out_path.display(), e));
 
-    if let Err(reason) = try_build_native_selfhost(&manifest_dir, &out_dir) {
+    let rt_h = amalgamate_dado_rt_h(&manifest_dir, &out_dir);
+
+    if let Err(reason) = try_build_native_selfhost(&manifest_dir, &out_dir, &rt_h) {
         println!(
             "cargo:warning=dado-cli: native selfhost build skipped ({}); falling back to Rust VM",
             reason

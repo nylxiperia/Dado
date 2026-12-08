@@ -1,7 +1,7 @@
 //! Embedded native C99 self-hosted compiler FFI bridge (`v0.10.0-native-frontend`).
 //!
 //! When compiled with `cfg(dado_native_selfhost)`, links statically against `libdado_selfhost`
-//! (built by `build.rs` from `dado_rt.h` + `selfhost/bootstrap.c.gz` with `-DDADO_EMBED_SELFHOST=1`).
+//! (built by `build.rs` from `runtime_c/parts/*.h` amalgamated + `selfhost/bootstrap.c.gz` with `-DDADO_EMBED_SELFHOST=1`).
 //! All filesystem operations are routed back through Rust's `SelfhostSandboxHost` callbacks
 //! (enforcing `@pkg` symlink containment `SELFHOST_MOD004` and zero host disk writes).
 
