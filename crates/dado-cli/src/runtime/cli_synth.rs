@@ -100,6 +100,7 @@ fn type_to_json_schema(
         TypeExpr::Bool => serde_json::json!({"type":"boolean"}),
         TypeExpr::Str(true) => serde_json::json!({"type":"string","minLength":1}),
         TypeExpr::Str(false) | TypeExpr::Path => serde_json::json!({"type":"string"}),
+        TypeExpr::Bytes => serde_json::json!({"type":"string","contentEncoding":"base64"}),
         TypeExpr::Any => serde_json::json!({}),
         TypeExpr::Enum(vs) => serde_json::json!({"type":"string","enum":vs}),
         TypeExpr::TaggedEnum(vs) => {
@@ -230,6 +231,11 @@ fn coerce_cli_str(
             _ => Err(format!("expected bool, got '{}'", s)),
         },
         TypeExpr::Str(_) | TypeExpr::Enum(_) => Ok(Value::str(s)),
+        TypeExpr::Bytes => match dado_lang::value::base64_decode(s) {
+            Ok(v) => Ok(Value::bytes(v)),
+            // Defer invalid Base64 to VM input validation so it reports standard `IN003`.
+            Err(_) => Ok(Value::str(s)),
+        },
         TypeExpr::Path => Ok(Value::path(s)),
         TypeExpr::TaggedEnum(vs) => match serde_json::from_str::<JsonValue>(s) {
             Ok(j) => Ok(Value::from_json(&j)),

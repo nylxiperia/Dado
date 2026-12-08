@@ -62,6 +62,7 @@ fn is_known_std_pack(pack: str) -> bool {
     "fs" => true,
     "txt" => true,
     "data" => true,
+    "bytes" => true,
     "path" => true,
     "env" => true,
     "time" => true,
@@ -75,6 +76,7 @@ fn is_known_std_op(pack: str, op: str) -> bool {
     ret match op {
       "find" => true, "read" => true, "exists" => true, "stat" => true,
       "write" => true, "append" => true, "mkdir" => true, "move" => true, "del" => true,
+      "read_bytes" => true, "write_bytes" => true,
       _ => false
     }
   }
@@ -91,6 +93,15 @@ fn is_known_std_op(pack: str, op: str) -> bool {
     ret match op {
       "from_json" => true, "to_json" => true, "from_toml" => true, "to_toml" => true,
       "from_csv" => true, "to_csv" => true, "hash" => true,
+      _ => false
+    }
+  }
+  if pack == "bytes" {
+    ret match op {
+      "empty" => true, "alloc" => true, "from_str" => true, "to_str" => true,
+      "from_list" => true, "to_list" => true, "from_hex" => true, "to_hex" => true,
+      "from_base64" => true, "to_base64" => true, "slice" => true, "concat" => true,
+      "index_of" => true, "hash" => true, "read_int" => true, "from_int" => true,
       _ => false
     }
   }
@@ -122,6 +133,8 @@ fn cap_required_for(pack: str, op: str) -> str? {
       "mkdir" => "fs.write",
       "move" => "fs.write",
       "del" => "fs.del",
+      "read_bytes" => "fs.read",
+      "write_bytes" => "fs.write",
       _ => none
     }
   }
@@ -147,7 +160,7 @@ fn is_known_op(pack: str, op: str, extra_packs: any) -> bool {
 }
 
 fn std_ops_for_pack(pack: str) -> list<str> {
-  if pack == "fs" { ret ["find", "read", "exists", "stat", "write", "append", "mkdir", "move", "del"] }
+  if pack == "fs" { ret ["find", "read", "exists", "stat", "write", "append", "mkdir", "move", "del", "read_bytes", "write_bytes"] }
   if pack == "txt" {
     ret [
       "contains", "count", "replace", "split", "join", "trim", "lower", "upper",
@@ -156,6 +169,13 @@ fn std_ops_for_pack(pack: str) -> list<str> {
     ]
   }
   if pack == "data" { ret ["from_json", "to_json", "from_toml", "to_toml", "from_csv", "to_csv", "hash"] }
+  if pack == "bytes" {
+    ret [
+      "empty", "alloc", "from_str", "to_str", "from_list", "to_list",
+      "from_hex", "to_hex", "from_base64", "to_base64", "slice", "concat",
+      "index_of", "hash", "read_int", "from_int"
+    ]
+  }
   if pack == "path" { ret ["join", "dir", "name", "stem", "ext"] }
   if pack == "env" { ret ["get", "cwd", "os"] }
   if pack == "time" { ret ["now", "unix_ms"] }
@@ -248,6 +268,12 @@ fn std_op_sig(pack: str, op: str, type_arg: any) -> any {
     if op == "move" {
       ret { params: { from: "Path", to: "Path" }, req: ["from", "to"], pipe: none, ret_ty: { Fallible: "Bool" } }
     }
+    if op == "read_bytes" {
+      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: { Fallible: "Bytes" } }
+    }
+    if op == "write_bytes" {
+      ret { params: { path: "Path", data: "Bytes" }, req: ["path", "data"], pipe: none, ret_ty: { Fallible: { Record: { path: "Path", bytes: "Int" } } } }
+    }
   }
   if pack == "txt" {
     if op == "contains" { ret { params: { text: "Str", sub: "Str" }, req: ["text", "sub"], pipe: "text", ret_ty: "Bool" } }
@@ -276,6 +302,24 @@ fn std_op_sig(pack: str, op: str, type_arg: any) -> any {
     if op == "from_csv" { ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: { List: { Map: ["Str", "Any"] } } } } }
     if op == "to_csv" { ret { params: { rows: { List: { Map: ["Str", "Any"] } } }, req: ["rows"], pipe: "rows", ret_ty: { Fallible: "Str" } } }
     if op == "hash" { ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: "Str" } }
+  }
+  if pack == "bytes" {
+    if op == "empty" { ret { params: {}, req: [], pipe: none, ret_ty: "Bytes" } }
+    if op == "alloc" { ret { params: { len: "Int" }, req: ["len"], pipe: "len", ret_ty: { Fallible: "Bytes" } } }
+    if op == "from_str" { ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: "Bytes" } }
+    if op == "to_str" { ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: { Fallible: "Str" } } }
+    if op == "from_list" { ret { params: { items: { List: "Int" } }, req: ["items"], pipe: "items", ret_ty: { Fallible: "Bytes" } } }
+    if op == "to_list" { ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: { List: "Int" } } }
+    if op == "from_hex" { ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: "Bytes" } } }
+    if op == "to_hex" { ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: "Str" } }
+    if op == "from_base64" { ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: "Bytes" } } }
+    if op == "to_base64" { ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: "Str" } }
+    if op == "slice" { ret { params: { data: "Bytes", start: "Int", end: { Optional: "Int" } }, req: ["data", "start"], pipe: "data", ret_ty: "Bytes" } }
+    if op == "concat" { ret { params: { items: { List: "Bytes" } }, req: ["items"], pipe: "items", ret_ty: "Bytes" } }
+    if op == "index_of" { ret { params: { data: "Bytes", sub: "Bytes" }, req: ["data", "sub"], pipe: "data", ret_ty: "Int" } }
+    if op == "hash" { ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: "Str" } }
+    if op == "read_int" { ret { params: { data: "Bytes", offset: "Int", width: "Int", signed: { Optional: "Bool" }, endian: { Optional: "Str" } }, req: ["data", "offset", "width"], pipe: "data", ret_ty: { Fallible: "Int" } } }
+    if op == "from_int" { ret { params: { value: "Int", width: "Int", endian: { Optional: "Str" } }, req: ["value", "width"], pipe: "value", ret_ty: { Fallible: "Bytes" } } }
   }
   if pack == "exec" && op == "run" {
     ret {
@@ -399,7 +443,7 @@ fn short_sym_name(k: str) -> str {
 }
 
 fn qualify_ast_ty(t: any, type_scope: any) -> any {
-  if t == none || t == "Float" || t == "Bool" || t == "Path" || t == "Any" { ret t }
+  if t == none || t == "Float" || t == "Bool" || t == "Bytes" || t == "Path" || t == "Any" { ret t }
   let ks = keys(t)
   if ks.len == 0 { ret t }
   let tag = ks[0]
@@ -432,7 +476,7 @@ fn qualify_ast_ty(t: any, type_scope: any) -> any {
 
 fn ast_to_ty_in_scope(t: any, type_scope: any) -> any {
   if t == none || t == "Any" { ret "Any" }
-  if t == "Float" || t == "Bool" || t == "Path" { ret t }
+  if t == "Float" || t == "Bool" || t == "Bytes" || t == "Path" { ret t }
   let ks = keys(t)
   if ks.len == 0 { ret "Any" }
   let tag = ks[0]
@@ -468,7 +512,7 @@ fn ast_to_ty_in_scope(t: any, type_scope: any) -> any {
 
 fn ty_tag(t: any) -> str {
   if t == none { ret "Any" }
-  if t == "Never" || t == "NoneLit" || t == "Any" || t == "Int" || t == "Float" || t == "Bool" || t == "Str" || t == "Path" || t == "ErrObj" {
+  if t == "Never" || t == "NoneLit" || t == "Any" || t == "Int" || t == "Float" || t == "Bool" || t == "Str" || t == "Bytes" || t == "Path" || t == "ErrObj" {
     ret str(t)
   }
   let ks = keys(t)
@@ -485,6 +529,7 @@ fn ty_display(t: any) -> str {
   if tag == "Float" { ret "float" }
   if tag == "Bool" { ret "bool" }
   if tag == "Str" { ret "str" }
+  if tag == "Bytes" { ret "bytes" }
   if tag == "Path" { ret "path" }
   if tag == "ErrObj" { ret "err" }
   let v = t[tag]
@@ -551,6 +596,10 @@ fn is_int_or_any(tag: str) -> bool {
   tag == "Int" || tag == "Any" || tag == "Never"
 }
 
+fn is_bytes_or_any(tag: str) -> bool {
+  tag == "Bytes" || tag == "Any" || tag == "Never"
+}
+
 fn check_assignable(got: any, want: any, type_map: any, depth: int) -> str? {
   if depth > 24 { ret none }
   let g = resolve_ty(got, type_map)
@@ -578,6 +627,7 @@ fn check_assignable(got: any, want: any, type_map: any, depth: int) -> str? {
   if gt == "Int" && (wt == "Int" || wt == "Float") { ret none }
   if gt == "Float" && wt == "Float" { ret none }
   if gt == "Bool" && wt == "Bool" { ret none }
+  if gt == "Bytes" && wt == "Bytes" { ret none }
   if (gt == "Str" || gt == "Path" || gt == "Enum") && (wt == "Str" || wt == "Path" || wt == "Enum") {
     ret none
   }
@@ -702,6 +752,7 @@ fn unify_ty(a: any, b: any, type_map: any, depth: int) -> any {
   if rat == "Int" && rbt == "Int" { ret "Int" }
   if (rat == "Int" || rat == "Float") && (rbt == "Int" || rbt == "Float") { ret "Float" }
   if rat == "Bool" && rbt == "Bool" { ret "Bool" }
+  if rat == "Bytes" && rbt == "Bytes" { ret "Bytes" }
   if rat == "Str" && rbt == "Str" { ret "Str" }
   if rat == "Path" && rbt == "Path" { ret "Path" }
   if (rat == "Str" || rat == "Path" || rat == "Enum") && (rbt == "Str" || rbt == "Path" || rbt == "Enum") {
@@ -747,7 +798,7 @@ fn unify_ty(a: any, b: any, type_map: any, depth: int) -> any {
 
 fn check_ast_type_known(t: any, type_map: any, file: str, sp: Span) -> list<Diag> {
   let mut diags: list<Diag> = []
-  if t == none || t == "Float" || t == "Bool" || t == "Path" || t == "Any" { ret diags }
+  if t == none || t == "Float" || t == "Bool" || t == "Bytes" || t == "Path" || t == "Any" { ret diags }
   let ks = keys(t)
   if ks.len == 0 { ret diags }
   let tag = ks[0]
@@ -833,7 +884,7 @@ fn collect_ident_candidates(scopes: list<any>, env: any, include_packs: bool) ->
   for k in keys(env.mod_scope.wires) { res.push(k) }
   for b in all_pure_builtins() { res.push(b) }
   if include_packs {
-    for p in ["fs", "txt", "data", "path", "env", "time", "exec"] { res.push(p) }
+    for p in ["fs", "txt", "data", "bytes", "path", "env", "time", "exec"] { res.push(p) }
     if env.extra_packs != none {
       for ep in keys(env.extra_packs) { res.push(ep) }
     }
@@ -1091,6 +1142,11 @@ fn resolve_mut_path_ty(root_ty: any, path: any, idx_tys: list<any>, side0: Side,
           side = add_span_diag(side, "TYP002", env.file, ri_sp, f"list index must be int, got {ty_display(ri_ty)}")
         }
         cur = rt["List"]
+      } else if rtt == "Bytes" {
+        if !is_int_or_any(rit) {
+          side = add_span_diag(side, "TYP002", env.file, ri_sp, f"bytes index must be int, got {ty_display(ri_ty)}")
+        }
+        cur = "Int"
       } else if rtt == "Map" {
         let mt = rt["Map"]
         if !is_str_like_or_any(rit) && check_assignable(ri_ty, mt[0], env.type_map, 0) != none {
@@ -1217,6 +1273,14 @@ fn check_block(b: any, scopes0: list<any>, env: any, loop_depth: int, piped_ty: 
               if ev != none {
                 side = add_span_diag(side, "TYP002", env.file, get_span(p.value), f"list element assignment: {ev ?? ""}")
               }
+            } else if rtt == "Bytes" {
+              if !is_int_or_any(rit) {
+                side = add_span_diag(side, "TYP002", env.file, get_span(p.index), f"bytes index must be int, got {ty_display(ri.ty)}")
+              }
+              let ev = check_assignable(rv.ty, "Int", env.type_map, 0)
+              if ev != none {
+                side = add_span_diag(side, "TYP002", env.file, get_span(p.value), f"bytes element assignment: {ev ?? ""}")
+              }
             } else if rtt == "Map" {
               let mt = rt["Map"]
               if !is_str_like_or_any(rit) && check_assignable(ri.ty, mt[0], env.type_map, 0) != none {
@@ -1275,8 +1339,13 @@ fn check_block(b: any, scopes0: list<any>, env: any, loop_depth: int, piped_ty: 
               if ev != none {
                 side = add_span_diag(side, "TYP002", env.file, get_span(p.value), f"push to '{p.target}': {ev ?? ""}")
               }
+            } else if rtt == "Bytes" {
+              let ev = check_assignable(rv.ty, "Int", env.type_map, 0)
+              if ev != none {
+                side = add_span_diag(side, "TYP002", env.file, get_span(p.value), f"push to '{p.target}': {ev ?? ""}")
+              }
             } else if rtt != "Any" && rtt != "Never" {
-              side = add_span_diag(side, "TYP002", env.file, ssp, f"cannot call '.push()' on non-list type {ty_display(rt)}")
+              side = add_span_diag(side, "TYP002", env.file, ssp, f"cannot call '.push()' on type {ty_display(rt)}")
             }
           }
         }
@@ -1307,8 +1376,10 @@ fn check_block(b: any, scopes0: list<any>, env: any, loop_depth: int, piped_ty: 
       let mut elem_ty = "Any"
       if rit_tag == "List" {
         elem_ty = r_it["List"]
+      } else if rit_tag == "Bytes" {
+        elem_ty = "Int"
       } else if rit_tag != "Any" && rit_tag != "Never" {
-        side = add_span_diag(side, "TYP002", env.file, ssp, f"for-loop iterable must be list, got {ty_display(r_it)}")
+        side = add_span_diag(side, "TYP002", env.file, ssp, f"for-loop iterable must be list or bytes, got {ty_display(r_it)}")
       }
       let mut fframe = {}
       fframe[p.var] = { ty: elem_ty, mutable: false }
@@ -1412,8 +1483,9 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
     let rt = resolve_ty(leaf_ty, env.type_map)
     let rtt = ty_tag(rt)
     if rtt == "List" { ret make_res({ Optional: rt["List"] }, side) }
+    if rtt == "Bytes" { ret make_res({ Optional: "Int" }, side) }
     if rtt == "Any" || rtt == "Never" { ret make_res("Any", side) }
-    ret make_res("Any", add_span_diag(side, "TYP002", env.file, sp, f"cannot call '.pop()' on non-list type {ty_display(rt)}"))
+    ret make_res("Any", add_span_diag(side, "TYP002", env.file, sp, f"cannot call '.pop()' on type {ty_display(rt)}"))
   }
 
   if tag == "Remove" {
@@ -1530,6 +1602,12 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
       }
       ret make_res("Bool", side)
     }
+    if val.op == "BitNot" {
+      if !is_int_or_any(rt) {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"operator '~' requires int, got {ty_display(r.ty)}")
+      }
+      ret make_res("Int", side)
+    }
     if !is_num_or_any(rt) {
       side = add_span_diag(side, "TYP002", env.file, sp, f"unary '-' requires int or float, got {ty_display(r.ty)}")
       ret make_res("Any", side)
@@ -1569,10 +1647,17 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
     if op == "Lt" || op == "Le" || op == "Gt" || op == "Ge" {
       let both_num = is_num_or_any(ltag) && is_num_or_any(rtag)
       let both_str = is_str_like_or_any(ltag) && is_str_like_or_any(rtag)
-      if !both_num && !both_str {
+      let both_bytes = is_bytes_or_any(ltag) && is_bytes_or_any(rtag)
+      if !both_num && !both_str && !both_bytes {
         side = add_span_diag(side, "TYP002", env.file, sp, f"operator '{op}' cannot compare {ty_display(rl.ty)} and {ty_display(rr.ty)}")
       }
       ret make_res("Bool", side)
+    }
+    if op == "BitAnd" || op == "BitOr" || op == "BitXor" || op == "Shl" || op == "Shr" {
+      if !is_int_or_any(ltag) || !is_int_or_any(rtag) {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"operator '{op}' requires int operands, got {ty_display(rl.ty)} and {ty_display(rr.ty)}")
+      }
+      ret make_res("Int", side)
     }
     if op == "Sub" || op == "Mul" || op == "Div" || op == "Mod" {
       if !is_num_or_any(ltag) || !is_num_or_any(rtag) {
@@ -1592,6 +1677,7 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
       if ltag == "List" && rtag == "List" {
         ret make_res({ List: unify_ty(rlt_ty["List"], rrt_ty["List"], env.type_map, 0) }, side)
       }
+      if ltag == "Bytes" && rtag == "Bytes" { ret make_res("Bytes", side) }
       if (ltag == "Any" || ltag == "Never") && (rtag == "Any" || rtag == "Never") { ret make_res("Any", side) }
       if (ltag == "Any" || ltag == "Never") && (rtag == "Int" || rtag == "Float") {
         ret make_res(if rtag == "Float" { "Float" } else { "Any" }, side)
@@ -1603,6 +1689,8 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
       if (rtag == "Any" || rtag == "Never") && (ltag == "Str" || ltag == "Path" || ltag == "Enum") { ret make_res("Str", side) }
       if (ltag == "Any" || ltag == "Never") && rtag == "List" { ret make_res(rrt_ty, side) }
       if (rtag == "Any" || rtag == "Never") && ltag == "List" { ret make_res(rlt_ty, side) }
+      if (ltag == "Any" || ltag == "Never") && rtag == "Bytes" { ret make_res("Bytes", side) }
+      if (rtag == "Any" || rtag == "Never") && ltag == "Bytes" { ret make_res("Bytes", side) }
       side = add_span_diag(side, "TYP002", env.file, sp, f"operator '+' cannot combine {ty_display(rl.ty)} and {ty_display(rr.ty)}")
       ret make_res("Any", side)
     }
@@ -1693,7 +1781,7 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
       side = add_span_diag(side, "FLD002", env.file, sp, msg)
       ret make_res("Any", side)
     }
-    if rtt == "List" || rtt == "Str" || rtt == "Path" || rtt == "Enum" {
+    if rtt == "List" || rtt == "Str" || rtt == "Path" || rtt == "Enum" || rtt == "Bytes" {
       if fname == "len" { ret make_res("Int", side) }
       side = add_span_diag(side, "FLD002", env.file, sp, f"type '{ty_display(rt_res.ty)}' has no field '{fname}'")
       ret make_res("Any", side)
@@ -1735,6 +1823,12 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
         side = add_span_diag(side, "TYP002", env.file, get_span(val.index), f"string index must be int, got {ty_display(ri_res.ty)}")
       }
       ret make_res("Str", side)
+    }
+    if rtt == "Bytes" {
+      if !is_int_or_any(rit) {
+        side = add_span_diag(side, "TYP002", env.file, get_span(val.index), f"bytes index must be int, got {ty_display(ri_res.ty)}")
+      }
+      ret make_res("Int", side)
     }
     if rtt == "Map" {
       let mt = rt["Map"]
@@ -1780,8 +1874,9 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
     let rtt = ty_tag(rt)
     if rtt == "List" { ret make_res(rt, side) }
     if rtt == "Str" || rtt == "Path" || rtt == "Enum" { ret make_res("Str", side) }
+    if rtt == "Bytes" { ret make_res("Bytes", side) }
     if rtt == "Any" || rtt == "Never" { ret make_res("Any", side) }
-    side = add_span_diag(side, "TYP002", env.file, sp, f"cannot slice type {ty_display(rt)} (expected list or str)")
+    side = add_span_diag(side, "TYP002", env.file, sp, f"cannot slice type {ty_display(rt)} (expected list, str, or bytes)")
     ret make_res("Any", side)
   }
 
@@ -2063,8 +2158,9 @@ fn check_builtin_call(name: str, args: list<any>, scopes: list<any>, env: any, l
     let rtt = ty_tag(rt)
     if rtt == "List" { ret make_res(rt, side) }
     if rtt == "Str" || rtt == "Path" || rtt == "Enum" { ret make_res("Str", side) }
+    if rtt == "Bytes" { ret make_res("Bytes", side) }
     if rtt == "Any" || rtt == "Never" { ret make_res("Any", side) }
-    side = add_span_diag(side, "TYP002", env.file, sp, f"slice expects list or str, got {ty_display(rt)}")
+    side = add_span_diag(side, "TYP002", env.file, sp, f"slice expects list, str, or bytes, got {ty_display(rt)}")
     ret make_res("Any", side)
   }
 
@@ -2616,7 +2712,7 @@ fn type_has_cycle(tname: str, raw_type_map: any, visiting0: any) -> bool {
 }
 
 fn type_expr_has_cycle(ty: any, raw_type_map: any, vis: any) -> bool {
-  if ty == none || ty == "Float" || ty == "Bool" || ty == "Path" || ty == "Any" { ret false }
+  if ty == none || ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" || ty == "Any" { ret false }
   let ks = keys(ty)
   if ks.len == 0 { ret false }
   let tag = ks[0]

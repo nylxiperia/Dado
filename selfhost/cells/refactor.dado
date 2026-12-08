@@ -80,13 +80,13 @@ fn is_valid_ident(s: str) -> bool {
 }
 
 fn is_optional_ty(ty: any) -> bool {
-  if ty == none || ty == "Float" || ty == "Bool" || ty == "Path" || ty == "Any" { ret false }
+  if ty == none || ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" || ty == "Any" { ret false }
   let ks = keys(ty)
   ks.len > 0 && ks[0] == "Optional"
 }
 
 fn rename_in_type(ty: any, old: str, new: str) -> RenameOut {
-  if ty == none || ty == "Float" || ty == "Bool" || ty == "Path" || ty == "Any" {
+  if ty == none || ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" || ty == "Any" {
     ret { node: ty, count: 0 }
   }
   let ks = keys(ty)

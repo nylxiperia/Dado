@@ -133,7 +133,7 @@ fn stmt_tag(s: any) -> str {
 
 fn ty_tag(t: any) -> str {
   if t == none || t == "Any" { ret "Any" }
-  if t == "Float" || t == "Bool" || t == "Path" { ret str(t) }
+  if t == "Float" || t == "Bool" || t == "Bytes" || t == "Path" { ret str(t) }
   let ks = keys(t)
   if ks.len == 0 { ret "Any" }
   ks[0]
@@ -160,8 +160,10 @@ fn std_pack_op_info(pack: str, op: str) -> any {
     if op == "write"  { ret { cfn: "dado_fs_write",  params: ["path", "text"],                req: 2, pipe: none,   defs: [] } }
     if op == "append" { ret { cfn: "dado_fs_append", params: ["path", "text"],                req: 2, pipe: none,   defs: [] } }
     if op == "mkdir"  { ret { cfn: "dado_fs_mkdir",  params: ["path"],                        req: 1, pipe: "path", defs: [] } }
-    if op == "move"   { ret { cfn: "dado_fs_move",   params: ["from", "to"],                  req: 2, pipe: none,   defs: [] } }
-    if op == "del"    { ret { cfn: "dado_fs_del",    params: ["path"],                        req: 1, pipe: "path", defs: [] } }
+    if op == "move"        { ret { cfn: "dado_fs_move",        params: ["from", "to"],   req: 2, pipe: none,   defs: [] } }
+    if op == "del"         { ret { cfn: "dado_fs_del",         params: ["path"],         req: 1, pipe: "path", defs: [] } }
+    if op == "read_bytes"  { ret { cfn: "dado_fs_read_bytes",  params: ["path"],         req: 1, pipe: "path", defs: [] } }
+    if op == "write_bytes" { ret { cfn: "dado_fs_write_bytes", params: ["path", "data"], req: 2, pipe: none,   defs: [] } }
     ret none
   }
   if pack == "txt" {
@@ -194,6 +196,25 @@ fn std_pack_op_info(pack: str, op: str) -> any {
     if op == "from_csv"  { ret { cfn: "dado_data_from_csv",  params: ["text"],             req: 1, pipe: "text",  defs: [] } }
     if op == "to_csv"    { ret { cfn: "dado_data_to_csv",    params: ["rows"],             req: 1, pipe: "rows",  defs: [] } }
     if op == "hash"      { ret { cfn: "dado_data_hash",      params: ["text"],             req: 1, pipe: "text",  defs: [] } }
+    ret none
+  }
+  if pack == "bytes" {
+    if op == "empty"       { ret { cfn: "dado_bytes_empty",       params: [],                                            req: 0, pipe: none,    defs: [] } }
+    if op == "alloc"       { ret { cfn: "dado_bytes_alloc",       params: ["len"],                                       req: 1, pipe: "len",   defs: [] } }
+    if op == "from_str"    { ret { cfn: "dado_bytes_from_str",    params: ["text"],                                      req: 1, pipe: "text",  defs: [] } }
+    if op == "to_str"      { ret { cfn: "dado_bytes_to_str",      params: ["data"],                                      req: 1, pipe: "data",  defs: [] } }
+    if op == "from_list"   { ret { cfn: "dado_bytes_from_list",   params: ["items"],                                     req: 1, pipe: "items", defs: [] } }
+    if op == "to_list"     { ret { cfn: "dado_bytes_to_list",     params: ["data"],                                      req: 1, pipe: "data",  defs: [] } }
+    if op == "from_hex"    { ret { cfn: "dado_bytes_from_hex",    params: ["text"],                                      req: 1, pipe: "text",  defs: [] } }
+    if op == "to_hex"      { ret { cfn: "dado_bytes_to_hex",      params: ["data"],                                      req: 1, pipe: "data",  defs: [] } }
+    if op == "from_base64" { ret { cfn: "dado_bytes_from_base64", params: ["text"],                                      req: 1, pipe: "text",  defs: [] } }
+    if op == "to_base64"   { ret { cfn: "dado_bytes_to_base64",   params: ["data"],                                      req: 1, pipe: "data",  defs: [] } }
+    if op == "slice"       { ret { cfn: "dado_bytes_slice",       params: ["data", "start", "end"],                      req: 2, pipe: "data",  defs: ["dado_none()"] } }
+    if op == "concat"      { ret { cfn: "dado_bytes_concat_list", params: ["items"],                                     req: 1, pipe: "items", defs: [] } }
+    if op == "index_of"    { ret { cfn: "dado_bytes_index_of",    params: ["data", "sub"],                               req: 2, pipe: "data",  defs: [] } }
+    if op == "hash"        { ret { cfn: "dado_bytes_hash",        params: ["data"],                                      req: 1, pipe: "data",  defs: [] } }
+    if op == "read_int"    { ret { cfn: "dado_bytes_read_int",    params: ["data", "offset", "width", "signed", "endian"], req: 3, pipe: "data", defs: ["dado_none()", "dado_none()"] } }
+    if op == "from_int"    { ret { cfn: "dado_bytes_from_int",    params: ["value", "width", "endian"],                  req: 2, pipe: "value", defs: ["dado_none()"] } }
     ret none
   }
   if pack == "path" {
@@ -370,6 +391,7 @@ fn type_to_desc(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) -> str {
   if tag == "Any" { ret "any" }
   if tag == "Float" { ret "float" }
   if tag == "Bool" { ret "bool" }
+  if tag == "Bytes" { ret "bytes" }
   if tag == "Path" { ret "path" }
   let v = ty[tag]
   if tag == "Int" {
@@ -446,7 +468,7 @@ fn type_to_desc(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) -> str {
 fn type_needs_coerce(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) -> bool {
   let tag = ty_tag(ty)
   if tag == "Any" || tag == "Float" || tag == "Bool" { ret false }
-  if tag == "Path" { ret true }
+  if tag == "Path" || tag == "Bytes" { ret true }
   let v = ty[tag]
   if tag == "Int" { ret v != none }
   if tag == "Str" { ret v == true }
@@ -483,6 +505,7 @@ fn type_to_json_schema(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) ->
   if tag == "Any" { ret {} }
   if tag == "Float" { ret { type: "number" } }
   if tag == "Bool" { ret { type: "boolean" } }
+  if tag == "Bytes" { ret { type: "string", contentEncoding: "base64" } }
   if tag == "Path" { ret { type: "string" } }
   let v = ty[tag]
   if tag == "Int" {
@@ -582,6 +605,7 @@ fn check_unboxed_expr(e: any, cur_mod: str, idx: any, pvars: map<str, str>, ufns
     let it = check_unboxed_expr(u.expr, cur_mod, idx, pvars, ufns)
     if it == none { ret none }
     if u.op == "Not" && it == "bool" { ret "bool" }
+    if u.op == "BitNot" && it == "int" { ret "int" }
     if u.op == "Neg" && (it == "int" || it == "float") { ret it }
     ret none
   }
@@ -604,7 +628,7 @@ fn check_unboxed_expr(e: any, cur_mod: str, idx: any, pvars: map<str, str>, ufns
       if (lt == "int" || lt == "float") && (rt == "int" || rt == "float") { ret "bool" }
       ret none
     }
-    if op == "Mod" {
+    if op == "Mod" || op == "BitAnd" || op == "BitOr" || op == "BitXor" || op == "Shl" || op == "Shr" {
       if lt == "int" && rt == "int" { ret "int" }
       ret none
     }
@@ -803,6 +827,9 @@ fn emit_u_expr(e: any, cur_mod: str, idx: any, pvars: map<str, any>, ufns: map<s
     if u.op == "Not" {
       ret { code: ir.code, expr: f"(!({ir.expr}))", ty: "bool", is_const: ir.is_const, ust: s }
     }
+    if u.op == "BitNot" {
+      ret { code: ir.code, expr: f"dado_bit_not_i64({ir.expr})", ty: "int", is_const: ir.is_const, ust: s }
+    }
     if ir.ty == "float" {
       ret { code: ir.code, expr: f"(-({ir.expr}))", ty: "float", is_const: ir.is_const, ust: s }
     }
@@ -863,6 +890,27 @@ fn emit_u_expr(e: any, cur_mod: str, idx: any, pvars: map<str, any>, ufns: map<s
       }
       let cop = if op == "Add" { "+" } else if op == "Sub" { "-" } else { "*" }
       ret { code: l_code + rr.code, expr: f"({le} {cop} {re})", ty: "float", is_const: both_const, ust: s }
+    }
+    // Bitwise int64_t ops (zero-UB helpers; checked shift bounds -> OVF001)
+    if op == "BitAnd" {
+      ret { code: l_code + rr.code, expr: f"dado_bit_and_i64({l_expr}, {rr.expr})", ty: "int", is_const: both_const, ust: s }
+    }
+    if op == "BitOr" {
+      ret { code: l_code + rr.code, expr: f"dado_bit_or_i64({l_expr}, {rr.expr})", ty: "int", is_const: both_const, ust: s }
+    }
+    if op == "BitXor" {
+      ret { code: l_code + rr.code, expr: f"dado_bit_xor_i64({l_expr}, {rr.expr})", ty: "int", is_const: both_const, ust: s }
+    }
+    if op == "Shl" || op == "Shr" {
+      let tid = s.next_tmp
+      s = { ...s, next_tmp: tid + 4 }
+      let ta = f"ut_{tid}"
+      let tb = f"ut_{tid + 1}"
+      let tf = f"ut_{tid + 2}"
+      let tr = f"ut_{tid + 3}"
+      let sfn = if op == "Shl" { "dado_shl_i64" } else { "dado_shr_i64" }
+      let c = f"{l_code}{rr.code}  int64_t {ta} = {l_expr}, {tb} = {rr.expr};\n  int {tf} = 0;\n  int64_t {tr} = {sfn}({ta}, {tb}, &{tf});\n  if ({tf}) {{ *d_err = dado_hard_err(\"OVF001\", \"shift count out of range (0..63)\"); dado_leave_frame(); return {zret}; }}\n"
+      ret { code: c, expr: tr, ty: "int", is_const: true, ust: s }
     }
     // Checked int64_t arithmetic
     let tid = s.next_tmp
@@ -2375,7 +2423,7 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
 
   if tag == "Unary" {
     let u = e.kind["Unary"]
-    let cfn = if u.op == "Not" { "dado_not" } else { "dado_neg" }
+    let cfn = if u.op == "Not" { "dado_not" } else if u.op == "BitNot" { "dado_bit_not" } else { "dado_neg" }
     let ib = try_borrow_expr(u.expr, ctx, st)
     if ib.ok {
       st = ib.st
@@ -2521,6 +2569,11 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
       "Le" => "dado_le",
       "Gt" => "dado_gt",
       "Ge" => "dado_ge",
+      "BitAnd" => "dado_bit_and",
+      "BitOr" => "dado_bit_or",
+      "BitXor" => "dado_bit_xor",
+      "Shl" => "dado_shl",
+      "Shr" => "dado_shr",
       "Add" => "dado_add",
       "Sub" => "dado_sub",
       "Mul" => "dado_mul",
@@ -3201,7 +3254,7 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
     fvars[str(fv.var)] = var_loc.name
     let br = emit_block(fv.body, { ...ctx, vars: fvars, loop_base_tmps: loop_base }, st, false)
     st = br.st
-    let c = f"{ir.code}  if (!dado_is_list({ir.tmp_name})) {{ dado_release({ir.tmp_name}); {ir.tmp_name} = dado_none(); d_ret = dado_hard_err(\"TYP001\", \"for loop expects list\"); goto cleanup; }}\n  dado_assign(&{it_loc.name}, dado_move(&{ir.tmp_name}));\n  for (uint32_t fi_{lb.id} = 0; fi_{lb.id} < dado_as_list({it_loc.name})->len; fi_{lb.id}++) {{\n    if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup; }}\n    dado_assign(&{var_loc.name}, dado_retain(dado_as_list({it_loc.name})->items[fi_{lb.id}]));\n{br.code}  }}\n  dado_assign(&{var_loc.name}, dado_none());\n  dado_assign(&{it_loc.name}, dado_none());\n"
+    let c = f"{ir.code}  if (!dado_is_iterable({ir.tmp_name})) {{ dado_release({ir.tmp_name}); {ir.tmp_name} = dado_none(); d_ret = dado_hard_err(\"TYP001\", \"for loop expects list or bytes\"); goto cleanup; }}\n  dado_assign(&{it_loc.name}, dado_move(&{ir.tmp_name}));\n  for (size_t fi_{lb.id} = 0; fi_{lb.id} < dado_iter_len({it_loc.name}); fi_{lb.id}++) {{\n    if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup; }}\n    dado_assign(&{var_loc.name}, dado_iter_get({it_loc.name}, fi_{lb.id}));\n{br.code}  }}\n  dado_assign(&{var_loc.name}, dado_none());\n  dado_assign(&{it_loc.name}, dado_none());\n"
     ret { code: c, ctx:, st: }
   }
 

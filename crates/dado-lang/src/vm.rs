@@ -5,8 +5,9 @@ use crate::diag::FaultSnapshot;
 use crate::loader::Program;
 use crate::profile::{VmProfileReport, VmProfiler};
 use crate::value::{
-    ClosureData, RecordMap, Value, intern_str, resolve_type_alias, validate_and_coerce_value,
-    validate_value,
+    ClosureData, RecordMap, Value, base64_encode, bytes_concat, bytes_pop_in_place,
+    bytes_push_in_place, bytes_set_in_place, intern_str, resolve_type_alias,
+    validate_and_coerce_value, validate_value,
 };
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -1131,6 +1132,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         }
                     }
                     Value::List(xs) if field == "len" => Value::Int(xs.len() as i64),
+                    Value::Bytes(b) if field == "len" => Value::Int(b.len() as i64),
                     Value::Str(s) | Value::Path(s) if field == "len" => {
                         let len = if s.is_ascii() { s.len() } else { s.chars().count() };
                         Value::Int(len as i64)
@@ -1179,6 +1181,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         }
                     }
                     Value::List(xs) if field == "len" => Value::Int(xs.len() as i64),
+                    Value::Bytes(b) if field == "len" => Value::Int(b.len() as i64),
                     Value::Str(s) | Value::Path(s) if field == "len" => {
                         let len = if s.is_ascii() { s.len() } else { s.chars().count() };
                         Value::Int(len as i64)
@@ -1199,6 +1202,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             Op::LoadLocalLen(slot) => {
                 let res = match &st.locals[locals_base + slot as usize] {
                     Value::List(xs) => Value::Int(xs.len() as i64),
+                    Value::Bytes(b) => Value::Int(b.len() as i64),
                     Value::Record(m) => {
                         if let Some(v) = m.get("len") {
                             v.clone()
@@ -1232,6 +1236,17 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                             return fault_at(
                                 compiled, st, min_depth, chunk_id, locals_base, op_ip,
                                 "IDX001", "index out of bounds", None,
+                            );
+                        }
+                    }
+                    (Value::Bytes(b), Value::Int(i)) => {
+                        let i = *i;
+                        if i >= 0 && (i as usize) < b.len() {
+                            st.stack.push(Value::Int(b.as_slice()[i as usize] as i64));
+                        } else {
+                            return fault_at(
+                                compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                "VM003", "bytes index out of bounds", None,
                             );
                         }
                     }
@@ -1446,6 +1461,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 for v in st.stack.drain(start..) {
                     match &v {
                         Value::Str(s) | Value::Path(s) => out.push_str(s),
+                        Value::Bytes(b) => out.push_str(&base64_encode(b.as_slice())),
                         Value::None => out.push_str("none"),
                         other => out.push_str(&other.to_json().to_string()),
                     }
@@ -1466,6 +1482,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 let tv = st.stack.pop().unwrap();
                 let res = match tv {
                     Value::List(xs) => Value::Int(xs.len() as i64),
+                    Value::Bytes(b) => Value::Int(b.len() as i64),
                     Value::Record(m) => {
                         if let Some(v) = m.get("len") {
                             v.clone()
@@ -1504,6 +1521,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         }
                     }
                     Value::List(xs) if field == "len" => Value::Int(xs.len() as i64),
+                    Value::Bytes(b) if field == "len" => Value::Int(b.len() as i64),
                     Value::Str(s) | Value::Path(s) if field == "len" => {
                         let len = if s.is_ascii() { s.len() } else { s.chars().count() };
                         Value::Int(len as i64)
@@ -1530,6 +1548,16 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                             return fault_at(
                                 compiled, st, min_depth, chunk_id, locals_base, op_ip,
                                 "IDX001", "index out of bounds", None,
+                            );
+                        }
+                    }
+                    (Value::Bytes(b), Value::Int(idx)) => {
+                        if idx >= 0 && (idx as usize) < b.len() {
+                            st.stack.push(Value::Int(b.as_slice()[idx as usize] as i64));
+                        } else {
+                            return fault_at(
+                                compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                "VM003", "bytes index out of bounds", None,
                             );
                         }
                     }
@@ -1591,6 +1619,30 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                             );
                         }
                     }
+                    (Value::Bytes(b), Value::Int(i)) => {
+                        if i < 0 || (i as usize) >= b.len() {
+                            return fault_at(
+                                compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                "VM003", "bytes index out of bounds in assignment", None,
+                            );
+                        }
+                        let byte = match val {
+                            Value::Int(n) if (0..=255).contains(&n) => n as u8,
+                            Value::Int(n) => {
+                                return fault_at(
+                                    compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                    "VM002", format!("byte value {} out of range 0..=255", n), None,
+                                );
+                            }
+                            other => {
+                                return fault_at(
+                                    compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                    "VM002", format!("bytes assignment expects int in 0..=255, got {}", other.type_name()), None,
+                                );
+                            }
+                        };
+                        bytes_set_in_place(b, i as usize, byte);
+                    }
                     _ => {
                         return fault_at(
                             compiled, st, min_depth, chunk_id, locals_base, op_ip,
@@ -1610,6 +1662,24 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         }
                         Rc::make_mut(xs).push(val);
                     }
+                    Value::Bytes(b) => {
+                        let byte = match val {
+                            Value::Int(n) if (0..=255).contains(&n) => n as u8,
+                            Value::Int(n) => {
+                                return fault_at(
+                                    compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                    "VM002", format!("byte value {} out of range 0..=255", n), None,
+                                );
+                            }
+                            other => {
+                                return fault_at(
+                                    compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                    "VM002", format!("bytes.push expects int in 0..=255, got {}", other.type_name()), None,
+                                );
+                            }
+                        };
+                        bytes_push_in_place(b, byte);
+                    }
                     _ => {
                         let target = compiled.chunks[chunk_id as usize].var_name_at(slot, op_ip).to_string();
                         return fault_at(
@@ -1627,6 +1697,13 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         }
                     }
                     let v = Rc::make_mut(xs).pop().unwrap_or(Value::None);
+                    st.stack.push(v);
+                }
+                Value::Bytes(b) => {
+                    let v = match bytes_pop_in_place(b) {
+                        Some(byte) => Value::Int(byte as i64),
+                        None => Value::None,
+                    };
                     st.stack.push(v);
                 }
                 _ => {
@@ -1745,6 +1822,30 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                                     );
                                 }
                             }
+                            (Value::Bytes(b), Value::Int(i)) => {
+                                if i < 0 || (i as usize) >= b.len() {
+                                    return fault_at(
+                                        compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                        "VM003", "bytes index out of bounds in assignment", None,
+                                    );
+                                }
+                                let byte = match val {
+                                    Value::Int(n) if (0..=255).contains(&n) => n as u8,
+                                    Value::Int(n) => {
+                                        return fault_at(
+                                            compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                            "VM002", format!("byte value {} out of range 0..=255", n), None,
+                                        );
+                                    }
+                                    other => {
+                                        return fault_at(
+                                            compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                            "VM002", format!("bytes assignment expects int in 0..=255, got {}", other.type_name()), None,
+                                        );
+                                    }
+                                };
+                                bytes_set_in_place(b, i as usize, byte);
+                            }
                             _ => {
                                 return fault_at(
                                     compiled, st, min_depth, chunk_id, locals_base, op_ip,
@@ -1789,6 +1890,24 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         }
                         Rc::make_mut(xs).push(val);
                     }
+                    Value::Bytes(b) => {
+                        let byte = match val {
+                            Value::Int(n) if (0..=255).contains(&n) => n as u8,
+                            Value::Int(n) => {
+                                return fault_at(
+                                    compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                    "VM002", format!("byte value {} out of range 0..=255", n), None,
+                                );
+                            }
+                            other => {
+                                return fault_at(
+                                    compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                    "VM002", format!("bytes.push expects int in 0..=255, got {}", other.type_name()), None,
+                                );
+                            }
+                        };
+                        bytes_push_in_place(b, byte);
+                    }
                     _ => {
                         let target = compiled.chunks[chunk_id as usize].var_name_at(slot, op_ip).to_string();
                         return fault_at(
@@ -1832,11 +1951,18 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         let v = Rc::make_mut(xs).pop().unwrap_or(Value::None);
                         st.stack.push(v);
                     }
+                    Value::Bytes(b) => {
+                        let v = match bytes_pop_in_place(b) {
+                            Some(byte) => Value::Int(byte as i64),
+                            None => Value::None,
+                        };
+                        st.stack.push(v);
+                    }
                     _ => {
                         let target = compiled.chunks[chunk_id as usize].var_name_at(slot, op_ip).to_string();
                         return fault_at(
                             compiled, st, min_depth, chunk_id, locals_base, op_ip,
-                            "TYP005", format!("'{}.pop' expects list", target), None,
+                            "TYP005", format!("'{}.pop' expects list or bytes", target), None,
                         );
                     }
                 }
@@ -1918,7 +2044,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     }
                     None => None,
                 };
-                if !matches!(tv, Value::List(_) | Value::Str(_) | Value::Path(_)) {
+                if !matches!(tv, Value::List(_) | Value::Str(_) | Value::Path(_) | Value::Bytes(_)) {
                     return fault_at(
                         compiled, st, min_depth, chunk_id, locals_base, op_ip,
                         "IDX002", format!("cannot slice {}", tv.type_name()), None,
@@ -1956,6 +2082,18 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         return fault_at(
                             compiled, st, min_depth, chunk_id, locals_base, op_ip,
                             "TYP002", format!("invalid unary op on {}", other.type_name()), None,
+                        );
+                    }
+                }
+            }
+            Op::BitNot => {
+                let v = st.stack.pop().unwrap();
+                match v {
+                    Value::Int(n) => st.stack.push(Value::Int(!n)),
+                    other => {
+                        return fault_at(
+                            compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                            "VM002", format!("bitwise '~' expects int, got {}", other.type_name()), None,
                         );
                     }
                 }
@@ -2006,6 +2144,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                             Value::list(out)
                         }
                     }
+                    (Value::Bytes(a), Value::Bytes(b)) => Value::Bytes(bytes_concat(a, b)),
                     (a, b) => {
                         return fault_at(
                             compiled, st, min_depth, chunk_id, locals_base, op_ip,
@@ -2130,6 +2269,87 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     }
                 };
                 st.stack.push(res);
+            }
+            Op::BitAnd => {
+                let r = st.stack.pop().unwrap();
+                let l = st.stack.pop().unwrap();
+                match (l, r) {
+                    (Value::Int(a), Value::Int(b)) => st.stack.push(Value::Int(a & b)),
+                    (a, b) => {
+                        return fault_at(
+                            compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                            "VM002", format!("bitwise '&' expects int operands, got {} and {}", a.type_name(), b.type_name()), None,
+                        );
+                    }
+                }
+            }
+            Op::BitOr => {
+                let r = st.stack.pop().unwrap();
+                let l = st.stack.pop().unwrap();
+                match (l, r) {
+                    (Value::Int(a), Value::Int(b)) => st.stack.push(Value::Int(a | b)),
+                    (a, b) => {
+                        return fault_at(
+                            compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                            "VM002", format!("bitwise '|' expects int operands, got {} and {}", a.type_name(), b.type_name()), None,
+                        );
+                    }
+                }
+            }
+            Op::BitXor => {
+                let r = st.stack.pop().unwrap();
+                let l = st.stack.pop().unwrap();
+                match (l, r) {
+                    (Value::Int(a), Value::Int(b)) => st.stack.push(Value::Int(a ^ b)),
+                    (a, b) => {
+                        return fault_at(
+                            compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                            "VM002", format!("bitwise '^' expects int operands, got {} and {}", a.type_name(), b.type_name()), None,
+                        );
+                    }
+                }
+            }
+            Op::Shl => {
+                let r = st.stack.pop().unwrap();
+                let l = st.stack.pop().unwrap();
+                match (l, r) {
+                    (Value::Int(a), Value::Int(b)) => {
+                        if !(0..64).contains(&b) {
+                            return fault_at(
+                                compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                "OVF001", "shift count out of range (0..63)", None,
+                            );
+                        }
+                        st.stack.push(Value::Int(((a as u64) << (b as u32)) as i64));
+                    }
+                    (a, b) => {
+                        return fault_at(
+                            compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                            "VM002", format!("bitwise '<<' expects int operands, got {} and {}", a.type_name(), b.type_name()), None,
+                        );
+                    }
+                }
+            }
+            Op::Shr => {
+                let r = st.stack.pop().unwrap();
+                let l = st.stack.pop().unwrap();
+                match (l, r) {
+                    (Value::Int(a), Value::Int(b)) => {
+                        if !(0..64).contains(&b) {
+                            return fault_at(
+                                compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                "OVF001", "shift count out of range (0..63)", None,
+                            );
+                        }
+                        st.stack.push(Value::Int(a >> (b as u32)));
+                    }
+                    (a, b) => {
+                        return fault_at(
+                            compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                            "VM002", format!("bitwise '>>' expects int operands, got {} and {}", a.type_name(), b.type_name()), None,
+                        );
+                    }
+                }
             }
             Op::Eq => {
                 let r = st.stack.pop().unwrap();
@@ -2262,14 +2482,14 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             Op::ForInit(base_slot) => {
                 let iter_v = st.stack.pop().unwrap();
                 match iter_v {
-                    Value::List(_) => {
+                    Value::List(_) | Value::Bytes(_) => {
                         st.locals[locals_base + base_slot as usize] = iter_v;
                         st.locals[locals_base + base_slot as usize + 1] = Value::Int(0);
                     }
                     other => {
                         return fault_at(
                             compiled, st, min_depth, chunk_id, locals_base, op_ip,
-                            "TYP001", format!("for loop expects list, got {}", other.type_name()), None,
+                            "TYP001", format!("for loop expects list or bytes, got {}", other.type_name()), None,
                         );
                     }
                 }
@@ -2290,6 +2510,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 };
                 let next_item = match &st.locals[locals_base + base_slot as usize] {
                     Value::List(xs) => xs.get(idx).cloned(),
+                    Value::Bytes(b) => b.as_slice().get(idx).map(|&byte| Value::Int(byte as i64)),
                     _ => None,
                 };
                 if let Some(item) = next_item {
@@ -3000,6 +3221,7 @@ fn eval_builtin(
             let v = piped.or_else(|| get_pos(0)).cloned().unwrap_or(Value::None);
             let s = match v {
                 Value::Str(s) | Value::Path(s) => Value::Str(s),
+                Value::Bytes(b) => Value::from_string(base64_encode(b.as_slice())),
                 other => Value::from_string(other.to_json().to_string()),
             };
             ExecOutcome::Val(s)
@@ -3199,13 +3421,13 @@ fn eval_builtin(
                 .or_else(|| get_pos(0))
                 .cloned();
             let Some(tv) = target else {
-                return make_fault(st, "TYP005", "slice expects list or str".into());
+                return make_fault(st, "TYP005", "slice expects list, str, or bytes".into());
             };
-            if !matches!(tv, Value::List(_) | Value::Str(_) | Value::Path(_)) {
+            if !matches!(tv, Value::List(_) | Value::Str(_) | Value::Path(_) | Value::Bytes(_)) {
                 return make_fault(
                     st,
                     "TYP005",
-                    format!("slice expects list or str, got {}", tv.type_name()),
+                    format!("slice expects list, str, or bytes, got {}", tv.type_name()),
                 );
             }
             let start_pos_idx = if list_explicit { 0 } else { 1 };
@@ -3534,6 +3756,7 @@ fn slice_value(tv: Value, start_opt: Option<i64>, end_opt: Option<i64>) -> Value
             let e_idx = end_opt.unwrap_or(len as i64).clamp(s_idx as i64, len as i64) as usize;
             Value::list(xs[s_idx..e_idx].to_vec())
         }
+        Value::Bytes(b) => Value::bytes_view(b.slice_i64(start_opt, end_opt)),
         Value::Str(s) | Value::Path(s) => {
             let s_clamped = start_opt.unwrap_or(0).max(0) as usize;
             if s_clamped >= s.len() {
@@ -3566,6 +3789,7 @@ fn slice_value(tv: Value, start_opt: Option<i64>, end_opt: Option<i64>) -> Value
 fn val_to_display_str(v: &Value) -> String {
     match v {
         Value::Str(s) | Value::Path(s) => s.to_string(),
+        Value::Bytes(b) => base64_encode(b.as_slice()),
         Value::None => "none".into(),
         other => other.to_json().to_string(),
     }
@@ -3585,7 +3809,368 @@ fn cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {
             x.partial_cmp(&(*y as f64)).unwrap_or(std::cmp::Ordering::Equal)
         }
         (Value::Str(x) | Value::Path(x), Value::Str(y) | Value::Path(y)) => x.as_ref().cmp(y.as_ref()),
+        (Value::Bytes(x), Value::Bytes(y)) => x.as_slice().cmp(y.as_slice()),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         _ => std::cmp::Ordering::Equal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::{CapabilityRegistry, OpSpec};
+    use crate::ast::*;
+    use crate::diag::Span;
+    use std::path::PathBuf;
+
+    struct EmptyRegistry;
+    impl CapabilityRegistry for EmptyRegistry {
+        fn packs(&self) -> &[String] { &[] }
+        fn ops(&self) -> &[OpSpec] { &[] }
+    }
+
+    struct EmptyHost(EmptyRegistry);
+    impl CapabilityHost for EmptyHost {
+        fn registry(&self) -> &dyn CapabilityRegistry { &self.0 }
+        fn committed_ops(&self) -> usize { 0 }
+        fn invoke(&mut self, p: &str, o: &str, _: &BTreeMap<String, Value>) -> Result<Value, (String, String)> {
+            Err(("CAP_UNKNOWN".into(), format!("{}.{}", p, o)))
+        }
+    }
+
+    fn ex(kind: ExprKind) -> Expr {
+        Expr { kind, span: Span::default() }
+    }
+
+    fn bin(op: BinOp, l: Expr, r: Expr) -> Expr {
+        ex(ExprKind::Binary { op, left: Box::new(l), right: Box::new(r) })
+    }
+
+    fn un(op: UnaryOp, e: Expr) -> Expr {
+        ex(ExprKind::Unary { op, expr: Box::new(e) })
+    }
+
+    fn run_cell_block(
+        inputs: Vec<FieldSpec>,
+        body: Block,
+        raw_inputs: BTreeMap<String, Value>,
+    ) -> Result<Value, FaultSnapshot> {
+        let cell = CellDecl {
+            name: "main".into(),
+            caps: vec![],
+            inputs,
+            outputs: vec![],
+            run: body,
+            span: Span::default(),
+        };
+        let m = Module {
+            file: "t.dado".into(),
+            uses: vec![],
+            types: vec![],
+            fns: vec![],
+            cells: vec![cell],
+            wires: vec![],
+        };
+        let mut mods = BTreeMap::new();
+        mods.insert(PathBuf::from("t.dado"), m);
+        let prog = Program::from_modules(PathBuf::from("t.dado"), mods);
+        let mut host = EmptyHost(EmptyRegistry);
+        Vm::run_entry_quiet(&prog, &mut host, raw_inputs)
+    }
+
+    #[test]
+    fn test_vm_bitwise_ops_and_hard_errors() {
+        let eval = |e: Expr| {
+            run_cell_block(
+                vec![],
+                Block { stmts: vec![], tail: Some(Box::new(e)), span: Span::default() },
+                BTreeMap::new(),
+            )
+        };
+
+        assert_eq!(eval(un(UnaryOp::BitNot, ex(ExprKind::Int(0)))).unwrap(), Value::Int(-1));
+        assert_eq!(eval(un(UnaryOp::BitNot, ex(ExprKind::Int(-1)))).unwrap(), Value::Int(0));
+        assert_eq!(eval(un(UnaryOp::BitNot, ex(ExprKind::Int(0x0f)))).unwrap(), Value::Int(-16));
+        assert_eq!(eval(bin(BinOp::BitAnd, ex(ExprKind::Int(0b1100)), ex(ExprKind::Int(0b1010)))).unwrap(), Value::Int(0b1000));
+        assert_eq!(eval(bin(BinOp::BitOr, ex(ExprKind::Int(0b1100)), ex(ExprKind::Int(0b1010)))).unwrap(), Value::Int(0b1110));
+        assert_eq!(eval(bin(BinOp::BitXor, ex(ExprKind::Int(0b1100)), ex(ExprKind::Int(0b1010)))).unwrap(), Value::Int(0b0110));
+        assert_eq!(eval(bin(BinOp::Shl, ex(ExprKind::Int(1)), ex(ExprKind::Int(63)))).unwrap(), Value::Int(i64::MIN));
+        assert_eq!(eval(bin(BinOp::Shr, ex(ExprKind::Int(-8)), ex(ExprKind::Int(1)))).unwrap(), Value::Int(-4));
+        assert_eq!(eval(bin(BinOp::Shr, ex(ExprKind::Int(i64::MIN)), ex(ExprKind::Int(63)))).unwrap(), Value::Int(-1));
+
+        // Shift out of range triggers hard OVF001, never swallowed by !?
+        for bad_shift in [
+            bin(BinOp::Shl, ex(ExprKind::Int(1)), ex(ExprKind::Int(-1))),
+            bin(BinOp::Shl, ex(ExprKind::Int(1)), ex(ExprKind::Int(64))),
+            bin(BinOp::Shr, ex(ExprKind::Int(1)), ex(ExprKind::Int(-1))),
+            bin(BinOp::Shr, ex(ExprKind::Int(1)), ex(ExprKind::Int(64))),
+            bin(
+                BinOp::ErrFallback,
+                bin(BinOp::Shl, ex(ExprKind::Int(1)), ex(ExprKind::Int(64))),
+                ex(ExprKind::Int(0)),
+            ),
+        ] {
+            let err = eval(bad_shift).unwrap_err();
+            assert_eq!(err.code, "OVF001");
+            assert!(err.msg.contains("shift count out of range (0..63)"));
+        }
+
+        // Non-int operands trigger hard VM002, never swallowed by !?
+        for bad_ty in [
+            un(UnaryOp::BitNot, ex(ExprKind::Str("x".into()))),
+            bin(BinOp::BitAnd, ex(ExprKind::Int(1)), ex(ExprKind::Bool(true))),
+            bin(BinOp::Shl, ex(ExprKind::Str("x".into())), ex(ExprKind::Int(1))),
+            bin(
+                BinOp::ErrFallback,
+                bin(BinOp::BitOr, ex(ExprKind::Int(1)), ex(ExprKind::Float(1.0))),
+                ex(ExprKind::Int(0)),
+            ),
+        ] {
+            let err = eval(bad_ty).unwrap_err();
+            assert_eq!(err.code, "VM002");
+        }
+    }
+
+    #[test]
+    fn test_vm_bytes_zero_copy_slice_mutation_loop_and_coercion() {
+        let sp = Span::default();
+        let bytes_in = vec![FieldSpec {
+            name: "b".into(),
+            ty: TypeExpr::Bytes,
+            default: None,
+            span: sp,
+        }];
+
+        // 1. Zero-copy slicing shares Rc<Vec<u8>>
+        let orig = Value::bytes(vec![10, 20, 30, 40, 50]);
+        let orig_buf = Rc::clone(&orig.as_bytes().unwrap().buf);
+        let slice_res = run_cell_block(
+            bytes_in.clone(),
+            Block {
+                stmts: vec![],
+                tail: Some(Box::new(ex(ExprKind::Slice {
+                    target: Box::new(ex(ExprKind::Ident("b".into()))),
+                    start: Some(Box::new(ex(ExprKind::Int(1)))),
+                    end: Some(Box::new(ex(ExprKind::Int(4)))),
+                }))),
+                span: sp,
+            },
+            BTreeMap::from([("b".into(), orig.clone())]),
+        )
+        .unwrap();
+        let sv = slice_res.as_bytes().unwrap();
+        assert_eq!(sv.as_slice(), &[20, 30, 40]);
+        assert!(Rc::ptr_eq(&sv.buf, &orig_buf));
+
+        // 2. Local mutation: index assign, push, pop, COW isolation, for-loop sum, concat, str()
+        let body = Block {
+            stmts: vec![
+                Stmt::Let {
+                    name: "m".into(),
+                    mutable: true,
+                    ty: None,
+                    value: ex(ExprKind::Ident("b".into())),
+                    span: sp,
+                },
+                Stmt::Let {
+                    name: "snap".into(),
+                    mutable: false,
+                    ty: None,
+                    value: ex(ExprKind::Ident("m".into())),
+                    span: sp,
+                },
+                Stmt::IndexAssign {
+                    target: "m".into(),
+                    index: ex(ExprKind::Int(0)),
+                    value: ex(ExprKind::Int(99)),
+                    span: sp,
+                },
+                Stmt::Push {
+                    target: "m".into(),
+                    path: vec![],
+                    value: ex(ExprKind::Int(77)),
+                    span: sp,
+                },
+                Stmt::Let {
+                    name: "popped".into(),
+                    mutable: false,
+                    ty: None,
+                    value: ex(ExprKind::Pop { target: "m".into(), path: vec![] }),
+                    span: sp,
+                },
+                Stmt::Let {
+                    name: "sum".into(),
+                    mutable: true,
+                    ty: None,
+                    value: ex(ExprKind::Int(0)),
+                    span: sp,
+                },
+                Stmt::For {
+                    var: "x".into(),
+                    iter: ex(ExprKind::Ident("m".into())),
+                    body: Block {
+                        stmts: vec![Stmt::Assign {
+                            name: "sum".into(),
+                            path: vec![],
+                            value: bin(
+                                BinOp::Add,
+                                ex(ExprKind::Ident("sum".into())),
+                                ex(ExprKind::Ident("x".into())),
+                            ),
+                            span: sp,
+                        }],
+                        tail: None,
+                        span: sp,
+                    },
+                    span: sp,
+                },
+                // Nested mutable path r.buf[0] = 5; r.buf.push(6); r.buf.pop()
+                Stmt::Let {
+                    name: "r".into(),
+                    mutable: true,
+                    ty: None,
+                    value: ex(ExprKind::Record(vec![RecordEntry::Field(
+                        "buf".into(),
+                        ex(ExprKind::Ident("m".into())),
+                    )])),
+                    span: sp,
+                },
+                Stmt::Assign {
+                    name: "r".into(),
+                    path: vec![PathSeg::Field("buf".into()), PathSeg::Index(ex(ExprKind::Int(0)))],
+                    value: ex(ExprKind::Int(5)),
+                    span: sp,
+                },
+                Stmt::Push {
+                    target: "r".into(),
+                    path: vec![PathSeg::Field("buf".into())],
+                    value: ex(ExprKind::Int(6)),
+                    span: sp,
+                },
+                Stmt::Let {
+                    name: "rpop".into(),
+                    mutable: false,
+                    ty: None,
+                    value: ex(ExprKind::Pop {
+                        target: "r".into(),
+                        path: vec![PathSeg::Field("buf".into())],
+                    }),
+                    span: sp,
+                },
+            ],
+            tail: Some(Box::new(ex(ExprKind::Record(vec![
+                RecordEntry::Field("m".into(), ex(ExprKind::Ident("m".into()))),
+                RecordEntry::Field("snap".into(), ex(ExprKind::Ident("snap".into()))),
+                RecordEntry::Field("popped".into(), ex(ExprKind::Ident("popped".into()))),
+                RecordEntry::Field("sum".into(), ex(ExprKind::Ident("sum".into()))),
+                RecordEntry::Field("rpop".into(), ex(ExprKind::Ident("rpop".into()))),
+                RecordEntry::Field(
+                    "rbuf".into(),
+                    ex(ExprKind::Field {
+                        target: Box::new(ex(ExprKind::Ident("r".into()))),
+                        field: "buf".into(),
+                    }),
+                ),
+                RecordEntry::Field(
+                    "concat".into(),
+                    bin(
+                        BinOp::Add,
+                        ex(ExprKind::Ident("snap".into())),
+                        ex(ExprKind::Ident("m".into())),
+                    ),
+                ),
+                RecordEntry::Field(
+                    "len".into(),
+                    ex(ExprKind::Field {
+                        target: Box::new(ex(ExprKind::Ident("m".into()))),
+                        field: "len".into(),
+                    }),
+                ),
+                RecordEntry::Field(
+                    "b64".into(),
+                    ex(ExprKind::Call {
+                        callee: Box::new(ex(ExprKind::Ident("str".into()))),
+                        type_arg: None,
+                        args: vec![CallArg {
+                            name: None,
+                            value: ex(ExprKind::Ident("snap".into())),
+                            span: sp,
+                        }],
+                    }),
+                ),
+            ])))),
+            span: sp,
+        };
+        // Pass Base64 string input to test JSON/CLI coercion -> Value::Bytes([1, 2, 3])
+        let out = run_cell_block(
+            bytes_in.clone(),
+            body,
+            BTreeMap::from([("b".into(), Value::str("AQID"))]),
+        )
+        .unwrap();
+        let Value::Record(rec) = out else { panic!("expected record") };
+        assert_eq!(rec.get("snap").unwrap().as_bytes().unwrap().as_slice(), &[1, 2, 3]);
+        assert_eq!(rec.get("m").unwrap().as_bytes().unwrap().as_slice(), &[99, 2, 3]);
+        assert_eq!(rec.get("popped").unwrap(), &Value::Int(77));
+        assert_eq!(rec.get("sum").unwrap(), &Value::Int(104));
+        assert_eq!(rec.get("rpop").unwrap(), &Value::Int(6));
+        assert_eq!(rec.get("rbuf").unwrap().as_bytes().unwrap().as_slice(), &[5, 2, 3]);
+        assert_eq!(
+            rec.get("concat").unwrap().as_bytes().unwrap().as_slice(),
+            &[1, 2, 3, 99, 2, 3]
+        );
+        assert_eq!(rec.get("len").unwrap(), &Value::Int(3));
+        assert_eq!(rec.get("b64").unwrap(), &Value::str("AQID"));
+
+        // 3. Invalid Base64 input returns IN003
+        let bad_in = run_cell_block(
+            bytes_in.clone(),
+            Block { stmts: vec![], tail: Some(Box::new(ex(ExprKind::Ident("b".into())))), span: sp },
+            BTreeMap::from([("b".into(), Value::str("invalid!!b64"))]),
+        )
+        .unwrap_err();
+        assert_eq!(bad_in.code, "IN003");
+
+        // 4. Out-of-bounds read/write -> VM003, out-of-range byte value -> VM002
+        let oob_read = run_cell_block(
+            bytes_in.clone(),
+            Block {
+                stmts: vec![],
+                tail: Some(Box::new(ex(ExprKind::Index {
+                    target: Box::new(ex(ExprKind::Ident("b".into()))),
+                    index: Box::new(ex(ExprKind::Int(-1))),
+                }))),
+                span: sp,
+            },
+            BTreeMap::from([("b".into(), Value::bytes(vec![1, 2]))]),
+        )
+        .unwrap_err();
+        assert_eq!(oob_read.code, "VM003");
+
+        let bad_push = run_cell_block(
+            bytes_in,
+            Block {
+                stmts: vec![
+                    Stmt::Let {
+                        name: "m".into(),
+                        mutable: true,
+                        ty: None,
+                        value: ex(ExprKind::Ident("b".into())),
+                        span: sp,
+                    },
+                    Stmt::Push {
+                        target: "m".into(),
+                        path: vec![],
+                        value: ex(ExprKind::Int(256)),
+                        span: sp,
+                    },
+                ],
+                tail: None,
+                span: sp,
+            },
+            BTreeMap::from([("b".into(), Value::bytes(vec![1, 2]))]),
+        )
+        .unwrap_err();
+        assert_eq!(bad_push.code, "VM002");
     }
 }

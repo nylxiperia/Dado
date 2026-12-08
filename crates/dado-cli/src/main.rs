@@ -351,7 +351,11 @@ impl CapabilityHost for SelfhostSandboxHost {
         args: &BTreeMap<String, Value>,
     ) -> Result<Value, (String, String)> {
         match (pack, op) {
-            ("txt", _) | ("data", _) | ("path", _) => self.inner.invoke(pack, op, args),
+            ("txt", _) | ("data", _) | ("path", _) | ("bytes", _) => self.inner.invoke(pack, op, args),
+            ("fs", "read_bytes") | ("fs", "write_bytes") => Err((
+                "CAP001".into(),
+                format!("selfhost sandbox denies '{}.{}'", pack, op),
+            )),
             ("fs", "read") | ("fs", "exists") | ("fs", "stat") => {
                 if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
                     self.check_pkg_containment(p)
@@ -397,7 +401,11 @@ impl CapabilityHost for SelfhostSandboxHost {
         args: &[(&str, Value)],
     ) -> Result<Value, (String, String)> {
         match (pack, op) {
-            ("txt", _) | ("data", _) | ("path", _) => self.inner.invoke_slice(pack, op, args),
+            ("txt", _) | ("data", _) | ("path", _) | ("bytes", _) => self.inner.invoke_slice(pack, op, args),
+            ("fs", "read_bytes") | ("fs", "write_bytes") => Err((
+                "CAP001".into(),
+                format!("selfhost sandbox denies '{}.{}'", pack, op),
+            )),
             _ => {
                 let mut map = BTreeMap::new();
                 for (k, v) in args {
@@ -416,7 +424,11 @@ impl CapabilityHost for SelfhostSandboxHost {
         args: &[(&str, Value)],
     ) -> Result<Value, (String, String)> {
         match (pack, op) {
-            ("txt", _) | ("data", _) | ("path", _) => self.inner.invoke_op(op_id, pack, op, args),
+            ("txt", _) | ("data", _) | ("path", _) | ("bytes", _) => self.inner.invoke_op(op_id, pack, op, args),
+            ("fs", "read_bytes") | ("fs", "write_bytes") => Err((
+                "CAP001".into(),
+                format!("selfhost sandbox denies '{}.{}'", pack, op),
+            )),
             _ => self.invoke_slice(pack, op, args),
         }
     }
@@ -4208,5 +4220,55 @@ mod tests {
         assert!(canonicalize_bootstrap_ast(&base_mod("/etc/passwd"), "C:/repo/").is_err());
         assert!(canonicalize_bootstrap_ast(&base_mod("C:/abs/a.dado"), "C:/repo/").is_err());
         assert!(canonicalize_bootstrap_ast(&base_mod("../../escape.dado"), "C:/repo/").is_err());
+    }
+
+    #[test]
+    fn test_selfhost_sandbox_denies_fs_bytes_with_cap001_and_allows_pure_bytes() {
+        let mut sandbox = SelfhostSandboxHost::new_pkg_checker(&BTreeMap::new());
+
+        let r_read = sandbox
+            .invoke(
+                "fs",
+                "read_bytes",
+                &BTreeMap::from([("path".into(), Value::path("secret.bin"))]),
+            )
+            .unwrap_err();
+        assert_eq!(r_read.0, "CAP001");
+
+        let r_write = sandbox
+            .invoke(
+                "fs",
+                "write_bytes",
+                &BTreeMap::from([
+                    ("path".into(), Value::path("out.bin")),
+                    ("data".into(), Value::bytes(vec![1, 2, 3])),
+                ]),
+            )
+            .unwrap_err();
+        assert_eq!(r_write.0, "CAP001");
+
+        let r_read_slice = sandbox
+            .invoke_slice("fs", "read_bytes", &[("path", Value::path("secret.bin"))])
+            .unwrap_err();
+        assert_eq!(r_read_slice.0, "CAP001");
+
+        let r_write_op = sandbox
+            .invoke_op(
+                10,
+                "fs",
+                "write_bytes",
+                &[("path", Value::path("out.bin")), ("data", Value::bytes(vec![1]))],
+            )
+            .unwrap_err();
+        assert_eq!(r_write_op.0, "CAP001");
+
+        // Pure bytes.* pack is permitted in sandbox
+        let b = sandbox
+            .invoke_slice("bytes", "from_str", &[("text", Value::str("hi"))])
+            .unwrap();
+        let hex = sandbox
+            .invoke_slice("bytes", "to_hex", &[("data", b)])
+            .unwrap();
+        assert_eq!(hex, Value::str("6869"));
     }
 }

@@ -1,4 +1,4 @@
-# Dado v0.8 — LLM & Agent Cheat Sheet
+# Dado v0.11 — LLM & Agent Cheat Sheet
 
 Agent-first, canonical, Lego-modular language (`.dado`, CLI `dado`). Every `cell`/`wire` auto-synthesizes CLI flags (`--arg`, `@-` stdin, `@path`), validation, `--schema`, `--max-chars`, and compact JSON output. Full spec: [SPEC.md](SPEC.md).
 
@@ -21,16 +21,18 @@ cell rank {
 ## 2. Keywords, Literals & Types
 - **15 Hard**: `use`, `type`, `fn`, `in`, `let`, `mut`, `if`, `else`, `match`, `for`, `while`, `break`, `continue`, `ret`, `err`.
 - **5 Contextual** (header-only; valid as vars/fields/params/shorthand elsewhere): `cell`, `wire`, `out`, `cap`, `run`.
-- Literals: `true`, `false`, `none` | Strict `bool` (`if`/`while`/`&&`/`||`) | `//` comments | No semicolons | Strings: `"..."`, `r"..."`, `f"..."` (`{{`/`}}`).
-- Primitives: `int`, `int(lo..hi)`, `float`, `bool`, `str`, `str(non_empty)`, `path`, `enum("a"|"b")`, `any`.
+- Literals: `true`, `false`, `none`, decimal / hex (`0x...`) / binary (`0b...`) `int` | Strict `bool` (`if`/`while`/`&&`/`||`) | `//` comments | No semicolons | Strings: `"..."`, `r"..."`, `f"..."` (`{{`/`}}`).
+- Primitives: `int`, `int(lo..hi)`, `float`, `bool`, `str`, `str(non_empty)`, `bytes`, `path`, `enum("a"|"b")`, `any`.
+- **`bytes`**: O(1) zero-copy sliceable views over ref-counted buffers with Perceus (`rc == 1`) in-place mutation (`b[i] = v`, `b.push(v)`, `b.pop()`, `b + b2`); unsigned bytewise comparisons; strict RFC 4648 Base64 on JSON/CLI (`IN003` on invalid input; JSON Schema `contentEncoding: "base64"`), `str(b)` / `f"{b}"` emit unquoted Base64.
 - Containers: `list<T>`, `map<K,V>`, `{ k: T }`, `T?`, `T!`. Reserved `in` fields: `help`, `schema`, `format`, `max_chars`, `write_fix`, `profile`, `frontend`.
 - **Tagged Enum ADTs**: `type E = enum(| Int(int) | Add({ l: E, r: E }) | Nil)` -> `E.Int(1)` / `E.Nil` (serde externally-tagged JSON). Guarded recursion ok; alias cycles `TYP000`; exhaustive `match` `MAT002`.
 
-## 3. Expressions, Pipe, Local COW Mutability & Errors
+## 3. Expressions, Pipe, Bitwise, Local COW Mutability & Errors
 - **Args**: >1 required arg MUST be named (`from:"a", to:"b"`); 1 required arg may be positional even with optional named args. Shorthand `k:` = `k: k`. Spread `{ ...base, k: v }`; string keys `{ "X-Key": "v" }`.
-- **Pipe `|>`**: Feeds left into primary param; tighter than math/cmp/`??`/`!?`. Postfix `(`/ `[`/`<T>(` must stay on same line.
-- **Index/Slice**: `.len`; `xs[i]`, `s[i]` (Unicode char), `rec["k"]` (`none` if absent); `xs[a..b]`/`[a..]`/`[..b]`/`[..]`.
-- **Local Mutability (COW)**: `let mut` enables `x = v`, `p.a.b = v`, `p.xs[i].k = v`, `m[k1][k2] = v`, `.push(v)`, `.pop()`, `.remove(k)`. Mutating immutable/outer-captured vars -> `MUT001`. Loops: `for`/`while`/`break`/`continue` (`CTL001`); guards: 20M steps (`VM005`), 100 depth (`VM004`).
+- **Bitwise (`int` 64-bit only, non-`int` -> hard `VM002`)**: unary `~`, binary `&`, `|`, `^`, `<<` (logical), `>>` (arithmetic sign-extending); shift outside `0..63` -> hard `OVF001`.
+- **Precedence**: `unary (-, !, ~)` > `|>` > `* / %` > `+ -` > `<< >>` > `&` > `^` > `|` > `< <= > >=` > `== !=` > `&&` > `||` > `?? !?`. Postfix `(`/`[`/`<T>(` must stay on same line.
+- **Index/Slice**: `.len`; `xs[i]`, `s[i]` (Unicode char), `b[i]` (`int` `0..=255`, OOB -> `VM003`), `rec["k"]` (`none` if absent); `xs[a..b]`/`[a..]`/`[..b]`/`[..]` (O(1) zero-copy for `bytes`).
+- **Local Mutability (COW)**: `let mut` enables `x = v`, `p.a.b = v`, `p.xs[i].k = v`, `m[k1][k2] = v`, `b[i] = v`, `b.push(v)`, `b.pop()`, `.push(v)`, `.pop()`, `.remove(k)` (`bytes` element outside `0..=255` -> `VM002`). Mutating immutable/outer-captured vars -> `MUT001`. Loops: `for` (`list` or `bytes`)/`while`/`break`/`continue` (`CTL001`); guards: 20M steps (`VM005`), 100 depth (`VM004`).
 - **Errors**: `x ?? def`; `x?` (auto-lifted in HOFs); `x !? fb` (soft errors only); `err("CODE", detail?)`; `match r { ok(v) => .., err(e) => .. }` (`e.code`/`e.detail`, patterns `ok`/`err`/`some`/`none`/lits/`Enum.Var(x)`/`_`).
 
 ## 4. Built-in Pure Functions (23 ops, zero `cap`)
@@ -38,11 +40,12 @@ cell rank {
 - **Records** (pipe or `rec:`): `keys()`, `values()`, `entries() -> list<{key,value}>`.
 - **Conversions**: `str(x)`, `int(x) -> int!`, `float(x) -> float!`, `ok(v)`.
 
-## 5. 7-Pack Runtime Primitives (46 ops)
+## 5. 8-Pack Runtime Primitives (64 ops)
 Declare caps in `cell` via `cap fs.read, fs.write, exec` (or broad `cap fs`, `cap exec`, `cap env`, `cap time`).
-- **`fs` (9)**: `fs.read` -> `find(dir:,glob:,exclude_dirs?:)!`, `read(path:)!`, `exists(path:)`, `stat(path:)!`; `fs.write` -> `write(path:,text:)!`, `append(path:,text:)!`, `mkdir(path:)!`, `move(from:,to:)!`; `fs.del` -> `del(path:)!`.
+- **`fs` (11)**: `fs.read` -> `find(dir:,glob:,exclude_dirs?:)!`, `read(path:)!`, `read_bytes(path:) -> bytes!`, `exists(path:)`, `stat(path:)!`; `fs.write` -> `write(path:,text:)!`, `write_bytes(path:,data:)!`, `append(path:,text:)!`, `mkdir(path:)!`, `move(from:,to:)!`; `fs.del` -> `del(path:)!`.
 - **`txt` (19, pure)**: `contains(text:,sub:)`, `count(text:,sub:)`, `replace(text:,from:,to:)`, `split(text:,sep:)`, `join(items:,sep:)`, `trim(text:)`, `lower(text:)`, `upper(text:)`, `lines(text:)`, `words(text:)`, `starts_with(text:,prefix:)`, `ends_with(text:,suffix:)`, `regex_find(text:,pattern:)!`, `regex_replace(text:,pattern:,to:)!`, `chars(text:)`, `slice(text:,start:,end?:)`, `index_of(text:,sub:)`, `char_code(ch:)`, `from_char_code(code:)!`.
 - **`data` (7, pure)**: `from_json<T>(text:)!`, `to_json(value:,pretty?:)!`, `from_toml(text:)!`, `to_toml(value:)!`, `from_csv(text:)!`, `to_csv(rows:)!`, `hash(text:)` (BLAKE3).
+- **`bytes` (16, pure)**: `empty()`, `alloc(len:)!`, `from_str(text:)`, `to_str(data:)!` (`BYTES002`), `from_list(items:)!` (`BYTES001`), `to_list(data:)`, `from_hex(text:)!` (`BYTES003`), `to_hex(data:)`, `from_base64(text:)!` (`BYTES004`), `to_base64(data:)`, `slice(data:,start:,end?:)`, `concat(items:)`, `index_of(data:,sub:)`, `hash(data:)` (BLAKE3), `read_int(data:,offset:,width:,signed?:,endian?:)!` (`BYTES005`), `from_int(value:,width:,endian?:)!` (`BYTES005`).
 - **`path` (5, pure, `/`)**: `join(base:,child:)`, `dir(path:)`, `name(path:)`, `stem(path:)`, `ext(path:)`.
 - **`env` (3, `env.read`)**: `get(name:) -> str?`, `cwd() -> path`, `os() -> str`.
 - **`time` (2, `time`)**: `now() -> str` (RFC3339), `unix_ms() -> int`.
@@ -52,11 +55,11 @@ Declare caps in `cell` via `cap fs.read, fs.write, exec` (or broad `cap fs`, `ca
 ## 6. CLI, IDE & Diagnostic Codes
 - `dado check|fix|run|test|build|ast|run-ast|bootstrap|doc` (`build --native [--emit-c f.c] [--cc cc]`; `test --fn f --args/--in/--expect/--cases` | `--cell c --in --mock-cap`).
 - `dado map|def|refs|inspect|trace`, `dado refactor rename|swap [--apply]`, `dado init|add|remove|list`.
-- Codes: `NAM001` `DUP001` `TYP000/001/002` `FLD002` `CAL001` `MUT001` `CTL001` `MAT002` `CAP001` `ISO001..004` `WIR001` `MOD004` `IN003` `OUT001` `DIV001` `VM004/005` `BLD001..004`.
+- Codes: `NAM001` `DUP001` `TYP000/001/002/005` `FLD002` `CAL001` `MUT001` `CTL001` `MAT002` `CAP001` `ISO001..004` `WIR001` `MOD004` `IN003` `OUT001` `DIV001` `OVF001` `BYTES001..005` `VM002..005` `BLD001..004`.
 
 ## 7. Top 5 Agent Pitfalls
 1. **`fn` is pure & forbids default params**: defaults belong only in `cell`/`wire` `in { ... }` (`ISO003` on caps/cells/wires).
 2. **`cell`/`wire` must declare `out { ... }`**: `cell` needs `run { ... }` (`ISO001`); `wire` has a direct body (`ISO002`).
 3. **No closures across `cell`/`wire` boundaries (`ISO004`)**: pass plain data/records/lists/ADTs only.
 4. **Strict JSON protocol**: never print debug text — use `dado trace`, `dado test --fn`, and `--mock-cap`.
-5. **Hard faults cannot be swallowed by `!?`**: `DIV*`, `VM*`, `ISO*`, `CAP*`, `SELFHOST_*` always abort; only soft `err(...)`/`T!` fall back.
+5. **Hard faults cannot be swallowed by `!?`**: `DIV*`, `OVF*`, `VM*`, `TYP005`, `ISO*`, `CAP*`, `SELFHOST_*` always abort; only soft `err(...)`/`T!` fall back.

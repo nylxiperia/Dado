@@ -61,6 +61,7 @@ fn fmt_type(ty: any) -> str {
   if ty == none { ret "any" }
   if ty == "Float" { ret "float" }
   if ty == "Bool" { ret "bool" }
+  if ty == "Bytes" { ret "bytes" }
   if ty == "Path" { ret "path" }
   if ty == "Any" { ret "any" }
   let ks = keys(ty)
@@ -109,12 +110,17 @@ fn fmt_binop(op: str) -> str {
   match op {
     "Or" => "||",
     "And" => "&&",
+    "BitOr" => "|",
+    "BitXor" => "^",
+    "BitAnd" => "&",
     "Eq" => "==",
     "Ne" => "!=",
     "Lt" => "<",
     "Le" => "<=",
     "Gt" => ">",
     "Ge" => ">=",
+    "Shl" => "<<",
+    "Shr" => ">>",
     "Add" => "+",
     "Sub" => "-",
     "Mul" => "*",
@@ -252,7 +258,7 @@ fn fmt_expr(e: any, indent: int) -> str {
   }
 
   if tag == "Unary" {
-    let op_s = if v.op == "Not" { "!" } else { "-" }
+    let op_s = if v.op == "Not" { "!" } else if v.op == "BitNot" { "~" } else { "-" }
     let sub = fmt_expr(v.expr, indent)
     if needs_paren_in_binary(v.expr) {
       ret f"{op_s}({sub})"

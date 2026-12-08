@@ -455,10 +455,13 @@ static void dado_buf_printf(DadoBuf* b, const char* fmt, ...) {
  *   0xFFFE_pppp_pppp_pppp   : Heap DadoErr*
  *   0xFFFF_pppp_pppp_pppS   : Other 8-byte-aligned heap objects (subtag S in low 3 bits):
  *                             S=0: DadoStr* (PATH), S=1: DadoVar*, S=2: DadoBox* (OK),
- *                             S=3: DadoClosure*, S=4: DadoIntBox* (64-bit BigInt)
+ *                             S=3: DadoClosure*, S=4: DadoIntBox* (64-bit BigInt),
+ *                             S=5: DadoBytes* (zero-copy byte buffer view)
  * ============================================================================ */
 
 typedef struct DadoStr DadoStr;
+typedef struct DadoBytesBuf DadoBytesBuf;
+typedef struct DadoBytes DadoBytes;
 typedef struct DadoList DadoList;
 typedef struct DadoRec DadoRec;
 typedef struct DadoVar DadoVar;
@@ -473,6 +476,7 @@ typedef enum DadoTag {
     DADO_INT,
     DADO_FLOAT,
     DADO_STR,
+    DADO_BYTES,
     DADO_PATH,
     DADO_LIST,
     DADO_REC,
@@ -512,6 +516,7 @@ typedef char dado_static_assert_val_size[(sizeof(DadoVal) == 8) ? 1 : -1];
 #define DADO_SUB_OK           2ULL
 #define DADO_SUB_CLOSURE      3ULL
 #define DADO_SUB_BIGINT       4ULL
+#define DADO_SUB_BYTES        5ULL
 
 #define DADO_SINT_MIN         (-140737488355328LL)
 #define DADO_SINT_MAX         ( 140737488355327LL)
@@ -528,6 +533,22 @@ struct DadoStr {
     uint32_t hash;    /* FNV-1a 32-bit hash (0 => lazily uncomputed; non-zero once computed) */
     uint8_t is_ascii; /* 0 = non-ascii, 1 = ascii, 2 = lazily unknown */
     const char* data; /* NUL-terminated UTF-8 payload (inline trailing bytes, adopted heap buf, or static literal) */
+};
+
+struct DadoBytesBuf {
+    uint32_t rc;      /* UINT32_MAX => static immortal empty buffer */
+    uint32_t _pad;
+    size_t len;
+    size_t cap;
+    uint8_t* data;
+};
+
+struct DadoBytes {
+    uint32_t rc;
+    uint32_t _pad;
+    DadoBytesBuf* buf;
+    size_t offset;
+    size_t len;
 };
 
 struct DadoList {
@@ -593,16 +614,20 @@ struct DadoClosure {
 
 DADO_STATIC_ASSERT(pool_slab_align8, (sizeof(DadoPoolSlab) % 8u) == 0u);
 DADO_STATIC_ASSERT(rec_size,         sizeof(DadoRec)     <= 160u && (sizeof(DadoRec)     % 8u) == 0u);
-DADO_STATIC_ASSERT(str_size,         sizeof(DadoStr)     <=  32u && (sizeof(DadoStr)     % 8u) == 0u);
-DADO_STATIC_ASSERT(list_size,        sizeof(DadoList)    <=  32u && (sizeof(DadoList)    % 8u) == 0u);
-DADO_STATIC_ASSERT(intbox_size,      sizeof(DadoIntBox)  <=  32u && (sizeof(DadoIntBox)  % 8u) == 0u);
-DADO_STATIC_ASSERT(var_size,         sizeof(DadoVar)     <=  32u && (sizeof(DadoVar)     % 8u) == 0u);
-DADO_STATIC_ASSERT(box_size,         sizeof(DadoBox)     <=  32u && (sizeof(DadoBox)     % 8u) == 0u);
-DADO_STATIC_ASSERT(err_size,         sizeof(DadoErr)     <=  64u && (sizeof(DadoErr)     % 8u) == 0u);
-DADO_STATIC_ASSERT(closure_size,     sizeof(DadoClosure) <=  32u && (sizeof(DadoClosure) % 8u) == 0u);
+DADO_STATIC_ASSERT(str_size,         sizeof(DadoStr)      <=  32u && (sizeof(DadoStr)      % 8u) == 0u);
+DADO_STATIC_ASSERT(bytesbuf_size,    sizeof(DadoBytesBuf) <=  32u && (sizeof(DadoBytesBuf) % 8u) == 0u);
+DADO_STATIC_ASSERT(bytes_size,       sizeof(DadoBytes)    <=  32u && (sizeof(DadoBytes)    % 8u) == 0u);
+DADO_STATIC_ASSERT(list_size,        sizeof(DadoList)     <=  32u && (sizeof(DadoList)     % 8u) == 0u);
+DADO_STATIC_ASSERT(intbox_size,      sizeof(DadoIntBox)   <=  32u && (sizeof(DadoIntBox)   % 8u) == 0u);
+DADO_STATIC_ASSERT(var_size,         sizeof(DadoVar)      <=  32u && (sizeof(DadoVar)      % 8u) == 0u);
+DADO_STATIC_ASSERT(box_size,         sizeof(DadoBox)      <=  32u && (sizeof(DadoBox)      % 8u) == 0u);
+DADO_STATIC_ASSERT(err_size,         sizeof(DadoErr)      <=  64u && (sizeof(DadoErr)      % 8u) == 0u);
+DADO_STATIC_ASSERT(closure_size,     sizeof(DadoClosure)  <=  32u && (sizeof(DadoClosure)  % 8u) == 0u);
 DADO_ASSERT_ALIGN8(pool_slab, DadoPoolSlab);
 DADO_ASSERT_ALIGN8(rec,       DadoRec);
 DADO_ASSERT_ALIGN8(str,       DadoStr);
+DADO_ASSERT_ALIGN8(bytesbuf,  DadoBytesBuf);
+DADO_ASSERT_ALIGN8(bytes,     DadoBytes);
 DADO_ASSERT_ALIGN8(list,      DadoList);
 DADO_ASSERT_ALIGN8(intbox,    DadoIntBox);
 DADO_ASSERT_ALIGN8(var,       DadoVar);
@@ -620,6 +645,7 @@ static inline bool dado_is_int(DadoVal v)     { return dado_is_sint(v) || dado_i
 static inline bool dado_is_istr(DadoVal v)    { return (v & DADO_TAG_MASK) == DADO_TAG_ISTR; }
 static inline bool dado_is_hstr(DadoVal v)    { return (v & DADO_TAG_MASK) == DADO_TAG_HSTR; }
 static inline bool dado_is_str(DadoVal v)     { return (v & 0xFFFE000000000000ULL) == DADO_TAG_ISTR; }
+static inline bool dado_is_bytes(DadoVal v)   { return (v & DADO_OTHER_MASK) == (DADO_TAG_OTHER | DADO_SUB_BYTES); }
 static inline bool dado_is_path(DadoVal v)    { return (v & DADO_OTHER_MASK) == (DADO_TAG_OTHER | DADO_SUB_PATH); }
 static inline bool dado_is_strlike_v(DadoVal v) { return dado_is_str(v) || dado_is_path(v); }
 static inline bool dado_is_list(DadoVal v)    { return (v & DADO_TAG_MASK) == DADO_TAG_LIST; }
@@ -648,6 +674,7 @@ static inline double dado_as_float(DadoVal v) {
 }
 
 static inline DadoStr* dado_as_str(DadoVal v)         { return (DadoStr*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
+static inline DadoBytes* dado_as_bytes(DadoVal v)     { return (DadoBytes*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
 static inline DadoList* dado_as_list(DadoVal v)       { return (DadoList*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
 static inline DadoRec* dado_as_rec(DadoVal v)         { return (DadoRec*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
 static inline DadoVar* dado_as_var(DadoVal v)         { return (DadoVar*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
@@ -672,6 +699,7 @@ static inline DadoTag dado_tag(DadoVal v) {
                 case DADO_SUB_OK:      return DADO_OK;
                 case DADO_SUB_CLOSURE: return DADO_CLOSURE;
                 case DADO_SUB_BIGINT:  return DADO_INT;
+                case DADO_SUB_BYTES:   return DADO_BYTES;
                 default:               return DADO_NONE;
             }
     }
@@ -1023,6 +1051,69 @@ static DadoVal dado_val_path(const char* s) {
     return dado_val_from_path_str(dado_str_new(s));
 }
 
+/* Zero-copy sliceable byte buffer & view constructors (32B slab-pooled) */
+static DadoBytesBuf dado_bytes_empty_buf_obj = { UINT32_MAX, 0u, 0u, 0u, NULL };
+
+static inline DadoBytesBuf* dado_bytes_buf_retain(DadoBytesBuf* b) {
+    if (b && b->rc != UINT32_MAX) b->rc++;
+    return b;
+}
+
+static inline void dado_bytes_buf_release(DadoBytesBuf* b) {
+    if (!b || b->rc == UINT32_MAX) return;
+    if (--b->rc == 0u) {
+        if (b->data) dado_free(b->data);
+        dado_pool_free(b, sizeof(DadoBytesBuf));
+    }
+}
+
+static DadoBytesBuf* dado_bytes_buf_new_cap(size_t cap) {
+    if (cap == 0u) return &dado_bytes_empty_buf_obj;
+    DadoBytesBuf* b = (DadoBytesBuf*)dado_pool_alloc(sizeof(DadoBytesBuf));
+    b->rc = 1u;
+    b->_pad = 0u;
+    b->len = 0u;
+    b->cap = cap;
+    b->data = (uint8_t*)dado_malloc(cap);
+    return b;
+}
+
+static DadoBytesBuf* dado_bytes_buf_adopt(uint8_t* data, size_t len, size_t cap) {
+    if (!data || cap == 0u) {
+        if (data) dado_free(data);
+        return &dado_bytes_empty_buf_obj;
+    }
+    DadoBytesBuf* b = (DadoBytesBuf*)dado_pool_alloc(sizeof(DadoBytesBuf));
+    b->rc = 1u;
+    b->_pad = 0u;
+    b->len = len;
+    b->cap = cap;
+    b->data = data;
+    return b;
+}
+
+static DadoVal dado_val_bytes_from_buf(DadoBytesBuf* buf, size_t offset, size_t len) {
+    DadoBytes* bv = (DadoBytes*)dado_pool_alloc(sizeof(DadoBytes));
+    bv->rc = 1u;
+    bv->_pad = 0u;
+    bv->buf = buf;
+    bv->offset = offset;
+    bv->len = len;
+    return DADO_TAG_OTHER | (uint64_t)(uintptr_t)bv | DADO_SUB_BYTES;
+}
+
+static DadoVal dado_val_bytes_empty(void) {
+    return dado_val_bytes_from_buf(&dado_bytes_empty_buf_obj, 0u, 0u);
+}
+
+static DadoVal dado_val_bytes_copy(const uint8_t* data, size_t len) {
+    if (len == 0u) return dado_val_bytes_empty();
+    DadoBytesBuf* b = dado_bytes_buf_new_cap(len);
+    memcpy(b->data, data, len);
+    b->len = len;
+    return dado_val_bytes_from_buf(b, 0u, len);
+}
+
 static DadoVal dado_val_list(uint32_t cap) {
     DadoList* l = (DadoList*)dado_pool_alloc(sizeof(DadoList));
     l->rc = 1u;
@@ -1228,6 +1319,12 @@ static void dado_destroy_heap(DadoVal v) {
                     dado_pool_free(ib, sizeof(DadoIntBox));
                     break;
                 }
+                case DADO_SUB_BYTES: {
+                    DadoBytes* bv = dado_as_bytes(v);
+                    dado_bytes_buf_release(bv->buf);
+                    dado_pool_free(bv, sizeof(DadoBytes));
+                    break;
+                }
                 default:
                     break;
             }
@@ -1302,6 +1399,7 @@ static const char* dado_type_name(DadoTag tag) {
         case DADO_INT:     return "int";
         case DADO_FLOAT:   return "float";
         case DADO_STR:     return "str";
+        case DADO_BYTES:   return "bytes";
         case DADO_PATH:    return "path";
         case DADO_LIST:    return "list";
         case DADO_REC:     return "record";
@@ -1330,14 +1428,14 @@ static size_t dado_rt_committed_ops = 0;
 static struct {
     const char* name;
     size_t count;
-} dado_rt_ops_table[6] = {
-    {"fs.write", 0}, {"fs.append", 0}, {"fs.mkdir", 0},
-    {"fs.move", 0},  {"fs.del", 0},    {"exec.run", 0}
+} dado_rt_ops_table[7] = {
+    {"fs.write", 0}, {"fs.write_bytes", 0}, {"fs.append", 0}, {"fs.mkdir", 0},
+    {"fs.move", 0},  {"fs.del", 0},         {"exec.run", 0}
 };
 
 static void dado_rt_record_op(const char* op_name) {
     dado_rt_committed_ops++;
-    for (size_t i = 0; i < 6; i++) {
+    for (size_t i = 0; i < 7; i++) {
         if (strcmp(dado_rt_ops_table[i].name, op_name) == 0) {
             dado_rt_ops_table[i].count++;
             return;
@@ -1355,7 +1453,7 @@ static void dado_rt_reset_guards(void) {
     dado_rt_max_depth = DADO_DEFAULT_MAX_DEPTH;
 #else
     dado_rt_committed_ops = 0;
-    for (size_t i = 0; i < 6; i++) dado_rt_ops_table[i].count = 0;
+    for (size_t i = 0; i < 7; i++) dado_rt_ops_table[i].count = 0;
 #endif
 }
 
@@ -1572,8 +1670,204 @@ static inline void dado_list_push_raw(DadoList* l, DadoVal item) {
     l->items[l->len++] = item;
 }
 
+/* Zero-copy O(1) bytes view slice & Perceus rc == 1 in-place mutation helpers */
+static void dado_bytes_buf_grow(DadoBytesBuf* buf, size_t need) {
+    if (need <= buf->cap) return;
+    size_t new_cap = buf->cap ? buf->cap : 16u;
+    while (new_cap < need) {
+        if (new_cap > SIZE_MAX / 2u) {
+            new_cap = need;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    buf->data = (uint8_t*)dado_realloc(buf->data, new_cap);
+    buf->cap = new_cap;
+}
+
+static DadoVal dado_bytes_slice_raw(const DadoBytes* b, bool has_start, int64_t start, bool has_end, int64_t end) {
+    int64_t len_i = (int64_t)b->len;
+    int64_t s = has_start ? start : 0;
+    if (s < 0) s = 0;
+    if (s > len_i) s = len_i;
+    int64_t e = has_end ? end : len_i;
+    if (e < s) e = s;
+    if (e > len_i) e = len_i;
+    size_t new_len = (size_t)(e - s);
+    size_t new_off = b->offset + (size_t)s;
+    return dado_val_bytes_from_buf(dado_bytes_buf_retain(b->buf), new_off, new_len);
+}
+
+static DadoVal dado_bytes_set(DadoVal* slot, int64_t idx, DadoVal val) {
+    if (dado_is_hard_err(val)) return val;
+    if (!dado_is_bytes(*slot)) {
+        dado_release(val);
+        return dado_hard_err("IDX002", "invalid bytes index assignment target");
+    }
+    DadoBytes* b = dado_as_bytes(*slot);
+    if (idx < 0 || (uint64_t)idx >= (uint64_t)b->len) {
+        dado_release(val);
+        return dado_hard_err("VM003", "bytes index out of bounds in assignment");
+    }
+    if (!dado_is_int(val)) {
+        dado_release(val);
+        return dado_hard_err("VM002", "bytes assignment expects int in 0..=255");
+    }
+    int64_t n = dado_as_int(val);
+    dado_release(val);
+    if (n < 0 || n > 255) {
+        return dado_hard_err("VM002", "byte value out of range 0..=255");
+    }
+    if (b->rc == 1u) {
+        if (b->buf->rc == 1u) {
+            b->buf->data[b->offset + (size_t)idx] = (uint8_t)n;
+            return DADO_VAL_NONE;
+        }
+        DadoBytesBuf* nb = dado_bytes_buf_new_cap(b->len);
+        if (b->len > 0u) memcpy(nb->data, b->buf->data + b->offset, b->len);
+        nb->len = b->len;
+        nb->data[(size_t)idx] = (uint8_t)n;
+        dado_bytes_buf_release(b->buf);
+        b->buf = nb;
+        b->offset = 0u;
+        return DADO_VAL_NONE;
+    }
+    DadoBytesBuf* nb = dado_bytes_buf_new_cap(b->len);
+    if (b->len > 0u) memcpy(nb->data, b->buf->data + b->offset, b->len);
+    nb->len = b->len;
+    nb->data[(size_t)idx] = (uint8_t)n;
+    dado_assign(slot, dado_val_bytes_from_buf(nb, 0u, b->len));
+    return DADO_VAL_NONE;
+}
+
+static DadoVal dado_bytes_push(DadoVal* slot, DadoVal item) {
+    if (dado_is_hard_err(item)) return item;
+    if (!dado_is_bytes(*slot)) {
+        dado_release(item);
+        return dado_hard_err("TYP005", "push expects list or bytes");
+    }
+    if (!dado_is_int(item)) {
+        dado_release(item);
+        return dado_hard_err("VM002", "bytes.push expects int in 0..=255");
+    }
+    int64_t n = dado_as_int(item);
+    dado_release(item);
+    if (n < 0 || n > 255) {
+        return dado_hard_err("VM002", "byte value out of range 0..=255");
+    }
+    DadoBytes* b = dado_as_bytes(*slot);
+    if (b->rc == 1u) {
+        if (b->buf->rc == 1u && b->offset + b->len == b->buf->len) {
+            size_t need = dado_checked_add_sz(b->buf->len, 1u);
+            dado_bytes_buf_grow(b->buf, need);
+            b->buf->data[b->buf->len++] = (uint8_t)n;
+            b->len++;
+            return DADO_VAL_NONE;
+        }
+        size_t need = dado_checked_add_sz(b->len, 1u);
+        size_t cap = need < 16u ? 16u : need;
+        DadoBytesBuf* nb = dado_bytes_buf_new_cap(cap);
+        if (b->len > 0u) memcpy(nb->data, b->buf->data + b->offset, b->len);
+        nb->data[b->len] = (uint8_t)n;
+        nb->len = need;
+        dado_bytes_buf_release(b->buf);
+        b->buf = nb;
+        b->offset = 0u;
+        b->len = need;
+        return DADO_VAL_NONE;
+    }
+    size_t need = dado_checked_add_sz(b->len, 1u);
+    size_t cap = need < 16u ? 16u : need;
+    DadoBytesBuf* nb = dado_bytes_buf_new_cap(cap);
+    if (b->len > 0u) memcpy(nb->data, b->buf->data + b->offset, b->len);
+    nb->data[b->len] = (uint8_t)n;
+    nb->len = need;
+    dado_assign(slot, dado_val_bytes_from_buf(nb, 0u, need));
+    return DADO_VAL_NONE;
+}
+
+static DadoVal dado_bytes_pop(DadoVal* slot) {
+    if (!dado_is_bytes(*slot)) {
+        return dado_hard_err("TYP005", "pop expects list or bytes");
+    }
+    DadoBytes* b = dado_as_bytes(*slot);
+    if (b->len == 0u) return DADO_VAL_NONE;
+    uint8_t byte = b->buf->data[b->offset + b->len - 1u];
+    if (b->rc == 1u) {
+        bool at_tail = (b->buf->rc == 1u && b->offset + b->len == b->buf->len);
+        b->len--;
+        if (at_tail) b->buf->len--;
+        return dado_sint((int64_t)byte);
+    }
+    DadoVal nv = dado_val_bytes_from_buf(dado_bytes_buf_retain(b->buf), b->offset, b->len - 1u);
+    dado_assign(slot, nv);
+    return dado_sint((int64_t)byte);
+}
+
+/* Alias-safe Perceus bytes concatenation: handles self-concat (a == b) and shared buf safely */
+static DadoVal dado_bytes_concat_owned_borrow(DadoVal a, DadoVal b) {
+    DadoBytes* va = dado_as_bytes(a);
+    const DadoBytes* vb = dado_as_bytes(b);
+    if (vb->len == 0u) return a;
+    if (va->len == 0u) {
+        DadoVal out = dado_retain(b);
+        dado_release(a);
+        return out;
+    }
+    if (va->rc == 1u && va->buf->rc == 1u && va->offset + va->len == va->buf->len) {
+        bool same_buf = (va->buf == vb->buf);
+        size_t b_len = vb->len;
+        size_t b_off = vb->offset;
+        size_t old_buf_len = va->buf->len;
+        size_t new_buf_len = dado_checked_add_sz(old_buf_len, b_len);
+        dado_bytes_buf_grow(va->buf, new_buf_len);
+        const uint8_t* src = same_buf ? (va->buf->data + b_off) : (vb->buf->data + b_off);
+        memmove(va->buf->data + old_buf_len, src, b_len);
+        va->buf->len = new_buf_len;
+        va->len += b_len;
+        return a;
+    }
+    size_t total = dado_checked_add_sz(va->len, vb->len);
+    DadoBytesBuf* nb = dado_bytes_buf_new_cap(total);
+    memcpy(nb->data, va->buf->data + va->offset, va->len);
+    memcpy(nb->data + va->len, vb->buf->data + vb->offset, vb->len);
+    nb->len = total;
+    dado_release(a);
+    return dado_val_bytes_from_buf(nb, 0u, total);
+}
+
+static DadoVal dado_bytes_concat(DadoVal a, DadoVal b) {
+    DadoBytes* va = dado_as_bytes(a);
+    DadoBytes* vb = dado_as_bytes(b);
+    if (vb->len == 0u) { dado_release(b); return a; }
+    if (va->len == 0u) { dado_release(a); return b; }
+    if (va->rc == 1u && va->buf->rc == 1u && va->offset + va->len == va->buf->len) {
+        bool same_buf = (va->buf == vb->buf);
+        size_t b_len = vb->len;
+        size_t b_off = vb->offset;
+        size_t old_buf_len = va->buf->len;
+        size_t new_buf_len = dado_checked_add_sz(old_buf_len, b_len);
+        dado_bytes_buf_grow(va->buf, new_buf_len);
+        const uint8_t* src = same_buf ? (va->buf->data + b_off) : (vb->buf->data + b_off);
+        memmove(va->buf->data + old_buf_len, src, b_len);
+        va->buf->len = new_buf_len;
+        va->len += b_len;
+        dado_release(b);
+        return a;
+    }
+    size_t total = dado_checked_add_sz(va->len, vb->len);
+    DadoBytesBuf* nb = dado_bytes_buf_new_cap(total);
+    memcpy(nb->data, va->buf->data + va->offset, va->len);
+    memcpy(nb->data + va->len, vb->buf->data + vb->offset, vb->len);
+    nb->len = total;
+    dado_release(a);
+    dado_release(b);
+    return dado_val_bytes_from_buf(nb, 0u, total);
+}
+
 static DadoVal dado_list_push(DadoVal* slot, DadoVal item) {
     if (dado_is_hard_err(item)) return item;
+    if (dado_is_bytes(*slot)) return dado_bytes_push(slot, item);
     if (!dado_is_list(*slot)) {
         dado_release(item);
         return dado_hard_err("TYP005", "push expects list");
@@ -1584,6 +1878,7 @@ static DadoVal dado_list_push(DadoVal* slot, DadoVal item) {
 }
 
 static DadoVal dado_list_pop(DadoVal* slot) {
+    if (dado_is_bytes(*slot)) return dado_bytes_pop(slot);
     if (!dado_is_list(*slot)) {
         return dado_hard_err("TYP005", "pop expects list");
     }
@@ -1977,6 +2272,11 @@ static DadoVal dado_index_set(DadoVal* slot, DadoVal idx, DadoVal val) {
         dado_release(idx);
         return dado_list_set(slot, i, val);
     }
+    if (dado_is_bytes(*slot) && dado_is_int(idx)) {
+        int64_t i = dado_as_int(idx);
+        dado_release(idx);
+        return dado_bytes_set(slot, i, val);
+    }
     if (dado_is_rec(*slot) && dado_is_strlike_v(idx)) {
         return dado_rec_set(slot, idx, val);
     }
@@ -2018,6 +2318,14 @@ static bool dado_eq_ref_depth(const DadoVal* ap, const DadoVal* bp, int depth) {
             case DADO_FLOAT: return dado_as_float(a) == dado_as_float(b);
             case DADO_STR:
             case DADO_PATH:  return dado_str_eq(dado_as_str(a), dado_as_str(b));
+            case DADO_BYTES: {
+                const DadoBytes* ba = dado_as_bytes(a);
+                const DadoBytes* bb = dado_as_bytes(b);
+                if (ba == bb) return true;
+                if (ba->len != bb->len) return false;
+                if (ba->len == 0u) return true;
+                return memcmp(ba->buf->data + ba->offset, bb->buf->data + bb->offset, ba->len) == 0;
+            }
             case DADO_LIST: {
                 const DadoList* la = dado_as_list(a);
                 const DadoList* lb = dado_as_list(b);
@@ -2085,6 +2393,14 @@ static int dado_cmp_ref(const DadoVal* ap, const DadoVal* bp) {
         int c = dado_safe_memcmp(sa->data, sb->data, min_len);
         if (c != 0) return c < 0 ? -1 : 1;
         return (sa->len < sb->len) ? -1 : (sa->len > sb->len ? 1 : 0);
+    }
+    if (dado_is_bytes(a) && dado_is_bytes(b)) {
+        const DadoBytes* ba = dado_as_bytes(a);
+        const DadoBytes* bb = dado_as_bytes(b);
+        size_t min_len = ba->len < bb->len ? ba->len : bb->len;
+        int c = min_len > 0u ? memcmp(ba->buf->data + ba->offset, bb->buf->data + bb->offset, min_len) : 0;
+        if (c != 0) return c < 0 ? -1 : 1;
+        return (ba->len < bb->len) ? -1 : (ba->len > bb->len ? 1 : 0);
     }
     if (dado_is_bool(a) && dado_is_bool(b)) {
         return (int)dado_as_bool(a) - (int)dado_as_bool(b);
@@ -2333,6 +2649,9 @@ static DadoVal dado_add_slow(DadoVal a, DadoVal b) {
     if (dado_is_list(a) && dado_is_list(b)) {
         return dado_list_concat(a, b);
     }
+    if (dado_is_bytes(a) && dado_is_bytes(b)) {
+        return dado_bytes_concat(a, b);
+    }
     dado_release(a);
     dado_release(b);
     return dado_hard_err("TYP010", "invalid '+' operands");
@@ -2345,7 +2664,7 @@ static inline DadoVal dado_add(DadoVal a, DadoVal b) {
     return dado_add_slow(a, b);
 }
 
-/* Consumes `a` (enables rc == 1 in-place string/list append!), borrows `b` */
+/* Consumes `a` (enables rc == 1 in-place string/list/bytes append!), borrows `b` */
 static DadoVal dado_add_owned_borrow_slow(DadoVal a, DadoVal b) {
     if (dado_is_err(a)) return a;
     if (dado_is_err(b)) { dado_release(a); return dado_retain(b); }
@@ -2376,6 +2695,9 @@ static DadoVal dado_add_owned_borrow_slow(DadoVal a, DadoVal b) {
     }
     if (dado_is_list(a) && dado_is_list(b)) {
         return dado_list_concat(a, dado_retain(b));
+    }
+    if (dado_is_bytes(a) && dado_is_bytes(b)) {
+        return dado_bytes_concat_owned_borrow(a, b);
     }
     dado_release(a);
     return dado_hard_err("TYP010", "invalid '+' operands");
@@ -2411,6 +2733,9 @@ static DadoVal dado_add_borrow_slow(DadoVal a, DadoVal b) {
     }
     if (dado_is_list(a) && dado_is_list(b)) {
         return dado_list_concat(dado_retain(a), dado_retain(b));
+    }
+    if (dado_is_bytes(a) && dado_is_bytes(b)) {
+        return dado_bytes_concat(dado_retain(a), dado_retain(b));
     }
     return dado_hard_err("TYP010", "invalid '+' operands");
 }
@@ -2594,6 +2919,154 @@ static inline DadoVal dado_not(DadoVal a) {
     return r;
 }
 
+/* Portable zero-UB 64-bit bitwise operations */
+static inline int64_t dado_bit_not_i64(int64_t a) {
+    uint64_t u = ~(uint64_t)a;
+    int64_t r = 0;
+    memcpy(&r, &u, sizeof(r));
+    return r;
+}
+
+static inline int64_t dado_bit_and_i64(int64_t a, int64_t b) {
+    uint64_t u = (uint64_t)a & (uint64_t)b;
+    int64_t r = 0;
+    memcpy(&r, &u, sizeof(r));
+    return r;
+}
+
+static inline int64_t dado_bit_or_i64(int64_t a, int64_t b) {
+    uint64_t u = (uint64_t)a | (uint64_t)b;
+    int64_t r = 0;
+    memcpy(&r, &u, sizeof(r));
+    return r;
+}
+
+static inline int64_t dado_bit_xor_i64(int64_t a, int64_t b) {
+    uint64_t u = (uint64_t)a ^ (uint64_t)b;
+    int64_t r = 0;
+    memcpy(&r, &u, sizeof(r));
+    return r;
+}
+
+static inline int64_t dado_shl_i64(int64_t a, int64_t b, int* fault) {
+    if (b < 0 || b >= 64) {
+        if (fault) *fault = 1;
+        return 0;
+    }
+    uint64_t u = (uint64_t)a << (unsigned)b;
+    int64_t r = 0;
+    memcpy(&r, &u, sizeof(r));
+    return r;
+}
+
+static inline int64_t dado_shr_i64(int64_t a, int64_t b, int* fault) {
+    if (b < 0 || b >= 64) {
+        if (fault) *fault = 1;
+        return 0;
+    }
+    uint64_t u = (uint64_t)a;
+    uint64_t res_u = (a < 0 && b > 0) ? ~((~u) >> (unsigned)b) : (u >> (unsigned)b);
+    int64_t r = 0;
+    memcpy(&r, &res_u, sizeof(r));
+    return r;
+}
+
+static DadoVal dado_bit_not_borrow(DadoVal a) {
+    if (dado_is_hard_err(a)) return dado_retain(a);
+    if (dado_is_int(a)) return dado_int(dado_bit_not_i64(dado_as_int(a)));
+    return dado_hard_err("VM002", "bitwise '~' expects int");
+}
+
+static inline DadoVal dado_bit_not(DadoVal a) {
+    if (dado_is_sint(a)) return dado_int(dado_bit_not_i64(dado_as_sint(a)));
+    DadoVal r = dado_bit_not_borrow(a);
+    dado_release(a);
+    return r;
+}
+
+static DadoVal dado_bit_and_borrow(DadoVal a, DadoVal b) {
+    if (dado_is_hard_err(a)) return dado_retain(a);
+    if (dado_is_hard_err(b)) return dado_retain(b);
+    if (dado_is_int(a) && dado_is_int(b)) return dado_int(dado_bit_and_i64(dado_as_int(a), dado_as_int(b)));
+    return dado_hard_err("VM002", "bitwise '&' expects int operands");
+}
+
+static inline DadoVal dado_bit_and(DadoVal a, DadoVal b) {
+    if (dado_is_sint(a) && dado_is_sint(b)) return dado_int(dado_bit_and_i64(dado_as_sint(a), dado_as_sint(b)));
+    DadoVal r = dado_bit_and_borrow(a, b);
+    dado_release(a);
+    dado_release(b);
+    return r;
+}
+
+static DadoVal dado_bit_or_borrow(DadoVal a, DadoVal b) {
+    if (dado_is_hard_err(a)) return dado_retain(a);
+    if (dado_is_hard_err(b)) return dado_retain(b);
+    if (dado_is_int(a) && dado_is_int(b)) return dado_int(dado_bit_or_i64(dado_as_int(a), dado_as_int(b)));
+    return dado_hard_err("VM002", "bitwise '|' expects int operands");
+}
+
+static inline DadoVal dado_bit_or(DadoVal a, DadoVal b) {
+    if (dado_is_sint(a) && dado_is_sint(b)) return dado_int(dado_bit_or_i64(dado_as_sint(a), dado_as_sint(b)));
+    DadoVal r = dado_bit_or_borrow(a, b);
+    dado_release(a);
+    dado_release(b);
+    return r;
+}
+
+static DadoVal dado_bit_xor_borrow(DadoVal a, DadoVal b) {
+    if (dado_is_hard_err(a)) return dado_retain(a);
+    if (dado_is_hard_err(b)) return dado_retain(b);
+    if (dado_is_int(a) && dado_is_int(b)) return dado_int(dado_bit_xor_i64(dado_as_int(a), dado_as_int(b)));
+    return dado_hard_err("VM002", "bitwise '^' expects int operands");
+}
+
+static inline DadoVal dado_bit_xor(DadoVal a, DadoVal b) {
+    if (dado_is_sint(a) && dado_is_sint(b)) return dado_int(dado_bit_xor_i64(dado_as_sint(a), dado_as_sint(b)));
+    DadoVal r = dado_bit_xor_borrow(a, b);
+    dado_release(a);
+    dado_release(b);
+    return r;
+}
+
+static DadoVal dado_shl_borrow(DadoVal a, DadoVal b) {
+    if (dado_is_hard_err(a)) return dado_retain(a);
+    if (dado_is_hard_err(b)) return dado_retain(b);
+    if (dado_is_int(a) && dado_is_int(b)) {
+        int fault = 0;
+        int64_t r = dado_shl_i64(dado_as_int(a), dado_as_int(b), &fault);
+        if (fault) return dado_hard_err("OVF001", "shift count out of range (0..63)");
+        return dado_int(r);
+    }
+    return dado_hard_err("VM002", "bitwise '<<' expects int operands");
+}
+
+static inline DadoVal dado_shl(DadoVal a, DadoVal b) {
+    DadoVal r = dado_shl_borrow(a, b);
+    dado_release(a);
+    dado_release(b);
+    return r;
+}
+
+static DadoVal dado_shr_borrow(DadoVal a, DadoVal b) {
+    if (dado_is_hard_err(a)) return dado_retain(a);
+    if (dado_is_hard_err(b)) return dado_retain(b);
+    if (dado_is_int(a) && dado_is_int(b)) {
+        int fault = 0;
+        int64_t r = dado_shr_i64(dado_as_int(a), dado_as_int(b), &fault);
+        if (fault) return dado_hard_err("OVF001", "shift count out of range (0..63)");
+        return dado_int(r);
+    }
+    return dado_hard_err("VM002", "bitwise '>>' expects int operands");
+}
+
+static inline DadoVal dado_shr(DadoVal a, DadoVal b) {
+    DadoVal r = dado_shr_borrow(a, b);
+    dado_release(a);
+    dado_release(b);
+    return r;
+}
+
 static bool dado_truthy_borrow(DadoVal v) {
     switch (dado_tag(v)) {
         case DADO_NONE:  return false;
@@ -2602,6 +3075,7 @@ static bool dado_truthy_borrow(DadoVal v) {
         case DADO_FLOAT: { double f = dado_as_float(v); return (f != 0.0) && !isnan(f); }
         case DADO_STR:
         case DADO_PATH:  return dado_as_str(v)->len > 0;
+        case DADO_BYTES: return dado_as_bytes(v)->len > 0;
         case DADO_LIST:  return dado_as_list(v)->len > 0;
         case DADO_REC:   return dado_as_rec(v)->len > 0;
         default:         return true;
@@ -2641,6 +3115,7 @@ static inline int dado_expect_bool(DadoVal v, const char* code, const char* msg,
 static DadoVal dado_get_len_slow_borrow(DadoVal obj) {
     if (dado_is_err(obj)) return dado_retain(obj);
     if (dado_is_list(obj)) return dado_int((int64_t)dado_as_list(obj)->len);
+    if (dado_is_bytes(obj)) return dado_int((int64_t)dado_as_bytes(obj)->len);
     if (dado_is_strlike_v(obj)) return dado_int((int64_t)dado_utf8_char_count(dado_as_str(obj)));
     if (dado_is_rec(obj)) {
         const DadoRec* r = dado_as_rec(obj);
@@ -2652,6 +3127,7 @@ static DadoVal dado_get_len_slow_borrow(DadoVal obj) {
 
 static inline DadoVal dado_get_len_borrow(DadoVal obj) {
     if (dado_is_list(obj)) return dado_int((int64_t)dado_as_list(obj)->len);
+    if (dado_is_bytes(obj)) return dado_int((int64_t)dado_as_bytes(obj)->len);
     if (dado_is_str(obj)) {
         const DadoStr* s = dado_as_str(obj);
         if (s->is_ascii == 1u) return dado_int((int64_t)s->len);
@@ -2761,6 +3237,14 @@ static DadoVal dado_index_slow_borrow(DadoVal obj, DadoVal idx) {
             return dado_hard_err("IDX001", "index out of bounds");
         }
         return dado_retain(l->items[(uint32_t)i]);
+    }
+    if (dado_is_bytes(obj) && dado_is_int(idx)) {
+        const DadoBytes* b = dado_as_bytes(obj);
+        int64_t i = dado_as_int(idx);
+        if (i < 0 || (uint64_t)i >= (uint64_t)b->len) {
+            return dado_hard_err("VM003", "bytes index out of bounds");
+        }
+        return dado_sint((int64_t)b->buf->data[b->offset + (size_t)i]);
     }
     if (dado_is_strlike_v(obj) && dado_is_int(idx)) {
         int64_t i = dado_as_int(idx);
@@ -2887,8 +3371,158 @@ static DadoVal dado_slice(DadoVal obj, bool has_start, int64_t start, bool has_e
         dado_release(obj);
         return out;
     }
+    if (dado_is_bytes(obj)) {
+        DadoVal out = dado_bytes_slice_raw(dado_as_bytes(obj), has_start, start, has_end, end);
+        dado_release(obj);
+        return out;
+    }
     dado_release(obj);
     return dado_hard_err("IDX002", "cannot slice value");
+}
+
+/* Unified for-loop iteration helpers for list<T> and bytes */
+static inline bool dado_is_iterable(DadoVal v) {
+    return dado_is_list(v) || dado_is_bytes(v);
+}
+
+static inline size_t dado_iter_len(DadoVal v) {
+    return dado_is_list(v) ? (size_t)dado_as_list(v)->len : dado_as_bytes(v)->len;
+}
+
+static inline DadoVal dado_iter_get(DadoVal v, size_t idx) {
+    if (dado_is_list(v)) return dado_retain(dado_as_list(v)->items[idx]);
+    const DadoBytes* b = dado_as_bytes(v);
+    return dado_sint((int64_t)b->buf->data[b->offset + idx]);
+}
+
+/* Strict RFC 4648 standard Base64 encoder/decoder */
+static void dado_b64_encode_buf(DadoBuf* out, const uint8_t* input, size_t len) {
+    static const char B64_TBL[65] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (len == 0u || !input) return;
+    size_t out_len = ((len + 2u) / 3u) * 4u;
+    dado_buf_reserve(out, out_len);
+    size_t i = 0u;
+    while (i + 3u <= len) {
+        uint8_t b0 = input[i];
+        uint8_t b1 = input[i + 1u];
+        uint8_t b2 = input[i + 2u];
+        out->data[out->len++] = B64_TBL[b0 >> 2];
+        out->data[out->len++] = B64_TBL[((b0 & 0x03u) << 4) | (b1 >> 4)];
+        out->data[out->len++] = B64_TBL[((b1 & 0x0Fu) << 2) | (b2 >> 6)];
+        out->data[out->len++] = B64_TBL[b2 & 0x3Fu];
+        i += 3u;
+    }
+    size_t rem = len - i;
+    if (rem == 1u) {
+        uint8_t b0 = input[i];
+        out->data[out->len++] = B64_TBL[b0 >> 2];
+        out->data[out->len++] = B64_TBL[(b0 & 0x03u) << 4];
+        out->data[out->len++] = '=';
+        out->data[out->len++] = '=';
+    } else if (rem == 2u) {
+        uint8_t b0 = input[i];
+        uint8_t b1 = input[i + 1u];
+        out->data[out->len++] = B64_TBL[b0 >> 2];
+        out->data[out->len++] = B64_TBL[((b0 & 0x03u) << 4) | (b1 >> 4)];
+        out->data[out->len++] = B64_TBL[(b1 & 0x0Fu) << 2];
+        out->data[out->len++] = '=';
+    }
+    out->data[out->len] = '\0';
+}
+
+static inline int dado_b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static bool dado_b64_decode_raw(const char* input, size_t len, uint8_t** out_data, size_t* out_len, char* err_buf, size_t err_cap) {
+    *out_data = NULL;
+    *out_len = 0u;
+    if (len == 0u) return true;
+    if ((len % 4u) != 0u) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid base64 length %zu (must be a multiple of 4)", len);
+        return false;
+    }
+    size_t chunks = len / 4u;
+    size_t max_out = chunks * 3u;
+    uint8_t* buf = (uint8_t*)dado_malloc(max_out);
+    size_t pos = 0u;
+    for (size_t ci = 0u; ci < chunks; ci++) {
+        size_t base = ci * 4u;
+        unsigned char c0 = (unsigned char)input[base];
+        unsigned char c1 = (unsigned char)input[base + 1u];
+        unsigned char c2 = (unsigned char)input[base + 2u];
+        unsigned char c3 = (unsigned char)input[base + 3u];
+        bool is_last = (ci + 1u == chunks);
+        int v0 = dado_b64_val(c0);
+        if (v0 < 0) {
+            dado_free(buf);
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid base64 character at offset %zu", base);
+            return false;
+        }
+        int v1 = dado_b64_val(c1);
+        if (v1 < 0) {
+            dado_free(buf);
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid base64 character at offset %zu", base + 1u);
+            return false;
+        }
+        if (c2 == '=') {
+            if (!is_last || c3 != '=') {
+                dado_free(buf);
+                if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid base64 padding at offset %zu", base + 2u);
+                return false;
+            }
+            if ((v1 & 0x0F) != 0) {
+                dado_free(buf);
+                if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "non-canonical base64 padding bits");
+                return false;
+            }
+            buf[pos++] = (uint8_t)((v0 << 2) | (v1 >> 4));
+        } else if (c3 == '=') {
+            if (!is_last) {
+                dado_free(buf);
+                if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid base64 padding at offset %zu", base + 3u);
+                return false;
+            }
+            int v2 = dado_b64_val(c2);
+            if (v2 < 0) {
+                dado_free(buf);
+                if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid base64 character at offset %zu", base + 2u);
+                return false;
+            }
+            if ((v2 & 0x03) != 0) {
+                dado_free(buf);
+                if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "non-canonical base64 padding bits");
+                return false;
+            }
+            buf[pos++] = (uint8_t)((v0 << 2) | (v1 >> 4));
+            buf[pos++] = (uint8_t)(((v1 & 0x0F) << 4) | (v2 >> 2));
+        } else {
+            int v2 = dado_b64_val(c2);
+            if (v2 < 0) {
+                dado_free(buf);
+                if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid base64 character at offset %zu", base + 2u);
+                return false;
+            }
+            int v3 = dado_b64_val(c3);
+            if (v3 < 0) {
+                dado_free(buf);
+                if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid base64 character at offset %zu", base + 3u);
+                return false;
+            }
+            buf[pos++] = (uint8_t)((v0 << 2) | (v1 >> 4));
+            buf[pos++] = (uint8_t)(((v1 & 0x0F) << 4) | (v2 >> 2));
+            buf[pos++] = (uint8_t)(((v2 & 0x03) << 6) | v3);
+        }
+    }
+    *out_data = buf;
+    *out_len = pos;
+    return true;
 }
 
 /* Display / f-string / conversion helpers */
@@ -2897,6 +3531,9 @@ static void dado_write_display_val(DadoBuf* b, const DadoVal* vp) {
     if (dado_is_strlike_v(v)) {
         const DadoStr* s = dado_as_str(v);
         dado_buf_push_mem(b, s->data, s->len);
+    } else if (dado_is_bytes(v)) {
+        const DadoBytes* bv = dado_as_bytes(v);
+        dado_b64_encode_buf(b, bv->len > 0u ? (bv->buf->data + bv->offset) : NULL, bv->len);
     } else if (dado_is_none(v)) {
         dado_buf_push_mem(b, "none", 4);
     } else {
@@ -2908,6 +3545,14 @@ static DadoVal dado_to_str(DadoVal v) {
     if (dado_is_hard_err(v)) return v;
     if (dado_is_str(v)) return v;
     if (dado_is_path(v)) return dado_val_as_str_tag(v);
+    if (dado_is_bytes(v)) {
+        const DadoBytes* bv = dado_as_bytes(v);
+        DadoBuf b;
+        dado_buf_init(&b);
+        dado_b64_encode_buf(&b, bv->len > 0u ? (bv->buf->data + bv->offset) : NULL, bv->len);
+        dado_release(v);
+        return dado_val_from_str(dado_str_from_buf(&b));
+    }
     if (dado_is_none(v)) return dado_val_str("none");
     DadoBuf b;
     dado_buf_init(&b);
@@ -3184,6 +3829,13 @@ static void dado_json_write_val(DadoBuf* b, const DadoVal* vp, bool pretty, int 
         case DADO_PATH: {
             const DadoStr* s = dado_as_str(v);
             dado_json_write_str(b, s->data, s->len);
+            break;
+        }
+        case DADO_BYTES: {
+            const DadoBytes* bv = dado_as_bytes(v);
+            dado_buf_push_char(b, '"');
+            dado_b64_encode_buf(b, bv->len > 0u ? (bv->buf->data + bv->offset) : NULL, bv->len);
+            dado_buf_push_char(b, '"');
             break;
         }
         case DADO_LIST: {
@@ -4244,6 +4896,13 @@ static void dado_toml_write_inline(DadoBuf* b, const DadoVal* vp) {
             dado_json_write_str(b, s->data, s->len);
             break;
         }
+        case DADO_BYTES: {
+            const DadoBytes* bv = dado_as_bytes(v);
+            dado_buf_push_char(b, '"');
+            dado_b64_encode_buf(b, bv->len > 0u ? (bv->buf->data + bv->offset) : NULL, bv->len);
+            dado_buf_push_char(b, '"');
+            break;
+        }
         case DADO_LIST: {
             const DadoList* l = dado_as_list(v);
             dado_buf_push_char(b, '[');
@@ -4525,6 +5184,528 @@ static DadoVal dado_data_hash(DadoVal text) {
 }
 
 /* ============================================================================
+ * SECTION 4B: Bytes Pack (16 Canonical Pure Ops)
+ * ============================================================================ */
+
+static bool dado_utf8_validate(const uint8_t* s, size_t len) {
+    size_t i = 0u;
+    while (i < len) {
+        uint8_t b0 = s[i];
+        if (b0 < 0x80u) {
+            i += 1u;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= len) return false;
+            uint8_t b1 = s[i + 1u];
+            if ((b1 & 0xC0u) != 0x80u) return false;
+            i += 2u;
+        } else if (b0 == 0xE0u) {
+            if (i + 2u >= len) return false;
+            uint8_t b1 = s[i + 1u], b2 = s[i + 2u];
+            if (b1 < 0xA0u || b1 > 0xBFu || (b2 & 0xC0u) != 0x80u) return false;
+            i += 3u;
+        } else if ((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
+            if (i + 2u >= len) return false;
+            uint8_t b1 = s[i + 1u], b2 = s[i + 2u];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            i += 3u;
+        } else if (b0 == 0xEDu) {
+            if (i + 2u >= len) return false;
+            uint8_t b1 = s[i + 1u], b2 = s[i + 2u];
+            if (b1 < 0x80u || b1 > 0x9Fu || (b2 & 0xC0u) != 0x80u) return false;
+            i += 3u;
+        } else if (b0 == 0xF0u) {
+            if (i + 3u >= len) return false;
+            uint8_t b1 = s[i + 1u], b2 = s[i + 2u], b3 = s[i + 3u];
+            if (b1 < 0x90u || b1 > 0xBFu || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            i += 4u;
+        } else if (b0 >= 0xF1u && b0 <= 0xF3u) {
+            if (i + 3u >= len) return false;
+            uint8_t b1 = s[i + 1u], b2 = s[i + 2u], b3 = s[i + 3u];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            i += 4u;
+        } else if (b0 == 0xF4u) {
+            if (i + 3u >= len) return false;
+            uint8_t b1 = s[i + 1u], b2 = s[i + 2u], b3 = s[i + 3u];
+            if (b1 < 0x80u || b1 > 0x8Fu || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            i += 4u;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static DadoVal dado_bytes_empty(void) {
+    return dado_val_bytes_empty();
+}
+
+static DadoVal dado_bytes_alloc(DadoVal len_v) {
+    if (dado_is_hard_err(len_v)) return len_v;
+    if (!dado_is_int(len_v)) {
+        dado_release(len_v);
+        return dado_hard_err("ARG_ERR", "bytes.alloc expects len: int");
+    }
+    int64_t n = dado_as_int(len_v);
+    dado_release(len_v);
+    if (n < 0 || n > 268435456LL) {
+        char ebuf[128];
+        snprintf(ebuf, sizeof(ebuf), "bytes.alloc len %lld out of range (0..=268435456)", (long long)n);
+        return dado_val_err_msg("BYTES001", ebuf);
+    }
+    if (n == 0) return dado_val_ok(dado_val_bytes_empty());
+    size_t sz = (size_t)n;
+    uint8_t* raw = (uint8_t*)dado_calloc(1u, sz);
+    DadoBytesBuf* bb = dado_bytes_buf_adopt(raw, sz, sz);
+    return dado_val_ok(dado_val_bytes_from_buf(bb, 0u, sz));
+}
+
+static DadoVal dado_bytes_from_str(DadoVal text) {
+    if (dado_is_hard_err(text)) return text;
+    if (!dado_is_strlike_v(text)) {
+        dado_release(text);
+        return dado_hard_err("ARG_ERR", "bytes.from_str expects text: str");
+    }
+    const DadoStr* ts = dado_as_str(text);
+    DadoVal out = dado_val_bytes_copy((const uint8_t*)ts->data, (size_t)ts->len);
+    dado_release(text);
+    return out;
+}
+
+static DadoVal dado_bytes_to_str(DadoVal data) {
+    if (dado_is_hard_err(data)) return data;
+    if (!dado_is_bytes(data)) {
+        dado_release(data);
+        return dado_hard_err("ARG_ERR", "bytes.to_str expects data: bytes");
+    }
+    const DadoBytes* bv = dado_as_bytes(data);
+    const uint8_t* ptr = bv->len > 0u ? (bv->buf->data + bv->offset) : (const uint8_t*)"";
+    if (!dado_utf8_validate(ptr, bv->len)) {
+        dado_release(data);
+        return dado_val_err_msg("BYTES002", "invalid UTF-8");
+    }
+    DadoVal out = dado_val_str_len((const char*)ptr, bv->len);
+    dado_release(data);
+    return dado_val_ok(out);
+}
+
+static DadoVal dado_bytes_from_list(DadoVal items) {
+    if (dado_is_hard_err(items)) return items;
+    if (!dado_is_list(items)) {
+        dado_release(items);
+        return dado_hard_err("ARG_ERR", "bytes.from_list expects items: list<int>");
+    }
+    const DadoList* l = dado_as_list(items);
+    if (l->len == 0u) {
+        dado_release(items);
+        return dado_val_ok(dado_val_bytes_empty());
+    }
+    uint8_t* buf = (uint8_t*)dado_malloc((size_t)l->len);
+    for (uint32_t i = 0u; i < l->len; i++) {
+        DadoVal it = l->items[i];
+        if (dado_is_hard_err(it)) {
+            DadoVal err = dado_retain(it);
+            dado_free(buf);
+            dado_release(items);
+            return err;
+        }
+        if (!dado_is_int(it)) {
+            char ebuf[128];
+            snprintf(ebuf, sizeof(ebuf), "bytes.from_list element at index %u expects int in 0..=255, got %s",
+                     (unsigned)i, dado_type_name(dado_tag(it)));
+            dado_free(buf);
+            dado_release(items);
+            return dado_val_err_msg("BYTES001", ebuf);
+        }
+        int64_t n = dado_as_int(it);
+        if (n < 0 || n > 255) {
+            char ebuf[128];
+            snprintf(ebuf, sizeof(ebuf), "bytes.from_list element at index %u value %lld out of range 0..=255",
+                     (unsigned)i, (long long)n);
+            dado_free(buf);
+            dado_release(items);
+            return dado_val_err_msg("BYTES001", ebuf);
+        }
+        buf[i] = (uint8_t)n;
+    }
+    size_t nlen = (size_t)l->len;
+    dado_release(items);
+    DadoBytesBuf* bb = dado_bytes_buf_adopt(buf, nlen, nlen);
+    return dado_val_ok(dado_val_bytes_from_buf(bb, 0u, nlen));
+}
+
+static DadoVal dado_bytes_to_list(DadoVal data) {
+    if (dado_is_hard_err(data)) return data;
+    if (!dado_is_bytes(data)) {
+        dado_release(data);
+        return dado_hard_err("ARG_ERR", "bytes.to_list expects data: bytes");
+    }
+    const DadoBytes* bv = dado_as_bytes(data);
+    if (bv->len > (size_t)UINT32_MAX) dado_oom_abort();
+    uint32_t n = (uint32_t)bv->len;
+    DadoVal out = dado_val_list(n);
+    DadoList* ol = dado_as_list(out);
+    const uint8_t* ptr = bv->len > 0u ? (bv->buf->data + bv->offset) : NULL;
+    for (uint32_t i = 0u; i < n; i++) {
+        ol->items[i] = dado_sint((int64_t)ptr[i]);
+    }
+    ol->len = n;
+    dado_release(data);
+    return out;
+}
+
+static inline int dado_hex_nibble(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static DadoVal dado_bytes_from_hex(DadoVal text) {
+    if (dado_is_hard_err(text)) return text;
+    if (!dado_is_strlike_v(text)) {
+        dado_release(text);
+        return dado_hard_err("ARG_ERR", "bytes.from_hex expects text: str");
+    }
+    const DadoStr* ts = dado_as_str(text);
+    size_t len = (size_t)ts->len;
+    if ((len % 2u) != 0u) {
+        char ebuf[128];
+        snprintf(ebuf, sizeof(ebuf), "invalid hex string length %zu (must be even)", len);
+        dado_release(text);
+        return dado_val_err_msg("BYTES003", ebuf);
+    }
+    if (len == 0u) {
+        dado_release(text);
+        return dado_val_ok(dado_val_bytes_empty());
+    }
+    size_t out_len = len / 2u;
+    uint8_t* buf = (uint8_t*)dado_malloc(out_len);
+    for (size_t i = 0u; i < len; i += 2u) {
+        int hi = dado_hex_nibble((unsigned char)ts->data[i]);
+        if (hi < 0) {
+            char ebuf[96];
+            snprintf(ebuf, sizeof(ebuf), "invalid hex character at offset %zu", i);
+            dado_free(buf);
+            dado_release(text);
+            return dado_val_err_msg("BYTES003", ebuf);
+        }
+        int lo = dado_hex_nibble((unsigned char)ts->data[i + 1u]);
+        if (lo < 0) {
+            char ebuf[96];
+            snprintf(ebuf, sizeof(ebuf), "invalid hex character at offset %zu", i + 1u);
+            dado_free(buf);
+            dado_release(text);
+            return dado_val_err_msg("BYTES003", ebuf);
+        }
+        buf[i / 2u] = (uint8_t)((hi << 4) | lo);
+    }
+    dado_release(text);
+    DadoBytesBuf* bb = dado_bytes_buf_adopt(buf, out_len, out_len);
+    return dado_val_ok(dado_val_bytes_from_buf(bb, 0u, out_len));
+}
+
+static DadoVal dado_bytes_to_hex(DadoVal data) {
+    if (dado_is_hard_err(data)) return data;
+    if (!dado_is_bytes(data)) {
+        dado_release(data);
+        return dado_hard_err("ARG_ERR", "bytes.to_hex expects data: bytes");
+    }
+    const DadoBytes* bv = dado_as_bytes(data);
+    if (bv->len == 0u) {
+        dado_release(data);
+        return dado_val_str_static(dado_str_empty());
+    }
+    static const char HEX[17] = "0123456789abcdef";
+    DadoBuf b;
+    dado_buf_init(&b);
+    size_t out_len = dado_checked_mul_sz(bv->len, 2u);
+    dado_buf_reserve(&b, out_len);
+    const uint8_t* ptr = bv->buf->data + bv->offset;
+    for (size_t i = 0u; i < bv->len; i++) {
+        uint8_t byte = ptr[i];
+        b.data[b.len++] = HEX[byte >> 4];
+        b.data[b.len++] = HEX[byte & 0x0Fu];
+    }
+    b.data[b.len] = '\0';
+    dado_release(data);
+    return dado_val_from_str(dado_str_from_buf(&b));
+}
+
+static DadoVal dado_bytes_from_base64(DadoVal text) {
+    if (dado_is_hard_err(text)) return text;
+    if (!dado_is_strlike_v(text)) {
+        dado_release(text);
+        return dado_hard_err("ARG_ERR", "bytes.from_base64 expects text: str");
+    }
+    const DadoStr* ts = dado_as_str(text);
+    uint8_t* dec = NULL;
+    size_t dlen = 0u;
+    char ebuf[128];
+    if (!dado_b64_decode_raw(ts->data, (size_t)ts->len, &dec, &dlen, ebuf, sizeof(ebuf))) {
+        dado_release(text);
+        return dado_val_err_msg("BYTES004", ebuf);
+    }
+    dado_release(text);
+    if (dlen == 0u) {
+        if (dec) dado_free(dec);
+        return dado_val_ok(dado_val_bytes_empty());
+    }
+    DadoBytesBuf* bb = dado_bytes_buf_adopt(dec, dlen, dlen);
+    return dado_val_ok(dado_val_bytes_from_buf(bb, 0u, dlen));
+}
+
+static DadoVal dado_bytes_to_base64(DadoVal data) {
+    if (dado_is_hard_err(data)) return data;
+    if (!dado_is_bytes(data)) {
+        dado_release(data);
+        return dado_hard_err("ARG_ERR", "bytes.to_base64 expects data: bytes");
+    }
+    const DadoBytes* bv = dado_as_bytes(data);
+    DadoBuf b;
+    dado_buf_init(&b);
+    dado_b64_encode_buf(&b, bv->len > 0u ? (bv->buf->data + bv->offset) : NULL, bv->len);
+    dado_release(data);
+    return dado_val_from_str(dado_str_from_buf(&b));
+}
+
+static DadoVal dado_bytes_slice(DadoVal data, DadoVal start_v, DadoVal end_v) {
+    if (dado_is_hard_err(data))    { dado_release(start_v); dado_release(end_v); return data; }
+    if (dado_is_hard_err(start_v)) { dado_release(data);    dado_release(end_v); return start_v; }
+    if (dado_is_hard_err(end_v))   { dado_release(data);    dado_release(start_v); return end_v; }
+    if (!dado_is_bytes(data)) {
+        dado_release(data); dado_release(start_v); dado_release(end_v);
+        return dado_hard_err("ARG_ERR", "bytes.slice expects data: bytes");
+    }
+    if (!dado_is_int(start_v)) {
+        dado_release(data); dado_release(start_v); dado_release(end_v);
+        return dado_hard_err("ARG_ERR", "bytes.slice expects start: int");
+    }
+    int64_t start = dado_as_int(start_v);
+    dado_release(start_v);
+    bool has_end = false;
+    int64_t end = 0;
+    if (dado_is_int(end_v)) {
+        has_end = true;
+        end = dado_as_int(end_v);
+        dado_release(end_v);
+    } else if (!dado_is_none(end_v)) {
+        dado_release(data); dado_release(end_v);
+        return dado_hard_err("ARG_ERR", "bytes.slice expects end: int");
+    }
+    DadoVal out = dado_bytes_slice_raw(dado_as_bytes(data), true, start, has_end, end);
+    dado_release(data);
+    return out;
+}
+
+static DadoVal dado_bytes_concat_list(DadoVal items) {
+    if (dado_is_hard_err(items)) return items;
+    if (!dado_is_list(items)) {
+        dado_release(items);
+        return dado_hard_err("VM002", "bytes.concat expects items: list<bytes>");
+    }
+    const DadoList* l = dado_as_list(items);
+    size_t total = 0u;
+    for (uint32_t i = 0u; i < l->len; i++) {
+        if (dado_is_hard_err(l->items[i])) {
+            DadoVal err = dado_retain(l->items[i]);
+            dado_release(items);
+            return err;
+        }
+        if (!dado_is_bytes(l->items[i])) {
+            dado_release(items);
+            return dado_hard_err("VM002", "bytes.concat expects list<bytes>");
+        }
+        total = dado_checked_add_sz(total, dado_as_bytes(l->items[i])->len);
+    }
+    if (total == 0u) {
+        dado_release(items);
+        return dado_val_bytes_empty();
+    }
+    DadoBytesBuf* bb = dado_bytes_buf_new_cap(total);
+    size_t pos = 0u;
+    for (uint32_t i = 0u; i < l->len; i++) {
+        const DadoBytes* bv = dado_as_bytes(l->items[i]);
+        if (bv->len > 0u) {
+            memcpy(bb->data + pos, bv->buf->data + bv->offset, bv->len);
+            pos += bv->len;
+        }
+    }
+    bb->len = total;
+    dado_release(items);
+    return dado_val_bytes_from_buf(bb, 0u, total);
+}
+
+static DadoVal dado_bytes_index_of(DadoVal data, DadoVal sub) {
+    if (dado_is_hard_err(data)) { dado_release(sub); return data; }
+    if (dado_is_hard_err(sub))  { dado_release(data); return sub; }
+    if (!dado_is_bytes(data) || !dado_is_bytes(sub)) {
+        dado_release(data); dado_release(sub);
+        return dado_hard_err("ARG_ERR", "bytes.index_of expects data: bytes and sub: bytes");
+    }
+    const DadoBytes* hay = dado_as_bytes(data);
+    const DadoBytes* ndl = dado_as_bytes(sub);
+    int64_t found = -1;
+    if (ndl->len == 0u) {
+        found = 0;
+    } else if (ndl->len <= hay->len) {
+        const uint8_t* hp = hay->buf->data + hay->offset;
+        const uint8_t* np = ndl->buf->data + ndl->offset;
+        size_t limit = hay->len - ndl->len;
+        size_t pos = 0u;
+        while (pos <= limit) {
+            const uint8_t* hit = (const uint8_t*)memchr(hp + pos, np[0], limit - pos + 1u);
+            if (!hit) break;
+            size_t idx = (size_t)(hit - hp);
+            if (ndl->len == 1u || memcmp(hit + 1u, np + 1u, ndl->len - 1u) == 0) {
+                found = (int64_t)idx;
+                break;
+            }
+            pos = idx + 1u;
+        }
+    }
+    dado_release(data);
+    dado_release(sub);
+    return dado_int(found);
+}
+
+static DadoVal dado_bytes_hash(DadoVal data) {
+    if (dado_is_hard_err(data)) return data;
+    if (!dado_is_bytes(data)) {
+        dado_release(data);
+        return dado_hard_err("ARG_ERR", "bytes.hash expects data: bytes");
+    }
+    const DadoBytes* bv = dado_as_bytes(data);
+    uint8_t digest[32];
+    const uint8_t* ptr = bv->len > 0u ? (bv->buf->data + bv->offset) : (const uint8_t*)"";
+    dado_blake3_hash(ptr, bv->len, digest);
+    dado_release(data);
+    static const char HEX[17] = "0123456789abcdef";
+    char hex[64];
+    for (int i = 0; i < 32; i++) {
+        hex[i * 2] = HEX[digest[i] >> 4];
+        hex[i * 2 + 1] = HEX[digest[i] & 0x0Fu];
+    }
+    return dado_val_str_len(hex, 64);
+}
+
+static DadoVal dado_bytes_read_int(DadoVal data, DadoVal offset_v, DadoVal width_v, DadoVal signed_v, DadoVal endian_v) {
+    if (dado_is_hard_err(data))     { dado_release(offset_v); dado_release(width_v); dado_release(signed_v); dado_release(endian_v); return data; }
+    if (dado_is_hard_err(offset_v)) { dado_release(data); dado_release(width_v); dado_release(signed_v); dado_release(endian_v); return offset_v; }
+    if (dado_is_hard_err(width_v))  { dado_release(data); dado_release(offset_v); dado_release(signed_v); dado_release(endian_v); return width_v; }
+    if (dado_is_hard_err(signed_v)) { dado_release(data); dado_release(offset_v); dado_release(width_v); dado_release(endian_v); return signed_v; }
+    if (dado_is_hard_err(endian_v)) { dado_release(data); dado_release(offset_v); dado_release(width_v); dado_release(signed_v); return endian_v; }
+    if (!dado_is_bytes(data)) {
+        dado_release(data); dado_release(offset_v); dado_release(width_v); dado_release(signed_v); dado_release(endian_v);
+        return dado_hard_err("ARG_ERR", "bytes.read_int expects data: bytes");
+    }
+    if (!dado_is_int(offset_v) || !dado_is_int(width_v)) {
+        dado_release(data); dado_release(offset_v); dado_release(width_v); dado_release(signed_v); dado_release(endian_v);
+        return dado_hard_err("ARG_ERR", "bytes.read_int expects offset: int and width: int");
+    }
+    bool is_signed = false;
+    if (dado_is_bool(signed_v)) {
+        is_signed = dado_as_bool(signed_v);
+    } else if (!dado_is_none(signed_v)) {
+        dado_release(data); dado_release(offset_v); dado_release(width_v); dado_release(signed_v); dado_release(endian_v);
+        return dado_hard_err("ARG_ERR", "bytes.read_int expects signed: bool");
+    }
+    bool is_le = true;
+    if (dado_is_strlike_v(endian_v)) {
+        const DadoStr* es = dado_as_str(endian_v);
+        if (es->len == 2u && memcmp(es->data, "le", 2u) == 0) is_le = true;
+        else if (es->len == 2u && memcmp(es->data, "be", 2u) == 0) is_le = false;
+        else {
+            dado_release(data); dado_release(offset_v); dado_release(width_v); dado_release(signed_v); dado_release(endian_v);
+            return dado_val_err_msg("BYTES005", "bytes.read_int invalid endian (expected 'le' or 'be')");
+        }
+    } else if (!dado_is_none(endian_v)) {
+        dado_release(data); dado_release(offset_v); dado_release(width_v); dado_release(signed_v); dado_release(endian_v);
+        return dado_hard_err("ARG_ERR", "bytes.read_int expects endian: str");
+    }
+    int64_t offset = dado_as_int(offset_v);
+    int64_t width = dado_as_int(width_v);
+    dado_release(offset_v); dado_release(width_v); dado_release(signed_v); dado_release(endian_v);
+    if (width != 1 && width != 2 && width != 4 && width != 8) {
+        dado_release(data);
+        return dado_val_err_msg("BYTES005", "bytes.read_int invalid width (expected 1, 2, 4, or 8)");
+    }
+    const DadoBytes* bv = dado_as_bytes(data);
+    if (offset < 0 || (uint64_t)offset > (uint64_t)bv->len || (uint64_t)width > (uint64_t)bv->len - (uint64_t)offset) {
+        char ebuf[128];
+        snprintf(ebuf, sizeof(ebuf), "bytes.read_int out of bounds: offset=%lld, width=%lld, len=%zu",
+                 (long long)offset, (long long)width, bv->len);
+        dado_release(data);
+        return dado_val_err_msg("BYTES005", ebuf);
+    }
+    const uint8_t* p = bv->buf->data + bv->offset + (size_t)offset;
+    int64_t val = 0;
+    if (width == 1) {
+        if (is_signed) { int8_t s8 = 0; memcpy(&s8, &p[0], 1u); val = (int64_t)s8; }
+        else val = (int64_t)p[0];
+    } else if (width == 2) {
+        uint16_t u16 = is_le
+            ? (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8))
+            : (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+        if (is_signed) { int16_t s16 = 0; memcpy(&s16, &u16, 2u); val = (int64_t)s16; }
+        else val = (int64_t)u16;
+    } else if (width == 4) {
+        uint32_t u32 = is_le
+            ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24))
+            : (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3]);
+        if (is_signed) { int32_t s32 = 0; memcpy(&s32, &u32, 4u); val = (int64_t)s32; }
+        else val = (int64_t)u32;
+    } else {
+        uint64_t u64 = 0ULL;
+        if (is_le) {
+            for (int i = 0; i < 8; i++) u64 |= ((uint64_t)p[i]) << (unsigned)(i * 8);
+        } else {
+            for (int i = 0; i < 8; i++) u64 = (u64 << 8) | (uint64_t)p[i];
+        }
+        memcpy(&val, &u64, 8u);
+    }
+    dado_release(data);
+    return dado_val_ok(dado_int(val));
+}
+
+static DadoVal dado_bytes_from_int(DadoVal value_v, DadoVal width_v, DadoVal endian_v) {
+    if (dado_is_hard_err(value_v))  { dado_release(width_v); dado_release(endian_v); return value_v; }
+    if (dado_is_hard_err(width_v))  { dado_release(value_v); dado_release(endian_v); return width_v; }
+    if (dado_is_hard_err(endian_v)) { dado_release(value_v); dado_release(width_v);  return endian_v; }
+    if (!dado_is_int(value_v) || !dado_is_int(width_v)) {
+        dado_release(value_v); dado_release(width_v); dado_release(endian_v);
+        return dado_hard_err("ARG_ERR", "bytes.from_int expects value: int and width: int");
+    }
+    bool is_le = true;
+    if (dado_is_strlike_v(endian_v)) {
+        const DadoStr* es = dado_as_str(endian_v);
+        if (es->len == 2u && memcmp(es->data, "le", 2u) == 0) is_le = true;
+        else if (es->len == 2u && memcmp(es->data, "be", 2u) == 0) is_le = false;
+        else {
+            dado_release(value_v); dado_release(width_v); dado_release(endian_v);
+            return dado_val_err_msg("BYTES005", "bytes.from_int invalid endian (expected 'le' or 'be')");
+        }
+    } else if (!dado_is_none(endian_v)) {
+        dado_release(value_v); dado_release(width_v); dado_release(endian_v);
+        return dado_hard_err("ARG_ERR", "bytes.from_int expects endian: str");
+    }
+    int64_t value = dado_as_int(value_v);
+    int64_t width = dado_as_int(width_v);
+    dado_release(value_v); dado_release(width_v); dado_release(endian_v);
+    if (width != 1 && width != 2 && width != 4 && width != 8) {
+        return dado_val_err_msg("BYTES005", "bytes.from_int invalid width (expected 1, 2, 4, or 8)");
+    }
+    uint64_t u = (uint64_t)value;
+    uint8_t tmp[8];
+    int w = (int)width;
+    if (is_le) {
+        for (int i = 0; i < w; i++) tmp[i] = (uint8_t)(u >> (unsigned)(i * 8));
+    } else {
+        for (int i = 0; i < w; i++) tmp[i] = (uint8_t)(u >> (unsigned)((w - 1 - i) * 8));
+    }
+    return dado_val_ok(dado_val_bytes_copy(tmp, (size_t)w));
+}
+
+/* ============================================================================
  * SECTION 5: Closures & Builtin Pure Functions (23 Canonical + Extended)
  * ============================================================================ */
 
@@ -4562,11 +5743,12 @@ static DadoVal dado_bi_err(DadoVal code, DadoVal detail) {
     return out;
 }
 
-/* Builtin str(x): matches vm.rs BuiltinId::Str (Str|Path => s, other => compact JSON) */
+/* Builtin str(x): matches vm.rs BuiltinId::Str (Str|Path => s, Bytes => unquoted Base64, other => compact JSON) */
 static DadoVal dado_bi_str(DadoVal v) {
     if (dado_is_hard_err(v)) return v;
     if (dado_is_str(v)) return v;
     if (dado_is_path(v)) return dado_val_as_str_tag(v);
+    if (dado_is_bytes(v)) return dado_bytes_to_base64(v);
     DadoBuf b;
     dado_buf_init(&b);
     dado_json_write_val(&b, &v, false, 0);
@@ -5083,9 +6265,13 @@ static DadoVal dado_bi_skip(DadoVal xs, DadoVal n_val) {
 }
 
 static DadoVal dado_bi_slice(DadoVal target, DadoVal start_val, DadoVal end_val) {
-    if (dado_is_err(target))    { dado_release(start_val); dado_release(end_val); return target; }
-    if (dado_is_err(start_val)) { dado_release(target);    dado_release(end_val); return start_val; }
-    if (dado_is_err(end_val))   { dado_release(target);    dado_release(start_val); return end_val; }
+    if (dado_is_hard_err(target))    { dado_release(start_val); dado_release(end_val); return target; }
+    if (dado_is_hard_err(start_val)) { dado_release(target);    dado_release(end_val); return start_val; }
+    if (dado_is_hard_err(end_val))   { dado_release(target);    dado_release(start_val); return end_val; }
+    if (!dado_is_list(target) && !dado_is_strlike_v(target) && !dado_is_bytes(target)) {
+        dado_release(target); dado_release(start_val); dado_release(end_val);
+        return dado_hard_err("TYP005", "slice expects list, str, or bytes");
+    }
     bool has_s = false, has_e = false;
     int64_t s = 0, e = 0;
     if (dado_is_int(start_val)) { has_s = true; s = dado_as_int(start_val); dado_release(start_val); }
@@ -7036,6 +8222,14 @@ static DadoVal dado_fs_find(DadoVal dir, DadoVal glob, DadoVal exclude_dirs) {
     dado_release(dir); dado_release(glob); dado_release(exclude_dirs);
     return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'fs.find'");
 }
+static DadoVal dado_fs_read_bytes(DadoVal path) {
+    dado_release(path);
+    return dado_hard_err("CAP001", "fs binary io disabled in embedded selfhost");
+}
+static DadoVal dado_fs_write_bytes(DadoVal path, DadoVal data) {
+    dado_release(path); dado_release(data);
+    return dado_hard_err("CAP001", "fs binary io disabled in embedded selfhost");
+}
 static DadoVal dado_env_get(DadoVal name) {
     dado_release(name);
     return dado_hard_err("SELFHOST_SANDBOX", "selfhost frontend is not permitted to invoke 'env.get'");
@@ -7262,6 +8456,109 @@ static DadoVal dado_fs_write_impl(DadoVal path, DadoVal text, bool append) {
 
 static inline DadoVal dado_fs_write(DadoVal path, DadoVal text)  { return dado_fs_write_impl(path, text, false); }
 static inline DadoVal dado_fs_append(DadoVal path, DadoVal text) { return dado_fs_write_impl(path, text, true); }
+
+static DadoVal dado_fs_read_bytes(DadoVal path) {
+    if (dado_is_hard_err(path)) return path;
+    if (!dado_is_strlike_v(path)) { dado_release(path); return dado_hard_err("ARG_ERR", "fs.read_bytes expects path"); }
+    const char* pstr = dado_as_str(path)->data;
+#ifdef _WIN32
+    wchar_t* wp = dado_utf8_to_wide(pstr);
+    FILE* f = _wfopen(wp, L"rb");
+    dado_free(wp);
+#else
+    FILE* f = fopen(pstr, "rb");
+#endif
+    if (!f) {
+        char ebuf[256];
+        snprintf(ebuf, sizeof(ebuf), "%s: %s", pstr, strerror(errno));
+        dado_release(path);
+        return dado_val_err_msg("fs_read_err", ebuf);
+    }
+    uint8_t* data = NULL;
+    size_t len = 0u, cap = 0u;
+    uint8_t chunk[8192];
+    for (;;) {
+        size_t n = fread(chunk, 1u, sizeof(chunk), f);
+        if (n > 0u) {
+            size_t need = dado_checked_add_sz(len, n);
+            if (need > cap) {
+                size_t nc = cap ? cap : 4096u;
+                while (nc < need) {
+                    if (nc > SIZE_MAX / 2u) { nc = need; break; }
+                    nc *= 2u;
+                }
+                data = (uint8_t*)dado_realloc(data, nc);
+                cap = nc;
+            }
+            memcpy(data + len, chunk, n);
+            len += n;
+        }
+        if (n < sizeof(chunk)) {
+            if (ferror(f)) {
+                fclose(f);
+                if (data) dado_free(data);
+                char ebuf[256];
+                snprintf(ebuf, sizeof(ebuf), "%s: read error", pstr);
+                dado_release(path);
+                return dado_val_err_msg("fs_read_err", ebuf);
+            }
+            break;
+        }
+    }
+    fclose(f);
+    dado_release(path);
+    if (len == 0u) {
+        if (data) dado_free(data);
+        return dado_val_ok(dado_val_bytes_empty());
+    }
+    DadoBytesBuf* bb = dado_bytes_buf_adopt(data, len, cap);
+    return dado_val_ok(dado_val_bytes_from_buf(bb, 0u, len));
+}
+
+static DadoVal dado_fs_write_bytes(DadoVal path, DadoVal data) {
+    if (dado_is_hard_err(path)) { dado_release(data); return path; }
+    if (dado_is_hard_err(data)) { dado_release(path); return data; }
+    if (!dado_is_strlike_v(path) || !dado_is_bytes(data)) {
+        dado_release(path); dado_release(data);
+        return dado_hard_err("ARG_ERR", "fs.write_bytes expects path and data: bytes");
+    }
+    const DadoStr* ps = dado_as_str(path);
+    const DadoBytes* bv = dado_as_bytes(data);
+    const char* pstr = ps->data;
+    DadoVal parent = dado_path_dir(dado_retain(path));
+    if (dado_is_path(parent) && dado_as_str(parent)->len > 0) {
+        (void)dado_fs_mkdir_p_cstr(dado_as_str(parent)->data);
+    }
+    dado_release(parent);
+#ifdef _WIN32
+    wchar_t* wp = dado_utf8_to_wide(pstr);
+    FILE* f = _wfopen(wp, L"wb");
+    dado_free(wp);
+#else
+    FILE* f = fopen(pstr, "wb");
+#endif
+    if (!f) {
+        char ebuf[256];
+        snprintf(ebuf, sizeof(ebuf), "%s: %s", pstr, strerror(errno));
+        dado_release(path); dado_release(data);
+        return dado_val_err_msg("fs_write_err", ebuf);
+    }
+    size_t n = bv->len;
+    bool ok = (n == 0u) || (fwrite(bv->buf->data + bv->offset, 1u, n, f) == n);
+    if (fclose(f) != 0) ok = false;
+    if (!ok) {
+        dado_release(path); dado_release(data);
+        return dado_val_err_msg("fs_write_err", "write failed");
+    }
+    dado_rt_record_op("fs.write_bytes");
+    DadoVal rec = dado_val_rec_cap(2u);
+    DadoRec* rr = dado_as_rec(rec);
+    DadoVal p_out = dado_val_path_len(ps->data, ps->len);
+    dado_rec_push_new(rr, dado_str_new("bytes"), dado_int((int64_t)n));
+    dado_rec_push_new(rr, dado_str_new("path"), p_out);
+    dado_release(path); dado_release(data);
+    return dado_val_ok(rec);
+}
 
 static DadoVal dado_fs_mkdir(DadoVal path) {
     if (dado_is_err(path)) return path;
@@ -8516,6 +9813,30 @@ static DadoVal dado_coerce_value_slice_ex(DadoVal val, const char* td_raw, size_
         *out_failed = true;
         return dado_val_err_msg("IN003", "expected path");
     }
+    if (len == 5 && memcmp(td, "bytes", 5) == 0) {
+        if (dado_is_bytes(val)) return val;
+        if (dado_is_str(val)) {
+            const DadoStr* s = dado_as_str(val);
+            uint8_t* dec = NULL;
+            size_t dlen = 0u;
+            char ebuf[128];
+            if (!dado_b64_decode_raw(s->data, (size_t)s->len, &dec, &dlen, ebuf, sizeof(ebuf))) {
+                dado_release(val);
+                *out_failed = true;
+                return dado_val_err_msg("IN003", ebuf);
+            }
+            dado_release(val);
+            if (dlen == 0u) {
+                if (dec) dado_free(dec);
+                return dado_val_bytes_empty();
+            }
+            DadoBytesBuf* bb = dado_bytes_buf_adopt(dec, dlen, dlen);
+            return dado_val_bytes_from_buf(bb, 0u, dlen);
+        }
+        dado_release(val);
+        *out_failed = true;
+        return dado_val_err_msg("IN003", "expected bytes");
+    }
 
     /* list<T> — zero-copy fast path + pre-parsed record schema for list<{...}> */
     if (len > 6 && memcmp(td, "list<", 5) == 0 && td[len - 1] == '>') {
@@ -8921,6 +10242,11 @@ static bool dado_validate_ref_slice(const DadoVal* vp, const char* td_raw, size_
     if (len == 4 && memcmp(td, "path", 4) == 0) {
         if (dado_is_strlike_v(v)) return true;
         snprintf(err_buf, err_cap, "expected path, got %s", dado_type_name(dado_tag(v)));
+        return false;
+    }
+    if (len == 5 && memcmp(td, "bytes", 5) == 0) {
+        if (dado_is_bytes(v)) return true;
+        snprintf(err_buf, err_cap, "expected bytes, got %s", dado_type_name(dado_tag(v)));
         return false;
     }
     if (len > 6 && memcmp(td, "list<", 5) == 0 && td[len - 1] == '>') {
@@ -9346,6 +10672,9 @@ static DadoVal dado_cli_coerce_str_slice(const char* s, size_t slen, const char*
     if (len == 4 && memcmp(td, "path", 4) == 0) {
         return dado_val_path_len(s, slen);
     }
+    if (len == 5 && memcmp(td, "bytes", 5) == 0) {
+        return dado_coerce_value_slice(dado_val_str_len(s, slen), td, len, 0);
+    }
     /* Structured / tagged / any -> JSON parse with fallback */
     DadoVal parsed = DADO_VAL_NONE;
     const char* jerr = NULL;
@@ -9615,7 +10944,7 @@ static int dado_cli_run(int argc, char** argv, const DadoEntrySpec* spec) {
         if (dado_rt_committed_ops > 0) {
             dado_buf_push_cstr(&out, ",\"ops\":{");
             bool first_op = true;
-            for (size_t oi = 0; oi < 6; oi++) {
+            for (size_t oi = 0; oi < 7; oi++) {
                 if (dado_rt_ops_table[oi].count > 0) {
                     if (!first_op) dado_buf_push_char(&out, ',');
                     first_op = false;

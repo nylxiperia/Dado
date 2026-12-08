@@ -301,12 +301,16 @@ fn infix_info(kind: str) -> InfixInfo? {
     "Le" => { lbp: 11, rbp: 12, op: "Le" },
     "Gt" => { lbp: 11, rbp: 12, op: "Gt" },
     "Ge" => { lbp: 11, rbp: 12, op: "Ge" },
-    "Plus" => { lbp: 13, rbp: 14, op: "Add" },
-    "Minus" => { lbp: 13, rbp: 14, op: "Sub" },
-    "Star" => { lbp: 15, rbp: 16, op: "Mul" },
-    "Slash" => { lbp: 15, rbp: 16, op: "Div" },
-    "Percent" => { lbp: 15, rbp: 16, op: "Mod" },
-    "Pipe" => { lbp: 17, rbp: 18, op: "Pipe" },
+    "Bar" => { lbp: 13, rbp: 14, op: "BitOr" },
+    "Caret" => { lbp: 15, rbp: 16, op: "BitXor" },
+    "Amp" => { lbp: 17, rbp: 18, op: "BitAnd" },
+    "Shl" => { lbp: 19, rbp: 20, op: "Shl" },
+    "Plus" => { lbp: 21, rbp: 22, op: "Add" },
+    "Minus" => { lbp: 21, rbp: 22, op: "Sub" },
+    "Star" => { lbp: 23, rbp: 24, op: "Mul" },
+    "Slash" => { lbp: 23, rbp: 24, op: "Div" },
+    "Percent" => { lbp: 23, rbp: 24, op: "Mod" },
+    "Pipe" => { lbp: 25, rbp: 26, op: "Pipe" },
     _ => none
   }
 }
@@ -353,7 +357,9 @@ fn looks_like_generic_call(tokens: list<any>, pos: int) -> bool {
       if angle_depth == 0 {
         ret tok_at(tokens, pos + k + 1).kind == "LParen"
       }
-    } else if tk == "AndAnd" || tk == "OrOr" || tk == "EqEq" || tk == "BangEq" || tk == "Le" || tk == "Ge" || tk == "Plus" || tk == "Minus" || tk == "Star" || tk == "Slash" || tk == "Percent" || tk == "Pipe" || tk == "FatArrow" || tk == "QuestionQ" || tk == "BangQ" || tk == "Eq" || tk == "Eof" {
+    } else if tk == "Bar" && !nested {
+      ret false
+    } else if tk == "AndAnd" || tk == "OrOr" || tk == "EqEq" || tk == "BangEq" || tk == "Le" || tk == "Ge" || tk == "Plus" || tk == "Minus" || tk == "Star" || tk == "Slash" || tk == "Percent" || tk == "Pipe" || tk == "FatArrow" || tk == "QuestionQ" || tk == "BangQ" || tk == "Eq" || tk == "Amp" || tk == "Caret" || tk == "Shl" || tk == "Tilde" || tk == "Eof" {
       ret false
     }
     k = k + 1
@@ -489,6 +495,8 @@ fn p_type_expr(tokens: list<any>, pos0: int, diags0: list<Diag>, file: str) -> a
         if tok_at(tokens, pos).kind == "RParen" { pos = pos + 1 }
       }
       base = { Str: ne }
+    } else if name == "bytes" {
+      base = "Bytes"
     } else if name == "path" {
       base = "Path"
     } else if name == "any" {
@@ -1056,8 +1064,17 @@ fn p_bp(tokens: list<any>, pos0: int, min_bp: int, scopes0: list<any>, diags0: l
     }
 
     // Contextual Tier 1 infix reflexes: `and` -> `&&`, `or` -> `||` (emit repair ONLY when consumed!)
+    // Adjacent `>>` (two consecutive `Gt` tokens with no gap) parses as `Shr` in expression context.
     let mut logic_reflex_to = ""
     let mut eff_info = infix_info(tk)
+    let mut consume_n = 1
+    if tk == "Gt" {
+      let nxt_tok = tok_at(tokens, pos + 1)
+      if nxt_tok.kind == "Gt" && nxt_tok.offset == cur_tok.offset + 1 {
+        eff_info = { lbp: 19, rbp: 20, op: "Shr" }
+        consume_n = 2
+      }
+    }
     if eff_info == none && allow_repairs && tk == "Ident" {
       let w = str(cur_tok.val)
       let nk = tok_at(tokens, pos + 1).kind
@@ -1080,7 +1097,7 @@ fn p_bp(tokens: list<any>, pos0: int, min_bp: int, scopes0: list<any>, diags0: l
     if logic_reflex_to != "" {
       repairs.push({ kind: "logic_reflex", file:, line: cur_tok.line, from: str(cur_tok.val), to: logic_reflex_to })
     }
-    pos = pos + 1
+    pos = pos + consume_n
     let rr = p_bp(tokens, pos, info.rbp, scopes, diags, repairs, file, allow_repairs)
     pos = rr.pos
     scopes = rr.scopes
@@ -1285,13 +1302,18 @@ fn p_prefix(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>
   }
 
   if tok.kind == "Bang" {
-    let er = p_bp(tokens, pos + 1, 19, scopes, diags, repairs, file, allow_repairs)
+    let er = p_bp(tokens, pos + 1, 27, scopes, diags, repairs, file, allow_repairs)
     ret { pos: er.pos, scopes: er.scopes, diags: er.diags, repairs: er.repairs, node: { kind: { Unary: { op: "Not", expr: er.node } }, span: sp } }
   }
 
   if tok.kind == "Minus" {
-    let er = p_bp(tokens, pos + 1, 19, scopes, diags, repairs, file, allow_repairs)
+    let er = p_bp(tokens, pos + 1, 27, scopes, diags, repairs, file, allow_repairs)
     ret { pos: er.pos, scopes: er.scopes, diags: er.diags, repairs: er.repairs, node: { kind: { Unary: { op: "Neg", expr: er.node } }, span: sp } }
+  }
+
+  if tok.kind == "Tilde" {
+    let er = p_bp(tokens, pos + 1, 27, scopes, diags, repairs, file, allow_repairs)
+    ret { pos: er.pos, scopes: er.scopes, diags: er.diags, repairs: er.repairs, node: { kind: { Unary: { op: "BitNot", expr: er.node } }, span: sp } }
   }
 
   if tok.kind == "Err" {
@@ -1463,7 +1485,7 @@ fn p_prefix(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>
         let nk = tok_at(tokens, pos + 1).kind
         if nk == "Ident" || nk == "True" || nk == "False" || nk == "LParen" || nk == "Bang" {
           repairs.push({ kind: "logic_reflex", file:, line: tok.line, from: "not", to: "!" })
-          let er = p_bp(tokens, pos + 1, 19, scopes, diags, repairs, file, allow_repairs)
+          let er = p_bp(tokens, pos + 1, 27, scopes, diags, repairs, file, allow_repairs)
           ret { pos: er.pos, scopes: er.scopes, diags: er.diags, repairs: er.repairs, node: { kind: { Unary: { op: "Not", expr: er.node } }, span: sp } }
         }
       }

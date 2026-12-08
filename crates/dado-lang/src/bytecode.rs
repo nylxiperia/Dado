@@ -126,11 +126,17 @@ pub enum Op {
     // Unary & Binary ops
     Not,
     Neg,
+    BitNot,
     Add,
     Sub,
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     Ne,
     Lt,
@@ -1296,6 +1302,7 @@ impl<'a> Compiler<'a> {
                 match op {
                     UnaryOp::Not => self.emit(Op::Not, line),
                     UnaryOp::Neg => self.emit(Op::Neg, line),
+                    UnaryOp::BitNot => self.emit(Op::BitNot, line),
                 };
             }
             ExprKind::Binary { op, left, right } => match op {
@@ -1448,6 +1455,11 @@ impl<'a> Compiler<'a> {
                         BinOp::Mul => Op::Mul,
                         BinOp::Div => Op::Div,
                         BinOp::Mod => Op::Mod,
+                        BinOp::BitAnd => Op::BitAnd,
+                        BinOp::BitOr => Op::BitOr,
+                        BinOp::BitXor => Op::BitXor,
+                        BinOp::Shl => Op::Shl,
+                        BinOp::Shr => Op::Shr,
                         _ => unreachable!(),
                     };
                     self.emit(bop, line);
@@ -2583,11 +2595,17 @@ fn optimize_chunk_liveness(
                 | Op::Slice(_)
                 | Op::Not
                 | Op::Neg
+                | Op::BitNot
                 | Op::Add
                 | Op::Sub
                 | Op::Mul
                 | Op::Div
                 | Op::Mod
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
                 | Op::Eq
                 | Op::Ne
                 | Op::Lt
@@ -2699,11 +2717,17 @@ fn optimize_chunk_liveness(
                 | Op::Slice(_)
                 | Op::Not
                 | Op::Neg
+                | Op::BitNot
                 | Op::Add
                 | Op::Sub
                 | Op::Mul
                 | Op::Div
                 | Op::Mod
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
                 | Op::Eq
                 | Op::Ne
                 | Op::Lt
@@ -3281,6 +3305,7 @@ fn short_expr_label(e: &Expr) -> String {
             let sym = match op {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "!",
+                UnaryOp::BitNot => "~",
             };
             format!("{}{}", sym, short_expr_label(expr))
         }

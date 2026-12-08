@@ -530,9 +530,54 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
       continue
     }
 
-    // Numbers
+    // Numbers (decimal, hex 0x..., binary 0b..., float)
     if is_digit(c) {
       let start = i
+      if c == "0" && i + 1 < n && (cs[i + 1] == "x" || cs[i + 1] == "X" || cs[i + 1] == "b" || cs[i + 1] == "B") {
+        let is_hex = cs[i + 1] == "x" || cs[i + 1] == "X"
+        let base = if is_hex { 16 } else { 2 }
+        i = i + 2
+        let mut digits_seen = 0
+        let mut acc = 0
+        let mut bad = false
+        let mut overflow = false
+        while i < n && is_alnum(cs[i]) {
+          let ch = cs[i]
+          if ch != "_" {
+            let d = if is_hex {
+              hex_digit(ch)
+            } else if ch == "0" {
+              0
+            } else if ch == "1" {
+              1
+            } else {
+              -1
+            }
+            if d < 0 {
+              bad = true
+            } else {
+              digits_seen = digits_seen + 1
+              let max_acc = (9223372036854775807 - d) / base
+              if acc > max_acc {
+                overflow = true
+              } else {
+                acc = acc * base + d
+              }
+            }
+          }
+          i = i + 1
+        }
+        let nlen = i - start
+        off = off + nlen
+        col = col + nlen
+        let raw = txt.slice(text: src, start:, end: i)
+        if bad || overflow || digits_seen == 0 {
+          diags.push({ code: "LEX002", file:, line:, col: start_col, offset: start_off, len: nlen, msg: f"invalid integer literal '{raw}'" })
+        } else {
+          tokens.push({ kind: "Int", val: acc, line:, col: start_col, offset: start_off, len: nlen })
+        }
+        continue
+      }
       let mut is_flt = false
       while i < n && is_digit(cs[i]) {
         i = i + 1
@@ -602,6 +647,7 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
         "??" => "QuestionQ",
         "!?" => "BangQ",
         ".." => "DotDot",
+        "<<" => "Shl",
         _ => ""
       }
       if tk != "" {
@@ -635,6 +681,9 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
       "!" => "Bang",
       "?" => "Question",
       "|" => "Bar",
+      "&" => "Amp",
+      "^" => "Caret",
+      "~" => "Tilde",
       _ => ""
     }
     if ok1 != "" {

@@ -333,7 +333,7 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
       let f = str(m.file)
       for t in m.types {
         if t.name == unit {
-          if t.ty != none && t.ty != "Float" && t.ty != "Bool" && t.ty != "Path" && t.ty != "Any" {
+          if t.ty != none && t.ty != "Float" && t.ty != "Bool" && t.ty != "Bytes" && t.ty != "Path" && t.ty != "Any" {
             let ks = keys(t.ty)
             if ks.len > 0 && ks[0] == "TaggedEnum" {
               for vr in t.ty["TaggedEnum"] {
@@ -427,7 +427,7 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
 // ---------------- Find-All-References (`dado refs`) ----------------
 
 fn collect_type_refs(ty: any, sym: str, file: str, line: int, ctx: str) -> list<RefHit> {
-  if ty == none || ty == "Float" || ty == "Bool" || ty == "Path" || ty == "Any" { ret [] }
+  if ty == none || ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" || ty == "Any" { ret [] }
   let ks = keys(ty)
   if ks.len == 0 { ret [] }
   let tag = ks[0]
@@ -858,6 +858,8 @@ fn lookup_std_op_spec(pack: str, op: str) -> any {
     if op == "mkdir" { ret mk_op_spec(full, "fs.write", "write", ["path"], [], "path", true, "fs.mkdir(path: path) -> bool!") }
     if op == "move" { ret mk_op_spec(full, "fs.write", "write", ["from", "to"], [], none, true, "fs.move(from: path, to: path) -> bool!") }
     if op == "del" { ret mk_op_spec(full, "fs.del", "destructive", ["path"], [], "path", true, "fs.del(path: path) -> bool!") }
+    if op == "read_bytes" { ret mk_op_spec(full, "fs.read", "read", ["path"], [], "path", true, "fs.read_bytes(path: path) -> bytes!") }
+    if op == "write_bytes" { ret mk_op_spec(full, "fs.write", "write", ["path", "data"], [], none, true, "fs.write_bytes(path: path, data: bytes) -> {path: path, bytes: int}!") }
   }
   if pack == "txt" {
     if op == "contains" { ret mk_op_spec(full, none, "pure", ["text", "sub"], [], "text", false, "txt.contains(text: str, sub: str) -> bool") }
@@ -888,6 +890,24 @@ fn lookup_std_op_spec(pack: str, op: str) -> any {
     if op == "from_csv" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", true, "data.from_csv(text: str) -> list<record>!") }
     if op == "to_csv" { ret mk_op_spec(full, none, "pure", ["rows"], [], "rows", true, "data.to_csv(rows: list<record>) -> str!") }
     if op == "hash" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "data.hash(text: str) -> str") }
+  }
+  if pack == "bytes" {
+    if op == "empty" { ret mk_op_spec(full, none, "pure", [], [], none, false, "bytes.empty() -> bytes") }
+    if op == "alloc" { ret mk_op_spec(full, none, "pure", ["len"], [], "len", true, "bytes.alloc(len: int) -> bytes!") }
+    if op == "from_str" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "bytes.from_str(text: str) -> bytes") }
+    if op == "to_str" { ret mk_op_spec(full, none, "pure", ["data"], [], "data", true, "bytes.to_str(data: bytes) -> str!") }
+    if op == "from_list" { ret mk_op_spec(full, none, "pure", ["items"], [], "items", true, "bytes.from_list(items: list<int>) -> bytes!") }
+    if op == "to_list" { ret mk_op_spec(full, none, "pure", ["data"], [], "data", false, "bytes.to_list(data: bytes) -> list<int>") }
+    if op == "from_hex" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", true, "bytes.from_hex(text: str) -> bytes!") }
+    if op == "to_hex" { ret mk_op_spec(full, none, "pure", ["data"], [], "data", false, "bytes.to_hex(data: bytes) -> str") }
+    if op == "from_base64" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", true, "bytes.from_base64(text: str) -> bytes!") }
+    if op == "to_base64" { ret mk_op_spec(full, none, "pure", ["data"], [], "data", false, "bytes.to_base64(data: bytes) -> str") }
+    if op == "slice" { ret mk_op_spec(full, none, "pure", ["data", "start"], ["end"], "data", false, "bytes.slice(data: bytes, start: int, end?: int) -> bytes") }
+    if op == "concat" { ret mk_op_spec(full, none, "pure", ["items"], [], "items", false, "bytes.concat(items: list<bytes>) -> bytes") }
+    if op == "index_of" { ret mk_op_spec(full, none, "pure", ["data", "sub"], [], "data", false, "bytes.index_of(data: bytes, sub: bytes) -> int") }
+    if op == "hash" { ret mk_op_spec(full, none, "pure", ["data"], [], "data", false, "bytes.hash(data: bytes) -> str") }
+    if op == "read_int" { ret mk_op_spec(full, none, "pure", ["data", "offset", "width"], ["signed", "endian"], "data", true, "bytes.read_int(data: bytes, offset: int, width: int, signed?: bool, endian?: str) -> int!") }
+    if op == "from_int" { ret mk_op_spec(full, none, "pure", ["value", "width"], ["endian"], "value", true, "bytes.from_int(value: int, width: int, endian?: str) -> bytes!") }
   }
   if pack == "exec" && op == "run" {
     ret mk_op_spec(full, "exec", "exec", ["bin", "args"], ["cwd", "timeout_ms", "env"], none, true, "exec.run(bin: str, args: list<str>, cwd?: path, timeout_ms?: int, env?: map<str,str>) -> {code: int, stdout: str, stderr: str}!")

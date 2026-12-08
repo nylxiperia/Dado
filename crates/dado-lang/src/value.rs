@@ -26,6 +26,333 @@ pub struct VariantData {
     pub payload: Option<Value>,
 }
 
+const B64_ENCODE_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Zero-dependency RFC 4648 standard Base64 encoder (with `=` padding).
+pub fn base64_encode(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let out_len = ((input.len() + 2) / 3) * 4;
+    let mut out = Vec::with_capacity(out_len);
+    let mut i = 0usize;
+    while i + 3 <= input.len() {
+        let b0 = input[i];
+        let b1 = input[i + 1];
+        let b2 = input[i + 2];
+        out.push(B64_ENCODE_TABLE[(b0 >> 2) as usize]);
+        out.push(B64_ENCODE_TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize]);
+        out.push(B64_ENCODE_TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize]);
+        out.push(B64_ENCODE_TABLE[(b2 & 0x3f) as usize]);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let b0 = input[i];
+            out.push(B64_ENCODE_TABLE[(b0 >> 2) as usize]);
+            out.push(B64_ENCODE_TABLE[((b0 & 0x03) << 4) as usize]);
+            out.push(b'=');
+            out.push(b'=');
+        }
+        2 => {
+            let b0 = input[i];
+            let b1 = input[i + 1];
+            out.push(B64_ENCODE_TABLE[(b0 >> 2) as usize]);
+            out.push(B64_ENCODE_TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize]);
+            out.push(B64_ENCODE_TABLE[((b1 & 0x0f) << 2) as usize]);
+            out.push(b'=');
+        }
+        _ => {}
+    }
+    // SAFETY: every byte pushed is ASCII from `B64_ENCODE_TABLE` or `b'='`.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+#[inline]
+fn b64_val(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Strict zero-dependency RFC 4648 standard Base64 decoder.
+/// Rejects whitespace, non-standard alphabet characters, invalid length, misplaced padding,
+/// and non-zero canonical padding bits.
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(format!(
+            "invalid base64 length {} (must be a multiple of 4)",
+            bytes.len()
+        ));
+    }
+    let chunks = bytes.len() / 4;
+    let mut out = Vec::with_capacity(chunks * 3);
+    for chunk_idx in 0..chunks {
+        let base = chunk_idx * 4;
+        let c0 = bytes[base];
+        let c1 = bytes[base + 1];
+        let c2 = bytes[base + 2];
+        let c3 = bytes[base + 3];
+        let is_last = chunk_idx + 1 == chunks;
+
+        let Some(v0) = b64_val(c0) else {
+            return Err(format!("invalid base64 character at offset {}", base));
+        };
+        let Some(v1) = b64_val(c1) else {
+            return Err(format!("invalid base64 character at offset {}", base + 1));
+        };
+
+        if c2 == b'=' {
+            if !is_last || c3 != b'=' {
+                return Err(format!("invalid base64 padding at offset {}", base + 2));
+            }
+            if (v1 & 0x0f) != 0 {
+                return Err("non-canonical base64 padding bits".into());
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        } else if c3 == b'=' {
+            if !is_last {
+                return Err(format!("invalid base64 padding at offset {}", base + 3));
+            }
+            let Some(v2) = b64_val(c2) else {
+                return Err(format!("invalid base64 character at offset {}", base + 2));
+            };
+            if (v2 & 0x03) != 0 {
+                return Err("non-canonical base64 padding bits".into());
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        } else {
+            let Some(v2) = b64_val(c2) else {
+                return Err(format!("invalid base64 character at offset {}", base + 2));
+            };
+            let Some(v3) = b64_val(c3) else {
+                return Err(format!("invalid base64 character at offset {}", base + 3));
+            };
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            out.push((v2 << 6) | v3);
+        }
+    }
+    Ok(out)
+}
+
+/// Zero-copy sliceable byte buffer view with Perceus `rc == 1` in-place mutation support.
+/// Invariant: `start.checked_add(len) <= Some(buf.len())`.
+#[derive(Debug, Clone)]
+pub struct BytesView {
+    pub buf: Rc<Vec<u8>>,
+    pub start: usize,
+    pub len: usize,
+}
+
+impl BytesView {
+    #[inline]
+    pub fn empty() -> Self {
+        Self {
+            buf: Rc::new(Vec::new()),
+            start: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn from_vec(v: Vec<u8>) -> Self {
+        let len = v.len();
+        Self {
+            buf: Rc::new(v),
+            start: 0,
+            len,
+        }
+    }
+
+    #[inline]
+    pub fn from_slice(s: &[u8]) -> Self {
+        Self::from_vec(s.to_vec())
+    }
+
+    #[inline]
+    pub fn from_raw_parts(buf: Rc<Vec<u8>>, start: usize, len: usize) -> Self {
+        assert!(
+            start.checked_add(len).is_some_and(|end| end <= buf.len()),
+            "BytesView out of bounds: start={}, len={}, buf_len={}",
+            start,
+            len,
+            buf.len()
+        );
+        Self { buf, start, len }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[self.start..self.start + self.len]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// O(1) zero-copy bounds-clamped view slice sharing the underlying `Rc<Vec<u8>>`.
+    #[inline]
+    pub fn slice_view(&self, start: usize, end: usize) -> BytesView {
+        let s = start.min(self.len);
+        let e = end.clamp(s, self.len);
+        BytesView {
+            buf: Rc::clone(&self.buf),
+            start: self.start + s,
+            len: e - s,
+        }
+    }
+
+    /// O(1) zero-copy bounds-clamped slice matching Dado list slicing semantics.
+    #[inline]
+    pub fn slice_i64(&self, start_opt: Option<i64>, end_opt: Option<i64>) -> BytesView {
+        let len_i = self.len as i64;
+        let s = start_opt.unwrap_or(0).clamp(0, len_i) as usize;
+        let e = end_opt.unwrap_or(len_i).clamp(s as i64, len_i) as usize;
+        self.slice_view(s, e)
+    }
+}
+
+impl PartialEq for BytesView {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for BytesView {}
+
+impl PartialOrd for BytesView {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BytesView {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+/// Perceus `rc == 1` in-place byte write; COW copies only `[start..start+len]` when shared.
+#[inline]
+pub fn bytes_set_in_place(rc_view: &mut Rc<BytesView>, idx: usize, byte: u8) {
+    debug_assert!(idx < rc_view.len);
+    if let Some(view) = Rc::get_mut(rc_view) {
+        if let Some(buf) = Rc::get_mut(&mut view.buf) {
+            buf[view.start + idx] = byte;
+            return;
+        }
+        let mut owned = view.as_slice().to_vec();
+        owned[idx] = byte;
+        view.buf = Rc::new(owned);
+        view.start = 0;
+        return;
+    }
+    let mut owned = rc_view.as_slice().to_vec();
+    owned[idx] = byte;
+    *rc_view = Rc::new(BytesView::from_vec(owned));
+}
+
+/// Perceus `rc == 1` in-place byte push when view & buffer are uniquely owned at buffer tail;
+/// COW copies only `[start..start+len]` otherwise.
+#[inline]
+pub fn bytes_push_in_place(rc_view: &mut Rc<BytesView>, byte: u8) {
+    if let Some(view) = Rc::get_mut(rc_view) {
+        let at_tail =
+            Rc::strong_count(&view.buf) == 1 && view.start + view.len == view.buf.len();
+        if at_tail {
+            if let Some(buf) = Rc::get_mut(&mut view.buf) {
+                buf.push(byte);
+                view.len += 1;
+                return;
+            }
+        }
+        let mut owned = Vec::with_capacity(view.len + 1);
+        owned.extend_from_slice(view.as_slice());
+        owned.push(byte);
+        view.len = owned.len();
+        view.buf = Rc::new(owned);
+        view.start = 0;
+        return;
+    }
+    let mut owned = Vec::with_capacity(rc_view.len + 1);
+    owned.extend_from_slice(rc_view.as_slice());
+    owned.push(byte);
+    *rc_view = Rc::new(BytesView::from_vec(owned));
+}
+
+/// Perceus zero-copy byte pop: shrinks `len` in place when `rc == 1` (and pops `buf` when
+/// `buf.rc == 1` at tail); creates an O(1) narrowed view when shared.
+#[inline]
+pub fn bytes_pop_in_place(rc_view: &mut Rc<BytesView>) -> Option<u8> {
+    if rc_view.len == 0 {
+        return None;
+    }
+    let byte = rc_view.as_slice()[rc_view.len - 1];
+    if let Some(view) = Rc::get_mut(rc_view) {
+        let at_tail =
+            Rc::strong_count(&view.buf) == 1 && view.start + view.len == view.buf.len();
+        view.len -= 1;
+        if at_tail {
+            if let Some(buf) = Rc::get_mut(&mut view.buf) {
+                buf.pop();
+            }
+        }
+        return Some(byte);
+    }
+    let narrowed = BytesView {
+        buf: Rc::clone(&rc_view.buf),
+        start: rc_view.start,
+        len: rc_view.len - 1,
+    };
+    *rc_view = Rc::new(narrowed);
+    Some(byte)
+}
+
+/// Perceus-aware `bytes + bytes`: extends `a` in place when uniquely owned at buffer tail.
+#[inline]
+pub fn bytes_concat(mut a: Rc<BytesView>, b: Rc<BytesView>) -> Rc<BytesView> {
+    if b.is_empty() {
+        return a;
+    }
+    if a.is_empty() {
+        return b;
+    }
+    if let Some(va) = Rc::get_mut(&mut a) {
+        if Rc::strong_count(&va.buf) == 1 && va.start + va.len == va.buf.len() {
+            if let Some(buf) = Rc::get_mut(&mut va.buf) {
+                buf.extend_from_slice(b.as_slice());
+                va.len += b.len;
+                return a;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(a.len + b.len);
+    out.extend_from_slice(a.as_slice());
+    out.extend_from_slice(b.as_slice());
+    Rc::new(BytesView::from_vec(out))
+}
+
 /// Compact sorted record storage:
 /// - `Inline4`: single-allocation fast path for 0..=4 field literals (zero inner `Vec` alloc!).
 /// - `Shaped`: flat `Vec<Value>` sharing a compile-time sorted key table (`Rc<[Rc<str>]>`).
@@ -329,6 +656,7 @@ pub enum Value {
     Float(f64),
     Bool(bool),
     Str(Rc<str>),
+    Bytes(Rc<BytesView>),
     Path(Rc<str>),
     None,
     List(Rc<Vec<Value>>),
@@ -337,6 +665,13 @@ pub enum Value {
     Err(Box<ErrData>),
     Variant(Rc<VariantData>),
     Closure(Rc<ClosureData>),
+}
+
+impl PartialEq for Value {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.eq_val(other)
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<Value>() <= 24);
@@ -413,6 +748,33 @@ impl Value {
     }
 
     #[inline]
+    pub fn bytes(v: Vec<u8>) -> Self {
+        Value::Bytes(Rc::new(BytesView::from_vec(v)))
+    }
+
+    #[inline]
+    pub fn bytes_view(v: BytesView) -> Self {
+        Value::Bytes(Rc::new(v))
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> Option<&BytesView> {
+        match self {
+            Value::Bytes(b) => Some(b.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub fn to_display_string(&self) -> String {
+        match self {
+            Value::Str(s) | Value::Path(s) => s.to_string(),
+            Value::Bytes(b) => base64_encode(b.as_slice()),
+            Value::None => "none".into(),
+            other => other.to_json().to_string(),
+        }
+    }
+
+    #[inline]
     pub fn record(m: BTreeMap<String, Value>) -> Self {
         Value::Record(Rc::new(RecordMap::from_btree_string(m)))
     }
@@ -454,6 +816,7 @@ impl Value {
             Value::Float(_) => "float",
             Value::Bool(_) => "bool",
             Value::Str(_) => "str",
+            Value::Bytes(_) => "bytes",
             Value::Path(_) => "path",
             Value::None => "none",
             Value::List(_) => "list",
@@ -506,6 +869,7 @@ impl Value {
                 .unwrap_or(JsonValue::Null),
             Value::Bool(b) => JsonValue::from(*b),
             Value::Str(s) | Value::Path(s) => JsonValue::from(s.as_ref()),
+            Value::Bytes(b) => JsonValue::from(base64_encode(b.as_slice())),
             Value::None => JsonValue::Null,
             Value::List(xs) => JsonValue::Array(xs.iter().map(|x| x.to_json()).collect()),
             Value::Record(m) => {
@@ -570,6 +934,14 @@ impl Value {
                     JsonValue::from(k)
                 }
             }
+            Value::Bytes(b) => {
+                let sl = b.as_slice();
+                if sl.len() <= 60 {
+                    JsonValue::from(base64_encode(sl))
+                } else {
+                    JsonValue::from(format!("{}...({} bytes)", base64_encode(&sl[..48]), sl.len()))
+                }
+            }
             Value::List(xs) => {
                 let sample: Vec<JsonValue> = xs.iter().take(3).map(|x| x.compact_summary()).collect();
                 if xs.len() > 3 {
@@ -623,6 +995,9 @@ impl Value {
             (Value::Str(a) | Value::Path(a), Value::Str(b) | Value::Path(b)) => {
                 Rc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
             }
+            (Value::Bytes(a), Value::Bytes(b)) => {
+                Rc::ptr_eq(a, b) || a.as_slice() == b.as_slice()
+            }
             (Value::None, Value::None) => true,
             (Value::List(a), Value::List(b)) => {
                 Rc::ptr_eq(a, b)
@@ -661,6 +1036,7 @@ impl Serialize for Value {
             }
             Value::Bool(b) => serializer.serialize_bool(*b),
             Value::Str(s) | Value::Path(s) => serializer.serialize_str(s.as_ref()),
+            Value::Bytes(b) => serializer.serialize_str(&base64_encode(b.as_slice())),
             Value::None => serializer.serialize_unit(),
             Value::List(xs) => {
                 let mut seq = serializer.serialize_seq(Some(xs.len()))?;
@@ -876,6 +1252,18 @@ fn validate_impl<'a, const COERCE: bool>(
             }
             _ => Err(format!(
                 "{}: expected str, got {}",
+                path.format_path(),
+                val.type_name()
+            )),
+        },
+        TypeExpr::Bytes => match val {
+            Value::Bytes(_) => Ok(None),
+            Value::Str(s) if COERCE => match base64_decode(s.as_ref()) {
+                Ok(decoded) => Ok(Some(Value::bytes(decoded))),
+                Err(e) => Err(format!("{}: invalid base64 for bytes: {}", path.format_path(), e)),
+            },
+            _ => Err(format!(
+                "{}: expected bytes, got {}",
                 path.format_path(),
                 val.type_name()
             )),
@@ -1232,6 +1620,7 @@ fn validate_record_vals<const COERCE: bool>(
                     TypeExpr::Any => true,
                     TypeExpr::Int(None) => matches!(v, Value::Int(_)),
                     TypeExpr::Str(false) => matches!(v, Value::Str(_) | Value::Path(_)),
+                    TypeExpr::Bytes => matches!(v, Value::Bytes(_)),
                     TypeExpr::Bool => matches!(v, Value::Bool(_)),
                     TypeExpr::Path => matches!(v, Value::Path(_) | Value::Str(_)),
                     TypeExpr::Float => matches!(v, Value::Float(_) | Value::Int(_)),
@@ -1243,6 +1632,7 @@ fn validate_record_vals<const COERCE: bool>(
                         {
                             true
                         }
+                        Value::Bytes(_) if matches!(inner.as_ref(), TypeExpr::Bytes) => true,
                         Value::Bool(_) if matches!(inner.as_ref(), TypeExpr::Bool) => true,
                         _ => false,
                     },
@@ -1280,4 +1670,232 @@ fn validate_record_vals<const COERCE: bool>(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{
+        BinOp, Block, Expr, ExprKind, FnDecl, Module, TypeExpr, UnaryOp, decode_bootstrap_bin,
+        encode_bootstrap_bin,
+    };
+    use crate::diag::Span;
+
+    #[test]
+    fn test_base64_rfc4648_vectors_and_strict_rejects() {
+        let vectors: &[(&[u8], &str)] = &[
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0x00, 0x01, 0x02, 0xfd, 0xfe, 0xff], "AAEC/f7/"),
+        ];
+        for (raw, expected) in vectors {
+            assert_eq!(base64_encode(raw), *expected);
+            assert_eq!(base64_decode(expected).unwrap(), *raw);
+        }
+
+        // Strict rejections
+        for bad in [
+            "A",
+            "AB",
+            "ABC",
+            "====",
+            "A===",
+            "AB=C",
+            "AA==AAAA",
+            "AB==",     // non-zero 4-bit padding
+            "AAB=",     // non-zero 2-bit padding
+            "SGVs bG8=", // whitespace
+            "SGVs-G8=", // URL-safe char
+            "SGVs_G8=", // URL-safe char
+            "SGVs!G8=", // illegal char
+            "Zm9v\n",
+        ] {
+            assert!(
+                base64_decode(bad).is_err(),
+                "expected base64_decode({:?}) to fail",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_bytes_view_zero_copy_and_perceus_in_place_vs_cow() {
+        let orig = Rc::new(BytesView::from_vec(vec![10, 20, 30, 40, 50, 60]));
+        let s1 = Rc::new(orig.slice_view(1, 5));
+        let s2 = Rc::new(s1.slice_view(1, 3));
+        assert!(Rc::ptr_eq(&orig.buf, &s1.buf));
+        assert!(Rc::ptr_eq(&orig.buf, &s2.buf));
+        assert_eq!(s1.as_slice(), &[20, 30, 40, 50]);
+        assert_eq!(s2.as_slice(), &[30, 40]);
+
+        // Perceus rc == 1 in-place set
+        let mut unique = Rc::new(BytesView::from_vec(vec![1, 2, 3]));
+        let buf_ptr_before = unique.buf.as_ptr();
+        let rc_buf_before = Rc::clone(&unique.buf);
+        drop(rc_buf_before);
+        bytes_set_in_place(&mut unique, 1, 99);
+        assert_eq!(unique.as_slice(), &[1, 99, 3]);
+        assert_eq!(unique.buf.as_ptr(), buf_ptr_before);
+
+        // Shared backing buffer COW on set (only copies visible slice)
+        let mut s1_mut = s1;
+        bytes_set_in_place(&mut s1_mut, 0, 77);
+        assert_eq!(s1_mut.as_slice(), &[77, 30, 40, 50]);
+        assert_eq!(s1_mut.start, 0);
+        assert_eq!(s1_mut.buf.len(), 4);
+        assert_eq!(orig.as_slice(), &[10, 20, 30, 40, 50, 60]);
+        assert!(!Rc::ptr_eq(&orig.buf, &s1_mut.buf));
+
+        // Perceus rc == 1 in-place push at tail
+        let mut grow = Rc::new(BytesView::from_vec(Vec::with_capacity(8)));
+        let grow_buf_ptr = grow.buf.as_ptr();
+        bytes_push_in_place(&mut grow, 5);
+        bytes_push_in_place(&mut grow, 6);
+        assert_eq!(grow.as_slice(), &[5, 6]);
+        assert_eq!(grow.buf.as_ptr(), grow_buf_ptr);
+
+        // Shared push triggers COW without mutating snapshot
+        let snap = Rc::clone(&grow);
+        bytes_push_in_place(&mut grow, 7);
+        assert_eq!(grow.as_slice(), &[5, 6, 7]);
+        assert_eq!(snap.as_slice(), &[5, 6]);
+
+        // Perceus rc == 1 pop shrinks in-place
+        let mut popper = Rc::new(BytesView::from_vec(vec![11, 22, 33]));
+        let pop_ptr = popper.buf.as_ptr();
+        assert_eq!(bytes_pop_in_place(&mut popper), Some(33));
+        assert_eq!(popper.as_slice(), &[11, 22]);
+        assert_eq!(popper.buf.as_ptr(), pop_ptr);
+        assert_eq!(popper.buf.len(), 2);
+
+        // Shared pop is O(1) zero-copy on backing buffer
+        let pop_snap = Rc::clone(&popper);
+        assert_eq!(bytes_pop_in_place(&mut popper), Some(22));
+        assert_eq!(popper.as_slice(), &[11]);
+        assert_eq!(pop_snap.as_slice(), &[11, 22]);
+        assert!(Rc::ptr_eq(&popper.buf, &pop_snap.buf));
+
+        // Concat in-place when unique at tail
+        let mut lhs = Rc::new(BytesView::from_vec(Vec::with_capacity(8)));
+        bytes_push_in_place(&mut lhs, 1);
+        let lhs_ptr = lhs.buf.as_ptr();
+        let rhs = Rc::new(BytesView::from_vec(vec![2, 3]));
+        let combined = bytes_concat(lhs, rhs);
+        assert_eq!(combined.as_slice(), &[1, 2, 3]);
+        assert_eq!(combined.buf.as_ptr(), lhs_ptr);
+    }
+
+    #[test]
+    fn test_bytes_value_serde_eq_ord_and_coercion() {
+        let a = Value::bytes(b"Hello".to_vec());
+        let b = Value::bytes_view(BytesView::from_vec(b"xxHelloyy".to_vec()).slice_view(2, 7));
+        assert_eq!(a, b);
+        assert_ne!(a, Value::str("SGVsbG8="));
+        assert_eq!(a.to_display_string(), "SGVsbG8=");
+        assert_eq!(serde_json::to_string(&a).unwrap(), "\"SGVsbG8=\"");
+        assert_eq!(a.to_json(), JsonValue::String("SGVsbG8=".into()));
+
+        // Unsigned lexicographical ordering
+        let lo = BytesView::from_vec(vec![0x00, 0x7f]);
+        let hi = BytesView::from_vec(vec![0x00, 0x80]);
+        assert!(lo < hi);
+
+        let types = BTreeMap::new();
+        assert!(validate_value(&a, &TypeExpr::Bytes, &types, "x").is_ok());
+        assert!(validate_value(&Value::str("SGVsbG8="), &TypeExpr::Bytes, &types, "x").is_err());
+
+        let coerced =
+            validate_and_coerce_value(Value::str("SGVsbG8="), &TypeExpr::Bytes, &types, "x")
+                .unwrap();
+        assert_eq!(coerced, a);
+        assert!(
+            validate_and_coerce_value(Value::str("not!!b64"), &TypeExpr::Bytes, &types, "x")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_ast_serde_and_bin_codec_v011() {
+        assert_eq!(TypeExpr::Bytes.display_compact(), "bytes");
+        assert_eq!(serde_json::to_string(&TypeExpr::Bytes).unwrap(), "\"Bytes\"");
+        assert_eq!(serde_json::to_string(&UnaryOp::BitNot).unwrap(), "\"BitNot\"");
+        for (op, expected) in [
+            (BinOp::BitAnd, "\"BitAnd\""),
+            (BinOp::BitOr, "\"BitOr\""),
+            (BinOp::BitXor, "\"BitXor\""),
+            (BinOp::Shl, "\"Shl\""),
+            (BinOp::Shr, "\"Shr\""),
+        ] {
+            assert_eq!(serde_json::to_string(&op).unwrap(), expected);
+        }
+
+        let sp = Span::default();
+        let expr = Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::BitOr,
+                left: Box::new(Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Shl,
+                        left: Box::new(Expr {
+                            kind: ExprKind::Unary {
+                                op: UnaryOp::BitNot,
+                                expr: Box::new(Expr { kind: ExprKind::Int(1), span: sp }),
+                            },
+                            span: sp,
+                        }),
+                        right: Box::new(Expr { kind: ExprKind::Int(2), span: sp }),
+                    },
+                    span: sp,
+                }),
+                right: Box::new(Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::BitXor,
+                        left: Box::new(Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::BitAnd,
+                                left: Box::new(Expr { kind: ExprKind::Int(7), span: sp }),
+                                right: Box::new(Expr { kind: ExprKind::Int(3), span: sp }),
+                            },
+                            span: sp,
+                        }),
+                        right: Box::new(Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Shr,
+                                left: Box::new(Expr { kind: ExprKind::Int(8), span: sp }),
+                                right: Box::new(Expr { kind: ExprKind::Int(1), span: sp }),
+                            },
+                            span: sp,
+                        }),
+                    },
+                    span: sp,
+                }),
+            },
+            span: sp,
+        };
+        let m = Module {
+            file: "test.dado".into(),
+            uses: vec![],
+            types: vec![],
+            fns: vec![FnDecl {
+                name: "f".into(),
+                params: vec![("b".into(), TypeExpr::Bytes)],
+                ret_ty: Some(TypeExpr::Int(None)),
+                body: Block { stmts: vec![], tail: Some(Box::new(expr)), span: sp },
+                span: sp,
+            }],
+            cells: vec![],
+            wires: vec![],
+        };
+        let mut mods = BTreeMap::new();
+        mods.insert("test.dado".into(), m);
+        let blob = encode_bootstrap_bin("test.dado", &mods);
+        let (entry, decoded) = decode_bootstrap_bin(&blob).unwrap();
+        assert_eq!(entry, "test.dado");
+        assert_eq!(decoded["test.dado"].fns[0].params[0].1, TypeExpr::Bytes);
+    }
 }

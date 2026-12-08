@@ -47,6 +47,7 @@ pub enum TypeExpr {
     Float,
     Bool,
     Str(bool), // true = non_empty
+    Bytes,
     Path,
     Any,
     Enum(Vec<String>),
@@ -68,6 +69,7 @@ impl TypeExpr {
             TypeExpr::Bool => "bool".into(),
             TypeExpr::Str(true) => "str(non_empty)".into(),
             TypeExpr::Str(false) => "str".into(),
+            TypeExpr::Bytes => "bytes".into(),
             TypeExpr::Path => "path".into(),
             TypeExpr::Any => "any".into(),
             TypeExpr::Enum(vs) => format!(
@@ -242,12 +244,17 @@ pub struct CallArg {
 pub enum BinOp {
     Or,
     And,
+    BitOr,
+    BitXor,
+    BitAnd,
     Eq,
     Ne,
     Lt,
     Le,
     Gt,
     Ge,
+    Shl,
+    Shr,
     Add,
     Sub,
     Mul,
@@ -263,12 +270,17 @@ impl BinOp {
         match self {
             BinOp::Or => "||",
             BinOp::And => "&&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::BitAnd => "&",
             BinOp::Eq => "==",
             BinOp::Ne => "!=",
             BinOp::Lt => "<",
             BinOp::Le => "<=",
             BinOp::Gt => ">",
             BinOp::Ge => ">=",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
             BinOp::Add => "+",
             BinOp::Sub => "-",
             BinOp::Mul => "*",
@@ -285,6 +297,7 @@ impl BinOp {
 pub enum UnaryOp {
     Not,
     Neg,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,7 +427,7 @@ pub enum ExprKind {
 // into a fast-loading embedded binary snapshot (`OUT_DIR/bootstrap.ast.bin`).
 // ============================================================================
 
-const BIN_AST_MAGIC: &[u8; 8] = b"DADOAST1";
+const BIN_AST_MAGIC: &[u8; 8] = b"DADOAST2";
 
 struct BinWriter {
     buf: Vec<u8>,
@@ -568,6 +581,7 @@ impl BinWriter {
                 self.write_u8(13);
                 self.write_type_expr(inner);
             }
+            TypeExpr::Bytes => self.write_u8(14),
         }
     }
 
@@ -753,6 +767,7 @@ impl BinWriter {
                 self.write_u8(match op {
                     UnaryOp::Not => 0,
                     UnaryOp::Neg => 1,
+                    UnaryOp::BitNot => 2,
                 });
                 self.write_expr(expr);
             }
@@ -775,6 +790,11 @@ impl BinWriter {
                     BinOp::Coalesce => 13,
                     BinOp::ErrFallback => 14,
                     BinOp::Pipe => 15,
+                    BinOp::BitAnd => 16,
+                    BinOp::BitOr => 17,
+                    BinOp::BitXor => 18,
+                    BinOp::Shl => 19,
+                    BinOp::Shr => 20,
                 });
                 self.write_expr(left);
                 self.write_expr(right);
@@ -1134,6 +1154,7 @@ impl<'a> BinReader<'a> {
             11 => Ok(TypeExpr::Named(self.read_str()?)),
             12 => Ok(TypeExpr::Optional(Box::new(self.read_type_expr()?))),
             13 => Ok(TypeExpr::Fallible(Box::new(self.read_type_expr()?))),
+            14 => Ok(TypeExpr::Bytes),
             t => Err(format!("invalid TypeExpr tag {} in binary AST", t)),
         }
     }
@@ -1282,6 +1303,7 @@ impl<'a> BinReader<'a> {
                 let op = match self.read_u8()? {
                     0 => UnaryOp::Not,
                     1 => UnaryOp::Neg,
+                    2 => UnaryOp::BitNot,
                     t => return Err(format!("invalid UnaryOp tag {}", t)),
                 };
                 ExprKind::Unary {
@@ -1307,6 +1329,11 @@ impl<'a> BinReader<'a> {
                     13 => BinOp::Coalesce,
                     14 => BinOp::ErrFallback,
                     15 => BinOp::Pipe,
+                    16 => BinOp::BitAnd,
+                    17 => BinOp::BitOr,
+                    18 => BinOp::BitXor,
+                    19 => BinOp::Shl,
+                    20 => BinOp::Shr,
                     t => return Err(format!("invalid BinOp tag {}", t)),
                 };
                 ExprKind::Binary {

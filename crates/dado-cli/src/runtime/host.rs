@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use dado_lang::abi::{CapabilityHost, CapabilityRegistry, EffectTag, OpSpec};
-use dado_lang::value::Value;
+use dado_lang::value::{BytesView, Value, base64_decode, base64_encode};
 use globset::Glob;
 use regex::Regex;
 use serde_json::Value as JsonValue;
@@ -15,7 +15,7 @@ use walkdir::WalkDir;
 pub fn builtin_packs() -> &'static [String] {
     static PACKS: OnceLock<Vec<String>> = OnceLock::new();
     PACKS.get_or_init(|| {
-        ["fs", "txt", "data", "exec", "path", "env", "time"]
+        ["fs", "txt", "data", "bytes", "exec", "path", "env", "time"]
             .iter()
             .map(|s| (*s).to_string())
             .collect()
@@ -26,7 +26,7 @@ pub fn builtin_ops() -> &'static [OpSpec] {
     static OPS: OnceLock<Vec<OpSpec>> = OnceLock::new();
     OPS.get_or_init(|| {
         vec![
-            // fs (9)
+            // fs (11: 0..=10)
             OpSpec::new("fs", "find", Some("fs.read"), EffectTag::Read, &["dir", "glob"], &["exclude_dirs"], Some("dir"), true, "fs.find(dir: path, glob: str, exclude_dirs?: list<str>) -> list<path>!"),
             OpSpec::new("fs", "read", Some("fs.read"), EffectTag::Read, &["path"], &[], Some("path"), true, "fs.read(path: path) -> str!"),
             OpSpec::new("fs", "exists", Some("fs.read"), EffectTag::Read, &["path"], &[], Some("path"), false, "fs.exists(path: path) -> bool"),
@@ -36,8 +36,10 @@ pub fn builtin_ops() -> &'static [OpSpec] {
             OpSpec::new("fs", "mkdir", Some("fs.write"), EffectTag::Write, &["path"], &[], Some("path"), true, "fs.mkdir(path: path) -> bool!"),
             OpSpec::new("fs", "move", Some("fs.write"), EffectTag::Write, &["from", "to"], &[], None, true, "fs.move(from: path, to: path) -> bool!"),
             OpSpec::new("fs", "del", Some("fs.del"), EffectTag::Destructive, &["path"], &[], Some("path"), true, "fs.del(path: path) -> bool!"),
+            OpSpec::new("fs", "read_bytes", Some("fs.read"), EffectTag::Read, &["path"], &[], Some("path"), true, "fs.read_bytes(path: path) -> bytes!"),
+            OpSpec::new("fs", "write_bytes", Some("fs.write"), EffectTag::Write, &["path", "data"], &[], None, true, "fs.write_bytes(path: path, data: bytes) -> {path: path, bytes: int}!"),
 
-            // txt (19)
+            // txt (19: 11..=29)
             OpSpec::new("txt", "contains", None, EffectTag::Pure, &["text", "sub"], &[], Some("text"), false, "txt.contains(text: str, sub: str) -> bool"),
             OpSpec::new("txt", "count", None, EffectTag::Pure, &["text", "sub"], &[], Some("text"), false, "txt.count(text: str, sub: str) -> int"),
             OpSpec::new("txt", "replace", None, EffectTag::Pure, &["text", "from", "to"], &[], Some("text"), false, "txt.replace(text: str, from: str, to: str) -> str"),
@@ -58,7 +60,7 @@ pub fn builtin_ops() -> &'static [OpSpec] {
             OpSpec::new("txt", "char_code", None, EffectTag::Pure, &["ch"], &[], Some("ch"), false, "txt.char_code(ch: str) -> int"),
             OpSpec::new("txt", "from_char_code", None, EffectTag::Pure, &["code"], &[], Some("code"), true, "txt.from_char_code(code: int) -> str!"),
 
-            // data (7)
+            // data (7: 30..=36)
             OpSpec::new("data", "from_json", None, EffectTag::Pure, &["text"], &[], Some("text"), true, "data.from_json<T>(text: str) -> T!"),
             OpSpec::new("data", "to_json", None, EffectTag::Pure, &["value"], &["pretty"], Some("value"), true, "data.to_json(value: any, pretty?: bool) -> str!"),
             OpSpec::new("data", "from_toml", None, EffectTag::Pure, &["text"], &[], Some("text"), true, "data.from_toml(text: str) -> any!"),
@@ -67,22 +69,40 @@ pub fn builtin_ops() -> &'static [OpSpec] {
             OpSpec::new("data", "to_csv", None, EffectTag::Pure, &["rows"], &[], Some("rows"), true, "data.to_csv(rows: list<record>) -> str!"),
             OpSpec::new("data", "hash", None, EffectTag::Pure, &["text"], &[], Some("text"), false, "data.hash(text: str) -> str"),
 
-            // exec (1)
+            // bytes (16: 37..=52)
+            OpSpec::new("bytes", "empty", None, EffectTag::Pure, &[], &[], None, false, "bytes.empty() -> bytes"),
+            OpSpec::new("bytes", "alloc", None, EffectTag::Pure, &["len"], &[], Some("len"), true, "bytes.alloc(len: int) -> bytes!"),
+            OpSpec::new("bytes", "from_str", None, EffectTag::Pure, &["text"], &[], Some("text"), false, "bytes.from_str(text: str) -> bytes"),
+            OpSpec::new("bytes", "to_str", None, EffectTag::Pure, &["data"], &[], Some("data"), true, "bytes.to_str(data: bytes) -> str!"),
+            OpSpec::new("bytes", "from_list", None, EffectTag::Pure, &["items"], &[], Some("items"), true, "bytes.from_list(items: list<int>) -> bytes!"),
+            OpSpec::new("bytes", "to_list", None, EffectTag::Pure, &["data"], &[], Some("data"), false, "bytes.to_list(data: bytes) -> list<int>"),
+            OpSpec::new("bytes", "from_hex", None, EffectTag::Pure, &["text"], &[], Some("text"), true, "bytes.from_hex(text: str) -> bytes!"),
+            OpSpec::new("bytes", "to_hex", None, EffectTag::Pure, &["data"], &[], Some("data"), false, "bytes.to_hex(data: bytes) -> str"),
+            OpSpec::new("bytes", "from_base64", None, EffectTag::Pure, &["text"], &[], Some("text"), true, "bytes.from_base64(text: str) -> bytes!"),
+            OpSpec::new("bytes", "to_base64", None, EffectTag::Pure, &["data"], &[], Some("data"), false, "bytes.to_base64(data: bytes) -> str"),
+            OpSpec::new("bytes", "slice", None, EffectTag::Pure, &["data", "start"], &["end"], Some("data"), false, "bytes.slice(data: bytes, start: int, end?: int) -> bytes"),
+            OpSpec::new("bytes", "concat", None, EffectTag::Pure, &["items"], &[], Some("items"), false, "bytes.concat(items: list<bytes>) -> bytes"),
+            OpSpec::new("bytes", "index_of", None, EffectTag::Pure, &["data", "sub"], &[], Some("data"), false, "bytes.index_of(data: bytes, sub: bytes) -> int"),
+            OpSpec::new("bytes", "hash", None, EffectTag::Pure, &["data"], &[], Some("data"), false, "bytes.hash(data: bytes) -> str"),
+            OpSpec::new("bytes", "read_int", None, EffectTag::Pure, &["data", "offset", "width"], &["signed", "endian"], Some("data"), true, "bytes.read_int(data: bytes, offset: int, width: int, signed?: bool, endian?: str) -> int!"),
+            OpSpec::new("bytes", "from_int", None, EffectTag::Pure, &["value", "width"], &["endian"], Some("value"), true, "bytes.from_int(value: int, width: int, endian?: str) -> bytes!"),
+
+            // exec (1: 53)
             OpSpec::new("exec", "run", Some("exec"), EffectTag::Exec, &["bin", "args"], &["cwd", "timeout_ms", "env"], None, true, "exec.run(bin: str, args: list<str>, cwd?: path, timeout_ms?: int, env?: map<str,str>) -> {code: int, stdout: str, stderr: str}!"),
 
-            // path (5)
+            // path (5: 54..=58)
             OpSpec::new("path", "join", None, EffectTag::Pure, &["base", "child"], &[], Some("base"), false, "path.join(base: path, child: str) -> path"),
             OpSpec::new("path", "dir", None, EffectTag::Pure, &["path"], &[], Some("path"), false, "path.dir(path: path) -> path"),
             OpSpec::new("path", "name", None, EffectTag::Pure, &["path"], &[], Some("path"), false, "path.name(path: path) -> str"),
             OpSpec::new("path", "stem", None, EffectTag::Pure, &["path"], &[], Some("path"), false, "path.stem(path: path) -> str"),
             OpSpec::new("path", "ext", None, EffectTag::Pure, &["path"], &[], Some("path"), false, "path.ext(path: path) -> str"),
 
-            // env (3)
+            // env (3: 59..=61)
             OpSpec::new("env", "get", Some("env.read"), EffectTag::Read, &["name"], &[], Some("name"), false, "env.get(name: str) -> str?"),
             OpSpec::new("env", "cwd", Some("env.read"), EffectTag::Read, &[], &[], None, false, "env.cwd() -> path"),
             OpSpec::new("env", "os", Some("env.read"), EffectTag::Read, &[], &[], None, false, "env.os() -> str"),
 
-            // time (2)
+            // time (2: 62..=63)
             OpSpec::new("time", "now", Some("time"), EffectTag::Read, &[], &[], None, false, "time.now() -> str"),
             OpSpec::new("time", "unix_ms", Some("time"), EffectTag::Read, &[], &[], None, false, "time.unix_ms() -> int"),
         ]
@@ -358,6 +378,20 @@ impl CapabilityHost for RuntimeHost {
             }
             if let Some(mock_val) = self.mocks.take(&exact, &fallback) {
                 let v = Value::from_json(&mock_val);
+                if pack == "fs" && op == "read_bytes" {
+                    if let Value::Str(s) = &v {
+                        return match base64_decode(s.as_ref()) {
+                            Ok(bytes) => {
+                                let bv = Value::bytes(bytes);
+                                Ok(if is_fallible { Value::Ok(Box::new(bv)) } else { bv })
+                            }
+                            Err(msg) => Ok(Value::err_msg(
+                                "BYTES004",
+                                format!("mock fs.read_bytes invalid base64: {}", msg),
+                            )),
+                        };
+                    }
+                }
                 return Ok(if is_fallible { Value::Ok(Box::new(v)) } else { v });
             }
             if is_mut {
@@ -512,6 +546,32 @@ impl CapabilityHost for RuntimeHost {
                 self.record_mutating_op("fs.del");
                 Ok(Value::Ok(Box::new(Value::Bool(true))))
             }
+            ("fs", "read_bytes") => {
+                let p = req_str_ref(args, "path")?;
+                let norm = self.normalize_path(p);
+                match std::fs::read(&norm) {
+                    Ok(buf) => Ok(Value::Ok(Box::new(Value::bytes(buf)))),
+                    Err(e) => Ok(Value::err_msg("fs_read_err", format!("{}: {}", p, e))),
+                }
+            }
+            ("fs", "write_bytes") => {
+                let p = req_str_ref(args, "path")?;
+                let data = req_bytes_ref(args, "data")?;
+                let norm = self.normalize_path(p);
+                if let Some(parent) = norm.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                if let Err(e) = std::fs::write(&norm, data.as_slice()) {
+                    return Ok(Value::err_msg("fs_write_err", format!("{}: {}", p, e)));
+                }
+                self.record_mutating_op("fs.write_bytes");
+                Ok(Value::Ok(Box::new(Value::record(BTreeMap::from([
+                    ("path".into(), Value::path(p)),
+                    ("bytes".into(), Value::Int(data.len() as i64)),
+                ])))))
+            }
 
             // txt
             ("txt", "contains") => Ok(Value::Bool(req_str_ref(args, "text")?.contains(req_str_ref(args, "sub")?))),
@@ -655,6 +715,9 @@ impl CapabilityHost for RuntimeHost {
                 let text = req_str_ref(args, "text")?;
                 Ok(Value::from_string(blake3::hash(text.as_bytes()).to_hex().to_string()))
             }
+
+            // bytes
+            ("bytes", _) => invoke_bytes_map(op, args),
 
             // path
             ("path", "join") => {
@@ -805,7 +868,7 @@ impl CapabilityHost for RuntimeHost {
         if self.mode == RunMode::Run {
             match op_id {
                 // txt.char_code
-                26 => {
+                28 => {
                     debug_assert_eq!((pack, op), ("txt", "char_code"));
                     let ch = if args.len() == 1 && args[0].0 == "ch" {
                         args[0].1.as_str().ok_or_else(|| ("ARG_ERR".into(), "missing or non-string argument 'ch'".into()))?
@@ -815,7 +878,7 @@ impl CapabilityHost for RuntimeHost {
                     return Ok(txt_char_code_impl(ch));
                 }
                 // txt.slice
-                24 => {
+                26 => {
                     debug_assert_eq!((pack, op), ("txt", "slice"));
                     if args.len() == 3
                         && args[0].0 == "text"
@@ -850,62 +913,62 @@ impl CapabilityHost for RuntimeHost {
                     return self.txt_slice_val(text_v, start, end_opt);
                 }
                 // txt.chars
-                23 => {
+                25 => {
                     debug_assert_eq!((pack, op), ("txt", "chars"));
                     let s = slice_req_str(args, "text")?;
                     return Ok(txt_chars_impl(s));
                 }
                 // txt.starts_with
-                19 => {
+                21 => {
                     debug_assert_eq!((pack, op), ("txt", "starts_with"));
                     return Ok(Value::Bool(slice_req_str(args, "text")?.starts_with(slice_req_str(args, "prefix")?)));
                 }
                 // txt.ends_with
-                20 => {
+                22 => {
                     debug_assert_eq!((pack, op), ("txt", "ends_with"));
                     return Ok(Value::Bool(slice_req_str(args, "text")?.ends_with(slice_req_str(args, "suffix")?)));
                 }
                 // txt.contains
-                9 => {
+                11 => {
                     debug_assert_eq!((pack, op), ("txt", "contains"));
                     return Ok(Value::Bool(slice_req_str(args, "text")?.contains(slice_req_str(args, "sub")?)));
                 }
                 // txt.index_of
-                25 => {
+                27 => {
                     debug_assert_eq!((pack, op), ("txt", "index_of"));
                     return Ok(txt_index_of_impl(slice_req_str(args, "text")?, slice_req_str(args, "sub")?));
                 }
                 // txt.trim
-                14 => {
+                16 => {
                     debug_assert_eq!((pack, op), ("txt", "trim"));
                     return Ok(Value::str(slice_req_str(args, "text")?.trim()));
                 }
                 // txt.lower
-                15 => {
+                17 => {
                     debug_assert_eq!((pack, op), ("txt", "lower"));
                     return Ok(Value::from_string(slice_req_str(args, "text")?.to_lowercase()));
                 }
                 // txt.upper
-                16 => {
+                18 => {
                     debug_assert_eq!((pack, op), ("txt", "upper"));
                     return Ok(Value::from_string(slice_req_str(args, "text")?.to_uppercase()));
                 }
                 // txt.replace
-                11 => {
+                13 => {
                     debug_assert_eq!((pack, op), ("txt", "replace"));
                     return Ok(Value::from_string(
                         slice_req_str(args, "text")?.replace(slice_req_str(args, "from")?, slice_req_str(args, "to")?),
                     ));
                 }
                 // txt.split
-                12 => {
+                14 => {
                     debug_assert_eq!((pack, op), ("txt", "split"));
                     return Ok(Value::list(
                         slice_req_str(args, "text")?.split(slice_req_str(args, "sep")?).map(Value::str).collect(),
                     ));
                 }
                 // txt.join
-                13 => {
+                15 => {
                     debug_assert_eq!((pack, op), ("txt", "join"));
                     let items = match slice_get(args, "items") {
                         Some(Value::List(xs)) => xs,
@@ -914,7 +977,7 @@ impl CapabilityHost for RuntimeHost {
                     return Ok(txt_join_impl(items, slice_req_str(args, "sep")?));
                 }
                 // txt.from_char_code
-                27 => {
+                29 => {
                     debug_assert_eq!((pack, op), ("txt", "from_char_code"));
                     let code = slice_get(args, "code")
                         .and_then(|v| v.as_int())
@@ -922,7 +985,7 @@ impl CapabilityHost for RuntimeHost {
                     return Ok(txt_from_char_code_impl(code));
                 }
                 // data.to_json
-                29 => {
+                31 => {
                     debug_assert_eq!((pack, op), ("data", "to_json"));
                     let v = slice_get(args, "value")
                         .ok_or_else(|| ("ARG_ERR".into(), "missing 'value'".into()))?;
@@ -934,21 +997,26 @@ impl CapabilityHost for RuntimeHost {
                     };
                 }
                 // data.from_json
-                28 => {
+                30 => {
                     debug_assert_eq!((pack, op), ("data", "from_json"));
                     return match serde_json::from_str::<JsonValue>(slice_req_str(args, "text")?) {
                         Ok(j) => Ok(Value::Ok(Box::new(Value::from_json(&j)))),
                         Err(e) => Ok(Value::err_msg("json_parse_err", e.to_string())),
                     };
                 }
+                // bytes.* (37..=52)
+                37..=52 => {
+                    debug_assert_eq!(pack, "bytes");
+                    return invoke_bytes_slice(op, args);
+                }
                 // path.join
-                36 => {
+                54 => {
                     debug_assert_eq!((pack, op), ("path", "join"));
                     let joined = PathBuf::from(slice_req_str(args, "base")?).join(slice_req_str(args, "child")?);
                     return Ok(Value::from_path_string(joined.to_string_lossy().replace('\\', "/")));
                 }
                 // path.dir
-                37 => {
+                55 => {
                     debug_assert_eq!((pack, op), ("path", "dir"));
                     let parent = Path::new(slice_req_str(args, "path")?)
                         .parent()
@@ -1086,6 +1154,7 @@ impl CapabilityHost for RuntimeHost {
                         .unwrap_or_default();
                     return Ok(Value::from_path_string(parent));
                 }
+                ("bytes", _) => return invoke_bytes_slice(op, args),
                 _ => {}
             }
         }
@@ -1115,6 +1184,499 @@ fn req_str_ref<'a>(args: &'a BTreeMap<String, Value>, k: &str) -> Result<&'a str
     match args.get(k).and_then(|v| v.as_str()) {
         Some(s) => Ok(s),
         None => Err(("ARG_ERR".into(), format!("missing or non-string argument '{}'", k))),
+    }
+}
+
+#[inline]
+fn req_bytes_ref<'a>(
+    args: &'a BTreeMap<String, Value>,
+    k: &str,
+) -> Result<&'a BytesView, (String, String)> {
+    match args.get(k).and_then(|v| v.as_bytes()) {
+        Some(b) => Ok(b),
+        None => Err(("ARG_ERR".into(), format!("missing or non-bytes argument '{}'", k))),
+    }
+}
+
+#[inline]
+fn slice_req_bytes<'a>(
+    args: &'a [(&str, Value)],
+    k: &str,
+) -> Result<&'a BytesView, (String, String)> {
+    match slice_get(args, k).and_then(|v| v.as_bytes()) {
+        Some(b) => Ok(b),
+        None => Err(("ARG_ERR".into(), format!("missing or non-bytes argument '{}'", k))),
+    }
+}
+
+const MAX_BYTES_ALLOC: i64 = 268_435_456; // 256 MiB
+
+fn bytes_alloc_impl(len: i64) -> Value {
+    if len < 0 || len > MAX_BYTES_ALLOC {
+        return Value::err_msg(
+            "BYTES001",
+            format!("bytes.alloc len {} out of range (0..={})", len, MAX_BYTES_ALLOC),
+        );
+    }
+    Value::Ok(Box::new(Value::bytes(vec![0u8; len as usize])))
+}
+
+fn bytes_to_str_impl(data: &BytesView) -> Value {
+    match std::str::from_utf8(data.as_slice()) {
+        Ok(s) => Value::Ok(Box::new(Value::str(s))),
+        Err(e) => Value::err_msg("BYTES002", format!("invalid UTF-8: {}", e)),
+    }
+}
+
+fn bytes_from_list_impl(items: &[Value]) -> Value {
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            Value::Int(n) if (0..=255).contains(n) => out.push(*n as u8),
+            Value::Int(n) => {
+                return Value::err_msg(
+                    "BYTES001",
+                    format!("bytes.from_list element at index {} value {} out of range 0..=255", idx, n),
+                );
+            }
+            other => {
+                return Value::err_msg(
+                    "BYTES001",
+                    format!(
+                        "bytes.from_list element at index {} expects int in 0..=255, got {}",
+                        idx,
+                        other.type_name()
+                    ),
+                );
+            }
+        }
+    }
+    Value::Ok(Box::new(Value::bytes(out)))
+}
+
+fn bytes_to_list_impl(data: &BytesView) -> Value {
+    Value::list(data.as_slice().iter().map(|&b| Value::Int(b as i64)).collect())
+}
+
+fn bytes_from_hex_impl(text: &str) -> Value {
+    let raw = text.as_bytes();
+    if raw.len() % 2 != 0 {
+        return Value::err_msg(
+            "BYTES003",
+            format!("invalid hex string length {} (must be even)", raw.len()),
+        );
+    }
+    #[inline]
+    fn hex_nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let mut i = 0usize;
+    while i < raw.len() {
+        let Some(hi) = hex_nibble(raw[i]) else {
+            return Value::err_msg("BYTES003", format!("invalid hex character at offset {}", i));
+        };
+        let Some(lo) = hex_nibble(raw[i + 1]) else {
+            return Value::err_msg("BYTES003", format!("invalid hex character at offset {}", i + 1));
+        };
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Value::Ok(Box::new(Value::bytes(out)))
+}
+
+fn bytes_to_hex_impl(data: &BytesView) -> Value {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let sl = data.as_slice();
+    let mut out = Vec::with_capacity(sl.len() * 2);
+    for &b in sl {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+    // SAFETY: all bytes are ASCII hex digits.
+    Value::from_string(unsafe { String::from_utf8_unchecked(out) })
+}
+
+fn bytes_from_base64_impl(text: &str) -> Value {
+    match base64_decode(text) {
+        Ok(v) => Value::Ok(Box::new(Value::bytes(v))),
+        Err(msg) => Value::err_msg("BYTES004", msg),
+    }
+}
+
+fn bytes_concat_impl(items: &[Value]) -> Result<Value, (String, String)> {
+    let mut total: usize = 0;
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            Value::Bytes(b) => {
+                total = total
+                    .checked_add(b.len())
+                    .ok_or_else(|| ("VM002".into(), "bytes.concat total length overflow".into()))?;
+            }
+            other => {
+                return Err((
+                    "VM002".into(),
+                    format!(
+                        "bytes.concat expects list<bytes>, got {} at index {}",
+                        other.type_name(),
+                        idx
+                    ),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(total);
+    for item in items {
+        if let Value::Bytes(b) = item {
+            out.extend_from_slice(b.as_slice());
+        }
+    }
+    Ok(Value::bytes(out))
+}
+
+fn bytes_index_of_impl(data: &BytesView, sub: &BytesView) -> Value {
+    let haystack = data.as_slice();
+    let needle = sub.as_slice();
+    if needle.is_empty() {
+        return Value::Int(0);
+    }
+    if needle.len() > haystack.len() {
+        return Value::Int(-1);
+    }
+    match haystack.windows(needle.len()).position(|w| w == needle) {
+        Some(idx) => Value::Int(idx as i64),
+        None => Value::Int(-1),
+    }
+}
+
+fn bytes_read_int_impl(
+    data: &BytesView,
+    offset: i64,
+    width: i64,
+    signed: bool,
+    endian: &str,
+) -> Value {
+    let is_le = match endian {
+        "le" => true,
+        "be" => false,
+        _ => {
+            return Value::err_msg(
+                "BYTES005",
+                format!("bytes.read_int invalid endian '{}' (expected 'le' or 'be')", endian),
+            );
+        }
+    };
+    if !matches!(width, 1 | 2 | 4 | 8) {
+        return Value::err_msg(
+            "BYTES005",
+            format!("bytes.read_int invalid width {} (expected 1, 2, 4, or 8)", width),
+        );
+    }
+    let off128 = offset as i128;
+    let w128 = width as i128;
+    let len128 = data.len() as i128;
+    if off128 < 0 || off128 + w128 > len128 {
+        return Value::err_msg(
+            "BYTES005",
+            format!(
+                "bytes.read_int out of bounds: offset={}, width={}, len={}",
+                offset,
+                width,
+                data.len()
+            ),
+        );
+    }
+    let off = offset as usize;
+    let sl = &data.as_slice()[off..off + (width as usize)];
+    let val: i64 = match width {
+        1 => {
+            if signed {
+                (sl[0] as i8) as i64
+            } else {
+                sl[0] as i64
+            }
+        }
+        2 => {
+            let arr = [sl[0], sl[1]];
+            if is_le {
+                if signed { i16::from_le_bytes(arr) as i64 } else { u16::from_le_bytes(arr) as i64 }
+            } else if signed {
+                i16::from_be_bytes(arr) as i64
+            } else {
+                u16::from_be_bytes(arr) as i64
+            }
+        }
+        4 => {
+            let arr = [sl[0], sl[1], sl[2], sl[3]];
+            if is_le {
+                if signed { i32::from_le_bytes(arr) as i64 } else { u32::from_le_bytes(arr) as i64 }
+            } else if signed {
+                i32::from_be_bytes(arr) as i64
+            } else {
+                u32::from_be_bytes(arr) as i64
+            }
+        }
+        8 => {
+            let arr = [sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]];
+            if is_le {
+                i64::from_le_bytes(arr)
+            } else {
+                i64::from_be_bytes(arr)
+            }
+        }
+        _ => unreachable!(),
+    };
+    Value::Ok(Box::new(Value::Int(val)))
+}
+
+fn bytes_from_int_impl(value: i64, width: i64, endian: &str) -> Value {
+    let is_le = match endian {
+        "le" => true,
+        "be" => false,
+        _ => {
+            return Value::err_msg(
+                "BYTES005",
+                format!("bytes.from_int invalid endian '{}' (expected 'le' or 'be')", endian),
+            );
+        }
+    };
+    let out = match width {
+        1 => vec![value as u8],
+        2 => {
+            if is_le {
+                (value as u16).to_le_bytes().to_vec()
+            } else {
+                (value as u16).to_be_bytes().to_vec()
+            }
+        }
+        4 => {
+            if is_le {
+                (value as u32).to_le_bytes().to_vec()
+            } else {
+                (value as u32).to_be_bytes().to_vec()
+            }
+        }
+        8 => {
+            if is_le {
+                (value as u64).to_le_bytes().to_vec()
+            } else {
+                (value as u64).to_be_bytes().to_vec()
+            }
+        }
+        _ => {
+            return Value::err_msg(
+                "BYTES005",
+                format!("bytes.from_int invalid width {} (expected 1, 2, 4, or 8)", width),
+            );
+        }
+    };
+    Value::Ok(Box::new(Value::bytes(out)))
+}
+
+fn invoke_bytes_map(op: &str, args: &BTreeMap<String, Value>) -> Result<Value, (String, String)> {
+    match op {
+        "empty" => Ok(Value::bytes(Vec::new())),
+        "alloc" => {
+            let len = args
+                .get("len")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.alloc expects len: int".into()))?;
+            Ok(bytes_alloc_impl(len))
+        }
+        "from_str" => Ok(Value::bytes(req_str_ref(args, "text")?.as_bytes().to_vec())),
+        "to_str" => Ok(bytes_to_str_impl(req_bytes_ref(args, "data")?)),
+        "from_list" => {
+            let items = match args.get("items") {
+                Some(Value::List(xs)) => xs,
+                _ => return Err(("ARG_ERR".into(), "bytes.from_list expects items: list<int>".into())),
+            };
+            Ok(bytes_from_list_impl(items))
+        }
+        "to_list" => Ok(bytes_to_list_impl(req_bytes_ref(args, "data")?)),
+        "from_hex" => Ok(bytes_from_hex_impl(req_str_ref(args, "text")?)),
+        "to_hex" => Ok(bytes_to_hex_impl(req_bytes_ref(args, "data")?)),
+        "from_base64" => Ok(bytes_from_base64_impl(req_str_ref(args, "text")?)),
+        "to_base64" => Ok(Value::from_string(base64_encode(
+            req_bytes_ref(args, "data")?.as_slice(),
+        ))),
+        "slice" => {
+            let data = req_bytes_ref(args, "data")?;
+            let start = args
+                .get("start")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.slice expects start: int".into()))?;
+            let end_opt = match args.get("end") {
+                None | Some(Value::None) => None,
+                Some(v) => Some(
+                    v.as_int()
+                        .ok_or_else(|| ("ARG_ERR".into(), "bytes.slice expects end: int".into()))?,
+                ),
+            };
+            Ok(Value::bytes_view(data.slice_i64(Some(start), end_opt)))
+        }
+        "concat" => {
+            let items = match args.get("items") {
+                Some(Value::List(xs)) => xs,
+                _ => return Err(("VM002".into(), "bytes.concat expects items: list<bytes>".into())),
+            };
+            bytes_concat_impl(items)
+        }
+        "index_of" => {
+            let data = req_bytes_ref(args, "data")?;
+            let sub = req_bytes_ref(args, "sub")?;
+            Ok(bytes_index_of_impl(data, sub))
+        }
+        "hash" => {
+            let data = req_bytes_ref(args, "data")?;
+            Ok(Value::from_string(
+                blake3::hash(data.as_slice()).to_hex().to_string(),
+            ))
+        }
+        "read_int" => {
+            let data = req_bytes_ref(args, "data")?;
+            let offset = args
+                .get("offset")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.read_int expects offset: int".into()))?;
+            let width = args
+                .get("width")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.read_int expects width: int".into()))?;
+            let signed = match args.get("signed") {
+                None | Some(Value::None) => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| ("ARG_ERR".into(), "bytes.read_int expects signed: bool".into()))?,
+            };
+            let endian = match args.get("endian") {
+                None | Some(Value::None) => "le",
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| ("ARG_ERR".into(), "bytes.read_int expects endian: str".into()))?,
+            };
+            Ok(bytes_read_int_impl(data, offset, width, signed, endian))
+        }
+        "from_int" => {
+            let value = args
+                .get("value")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.from_int expects value: int".into()))?;
+            let width = args
+                .get("width")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.from_int expects width: int".into()))?;
+            let endian = match args.get("endian") {
+                None | Some(Value::None) => "le",
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| ("ARG_ERR".into(), "bytes.from_int expects endian: str".into()))?,
+            };
+            Ok(bytes_from_int_impl(value, width, endian))
+        }
+        _ => Err(("CAP_UNKNOWN".into(), format!("unknown capability op 'bytes.{}'", op))),
+    }
+}
+
+fn invoke_bytes_slice(op: &str, args: &[(&str, Value)]) -> Result<Value, (String, String)> {
+    match op {
+        "empty" => Ok(Value::bytes(Vec::new())),
+        "alloc" => {
+            let len = slice_get(args, "len")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.alloc expects len: int".into()))?;
+            Ok(bytes_alloc_impl(len))
+        }
+        "from_str" => Ok(Value::bytes(slice_req_str(args, "text")?.as_bytes().to_vec())),
+        "to_str" => Ok(bytes_to_str_impl(slice_req_bytes(args, "data")?)),
+        "from_list" => {
+            let items = match slice_get(args, "items") {
+                Some(Value::List(xs)) => xs,
+                _ => return Err(("ARG_ERR".into(), "bytes.from_list expects items: list<int>".into())),
+            };
+            Ok(bytes_from_list_impl(items))
+        }
+        "to_list" => Ok(bytes_to_list_impl(slice_req_bytes(args, "data")?)),
+        "from_hex" => Ok(bytes_from_hex_impl(slice_req_str(args, "text")?)),
+        "to_hex" => Ok(bytes_to_hex_impl(slice_req_bytes(args, "data")?)),
+        "from_base64" => Ok(bytes_from_base64_impl(slice_req_str(args, "text")?)),
+        "to_base64" => Ok(Value::from_string(base64_encode(
+            slice_req_bytes(args, "data")?.as_slice(),
+        ))),
+        "slice" => {
+            let data = slice_req_bytes(args, "data")?;
+            let start = slice_get(args, "start")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.slice expects start: int".into()))?;
+            let end_opt = match slice_get(args, "end") {
+                None | Some(Value::None) => None,
+                Some(v) => Some(
+                    v.as_int()
+                        .ok_or_else(|| ("ARG_ERR".into(), "bytes.slice expects end: int".into()))?,
+                ),
+            };
+            Ok(Value::bytes_view(data.slice_i64(Some(start), end_opt)))
+        }
+        "concat" => {
+            let items = match slice_get(args, "items") {
+                Some(Value::List(xs)) => xs,
+                _ => return Err(("VM002".into(), "bytes.concat expects items: list<bytes>".into())),
+            };
+            bytes_concat_impl(items)
+        }
+        "index_of" => {
+            let data = slice_req_bytes(args, "data")?;
+            let sub = slice_req_bytes(args, "sub")?;
+            Ok(bytes_index_of_impl(data, sub))
+        }
+        "hash" => {
+            let data = slice_req_bytes(args, "data")?;
+            Ok(Value::from_string(
+                blake3::hash(data.as_slice()).to_hex().to_string(),
+            ))
+        }
+        "read_int" => {
+            let data = slice_req_bytes(args, "data")?;
+            let offset = slice_get(args, "offset")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.read_int expects offset: int".into()))?;
+            let width = slice_get(args, "width")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.read_int expects width: int".into()))?;
+            let signed = match slice_get(args, "signed") {
+                None | Some(Value::None) => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| ("ARG_ERR".into(), "bytes.read_int expects signed: bool".into()))?,
+            };
+            let endian = match slice_get(args, "endian") {
+                None | Some(Value::None) => "le",
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| ("ARG_ERR".into(), "bytes.read_int expects endian: str".into()))?,
+            };
+            Ok(bytes_read_int_impl(data, offset, width, signed, endian))
+        }
+        "from_int" => {
+            let value = slice_get(args, "value")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.from_int expects value: int".into()))?;
+            let width = slice_get(args, "width")
+                .and_then(|v| v.as_int())
+                .ok_or_else(|| ("ARG_ERR".into(), "bytes.from_int expects width: int".into()))?;
+            let endian = match slice_get(args, "endian") {
+                None | Some(Value::None) => "le",
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| ("ARG_ERR".into(), "bytes.from_int expects endian: str".into()))?,
+            };
+            Ok(bytes_from_int_impl(value, width, endian))
+        }
+        _ => Err(("CAP_UNKNOWN".into(), format!("unknown capability op 'bytes.{}'", op))),
     }
 }
 
@@ -1294,4 +1856,273 @@ fn format_rfc3339_utc(unix_secs: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", year, m, d, hour, min, sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::cli_synth::{EntrySignature, parse_tool_args, synthesize_schema};
+    use dado_lang::ast::{FieldSpec, TypeExpr};
+    use dado_lang::diag::Span;
+
+    fn unwrap_ok(v: Value) -> Value {
+        match v {
+            Value::Ok(inner) => *inner,
+            other => panic!("expected Value::Ok, got {:?}", other),
+        }
+    }
+
+    fn err_code(v: Value) -> String {
+        match v {
+            Value::Err(e) => e.code,
+            other => panic!("expected Value::Err, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_builtin_packs_ops_and_op_id_alignment() {
+        let reg = RuntimeRegistry::new();
+        assert_eq!(reg.packs().len(), 8);
+        assert!(reg.packs().iter().any(|p| p == "bytes"));
+        assert_eq!(reg.ops().len(), 64);
+
+        let mut host = RuntimeHost::new(RunMode::Run, MockStore::default());
+        // Verify fast-path op_ids dispatch accurately (hits every debug_assert_eq! in invoke_op)
+        let checks: &[(&str, &str, Vec<(&str, Value)>)] = &[
+            ("txt", "contains", vec![("text", Value::str("abc")), ("sub", Value::str("b"))]),
+            ("txt", "replace", vec![("text", Value::str("abc")), ("from", Value::str("b")), ("to", Value::str("x"))]),
+            ("txt", "split", vec![("text", Value::str("a,b")), ("sep", Value::str(","))]),
+            ("txt", "join", vec![("items", Value::list(vec![Value::str("a")])), ("sep", Value::str(","))]),
+            ("txt", "trim", vec![("text", Value::str(" a "))]),
+            ("txt", "lower", vec![("text", Value::str("A"))]),
+            ("txt", "upper", vec![("text", Value::str("a"))]),
+            ("txt", "starts_with", vec![("text", Value::str("ab")), ("prefix", Value::str("a"))]),
+            ("txt", "ends_with", vec![("text", Value::str("ab")), ("suffix", Value::str("b"))]),
+            ("txt", "chars", vec![("text", Value::str("ab"))]),
+            ("txt", "slice", vec![("text", Value::str("abc")), ("start", Value::Int(1)), ("end", Value::Int(2))]),
+            ("txt", "index_of", vec![("text", Value::str("abc")), ("sub", Value::str("b"))]),
+            ("txt", "char_code", vec![("ch", Value::str("A"))]),
+            ("txt", "from_char_code", vec![("code", Value::Int(65))]),
+            ("data", "from_json", vec![("text", Value::str("1"))]),
+            ("data", "to_json", vec![("value", Value::Int(1))]),
+            ("bytes", "empty", vec![]),
+            ("path", "join", vec![("base", Value::path("a")), ("child", Value::str("b"))]),
+            ("path", "dir", vec![("path", Value::path("a/b"))]),
+        ];
+        for (pack, op, args) in checks {
+            let (id, _) = reg.lookup_op_id(pack, op).expect("missing builtin op");
+            host.invoke_op(id, pack, op, args).expect("invoke_op failed");
+        }
+    }
+
+    #[test]
+    fn test_bytes_pack_all_16_ops() {
+        let mut host = RuntimeHost::new(RunMode::Run, MockStore::default());
+
+        // 1. empty
+        let emp = host.invoke_slice("bytes", "empty", &[]).unwrap();
+        assert_eq!(emp.as_bytes().unwrap().as_slice(), &[] as &[u8]);
+
+        // 2. alloc + BYTES001 bounds
+        let z4 = unwrap_ok(host.invoke_slice("bytes", "alloc", &[("len", Value::Int(4))]).unwrap());
+        assert_eq!(z4.as_bytes().unwrap().as_slice(), &[0, 0, 0, 0]);
+        assert_eq!(err_code(host.invoke_slice("bytes", "alloc", &[("len", Value::Int(-1))]).unwrap()), "BYTES001");
+        assert_eq!(err_code(host.invoke_slice("bytes", "alloc", &[("len", Value::Int(268_435_457))]).unwrap()), "BYTES001");
+
+        // 3 & 4. from_str / to_str + BYTES002
+        let hello = host.invoke_slice("bytes", "from_str", &[("text", Value::str("hello 世界"))]).unwrap();
+        let s = unwrap_ok(host.invoke_slice("bytes", "to_str", &[("data", hello.clone())]).unwrap());
+        assert_eq!(s, Value::str("hello 世界"));
+        assert_eq!(
+            err_code(host.invoke_slice("bytes", "to_str", &[("data", Value::bytes(vec![0xff, 0xfe]))]).unwrap()),
+            "BYTES002"
+        );
+
+        // 5 & 6. from_list / to_list + BYTES001
+        let fl = unwrap_ok(
+            host.invoke_slice(
+                "bytes",
+                "from_list",
+                &[("items", Value::list(vec![Value::Int(0), Value::Int(127), Value::Int(255)]))],
+            )
+            .unwrap(),
+        );
+        assert_eq!(fl.as_bytes().unwrap().as_slice(), &[0, 127, 255]);
+        let tl = host.invoke_slice("bytes", "to_list", &[("data", fl.clone())]).unwrap();
+        assert_eq!(tl, Value::list(vec![Value::Int(0), Value::Int(127), Value::Int(255)]));
+        assert_eq!(
+            err_code(host.invoke_slice("bytes", "from_list", &[("items", Value::list(vec![Value::Int(256)]))]).unwrap()),
+            "BYTES001"
+        );
+        assert_eq!(
+            err_code(host.invoke_slice("bytes", "from_list", &[("items", Value::list(vec![Value::Int(-1)]))]).unwrap()),
+            "BYTES001"
+        );
+
+        // 7 & 8. from_hex / to_hex + BYTES003
+        let hx = unwrap_ok(host.invoke_slice("bytes", "from_hex", &[("text", Value::str("DeAdBeEf"))]).unwrap());
+        assert_eq!(hx.as_bytes().unwrap().as_slice(), &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(host.invoke_slice("bytes", "to_hex", &[("data", hx.clone())]).unwrap(), Value::str("deadbeef"));
+        assert_eq!(err_code(host.invoke_slice("bytes", "from_hex", &[("text", Value::str("abc"))]).unwrap()), "BYTES003");
+        assert_eq!(err_code(host.invoke_slice("bytes", "from_hex", &[("text", Value::str("zz"))]).unwrap()), "BYTES003");
+
+        // 9 & 10. from_base64 / to_base64 + BYTES004
+        let b64 = host.invoke_slice("bytes", "to_base64", &[("data", hx.clone())]).unwrap();
+        assert_eq!(b64, Value::str("3q2+7w=="));
+        let dec = unwrap_ok(host.invoke_slice("bytes", "from_base64", &[("text", b64)]).unwrap());
+        assert_eq!(dec, hx);
+        assert_eq!(err_code(host.invoke_slice("bytes", "from_base64", &[("text", Value::str("AB=="))]).unwrap()), "BYTES004");
+
+        // 11. slice (zero-copy Rc::ptr_eq!)
+        let sl = host
+            .invoke_slice(
+                "bytes",
+                "slice",
+                &[("data", hx.clone()), ("start", Value::Int(1)), ("end", Value::Int(3))],
+            )
+            .unwrap();
+        assert_eq!(sl.as_bytes().unwrap().as_slice(), &[0xad, 0xbe]);
+        assert!(Rc::ptr_eq(&sl.as_bytes().unwrap().buf, &hx.as_bytes().unwrap().buf));
+
+        // 12. concat + VM002 on non-bytes
+        let cat = host
+            .invoke_slice(
+                "bytes",
+                "concat",
+                &[("items", Value::list(vec![Value::bytes(vec![1, 2]), Value::bytes(vec![3, 4])]))],
+            )
+            .unwrap();
+        assert_eq!(cat.as_bytes().unwrap().as_slice(), &[1, 2, 3, 4]);
+        let bad_cat = host
+            .invoke_slice("bytes", "concat", &[("items", Value::list(vec![Value::Int(1)]))])
+            .unwrap_err();
+        assert_eq!(bad_cat.0, "VM002");
+
+        // 13. index_of
+        assert_eq!(
+            host.invoke_slice("bytes", "index_of", &[("data", hx.clone()), ("sub", Value::bytes(vec![0xad, 0xbe]))]).unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(
+            host.invoke_slice("bytes", "index_of", &[("data", hx.clone()), ("sub", Value::bytes(vec![]))]).unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            host.invoke_slice("bytes", "index_of", &[("data", hx.clone()), ("sub", Value::bytes(vec![0x99]))]).unwrap(),
+            Value::Int(-1)
+        );
+
+        // 14. hash
+        let h = host.invoke_slice("bytes", "hash", &[("data", hx.clone())]).unwrap();
+        assert_eq!(h, Value::from_string(blake3::hash(&[0xde, 0xad, 0xbe, 0xef]).to_hex().to_string()));
+
+        // 15 & 16. from_int / read_int + BYTES005 + overflow guard
+        let b2_le = unwrap_ok(host.invoke_slice("bytes", "from_int", &[("value", Value::Int(-2)), ("width", Value::Int(2))]).unwrap());
+        assert_eq!(b2_le.as_bytes().unwrap().as_slice(), &[0xfe, 0xff]);
+        let u16_v = unwrap_ok(host.invoke_slice("bytes", "read_int", &[("data", b2_le.clone()), ("offset", Value::Int(0)), ("width", Value::Int(2))]).unwrap());
+        assert_eq!(u16_v, Value::Int(65534));
+        let i16_v = unwrap_ok(host.invoke_slice("bytes", "read_int", &[("data", b2_le), ("offset", Value::Int(0)), ("width", Value::Int(2)), ("signed", Value::Bool(true))]).unwrap());
+        assert_eq!(i16_v, Value::Int(-2));
+
+        let b4_be = unwrap_ok(host.invoke_slice("bytes", "from_int", &[("value", Value::Int(0x01020304)), ("width", Value::Int(4)), ("endian", Value::str("be"))]).unwrap());
+        assert_eq!(b4_be.as_bytes().unwrap().as_slice(), &[1, 2, 3, 4]);
+        let r4_be = unwrap_ok(host.invoke_slice("bytes", "read_int", &[("data", b4_be.clone()), ("offset", Value::Int(0)), ("width", Value::Int(4)), ("endian", Value::str("be"))]).unwrap());
+        assert_eq!(r4_be, Value::Int(0x01020304));
+
+        let b8_be = unwrap_ok(host.invoke_slice("bytes", "from_int", &[("value", Value::Int(i64::MIN)), ("width", Value::Int(8)), ("endian", Value::str("be"))]).unwrap());
+        let r8_be = unwrap_ok(host.invoke_slice("bytes", "read_int", &[("data", b8_be), ("offset", Value::Int(0)), ("width", Value::Int(8)), ("endian", Value::str("be"))]).unwrap());
+        assert_eq!(r8_be, Value::Int(i64::MIN));
+
+        // Overflow-safe bounds check (`i64::MAX + 4` must not wrap!)
+        assert_eq!(
+            err_code(host.invoke_slice("bytes", "read_int", &[("data", b4_be.clone()), ("offset", Value::Int(i64::MAX)), ("width", Value::Int(4))]).unwrap()),
+            "BYTES005"
+        );
+        assert_eq!(
+            err_code(host.invoke_slice("bytes", "read_int", &[("data", b4_be.clone()), ("offset", Value::Int(-1)), ("width", Value::Int(1))]).unwrap()),
+            "BYTES005"
+        );
+        assert_eq!(
+            err_code(host.invoke_slice("bytes", "read_int", &[("data", b4_be.clone()), ("offset", Value::Int(0)), ("width", Value::Int(3))]).unwrap()),
+            "BYTES005"
+        );
+        assert_eq!(
+            err_code(host.invoke_slice("bytes", "read_int", &[("data", b4_be), ("offset", Value::Int(0)), ("width", Value::Int(2)), ("endian", Value::str("me"))]).unwrap()),
+            "BYTES005"
+        );
+        assert_eq!(
+            err_code(host.invoke_slice("bytes", "from_int", &[("value", Value::Int(1)), ("width", Value::Int(3))]).unwrap()),
+            "BYTES005"
+        );
+    }
+
+    #[test]
+    fn test_fs_read_bytes_write_bytes_and_cli_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("sub").join("bin.dat");
+        let file_s = file.to_string_lossy().to_string();
+        let raw = vec![0x00, 0x80, 0xfe, 0xff, 0x41, 0x0a];
+
+        let mut host = RuntimeHost::new(RunMode::Run, MockStore::default());
+        let wr = unwrap_ok(
+            host.invoke(
+                "fs",
+                "write_bytes",
+                &BTreeMap::from([
+                    ("path".into(), Value::path(&file_s)),
+                    ("data".into(), Value::bytes(raw.clone())),
+                ]),
+            )
+            .unwrap(),
+        );
+        let Value::Record(rec) = wr else { panic!("expected record") };
+        assert_eq!(rec.get("bytes").unwrap(), &Value::Int(raw.len() as i64));
+        assert_eq!(rec.get("path").unwrap(), &Value::path(&file_s));
+        assert_eq!(host.committed_ops(), 1);
+
+        let rd = unwrap_ok(
+            host.invoke("fs", "read_bytes", &BTreeMap::from([("path".into(), Value::path(&file_s))]))
+                .unwrap(),
+        );
+        assert_eq!(rd.as_bytes().unwrap().as_slice(), raw.as_slice());
+
+        let missing = host
+            .invoke(
+                "fs",
+                "read_bytes",
+                &BTreeMap::from([("path".into(), Value::path(tmp.path().join("nope.bin").to_string_lossy()))]),
+            )
+            .unwrap();
+        assert_eq!(err_code(missing), "fs_read_err");
+
+        // CLI schema + coercion for TypeExpr::Bytes
+        let sig = EntrySignature {
+            name: "bin_tool".into(),
+            kind: "cell".into(),
+            inputs: vec![FieldSpec {
+                name: "payload".into(),
+                ty: TypeExpr::Bytes,
+                default: None,
+                span: Span::default(),
+            }],
+            outputs: vec![FieldSpec {
+                name: "out".into(),
+                ty: TypeExpr::Bytes,
+                default: None,
+                span: Span::default(),
+            }],
+        };
+        let schema = synthesize_schema(&sig, &BTreeMap::new());
+        assert_eq!(
+            schema["input"]["properties"]["payload"],
+            serde_json::json!({"type": "string", "contentEncoding": "base64"})
+        );
+        let parsed = parse_tool_args(
+            &["--payload".into(), "SGVsbG8=".into()],
+            &sig.inputs,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(parsed["payload"].as_bytes().unwrap().as_slice(), b"Hello");
+    }
 }

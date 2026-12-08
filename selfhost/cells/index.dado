@@ -54,6 +54,7 @@ fn display_compact_ty(ty: any) -> str {
   if ty == none { ret "any" }
   if ty == "Float" { ret "float" }
   if ty == "Bool" { ret "bool" }
+  if ty == "Bytes" { ret "bytes" }
   if ty == "Path" { ret "path" }
   if ty == "Any" { ret "any" }
   let ks = keys(ty)
@@ -103,7 +104,7 @@ fn display_compact_ty(ty: any) -> str {
 
 fn qualify_ast_ty(ty: any, scope_types: map<str, str>) -> any {
   if ty == none { ret none }
-  if ty == "Float" || ty == "Bool" || ty == "Path" || ty == "Any" { ret ty }
+  if ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" || ty == "Any" { ret ty }
   let ks = keys(ty)
   if ks.len == 0 { ret ty }
   let tag = ks[0]
@@ -149,7 +150,7 @@ fn resolves_to_tagged_enum(name: str, canon_types: map<str, any>) -> bool {
     let decl = canon_types[cur]
     if decl == none { ret false }
     let ty = decl.ty
-    if ty == none || ty == "Float" || ty == "Bool" || ty == "Path" || ty == "Any" { ret false }
+    if ty == none || ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" || ty == "Any" { ret false }
     let ks = keys(ty)
     if ks.len == 0 { ret false }
     let tag = ks[0]
