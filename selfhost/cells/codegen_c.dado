@@ -1068,7 +1068,7 @@ fn emit_unboxed_fn_pair(finfo: any, uf: any, idx: any, ufns: map<str, any>) -> a
 
   // Boxed wrapper
   let mut wlines: list<str> = []
-  wlines.push(f"{b_sig} {{\n  DadoVal d_err = {{DADO_NONE, {{0}}}};\n")
+  wlines.push(f"{b_sig} {{\n  DadoVal d_err = DADO_VAL_NONE;\n")
   let mut call_args: list<str> = []
   let mut rel_all: list<str> = []
   pi = 0
@@ -1084,16 +1084,19 @@ fn emit_unboxed_fn_pair(finfo: any, uf: any, idx: any, ufns: map<str, any>) -> a
     let pt = uf.param_tys[pi]
     wlines.push(f"  if (dado_is_err({bpn})) {{ DadoVal d_e = dado_move(&{bpn}); {rel_str} return d_e; }}\n")
     if pt == "int" {
-      wlines.push(f"  if ({bpn}.tag != DADO_INT) {{ {rel_str} return dado_hard_err(\"TYP002\", \"expected int argument\"); }}\n")
-      call_args.push(f"{bpn}.as.i")
+      wlines.push(f"  if (!dado_is_int({bpn})) {{ {rel_str} return dado_hard_err(\"TYP002\", \"expected int argument\"); }}\n  int64_t ua_{pi} = dado_as_int({bpn});\n")
+      call_args.push(f"ua_{pi}")
     } else if pt == "float" {
-      wlines.push(f"  double ua_{pi} = 0.0;\n  if ({bpn}.tag == DADO_FLOAT) ua_{pi} = {bpn}.as.f;\n  else if ({bpn}.tag == DADO_INT) ua_{pi} = (double){bpn}.as.i;\n  else {{ {rel_str} return dado_hard_err(\"TYP002\", \"expected float argument\"); }}\n")
+      wlines.push(f"  double ua_{pi} = 0.0;\n  if (dado_is_float({bpn})) ua_{pi} = dado_as_float({bpn});\n  else if (dado_is_int({bpn})) ua_{pi} = (double)dado_as_int({bpn});\n  else {{ {rel_str} return dado_hard_err(\"TYP002\", \"expected float argument\"); }}\n")
       call_args.push(f"ua_{pi}")
     } else {
-      wlines.push(f"  if ({bpn}.tag != DADO_BOOL) {{ {rel_str} return dado_hard_err(\"TYP002\", \"expected bool argument\"); }}\n")
-      call_args.push(f"{bpn}.as.b")
+      wlines.push(f"  if (!dado_is_bool({bpn})) {{ {rel_str} return dado_hard_err(\"TYP002\", \"expected bool argument\"); }}\n  bool ua_{pi} = dado_as_bool({bpn});\n")
+      call_args.push(f"ua_{pi}")
     }
     pi = pi + 1
+  }
+  if rel_str != "" {
+    wlines.push(f"  {rel_str}\n")
   }
   call_args.push("&d_err")
   let ca_s = txt.join(items: call_args, sep: ", ")
@@ -1409,6 +1412,12 @@ fn intern_str(st: any, s: str) -> any {
   if s == "" {
     ret { expr: "dado_str_empty()", st: }
   }
+  if s.len == 1 {
+    let cc = txt.char_code(ch: s)
+    if cc >= 0 && cc < 128 {
+      ret { expr: f"(&dado_str_ascii_table[{cc}])", st: }
+    }
+  }
   let existing = st.str_pool_map[s]
   if existing != none {
     ret { expr: f"&d_str_pool[{existing}]", st: }
@@ -1419,6 +1428,210 @@ fn intern_str(st: any, s: str) -> any {
   pm[s] = id
   pl.push(s)
   { expr: f"&d_str_pool[{id}]", st: { ...st, str_pool_map: pm, str_pool_list: pl } }
+}
+
+fn int_fits_sint(n: int) -> bool {
+  n >= -140737488355328 && n <= 140737488355327
+}
+
+fn expr_can_mut_local(e: any) -> bool {
+  if e == none { ret false }
+  let tag = expr_tag(e)
+  if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Ident" || tag == "Lambda" {
+    ret false
+  }
+  if tag == "Pop" || tag == "Remove" || tag == "Block" || tag == "If" || tag == "Match" {
+    ret true
+  }
+  if tag == "Unary" { ret expr_can_mut_local(e.kind["Unary"].expr) }
+  if tag == "Try" { ret expr_can_mut_local(e.kind["Try"]) }
+  if tag == "Binary" {
+    let b = e.kind["Binary"]
+    ret expr_can_mut_local(b.left) || expr_can_mut_local(b.right)
+  }
+  if tag == "Field" { ret expr_can_mut_local(e.kind["Field"].target) }
+  if tag == "Index" {
+    let ix = e.kind["Index"]
+    ret expr_can_mut_local(ix.target) || expr_can_mut_local(ix.index)
+  }
+  if tag == "Slice" {
+    let sl = e.kind["Slice"]
+    ret expr_can_mut_local(sl.target) || expr_can_mut_local(sl.start) || expr_can_mut_local(sl.end)
+  }
+  if tag == "List" {
+    for x in e.kind["List"] { if expr_can_mut_local(x) { ret true } }
+    ret false
+  }
+  if tag == "FStr" {
+    for p in e.kind["FStr"] {
+      if keys(p)[0] == "Expr" && expr_can_mut_local(p["Expr"]) { ret true }
+    }
+    ret false
+  }
+  if tag == "Record" {
+    for en in e.kind["Record"] {
+      let ek = keys(en)[0]
+      if ek == "Field" && expr_can_mut_local(en["Field"][1]) { ret true }
+      if ek == "Spread" && expr_can_mut_local(en["Spread"]) { ret true }
+    }
+    ret false
+  }
+  if tag == "Call" {
+    let c = e.kind["Call"]
+    if expr_can_mut_local(c.callee) { ret true }
+    for a in c.args { if expr_can_mut_local(a.value) { ret true } }
+    ret false
+  }
+  if tag == "ErrVal" {
+    let ev = e.kind["ErrVal"]
+    ret expr_can_mut_local(ev.code) || expr_can_mut_local(ev.detail)
+  }
+  true
+}
+
+fn try_borrow_expr(e: any, ctx: any, st: any) -> any {
+  let tag = expr_tag(e)
+  if tag == "None" {
+    ret { ok: true, expr: "DADO_VAL_NONE", is_ident: false, ident_name: "", st: }
+  }
+  if tag == "Bool" {
+    let bv = if e.kind["Bool"] == true { "DADO_VAL_TRUE" } else { "DADO_VAL_FALSE" }
+    ret { ok: true, expr: bv, is_ident: false, ident_name: "", st: }
+  }
+  if tag == "Int" {
+    let n = e.kind["Int"]
+    if int_fits_sint(n) {
+      ret { ok: true, expr: f"dado_sint({c_int_lit(n)})", is_ident: false, ident_name: "", st: }
+    }
+    ret { ok: false, expr: "", is_ident: false, ident_name: "", st: }
+  }
+  if tag == "Float" {
+    ret { ok: true, expr: f"dado_float({c_float_lit(e.kind["Float"])})", is_ident: false, ident_name: "", st: }
+  }
+  if tag == "Str" {
+    let si = intern_str(st, str(e.kind["Str"]))
+    ret { ok: true, expr: f"dado_val_str_static({si.expr})", is_ident: false, ident_name: "", st: si.st }
+  }
+  if tag == "Ident" {
+    let nm = str(e.kind["Ident"])
+    let slot = ctx.vars[nm]
+    if slot != none {
+      ret { ok: true, expr: str(slot), is_ident: true, ident_name: nm, st: }
+    }
+  }
+  { ok: false, expr: "", is_ident: false, ident_name: "", st: }
+}
+
+fn expr_inline_cost(e: any) -> int {
+  if e == none { ret 0 }
+  let tag = expr_tag(e)
+  if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Ident" { ret 0 }
+  if tag == "Lambda" { ret 100 }
+  if tag == "If" {
+    let iv = e.kind["If"]
+    let mut c = 1 + expr_inline_cost(iv.cond) + block_inline_cost(iv.then_block)
+    if iv.else_block != none { c = c + block_inline_cost(iv.else_block) }
+    ret c
+  }
+  if tag == "Match" {
+    let mv = e.kind["Match"]
+    let mut c = 1 + expr_inline_cost(mv.subject)
+    for a in mv.arms { c = c + 1 + expr_inline_cost(a.body) }
+    ret c
+  }
+  if tag == "Block" { ret block_inline_cost(e.kind["Block"]) }
+  if tag == "Binary" {
+    let b = e.kind["Binary"]
+    ret expr_inline_cost(b.left) + expr_inline_cost(b.right)
+  }
+  if tag == "Unary" { ret expr_inline_cost(e.kind["Unary"].expr) }
+  if tag == "Call" {
+    let cv = e.kind["Call"]
+    let mut c = 1 + expr_inline_cost(cv.callee)
+    for a in cv.args { c = c + expr_inline_cost(a.value) }
+    ret c
+  }
+  1
+}
+
+fn block_inline_cost(blk: any) -> int {
+  if blk == none { ret 0 }
+  let mut c = 0
+  for s in blk.stmts {
+    let sk = stmt_tag(s)
+    c = c + 1
+    if sk == "For" || sk == "While" { ret 100 }
+    if sk == "Let" { c = c + expr_inline_cost(s["Let"].value) }
+    else if sk == "Ret" { c = c + expr_inline_cost(s["Ret"].value) }
+    else if sk == "Expr" { c = c + expr_inline_cost(s["Expr"]) }
+    else if sk == "Assign" { c = c + expr_inline_cost(s["Assign"].value) }
+  }
+  if blk.tail != none { c = c + expr_inline_cost(blk.tail) }
+  c
+}
+
+fn expr_calls_name(e: any, fn_name: str) -> bool {
+  if e == none { ret false }
+  let tag = expr_tag(e)
+  if tag == "Call" {
+    let cv = e.kind["Call"]
+    if expr_tag(cv.callee) == "Ident" && str(cv.callee.kind["Ident"]) == fn_name { ret true }
+    if expr_calls_name(cv.callee, fn_name) { ret true }
+    for a in cv.args { if expr_calls_name(a.value, fn_name) { ret true } }
+    ret false
+  }
+  if tag == "Unary" { ret expr_calls_name(e.kind["Unary"].expr, fn_name) }
+  if tag == "Try" { ret expr_calls_name(e.kind["Try"], fn_name) }
+  if tag == "Binary" {
+    let b = e.kind["Binary"]
+    ret expr_calls_name(b.left, fn_name) || expr_calls_name(b.right, fn_name)
+  }
+  if tag == "Field" { ret expr_calls_name(e.kind["Field"].target, fn_name) }
+  if tag == "Index" {
+    let ix = e.kind["Index"]
+    ret expr_calls_name(ix.target, fn_name) || expr_calls_name(ix.index, fn_name)
+  }
+  if tag == "If" {
+    let iv = e.kind["If"]
+    if expr_calls_name(iv.cond, fn_name) || block_calls_name(iv.then_block, fn_name) { ret true }
+    if iv.else_block != none && block_calls_name(iv.else_block, fn_name) { ret true }
+    ret false
+  }
+  if tag == "Match" {
+    let mv = e.kind["Match"]
+    if expr_calls_name(mv.subject, fn_name) { ret true }
+    for a in mv.arms { if expr_calls_name(a.body, fn_name) { ret true } }
+    ret false
+  }
+  if tag == "Block" { ret block_calls_name(e.kind["Block"], fn_name) }
+  if tag == "List" {
+    for x in e.kind["List"] { if expr_calls_name(x, fn_name) { ret true } }
+    ret false
+  }
+  if tag == "Record" {
+    for en in e.kind["Record"] {
+      let ek = keys(en)[0]
+      if ek == "Field" && expr_calls_name(en["Field"][1], fn_name) { ret true }
+      if ek == "Spread" && expr_calls_name(en["Spread"], fn_name) { ret true }
+    }
+    ret false
+  }
+  false
+}
+
+fn block_calls_name(blk: any, fn_name: str) -> bool {
+  if blk == none { ret false }
+  for s in blk.stmts {
+    let sk = stmt_tag(s)
+    if sk == "Let" && expr_calls_name(s["Let"].value, fn_name) { ret true }
+    if sk == "Ret" && expr_calls_name(s["Ret"].value, fn_name) { ret true }
+    if sk == "Expr" && expr_calls_name(s["Expr"], fn_name) { ret true }
+    if sk == "Assign" && expr_calls_name(s["Assign"].value, fn_name) { ret true }
+    if sk == "For" && (expr_calls_name(s["For"].iter, fn_name) || block_calls_name(s["For"].body, fn_name)) { ret true }
+    if sk == "While" && (expr_calls_name(s["While"].cond, fn_name) || block_calls_name(s["While"].body, fn_name)) { ret true }
+  }
+  if blk.tail != none && expr_calls_name(blk.tail, fn_name) { ret true }
+  false
 }
 
 fn snapshot_live_tmps(st: any) -> map<str, bool> {
@@ -1485,9 +1698,9 @@ fn alloc_lbl(st: any) -> any {
 
 fn emit_slot_decls(st: any) -> str {
   let mut parts: list<str> = []
-  parts.push("  DadoVal d_ret = {DADO_NONE, {0}};\n")
-  parts.push("  DadoVal d_err = {DADO_NONE, {0}};\n")
-  parts.push("  DadoVal d_prop_err = {DADO_NONE, {0}};\n")
+  parts.push("  DadoVal d_ret = DADO_VAL_NONE;\n")
+  parts.push("  DadoVal d_err = DADO_VAL_NONE;\n")
+  parts.push("  DadoVal d_prop_err = DADO_VAL_NONE;\n")
   if st.max_loc > 0 {
     parts.push(f"  DadoVal d_l[{st.max_loc}]; memset(d_l, 0, sizeof(d_l));\n")
   }
@@ -1516,6 +1729,23 @@ fn emit_slot_releases(st: any, extra_slots: list<str>) -> str {
 fn emit_call_impl(callee: any, type_arg: any, args: list<any>, pipe_tmp: any, ctx: any, st0: any) -> any {
   let mut st = st0
   let mut parts: list<str> = []
+  let has_pipe = pipe_tmp != none
+
+  // Fast borrow path for `txt.char_code(ch: <borrow>)` (hot in lexer is_alpha/is_digit/utf8_len)
+  if !has_pipe && args.len == 1 && expr_tag(callee) == "Field" {
+    let fv0 = callee.kind["Field"]
+    if expr_tag(fv0.target) == "Ident" && str(fv0.target.kind["Ident"]) == "txt" && str(fv0.field) == "char_code" && ctx.vars["txt"] == none {
+      let ab0 = try_borrow_expr(args[0].value, ctx, st)
+      if ab0.ok {
+        st = ab0.st
+        let rt0 = alloc_tmp(st)
+        st = rt0.st
+        let c0 = f"  {rt0.name} = dado_txt_char_code_borrow({ab0.expr});\n  if (dado_is_hard_err({rt0.name})) {{ d_ret = dado_move(&{rt0.name}); goto cleanup; }}\n"
+        ret { code: c0, tmp_id: rt0.id, tmp_name: rt0.name, st: }
+      }
+    }
+  }
+
   let mut arg_tmps: list<any> = []
 
   // Evaluate call arguments in source order (pipe value already evaluated in pipe_tmp if present)
@@ -1525,8 +1755,6 @@ fn emit_call_impl(callee: any, type_arg: any, args: list<any>, pipe_tmp: any, ct
     parts.push(ar.code)
     arg_tmps.push({ name: a.name, tid: ar.tmp_id, tname: ar.tmp_name })
   }
-
-  let has_pipe = pipe_tmp != none
 
   // 1. Check `pack.op(...)` or `TaggedEnum.Variant(payload)`
   if expr_tag(callee) == "Field" {
@@ -1819,7 +2047,11 @@ fn emit_call_impl(callee: any, type_arg: any, args: list<any>, pipe_tmp: any, ct
           let an = str(at.name)
           let ks = intern_str(st, an)
           st = ks.st
-          parts.push(f"  dado_rec_put_owned({rec_t.name}.as.r, {ks.expr}, dado_move(&{at.tname}));\n")
+          if bound_names[an] ?? false {
+            parts.push(f"  dado_rec_put_owned(dado_as_rec({rec_t.name}), {ks.expr}, dado_move(&{at.tname}));\n")
+          } else {
+            parts.push(f"  dado_rec_push_new(dado_as_rec({rec_t.name}), {ks.expr}, dado_move(&{at.tname}));\n")
+          }
           used_ids[str(at.tid)] = true
           bound_names[an] = true
         }
@@ -1831,14 +2063,14 @@ fn emit_call_impl(callee: any, type_arg: any, args: list<any>, pipe_tmp: any, ct
           if has_pipe {
             let ks = intern_str(st, first_in)
             st = ks.st
-            parts.push(f"  dado_rec_put_owned({rec_t.name}.as.r, {ks.expr}, dado_move(&{pipe_tmp.tname}));\n")
+            parts.push(f"  dado_rec_push_new(dado_as_rec({rec_t.name}), {ks.expr}, dado_move(&{pipe_tmp.tname}));\n")
             used_ids[str(pipe_tmp.tid)] = true
             bound_names[first_in] = true
           } else if arg_tmps.len == 1 && arg_tmps[0].name == none {
             let at0 = arg_tmps[0]
             let ks = intern_str(st, first_in)
             st = ks.st
-            parts.push(f"  dado_rec_put_owned({rec_t.name}.as.r, {ks.expr}, dado_move(&{at0.tname}));\n")
+            parts.push(f"  dado_rec_push_new(dado_as_rec({rec_t.name}), {ks.expr}, dado_move(&{at0.tname}));\n")
             used_ids[str(at0.tid)] = true
           }
         }
@@ -2077,11 +2309,17 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
     let mut parts: list<str> = []
     parts.push(f"  {rt.name} = dado_val_list({xs.len}u);\n")
     for x in xs {
-      let er = emit_expr(x, ctx, st)
-      st = er.st
-      parts.push(er.code)
-      parts.push(f"  dado_list_push_raw({rt.name}.as.l, dado_move(&{er.tmp_name}));\n")
-      st = free_tmp(st, er.tmp_id)
+      let xb = try_borrow_expr(x, ctx, st)
+      if xb.ok {
+        st = xb.st
+        parts.push(f"  dado_list_push_raw(dado_as_list({rt.name}), dado_retain({xb.expr}));\n")
+      } else {
+        let er = emit_expr(x, ctx, st)
+        st = er.st
+        parts.push(er.code)
+        parts.push(f"  dado_list_push_raw(dado_as_list({rt.name}), dado_move(&{er.tmp_name}));\n")
+        st = free_tmp(st, er.tmp_id)
+      }
     }
     ret { code: txt.join(items: parts, sep: ""), tmp_id: rt.id, tmp_name: rt.name, st: }
   }
@@ -2096,18 +2334,34 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
       if keys(en)[0] == "Field" { init_cap = init_cap + 1 }
     }
     parts.push(f"  {rt.name} = dado_val_rec_cap({init_cap}u);\n")
+    let mut seen_keys: map<str, bool> = {}
+    let mut has_spread = false
     for en in entries {
       let ek = keys(en)[0]
       if ek == "Field" {
         let fv = en["Field"]
-        let er = emit_expr(fv[1], ctx, st)
-        st = er.st
-        let ks = intern_str(st, str(fv[0]))
+        let kname = str(fv[0])
+        let ks = intern_str(st, kname)
         st = ks.st
-        parts.push(er.code)
-        parts.push(f"  dado_rec_put_owned({rt.name}.as.r, {ks.expr}, dado_move(&{er.tmp_name}));\n")
-        st = free_tmp(st, er.tmp_id)
+        let put_fn = if !has_spread && !(seen_keys[kname] ?? false) {
+          seen_keys[kname] = true
+          "dado_rec_push_new"
+        } else {
+          "dado_rec_put_owned"
+        }
+        let vb = try_borrow_expr(fv[1], ctx, st)
+        if vb.ok {
+          st = vb.st
+          parts.push(f"  {put_fn}(dado_as_rec({rt.name}), {ks.expr}, dado_retain({vb.expr}));\n")
+        } else {
+          let er = emit_expr(fv[1], ctx, st)
+          st = er.st
+          parts.push(er.code)
+          parts.push(f"  {put_fn}(dado_as_rec({rt.name}), {ks.expr}, dado_move(&{er.tmp_name}));\n")
+          st = free_tmp(st, er.tmp_id)
+        }
       } else if ek == "Spread" {
+        has_spread = true
         let sr = emit_expr(en["Spread"], ctx, st)
         st = sr.st
         parts.push(sr.code)
@@ -2121,9 +2375,17 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
 
   if tag == "Unary" {
     let u = e.kind["Unary"]
+    let cfn = if u.op == "Not" { "dado_not" } else { "dado_neg" }
+    let ib = try_borrow_expr(u.expr, ctx, st)
+    if ib.ok {
+      st = ib.st
+      let rt = alloc_tmp(st)
+      st = rt.st
+      let c = f"  {rt.name} = {cfn}_borrow({ib.expr});\n  if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n"
+      ret { code: c, tmp_id: rt.id, tmp_name: rt.name, st: }
+    }
     let ir = emit_expr(u.expr, ctx, st)
     st = ir.st
-    let cfn = if u.op == "Not" { "dado_not" } else { "dado_neg" }
     let c = f"{ir.code}  {ir.tmp_name} = {cfn}(dado_move(&{ir.tmp_name}));\n  if (dado_is_hard_err({ir.tmp_name})) {{ d_ret = dado_move(&{ir.tmp_name}); goto cleanup; }}\n"
     ret { code: c, tmp_id: ir.tmp_id, tmp_name: ir.tmp_name, st: }
   }
@@ -2163,31 +2425,70 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
     }
 
     if op == "And" || op == "Or" {
-      let lr = emit_expr(b.left, ctx, st)
-      st = lr.st
       let lb = alloc_lbl(st)
       st = lb.st
-      let rt = alloc_tmp(st)
-      st = rt.st
-      let rr = emit_expr(b.right, ctx, st)
-      st = rr.st
       let sym = if op == "And" { "'&&'" } else { "'||'" }
       let short_cond = if op == "And" { f"b_{lb.id} == 0" } else { f"b_{lb.id} != 0" }
-      let short_val = if op == "And" { "false" } else { "true" }
-      let c = f"{lr.code}  int b_{lb.id} = dado_expect_bool(dado_move(&{lr.tmp_name}), \"TYP004\", \"{sym} requires bool\", &d_err);\n  if (b_{lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n  if ({short_cond}) {{\n    {rt.name} = dado_bool({short_val});\n  }} else {{\n{rr.code}    int b2_{lb.id} = dado_expect_bool(dado_move(&{rr.tmp_name}), \"TYP004\", \"{sym} requires bool\", &d_err);\n    if (b2_{lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    {rt.name} = dado_bool(b2_{lb.id} != 0);\n  }}\n"
-      st = free_tmp(st, lr.tmp_id)
-      st = free_tmp(st, rr.tmp_id)
+      let short_val = if op == "And" { "DADO_VAL_FALSE" } else { "DADO_VAL_TRUE" }
+
+      let lbr = try_borrow_expr(b.left, ctx, st)
+      let mut l_code = ""
+      let mut l_chk = ""
+      let mut l_tid = -1
+      if lbr.ok {
+        st = lbr.st
+        l_chk = f"  int b_{lb.id} = dado_expect_bool_borrow({lbr.expr}, \"TYP004\", \"{sym} requires bool\", &d_err);\n"
+      } else {
+        let lr = emit_expr(b.left, ctx, st)
+        st = lr.st
+        l_code = lr.code
+        l_chk = f"  int b_{lb.id} = dado_expect_bool(dado_move(&{lr.tmp_name}), \"TYP004\", \"{sym} requires bool\", &d_err);\n"
+        l_tid = lr.tmp_id
+      }
+      if l_tid >= 0 { st = free_tmp(st, l_tid) }
+
+      let rt = alloc_tmp(st)
+      st = rt.st
+
+      let rbr = try_borrow_expr(b.right, ctx, st)
+      let mut r_code = ""
+      let mut r_chk = ""
+      let mut r_tid = -1
+      if rbr.ok {
+        st = rbr.st
+        r_chk = f"    int b2_{lb.id} = dado_expect_bool_borrow({rbr.expr}, \"TYP004\", \"{sym} requires bool\", &d_err);\n"
+      } else {
+        let rr = emit_expr(b.right, ctx, st)
+        st = rr.st
+        r_code = rr.code
+        r_chk = f"    int b2_{lb.id} = dado_expect_bool(dado_move(&{rr.tmp_name}), \"TYP004\", \"{sym} requires bool\", &d_err);\n"
+        r_tid = rr.tmp_id
+      }
+      if r_tid >= 0 { st = free_tmp(st, r_tid) }
+
+      let c = f"{l_code}{l_chk}  if (b_{lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n  if ({short_cond}) {{\n    {rt.name} = {short_val};\n  }} else {{\n{r_code}{r_chk}    if (b2_{lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    {rt.name} = dado_bool(b2_{lb.id} != 0);\n  }}\n"
       ret { code: c, tmp_id: rt.id, tmp_name: rt.name, st: }
     }
 
     if op == "Coalesce" {
+      let lbr = try_borrow_expr(b.left, ctx, st)
+      if lbr.ok {
+        st = lbr.st
+        let rt = alloc_tmp(st)
+        st = rt.st
+        let rr = emit_expr(b.right, ctx, st)
+        st = rr.st
+        let c = f"  if (!dado_is_none({lbr.expr})) {{\n    {rt.name} = dado_retain({lbr.expr});\n  }} else {{\n{rr.code}    {rt.name} = dado_move(&{rr.tmp_name});\n  }}\n"
+        st = free_tmp(st, rr.tmp_id)
+        ret { code: c, tmp_id: rt.id, tmp_name: rt.name, st: }
+      }
       let lr = emit_expr(b.left, ctx, st)
       st = lr.st
       let rt = alloc_tmp(st)
       st = rt.st
       let rr = emit_expr(b.right, ctx, st)
       st = rr.st
-      let c = f"{lr.code}  if ({lr.tmp_name}.tag != DADO_NONE) {{\n    {rt.name} = dado_move(&{lr.tmp_name});\n  }} else {{\n{rr.code}    {rt.name} = dado_move(&{rr.tmp_name});\n  }}\n"
+      let c = f"{lr.code}  if (!dado_is_none({lr.tmp_name})) {{\n    {rt.name} = dado_move(&{lr.tmp_name});\n  }} else {{\n{rr.code}    {rt.name} = dado_move(&{rr.tmp_name});\n  }}\n"
       st = free_tmp(st, lr.tmp_id)
       st = free_tmp(st, rr.tmp_id)
       ret { code: c, tmp_id: rt.id, tmp_name: rt.name, st: }
@@ -2212,11 +2513,7 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
       ret { code: c, tmp_id: rt.id, tmp_name: rt.name, st: }
     }
 
-    // Standard eager binary operators
-    let lr = emit_expr(b.left, ctx, st)
-    st = lr.st
-    let rr = emit_expr(b.right, ctx, st)
-    st = rr.st
+    // Standard eager binary operators (with zero-RC borrow fast paths!)
     let cfn = match op {
       "Eq" => "dado_eq",
       "Ne" => "dado_neq",
@@ -2230,6 +2527,42 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
       "Div" => "dado_div",
       _ => "dado_mod"
     }
+    let lbr0 = try_borrow_expr(b.left, ctx, st)
+    let use_lb = lbr0.ok && (!lbr0.is_ident || !expr_can_mut_local(b.right))
+    if use_lb { st = lbr0.st }
+    let rbr = try_borrow_expr(b.right, ctx, st)
+    if rbr.ok { st = rbr.st }
+
+    if use_lb && rbr.ok {
+      let rt = alloc_tmp(st)
+      st = rt.st
+      let c = f"  {rt.name} = {cfn}_borrow({lbr0.expr}, {rbr.expr});\n  if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n"
+      ret { code: c, tmp_id: rt.id, tmp_name: rt.name, st: }
+    }
+    if use_lb && !rbr.ok {
+      let rr = emit_expr(b.right, ctx, st)
+      st = rr.st
+      let c = f"{rr.code}  {{ DadoVal _d = {cfn}_borrow({lbr0.expr}, {rr.tmp_name}); dado_release({rr.tmp_name}); {rr.tmp_name} = _d; }}\n  if (dado_is_hard_err({rr.tmp_name})) {{ d_ret = dado_move(&{rr.tmp_name}); goto cleanup; }}\n"
+      ret { code: c, tmp_id: rr.tmp_id, tmp_name: rr.tmp_name, st: }
+    }
+    if !use_lb && rbr.ok {
+      let lr = emit_expr(b.left, ctx, st)
+      st = lr.st
+      let mut op_c = ""
+      if op == "Add" {
+        op_c = f"  {lr.tmp_name} = dado_add_owned_borrow(dado_move(&{lr.tmp_name}), {rbr.expr});\n"
+      } else if op == "Sub" {
+        op_c = f"  {lr.tmp_name} = dado_sub_owned_borrow(dado_move(&{lr.tmp_name}), {rbr.expr});\n"
+      } else {
+        op_c = f"  {{ DadoVal _d = {cfn}_borrow({lr.tmp_name}, {rbr.expr}); dado_release({lr.tmp_name}); {lr.tmp_name} = _d; }}\n"
+      }
+      let c = f"{lr.code}{op_c}  if (dado_is_hard_err({lr.tmp_name})) {{ d_ret = dado_move(&{lr.tmp_name}); goto cleanup; }}\n"
+      ret { code: c, tmp_id: lr.tmp_id, tmp_name: lr.tmp_name, st: }
+    }
+    let lr = emit_expr(b.left, ctx, st)
+    st = lr.st
+    let rr = emit_expr(b.right, ctx, st)
+    st = rr.st
     let c = f"{lr.code}{rr.code}  {lr.tmp_name} = {cfn}(dado_move(&{lr.tmp_name}), dado_move(&{rr.tmp_name}));\n  if (dado_is_hard_err({lr.tmp_name})) {{ d_ret = dado_move(&{lr.tmp_name}); goto cleanup; }}\n"
     st = free_tmp(st, rr.tmp_id)
     ret { code: c, tmp_id: lr.tmp_id, tmp_name: lr.tmp_name, st: }
@@ -2249,6 +2582,22 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
         ret { code: f"  {rt.name} = dado_val_variant_str({vs.expr}, false, dado_none());\n", tmp_id: rt.id, tmp_name: rt.name, st: rt.st }
       }
     }
+    let tb = try_borrow_expr(fv.target, ctx, st)
+    if tb.ok {
+      st = tb.st
+      let rt = alloc_tmp(st)
+      st = rt.st
+      let mut call_s = ""
+      if field == "len" {
+        call_s = f"dado_get_len_borrow({tb.expr})"
+      } else {
+        let fs = intern_str(st, field)
+        st = fs.st
+        call_s = f"dado_get_field_str_borrow({tb.expr}, {fs.expr})"
+      }
+      let c = f"  {rt.name} = {call_s};\n  if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n"
+      ret { code: c, tmp_id: rt.id, tmp_name: rt.name, st: }
+    }
     let tr = emit_expr(fv.target, ctx, st)
     st = tr.st
     let mut call_s = ""
@@ -2265,6 +2614,30 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
 
   if tag == "Index" {
     let ix = e.kind["Index"]
+    let tb0 = try_borrow_expr(ix.target, ctx, st)
+    let use_tb = tb0.ok && (!tb0.is_ident || !expr_can_mut_local(ix.index))
+    if use_tb { st = tb0.st }
+    let ib = try_borrow_expr(ix.index, ctx, st)
+    if ib.ok { st = ib.st }
+
+    if use_tb && ib.ok {
+      let rt = alloc_tmp(st)
+      st = rt.st
+      let c = f"  {rt.name} = dado_index_borrow({tb0.expr}, {ib.expr});\n  if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n"
+      ret { code: c, tmp_id: rt.id, tmp_name: rt.name, st: }
+    }
+    if use_tb && !ib.ok {
+      let ir = emit_expr(ix.index, ctx, st)
+      st = ir.st
+      let c = f"{ir.code}  {{ DadoVal _d = dado_index_borrow({tb0.expr}, {ir.tmp_name}); dado_release({ir.tmp_name}); {ir.tmp_name} = _d; }}\n  if (dado_is_hard_err({ir.tmp_name})) {{ d_ret = dado_move(&{ir.tmp_name}); goto cleanup; }}\n"
+      ret { code: c, tmp_id: ir.tmp_id, tmp_name: ir.tmp_name, st: }
+    }
+    if !use_tb && ib.ok {
+      let tr = emit_expr(ix.target, ctx, st)
+      st = tr.st
+      let c = f"{tr.code}  {{ DadoVal _d = dado_index_borrow({tr.tmp_name}, {ib.expr}); dado_release({tr.tmp_name}); {tr.tmp_name} = _d; }}\n  if (dado_is_hard_err({tr.tmp_name})) {{ d_ret = dado_move(&{tr.tmp_name}); goto cleanup; }}\n"
+      ret { code: c, tmp_id: tr.tmp_id, tmp_name: tr.tmp_name, st: }
+    }
     let tr = emit_expr(ix.target, ctx, st)
     st = tr.st
     let ir = emit_expr(ix.index, ctx, st)
@@ -2472,17 +2845,29 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
     let mut cur_if = e.kind["If"]
     let mut done = false
     while !done {
-      let cr = emit_expr(cur_if.cond, ctx, st)
-      st = cr.st
       let br_lb = alloc_lbl(st)
       st = br_lb.st
+      let cb = try_borrow_expr(cur_if.cond, ctx, st)
+      let mut c_code = ""
+      let mut c_chk = ""
+      let mut c_tid = -1
+      if cb.ok {
+        st = cb.st
+        c_chk = f"  int b_{br_lb.id} = dado_expect_bool_borrow({cb.expr}, \"TYP004\", \"if condition requires bool\", &d_err);\n"
+      } else {
+        let cr = emit_expr(cur_if.cond, ctx, st)
+        st = cr.st
+        c_code = cr.code
+        c_chk = f"  int b_{br_lb.id} = dado_expect_bool(dado_move(&{cr.tmp_name}), \"TYP004\", \"if condition requires bool\", &d_err);\n"
+        c_tid = cr.tmp_id
+      }
+      if c_tid >= 0 { st = free_tmp(st, c_tid) }
       let tr = emit_block(cur_if.then_block, ctx, st, true)
       st = tr.st
-      parts.push(cr.code)
-      parts.push(f"  int b_{br_lb.id} = dado_expect_bool(dado_move(&{cr.tmp_name}), \"TYP004\", \"if condition requires bool\", &d_err);\n")
+      parts.push(c_code)
+      parts.push(c_chk)
       parts.push(f"  if (b_{br_lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n")
       parts.push(f"  if (b_{br_lb.id} != 0) {{\n{tr.code}    {rt.name} = dado_move(&{tr.tmp_name});\n    goto L_ife_{end_lb.id};\n  }}\n")
-      st = free_tmp(st, cr.tmp_id)
       st = free_tmp(st, tr.tmp_id)
 
       if cur_if.else_block == none {
@@ -2536,29 +2921,34 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
       if pat == "None" {
         let br = emit_expr(arm.body, ctx, st)
         st = br.st
-        parts.push(f"  if ({sr.tmp_name}.tag == DADO_NONE) {{\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
+        parts.push(f"  if (dado_is_none({sr.tmp_name})) {{\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
         st = free_tmp(st, br.tmp_id)
         continue
       }
       let pk = keys(pat)[0]
       let pv = pat[pk]
       if pk == "Bool" {
-        let bv = if pv == true { "true" } else { "false" }
+        let bv = if pv == true { "DADO_VAL_TRUE" } else { "DADO_VAL_FALSE" }
         let br = emit_expr(arm.body, ctx, st)
         st = br.st
-        parts.push(f"  if ({sr.tmp_name}.tag == DADO_BOOL && {sr.tmp_name}.as.b == {bv}) {{\n    {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
+        parts.push(f"  if ({sr.tmp_name} == {bv}) {{\n    {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
         st = free_tmp(st, br.tmp_id)
       } else if pk == "Int" {
         let br = emit_expr(arm.body, ctx, st)
         st = br.st
-        parts.push(f"  if ({sr.tmp_name}.tag == DADO_INT && {sr.tmp_name}.as.i == {c_int_lit(pv)}) {{\n    {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
+        let icond = if int_fits_sint(pv) {
+          f"{sr.tmp_name} == dado_sint({c_int_lit(pv)})"
+        } else {
+          f"dado_is_int({sr.tmp_name}) && dado_as_int({sr.tmp_name}) == {c_int_lit(pv)}"
+        }
+        parts.push(f"  if ({icond}) {{\n    dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
         st = free_tmp(st, br.tmp_id)
       } else if pk == "Str" {
         let ps = intern_str(st, str(pv))
         st = ps.st
         let br = emit_expr(arm.body, ctx, st)
         st = br.st
-        parts.push(f"  if (({sr.tmp_name}.tag == DADO_STR || {sr.tmp_name}.tag == DADO_PATH) && dado_str_eq({sr.tmp_name}.as.s, {ps.expr})) {{\n    dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
+        parts.push(f"  if (dado_is_strlike_v({sr.tmp_name}) && dado_str_eq(dado_as_str({sr.tmp_name}), {ps.expr})) {{\n    dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
         st = free_tmp(st, br.tmp_id)
       } else if pk == "Ok" || pk == "Err" || pk == "Some" {
         let bn = str(pv)
@@ -2581,11 +2971,11 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
           bind_code = f"    dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n"
         }
         let cond_c = if pk == "Ok" {
-          f"{sr.tmp_name}.tag == DADO_OK"
+          f"dado_is_ok({sr.tmp_name})"
         } else if pk == "Err" {
           f"dado_is_soft_err({sr.tmp_name})"
         } else {
-          f"{sr.tmp_name}.tag != DADO_NONE"
+          f"!dado_is_none({sr.tmp_name})"
         }
         let br = emit_expr(arm.body, arm_ctx, st)
         st = br.st
@@ -2641,6 +3031,16 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
 
   if sk == "Let" {
     let lv = s["Let"]
+    let vb = try_borrow_expr(lv.value, ctx, st)
+    if vb.ok {
+      st = vb.st
+      let la = alloc_loc(st, str(lv.name))
+      st = la.st
+      let mut nvars = ctx.vars
+      nvars[str(lv.name)] = la.name
+      let c = f"  dado_assign(&{la.name}, dado_retain({vb.expr}));\n"
+      ret { code: c, ctx: { ...ctx, vars: nvars }, st: }
+    }
     let vr = emit_expr(lv.value, ctx, st)
     st = vr.st
     let la = alloc_loc(st, str(lv.name))
@@ -2659,6 +3059,31 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
       ret { code: f"  d_ret = dado_hard_err(\"NAM001\", {c_str_lit(f"undefined variable '{av.name}'")}); goto cleanup;\n", ctx:, st: }
     }
     if av.path.len == 0 {
+      let aname = str(av.name)
+      // In-place `x = x + rhs` / `x = x - rhs` move optimization (unlocks rc == 1 string/list append & inline 48-bit int add!)
+      if expr_tag(av.value) == "Binary" {
+        let bv = av.value.kind["Binary"]
+        let bop = str(bv.op)
+        if (bop == "Add" || bop == "Sub") && expr_tag(bv.left) == "Ident" && str(bv.left.kind["Ident"]) == aname && !expr_can_mut_local(bv.right) {
+          let rfn = if bop == "Add" { "dado_add" } else { "dado_sub" }
+          let rb = try_borrow_expr(bv.right, ctx, st)
+          if rb.ok && !(rb.is_ident && rb.ident_name == aname) {
+            st = rb.st
+            let c = f"  {root} = {rfn}_owned_borrow(dado_move(&{root}), {rb.expr});\n  if (dado_is_hard_err({root})) {{ d_ret = dado_move(&{root}); goto cleanup; }}\n"
+            ret { code: c, ctx:, st: }
+          }
+          let rr = emit_expr(bv.right, ctx, st)
+          st = rr.st
+          let c = f"{rr.code}  {root} = {rfn}(dado_move(&{root}), dado_move(&{rr.tmp_name}));\n  if (dado_is_hard_err({root})) {{ d_ret = dado_move(&{root}); goto cleanup; }}\n"
+          st = free_tmp(st, rr.tmp_id)
+          ret { code: c, ctx:, st: }
+        }
+      }
+      let vb = try_borrow_expr(av.value, ctx, st)
+      if vb.ok && !(vb.is_ident && vb.ident_name == aname) {
+        st = vb.st
+        ret { code: f"  dado_assign(&{root}, dado_retain({vb.expr}));\n", ctx:, st: }
+      }
       let vr = emit_expr(av.value, ctx, st)
       st = vr.st
       let c = f"{vr.code}  dado_assign(&{root}, dado_move(&{vr.tmp_name}));\n"
@@ -2724,6 +3149,12 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
       ret { code: f"  d_ret = dado_hard_err(\"NAM001\", {c_str_lit(f"undefined variable '{pv.target}'")}); goto cleanup;\n", ctx:, st: }
     }
     if pv.path.len == 0 {
+      let vb = try_borrow_expr(pv.value, ctx, st)
+      if vb.ok && !(vb.is_ident && vb.ident_name == str(pv.target)) {
+        st = vb.st
+        let c = f"  dado_assign(&d_err, dado_list_push(&{root}, dado_retain({vb.expr})));\n  if (dado_is_err(d_err)) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n"
+        ret { code: c, ctx:, st: }
+      }
       let vr = emit_expr(pv.value, ctx, st)
       st = vr.st
       let c = f"{vr.code}  dado_assign(&d_err, dado_list_push(&{root}, dado_move(&{vr.tmp_name})));\n  if (dado_is_err(d_err)) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n"
@@ -2770,7 +3201,7 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
     fvars[str(fv.var)] = var_loc.name
     let br = emit_block(fv.body, { ...ctx, vars: fvars, loop_base_tmps: loop_base }, st, false)
     st = br.st
-    let c = f"{ir.code}  if ({ir.tmp_name}.tag != DADO_LIST) {{ dado_release({ir.tmp_name}); {ir.tmp_name} = dado_none(); d_ret = dado_hard_err(\"TYP001\", \"for loop expects list\"); goto cleanup; }}\n  dado_assign(&{it_loc.name}, dado_move(&{ir.tmp_name}));\n  for (uint32_t fi_{lb.id} = 0; fi_{lb.id} < {it_loc.name}.as.l->len; fi_{lb.id}++) {{\n    if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup; }}\n    dado_assign(&{var_loc.name}, dado_retain({it_loc.name}.as.l->items[fi_{lb.id}]));\n{br.code}  }}\n  dado_assign(&{var_loc.name}, dado_none());\n  dado_assign(&{it_loc.name}, dado_none());\n"
+    let c = f"{ir.code}  if (!dado_is_list({ir.tmp_name})) {{ dado_release({ir.tmp_name}); {ir.tmp_name} = dado_none(); d_ret = dado_hard_err(\"TYP001\", \"for loop expects list\"); goto cleanup; }}\n  dado_assign(&{it_loc.name}, dado_move(&{ir.tmp_name}));\n  for (uint32_t fi_{lb.id} = 0; fi_{lb.id} < dado_as_list({it_loc.name})->len; fi_{lb.id}++) {{\n    if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup; }}\n    dado_assign(&{var_loc.name}, dado_retain(dado_as_list({it_loc.name})->items[fi_{lb.id}]));\n{br.code}  }}\n  dado_assign(&{var_loc.name}, dado_none());\n  dado_assign(&{it_loc.name}, dado_none());\n"
     ret { code: c, ctx:, st: }
   }
 
@@ -2778,13 +3209,23 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
     let wv = s["While"]
     let lb = alloc_lbl(st)
     st = lb.st
-    let cr = emit_expr(wv.cond, ctx, st)
-    st = cr.st
-    st = free_tmp(st, cr.tmp_id)
+    let cb = try_borrow_expr(wv.cond, ctx, st)
+    let mut c_code = ""
+    let mut c_chk = ""
+    if cb.ok {
+      st = cb.st
+      c_chk = f"    int wb_{lb.id} = dado_expect_bool_borrow({cb.expr}, \"TYP004\", \"while condition requires bool\", &d_err);\n"
+    } else {
+      let cr = emit_expr(wv.cond, ctx, st)
+      st = cr.st
+      c_code = cr.code
+      c_chk = f"    int wb_{lb.id} = dado_expect_bool(dado_move(&{cr.tmp_name}), \"TYP004\", \"while condition requires bool\", &d_err);\n"
+      st = free_tmp(st, cr.tmp_id)
+    }
     let loop_base = snapshot_live_tmps(st)
     let br = emit_block(wv.body, { ...ctx, loop_base_tmps: loop_base }, st, false)
     st = br.st
-    let c = f"  for (;;) {{\n    if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup; }}\n{cr.code}    int wb_{lb.id} = dado_expect_bool(dado_move(&{cr.tmp_name}), \"TYP004\", \"while condition requires bool\", &d_err);\n    if (wb_{lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    if (wb_{lb.id} == 0) break;\n{br.code}  }}\n"
+    let c = f"  for (;;) {{\n    if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup; }}\n{c_code}{c_chk}    if (wb_{lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    if (wb_{lb.id} == 0) break;\n{br.code}  }}\n"
     ret { code: c, ctx:, st: }
   }
 
@@ -2808,17 +3249,29 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
       let mut cur_if = ev.kind["If"]
       let mut done = false
       while !done {
-        let cr = emit_expr(cur_if.cond, ctx, st)
-        st = cr.st
         let br_lb = alloc_lbl(st)
         st = br_lb.st
+        let cb = try_borrow_expr(cur_if.cond, ctx, st)
+        let mut c_code = ""
+        let mut c_chk = ""
+        let mut c_tid = -1
+        if cb.ok {
+          st = cb.st
+          c_chk = f"  int b_{br_lb.id} = dado_expect_bool_borrow({cb.expr}, \"TYP004\", \"if condition requires bool\", &d_err);\n"
+        } else {
+          let cr = emit_expr(cur_if.cond, ctx, st)
+          st = cr.st
+          c_code = cr.code
+          c_chk = f"  int b_{br_lb.id} = dado_expect_bool(dado_move(&{cr.tmp_name}), \"TYP004\", \"if condition requires bool\", &d_err);\n"
+          c_tid = cr.tmp_id
+        }
+        if c_tid >= 0 { st = free_tmp(st, c_tid) }
         let tr = emit_block(cur_if.then_block, ctx, st, false)
         st = tr.st
-        parts.push(cr.code)
-        parts.push(f"  int b_{br_lb.id} = dado_expect_bool(dado_move(&{cr.tmp_name}), \"TYP004\", \"if condition requires bool\", &d_err);\n")
+        parts.push(c_code)
+        parts.push(c_chk)
         parts.push(f"  if (b_{br_lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n")
         parts.push(f"  if (b_{br_lb.id} != 0) {{\n{tr.code}    goto L_ife_{end_lb.id};\n  }}\n")
-        st = free_tmp(st, cr.tmp_id)
         if cur_if.else_block == none {
           done = true
         } else {
@@ -2895,27 +3348,29 @@ fn emit_block(blk: any, ctx0: any, st0: any, want_val: bool) -> any {
 fn emit_scalar_input_check(slot: str, ty: any, cur_mod: str, idx: any) -> str? {
   let res = resolve_type_info(ty, cur_mod, idx)
   let tag = ty_tag(res.ty)
-  if tag == "Any" { ret "" }
+  if tag == "Any" {
+    ret f"  if (dado_is_hard_err({slot})) {{ d_ret = dado_move(&{slot}); goto cleanup; }}\n"
+  }
   if tag == "Int" && res.ty["Int"] == none {
-    ret f"  if (dado_is_hard_err({slot})) {{ d_ret = dado_move(&{slot}); goto cleanup; }}\n  if ({slot}.tag != DADO_INT) {{ d_ret = dado_val_err_msg(\"IN003\", \"expected int\"); goto cleanup; }}\n"
+    ret f"  if (dado_is_hard_err({slot})) {{ d_ret = dado_move(&{slot}); goto cleanup; }}\n  if (!dado_is_int({slot})) {{ d_ret = dado_val_err_msg(\"IN003\", \"expected int\"); goto cleanup; }}\n"
   }
   if tag == "Float" {
-    ret f"  if (dado_is_hard_err({slot})) {{ d_ret = dado_move(&{slot}); goto cleanup; }}\n  if ({slot}.tag == DADO_INT) {{ {slot} = dado_float((double){slot}.as.i); }} else if ({slot}.tag != DADO_FLOAT) {{ d_ret = dado_val_err_msg(\"IN003\", \"expected float\"); goto cleanup; }}\n"
+    ret f"  if (dado_is_hard_err({slot})) {{ d_ret = dado_move(&{slot}); goto cleanup; }}\n  if (dado_is_int({slot})) {{ dado_assign(&{slot}, dado_float((double)dado_as_int({slot}))); }} else if (!dado_is_float({slot})) {{ d_ret = dado_val_err_msg(\"IN003\", \"expected float\"); goto cleanup; }}\n"
   }
   if tag == "Bool" {
-    ret f"  if (dado_is_hard_err({slot})) {{ d_ret = dado_move(&{slot}); goto cleanup; }}\n  if ({slot}.tag != DADO_BOOL) {{ d_ret = dado_val_err_msg(\"IN003\", \"expected bool\"); goto cleanup; }}\n"
+    ret f"  if (dado_is_hard_err({slot})) {{ d_ret = dado_move(&{slot}); goto cleanup; }}\n  if (!dado_is_bool({slot})) {{ d_ret = dado_val_err_msg(\"IN003\", \"expected bool\"); goto cleanup; }}\n"
   }
   if tag == "Str" && res.ty["Str"] != true {
-    ret f"  if (dado_is_hard_err({slot})) {{ d_ret = dado_move(&{slot}); goto cleanup; }}\n  if (!dado_val_is_strlike(&{slot})) {{ d_ret = dado_val_err_msg(\"IN003\", \"expected str\"); goto cleanup; }}\n  {slot}.tag = DADO_STR;\n"
+    ret f"  if (dado_is_hard_err({slot})) {{ d_ret = dado_move(&{slot}); goto cleanup; }}\n  if (!dado_is_strlike_v({slot})) {{ d_ret = dado_val_err_msg(\"IN003\", \"expected str\"); goto cleanup; }}\n  {slot} = dado_val_as_str_tag({slot});\n"
   }
   if tag == "Path" {
-    ret f"  if (dado_is_hard_err({slot})) {{ d_ret = dado_move(&{slot}); goto cleanup; }}\n  if (!dado_val_is_strlike(&{slot})) {{ d_ret = dado_val_err_msg(\"IN003\", \"expected path\"); goto cleanup; }}\n  {slot}.tag = DADO_PATH;\n"
+    ret f"  if (dado_is_hard_err({slot})) {{ d_ret = dado_move(&{slot}); goto cleanup; }}\n  if (!dado_is_strlike_v({slot})) {{ d_ret = dado_val_err_msg(\"IN003\", \"expected path\"); goto cleanup; }}\n  {slot} = dado_val_as_path_tag({slot});\n"
   }
   if tag == "Optional" {
     let inner_chk = emit_scalar_input_check(slot, res.ty["Optional"], str(res.mod), idx)
     if inner_chk != none {
       if inner_chk == "" { ret "" }
-      ret f"  if ({slot}.tag != DADO_NONE) {{\n{inner_chk}  }}\n"
+      ret f"  if (!dado_is_none({slot})) {{\n{inner_chk}  }}\n"
     }
   }
   none
@@ -2936,14 +3391,16 @@ fn emit_boxed_fn(finfo: any, idx: any, next_cl: int, pool_map: map<str, int>, po
     vars[pn] = ps
     pi = pi + 1
   }
-  let sig = if p_decls.len == 0 {
-    f"static DadoVal {finfo.c_name}(void)"
-  } else {
-    f"static DadoVal {finfo.c_name}(" + txt.join(items: p_decls, sep: ", ") + ")"
-  }
   let ctx = { cur_mod: str(finfo.mod), idx:, vars:, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false }
   let br = emit_block(f.body, ctx, st, true)
   st = br.st
+  let can_inline = st.closures.len == 0 && block_inline_cost(f.body) <= 14 && !block_calls_name(f.body, str(f.name))
+  let qual = if can_inline { "static inline" } else { "static" }
+  let sig = if p_decls.len == 0 {
+    f"{qual} DadoVal {finfo.c_name}(void)"
+  } else {
+    f"{qual} DadoVal {finfo.c_name}(" + txt.join(items: p_decls, sep: ", ") + ")"
+  }
   let decls = emit_slot_decls(st)
   let rels = emit_slot_releases(st, p_slots)
   let cleanup_lbl = if txt.contains(text: br.code, sub: "goto cleanup;") { "cleanup: ;\n" } else { "" }
@@ -2971,12 +3428,12 @@ fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, next_cl: int, pool_map: map
     let res_t = resolve_type_info(spec.ty, cur_mod, idx)
     let is_opt = ty_tag(res_t.ty) == "Optional"
 
-    bind_parts.push(f"  const DadoVal* in_{lb.id} = (p_in.tag == DADO_REC) ? dado_rec_get_str(p_in.as.r, {ks.expr}) : NULL;\n")
+    bind_parts.push(f"  const DadoVal* in_{lb.id} = dado_is_rec(p_in) ? dado_rec_get_str(dado_as_rec(p_in), {ks.expr}) : NULL;\n")
     bind_parts.push(f"  if (in_{lb.id} != NULL) {{\n    dado_assign(&{la.name}, dado_retain(*in_{lb.id}));\n  }} else {{\n")
     if spec.default != none {
       let dr = emit_expr(spec.default, { cur_mod:, idx:, vars:, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false }, st)
       st = dr.st
-      bind_parts.push(f"{dr.code}    if (dado_is_err({dr.tmp_name})) {{ d_ret = dado_move(&{dr.tmp_name}); goto cleanup; }}\n    dado_assign(&{la.name}, dado_move(&{dr.tmp_name}));\n")
+      bind_parts.push(f"{dr.code}    if (dado_is_hard_err({dr.tmp_name})) {{ d_ret = dado_move(&{dr.tmp_name}); goto cleanup; }}\n    dado_assign(&{la.name}, dado_move(&{dr.tmp_name}));\n")
       st = free_tmp(st, dr.tmp_id)
     } else if is_opt {
       bind_parts.push(f"    dado_assign(&{la.name}, dado_none());\n")
@@ -2989,8 +3446,9 @@ fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, next_cl: int, pool_map: map
       if inline_chk != "" { bind_parts.push(str(inline_chk)) }
     } else {
       let td = type_to_desc(spec.ty, cur_mod, idx, {})
-      bind_parts.push(f"  dado_assign(&{la.name}, dado_coerce_value(dado_move(&{la.name}), {c_str_lit(td)}));\n")
-      bind_parts.push(f"  if (dado_is_err({la.name})) {{ d_ret = dado_move(&{la.name}); goto cleanup; }}\n")
+      bind_parts.push(f"  bool in_fail_{lb.id} = false;\n")
+      bind_parts.push(f"  dado_assign(&{la.name}, dado_coerce_input(dado_move(&{la.name}), {c_str_lit(td)}, &in_fail_{lb.id}));\n")
+      bind_parts.push(f"  if (in_fail_{lb.id} || dado_is_hard_err({la.name})) {{ d_ret = dado_move(&{la.name}); goto cleanup; }}\n")
     }
     vars[nm] = la.name
   }
@@ -3014,7 +3472,7 @@ fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, next_cl: int, pool_map: map
   let bind_code = txt.join(items: bind_parts, sep: "")
   let has_cleanup = txt.contains(text: bind_code, sub: "goto cleanup;") || txt.contains(text: br.code, sub: "goto cleanup;")
   let cleanup_lbl = if has_cleanup { "cleanup: ;\n" } else { "" }
-  let def = f"{sig} {{\n{decls}  if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup_noframe; }}\n  if (!dado_enter_frame()) {{ d_ret = dado_depth_fault(); goto cleanup_noframe; }}\n{bind_code}{br.code}  d_ret = dado_move(&{br.tmp_name});\n{cleanup_lbl}  if (d_ret.tag == DADO_OK) {{ d_ret = dado_unwrap_ok(d_ret); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_closure(&d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"ISO004\", \"cannot return closure across cell/wire boundary\"); }}\n{out_check_c}  dado_leave_frame();\ncleanup_noframe: ;\n{rels}  return d_ret;\n}}\n"
+  let def = f"{sig} {{\n{decls}  if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup_noframe; }}\n  if (!dado_enter_frame()) {{ d_ret = dado_depth_fault(); goto cleanup_noframe; }}\n{bind_code}{br.code}  d_ret = dado_move(&{br.tmp_name});\n{cleanup_lbl}  if (dado_is_ok(d_ret)) {{ d_ret = dado_unwrap_ok(d_ret); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_closure(&d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"ISO004\", \"cannot return closure across cell/wire boundary\"); }}\n{out_check_c}  dado_leave_frame();\ncleanup_noframe: ;\n{rels}  return d_ret;\n}}\n"
   { fwd: f"{sig};\n", def:, cl_fwds: st.cl_fwds, closures: st.closures, next_cl: st.next_cl, str_pool_map: st.str_pool_map, str_pool_list: st.str_pool_list }
 }
 
@@ -3197,7 +3655,7 @@ cell emit_c_program {
       let mut sp_rows: list<str> = []
       for s in pool_list {
         let lit = c_str_lit(s)
-        sp_rows.push(f"  {{ UINT32_MAX, (uint32_t)(sizeof({lit}) - 1), 0u, 1u, {lit} }}")
+        sp_rows.push(f"  {{ UINT32_MAX, (uint32_t)(sizeof({lit}) - 1), 0u, 0u, 1u, {lit} }}")
       }
       out_parts.push(txt.join(items: sp_rows, sep: ",\n"))
       out_parts.push("\n};\n\n")

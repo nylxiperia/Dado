@@ -5261,7 +5261,7 @@ fn test_v05_spec_audit_regression_guards() {
 
         let (ok_h, help_v) = run_dado(&["--help"]);
         assert!(ok_h);
-        assert_eq!(help_v["version"], "0.8.0");
+        assert_eq!(help_v["version"], "0.9.0");
         assert!(help_v["commands"]["bootstrap"].is_string());
     }
 
@@ -8387,4 +8387,750 @@ fn test_v081_http_fetch_local_server_vm_and_native_aot() {
     stop.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(addr);
     let _ = server_thread.join();
+}
+
+#[test]
+fn test_v082_nanbox_bigint_boundaries_ovf_and_zero_leaks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("nanbox_bigint.dado");
+    std::fs::write(
+        &src,
+        r#"
+fn add_two_unboxed(x: int) -> int {
+  x + 2
+}
+
+fn match_big(x: int) -> str {
+  if x < 0 {
+    let ax = -(x + 1)
+    ret match ax {
+      140737488355327 => "min_sint"
+      140737488355328 => "first_neg_big"
+      9223372036854775807 => "i64_min"
+      _ => "other_neg"
+    }
+  }
+  match x {
+    140737488355327 => "max_sint"
+    140737488355328 => "first_pos_big"
+    9223372036854775807 => "i64_max"
+    _ => "other"
+  }
+}
+
+cell nanbox_stress {
+  in  { fault: str = "none" }
+  out { summary: any }
+  run {
+    let max_sint = 140737488355327
+    let min_sint = -140737488355328
+    let i64_max = 9223372036854775807
+    let i64_min = -9223372036854775807 - 1
+
+    if fault == "add_ovf" { let _ = i64_max + 1 }
+    if fault == "sub_ovf" { let _ = i64_min - 1 }
+    if fault == "neg_ovf" { let _ = -i64_min }
+    if fault == "mul_ovf" { let _ = i64_max * 2 }
+    if fault == "div_ovf" { let _ = i64_min / -1 }
+    if fault == "div_zero" { let _ = (max_sint + 1) / 0 }
+    if fault == "mod_zero" { let _ = (min_sint - 1) % 0 }
+
+    // Cross 48-bit boundary upward and downward using mut x = x + 1 / x = x - 1
+    let mut up = max_sint
+    up = up + 1
+    let pos_big = up
+    up = up - 1
+    let back_to_max_sint = up
+
+    let mut dn = min_sint
+    dn = dn - 1
+    let neg_big = dn
+    dn = dn + 1
+    let back_to_min_sint = dn
+
+    // Arithmetic & unary negation across BigInt and SmallInt
+    let neg_of_pos_big = -pos_big
+    let neg_of_min_sint = -min_sint
+    let prod = 1000000000 * 1000000000
+    let quot = prod / 1000000000
+    let rem = i64_max % 1000000007
+    let unboxed_res = add_two_unboxed(pos_big)
+
+    // Comparisons (BigInt vs BigInt, BigInt vs SmallInt, BigInt vs Float)
+    let cmp_eq = (pos_big == 140737488355328) && (neg_big == -140737488355329)
+    let cmp_ord = (neg_big < min_sint) && (min_sint < max_sint) && (max_sint < pos_big) && (pos_big < i64_max) && (i64_min < neg_big)
+    let cmp_flt = (pos_big == 140737488355328.0) && (neg_of_min_sint == 140737488355328.0)
+
+    // Record, List, Match, and JSON round-trip
+    let rec = {
+      a: max_sint,
+      b: pos_big,
+      c: min_sint,
+      d: neg_big,
+      e: i64_max,
+      f: i64_min,
+      g: prod,
+      h: unboxed_res
+    }
+    let lst = [max_sint, pos_big, min_sint, neg_big, i64_max, i64_min]
+    let j = data.to_json(rec)?
+    let parsed = data.from_json(j)?
+    let rt_ok = parsed.a == max_sint && parsed.b == pos_big && parsed.c == min_sint && parsed.d == neg_big && parsed.e == i64_max && parsed.f == i64_min
+
+    // Match arms on 48-bit & 64-bit boundaries
+    let tags = [
+      match_big(max_sint),
+      match_big(pos_big),
+      match_big(min_sint),
+      match_big(neg_big),
+      match_big(i64_max),
+      match_big(i64_min)
+    ]
+
+    // Coalescing & single-byte ASCII equality + string in-place append
+    let mut s = ""
+    let chs = txt.chars("hello-world-🚀-ok")
+    for ch in chs {
+      s = s + ch
+    }
+
+    {
+      summary: {
+        pos_big:,
+        back_to_max_sint:,
+        neg_big:,
+        back_to_min_sint:,
+        neg_of_pos_big:,
+        neg_of_min_sint:,
+        prod:,
+        quot:,
+        rem:,
+        unboxed_res:,
+        cmp_eq:,
+        cmp_ord:,
+        cmp_flt:,
+        rt_ok:,
+        lst_len: lst.len,
+        lst_last: lst[5],
+        tags:,
+        s_ok: s == "hello-world-🚀-ok",
+        slice_utf8: txt.slice(text: s, start: 12, end: 13)
+      }
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Run in Rust VM first as ground truth
+    let (vm_ok, vm_val) = run_dado(&["run", &src.to_string_lossy()]);
+    assert!(vm_ok && vm_val["ok"] == true, "VM nanbox_stress failed: {}", vm_val);
+    assert_eq!(vm_val["out"]["summary"]["cmp_eq"], true);
+    assert_eq!(vm_val["out"]["summary"]["cmp_ord"], true);
+    assert_eq!(vm_val["out"]["summary"]["cmp_flt"], true);
+    assert_eq!(vm_val["out"]["summary"]["rt_ok"], true);
+    assert_eq!(vm_val["out"]["summary"]["s_ok"], true);
+    assert_eq!(vm_val["out"]["summary"]["slice_utf8"], "🚀");
+
+    // 2. Emit C and compile with strict -Wall -Wextra -Werror -DDADO_RT_DEBUG_ALLOC
+    let c_path = tmp.path().join("nanbox_bigint.c");
+    let (emit_ok, eres) = run_dado(&[
+        "build",
+        &src.to_string_lossy(),
+        "--emit-c",
+        &c_path.to_string_lossy(),
+    ]);
+    assert!(emit_ok, "dado build --emit-c failed: {}", eres);
+
+    let cc = find_test_c_compiler();
+    let dbg_bin = tmp
+        .path()
+        .join(if cfg!(windows) { "nanbox_bigint_dbg.exe" } else { "nanbox_bigint_dbg" });
+    let mut cmd = Command::new(&cc);
+    cmd.args([
+        "-std=c99",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-function",
+        "-Wno-unused-parameter",
+        "-DDADO_RT_DEBUG_ALLOC",
+    ]);
+    #[cfg(windows)]
+    cmd.arg("-Wl,--stack,16777216");
+    cmd.arg("-o").arg(&dbg_bin).arg(&c_path);
+    #[cfg(not(windows))]
+    cmd.arg("-lm");
+
+    let cc_out = cmd.output().expect("failed to invoke C compiler for nanbox_bigint");
+    assert!(
+        cc_out.status.success(),
+        "strict -Werror -DDADO_RT_DEBUG_ALLOC compile failed:\n{}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    // 3. Happy path parity + 0 leaks
+    let (nat_ok, nat_val, nat_err) = run_native_bin(&dbg_bin, &[]);
+    assert!(nat_ok && nat_val["ok"] == true, "native nanbox_stress failed: {} stderr={}", nat_val, nat_err);
+    assert!(!nat_err.contains("DADO_RT_LEAK"), "memory leak on happy path: {}", nat_err);
+    assert_eq!(nat_val["out"], vm_val["out"], "native output diverged from VM!");
+
+    // 4. Every OVF001 & DIV001 hard fault path: exact error code parity + 0 leaks!
+    for (fault, expected_code) in [
+        ("add_ovf", "OVF001"),
+        ("sub_ovf", "OVF001"),
+        ("neg_ovf", "OVF001"),
+        ("mul_ovf", "OVF001"),
+        ("div_ovf", "OVF001"),
+        ("div_zero", "DIV001"),
+        ("mod_zero", "DIV001"),
+    ] {
+        let (vm_fok, vm_fval) = run_dado(&["run", &src.to_string_lossy(), "--fault", fault]);
+        assert!(!vm_fok, "VM should fault on {}", fault);
+        assert_eq!(vm_fval["code"], expected_code, "VM wrong fault code for {}: {}", fault, vm_fval);
+
+        let f_out = Command::new(&dbg_bin)
+            .args(["--fault", fault])
+            .output()
+            .expect("failed to run fault binary");
+        let f_code = f_out.status.code().unwrap_or(-1);
+        let f_stderr = String::from_utf8_lossy(&f_out.stderr);
+        let f_stdout = String::from_utf8_lossy(&f_out.stdout);
+        assert_ne!(f_code, 99, "DADO_RT_LEAK on fault '{}'! stderr={}", fault, f_stderr);
+        assert!(!f_stderr.contains("DADO_RT_LEAK"), "memory leak on fault '{}': {}", fault, f_stderr);
+        let f_json: Value = serde_json::from_str(f_stdout.trim()).expect("valid fault JSON");
+        assert_eq!(f_json["ok"], false);
+        assert_eq!(f_json["code"], expected_code, "native wrong fault code for {}: {}", fault, f_json);
+    }
+}
+
+#[test]
+fn test_v090_aot_turbo_soft_err_inputs_and_ieee754_nanbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("v090_soft_err_nanbox.dado");
+    std::fs::write(
+        &src,
+        r#"
+fn make_soft_err() -> any {
+  err("BOOM", "soft_detail")
+}
+
+fn make_bad_ok() -> any {
+  ok("nope")
+}
+
+fn unboxed_make_inf(x: float) -> float {
+  let a = x * x
+  let b = a * a
+  let c = b * b
+  let d = c * c
+  let e = d * d
+  e * e
+}
+
+fn unboxed_make_nan(x: float) -> float {
+  let inf_v = unboxed_make_inf(x)
+  inf_v - inf_v
+}
+
+cell check_is_float {
+  in  { v: float }
+  out { is_flt: bool }
+  run { { is_flt: true } }
+}
+
+cell recv_int {
+  in  { x: int }
+  out { v: int }
+  run { { v: x + 1 } }
+}
+
+cell recv_range {
+  in  { x: int(1..10) }
+  out { v: int }
+  run { { v: x } }
+}
+
+cell recv_list {
+  in  { x: list<int> }
+  out { n: int }
+  run { { n: x.len } }
+}
+
+cell recv_rec {
+  in  { x: { a: int } }
+  out { v: int }
+  run { { v: x.a } }
+}
+
+cell recv_fallible {
+  in  { x: int! }
+  out { tag: str }
+  run {
+    let tag = match x {
+      ok(v) => f"ok:{v}"
+      err(e) => f"err:{e.code}"
+      _ => f"bare:{x}"
+    }
+    { tag: }
+  }
+}
+
+cell recv_nested_fallible {
+  in  { xs: list<int!>, box: { item: int! } }
+  out { tags: list<str>, box_tag: str }
+  run {
+    let mut tags: list<str> = []
+    for it in xs {
+      let t = match it {
+        ok(v) => f"ok:{v}"
+        err(e) => f"err:{e.code}"
+        _ => f"bare:{it}"
+      }
+      tags.push(t)
+    }
+    let box_tag = match box.item {
+      ok(v) => f"ok:{v}"
+      err(e) => f"err:{e.code}"
+      _ => f"bare:{box.item}"
+    }
+    { tags:, box_tag: }
+  }
+}
+
+wire main {
+  out { soft_err: any, ieee: any }
+
+  // Group 1: Soft error inputs across scalar, range, list, rec, and T!
+  let se = make_soft_err()
+  let c_int = match recv_int(x: se) {
+    err(e) => e.code
+    _ => "UNEXPECTED_OK"
+  }
+  let c_rng = match recv_range(x: se) {
+    err(e) => e.code
+    _ => "UNEXPECTED_OK"
+  }
+  let c_lst = match recv_list(x: se) {
+    err(e) => e.code
+    _ => "UNEXPECTED_OK"
+  }
+  let c_rec = match recv_rec(x: se) {
+    err(e) => e.code
+    _ => "UNEXPECTED_OK"
+  }
+  let r_fall_err = recv_fallible(x: se)?
+  let r_fall_ok = recv_fallible(x: ok(42))?
+  let r_fall_bare = recv_fallible(x: 7)?
+  let c_fall_bad_ok = match recv_fallible(x: make_bad_ok()) {
+    err(e) => e.code
+    _ => "UNEXPECTED_OK"
+  }
+  let r_nested = recv_nested_fallible(
+    xs: [ok(1), err("E2", "d2"), 3],
+    box: { item: err("E3", "d3") }
+  )?
+
+  // Group 2: IEEE-754 special floats & NaN-Boxing canonicalization
+  let inf_v = unboxed_make_inf(1000000000.0)
+  let nan_v = inf_v - inf_v
+  let neg_nan = -nan_v
+  let neg_zero = 0.0 * -1.0
+  let unan = unboxed_make_nan(1000000000.0)
+
+  let nan_flt = check_is_float(v: nan_v)?
+  let neg_nan_flt = check_is_float(v: neg_nan)?
+  let inf_flt = check_is_float(v: inf_v)?
+  let neg_zero_flt = check_is_float(v: neg_zero)?
+  let unan_flt = check_is_float(v: unan)?
+  let nan_match = match nan_v {
+    none => "none"
+    _ => "float_val"
+  }
+  let neg_nan_match = match neg_nan {
+    none => "none"
+    _ => "float_val"
+  }
+  let unan_match = match unan {
+    none => "none"
+    _ => "float_val"
+  }
+
+  {
+    soft_err: {
+      c_int:,
+      c_rng:,
+      c_lst:,
+      c_rec:,
+      fall_err: r_fall_err.tag,
+      fall_ok: r_fall_ok.tag,
+      fall_bare: r_fall_bare.tag,
+      c_fall_bad_ok:,
+      nested_tags: r_nested.tags,
+      nested_box: r_nested.box_tag
+    },
+    ieee: {
+      nan_ne_none: nan_v != none,
+      neg_nan_ne_none: neg_nan != none,
+      nan_ne_nan: nan_v != nan_v,
+      neg_nan_ne_self: neg_nan != neg_nan,
+      nan_coalesce_ne_fallback: (nan_v ?? 1.0) != 1.0,
+      neg_nan_coalesce_ne_fallback: (neg_nan ?? 1.0) != 1.0,
+      nan_match:,
+      neg_nan_match:,
+      unan_match:,
+      nan_is_flt: nan_flt.is_flt,
+      neg_nan_is_flt: neg_nan_flt.is_flt,
+      inf_is_flt: inf_flt.is_flt,
+      neg_zero_is_flt: neg_zero_flt.is_flt,
+      neg_zero_eq_zero: neg_zero == 0.0,
+      unan_ne_none: unan != none,
+      unan_ne_self: unan != unan,
+      unan_is_flt: unan_flt.is_flt
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Rust VM ground truth
+    let (vm_ok, vm_val) = run_dado(&["run", &src.to_string_lossy()]);
+    assert!(vm_ok && vm_val["ok"] == true, "VM v090_soft_err_nanbox failed: {}", vm_val);
+    assert_eq!(vm_val["out"]["soft_err"]["c_int"], "IN003");
+    assert_eq!(vm_val["out"]["soft_err"]["c_rng"], "IN003");
+    assert_eq!(vm_val["out"]["soft_err"]["c_lst"], "IN003");
+    assert_eq!(vm_val["out"]["soft_err"]["c_rec"], "IN003");
+    assert_eq!(vm_val["out"]["soft_err"]["fall_err"], "err:BOOM");
+    assert_eq!(vm_val["out"]["soft_err"]["fall_ok"], "ok:42");
+    assert_eq!(vm_val["out"]["soft_err"]["fall_bare"], "bare:7");
+    assert_eq!(vm_val["out"]["soft_err"]["c_fall_bad_ok"], "IN003");
+    assert_eq!(
+        vm_val["out"]["soft_err"]["nested_tags"],
+        serde_json::json!(["ok:1", "err:E2", "bare:3"])
+    );
+    assert_eq!(vm_val["out"]["soft_err"]["nested_box"], "err:E3");
+    assert_eq!(vm_val["out"]["ieee"]["nan_ne_none"], true);
+    assert_eq!(vm_val["out"]["ieee"]["neg_nan_ne_none"], true);
+    assert_eq!(vm_val["out"]["ieee"]["nan_ne_nan"], true);
+    assert_eq!(vm_val["out"]["ieee"]["nan_is_flt"], true);
+    assert_eq!(vm_val["out"]["ieee"]["neg_nan_is_flt"], true);
+    assert_eq!(vm_val["out"]["ieee"]["unan_ne_none"], true);
+    assert_eq!(vm_val["out"]["ieee"]["unan_is_flt"], true);
+    assert_eq!(vm_val["out"]["ieee"]["nan_match"], "float_val");
+    assert_eq!(vm_val["out"]["ieee"]["neg_nan_match"], "float_val");
+    assert_eq!(vm_val["out"]["ieee"]["unan_match"], "float_val");
+
+    // 2. Emit C and compile with strict -Wall -Wextra -Werror -DDADO_RT_DEBUG_ALLOC
+    let c_path = tmp.path().join("v090_soft_err_nanbox.c");
+    let (emit_ok, eres) = run_dado(&[
+        "build",
+        &src.to_string_lossy(),
+        "--emit-c",
+        &c_path.to_string_lossy(),
+    ]);
+    assert!(emit_ok, "dado build --emit-c failed: {}", eres);
+
+    let cc = find_test_c_compiler();
+    let dbg_bin = tmp.path().join(if cfg!(windows) {
+        "v090_soft_err_nanbox_dbg.exe"
+    } else {
+        "v090_soft_err_nanbox_dbg"
+    });
+    let mut cmd = Command::new(&cc);
+    cmd.args([
+        "-std=c99",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-function",
+        "-Wno-unused-parameter",
+        "-DDADO_RT_DEBUG_ALLOC",
+    ]);
+    #[cfg(windows)]
+    cmd.arg("-Wl,--stack,16777216");
+    cmd.arg("-o").arg(&dbg_bin).arg(&c_path);
+    #[cfg(not(windows))]
+    cmd.arg("-lm");
+
+    let cc_out = cmd.output().expect("failed to invoke C compiler");
+    assert!(
+        cc_out.status.success(),
+        "strict -Werror -DDADO_RT_DEBUG_ALLOC compile failed:\n{}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let (nat_ok, nat_val, nat_err) = run_native_bin(&dbg_bin, &[]);
+    assert!(nat_ok && nat_val["ok"] == true, "native failed: {} stderr={}", nat_val, nat_err);
+    assert!(!nat_err.contains("DADO_RT_LEAK"), "memory leak detected: {}", nat_err);
+    assert!(!nat_err.contains("DADO_RT_DOUBLE_FREE"), "double-free detected: {}", nat_err);
+    assert_eq!(nat_val["out"], vm_val["out"], "native output diverged from VM!");
+}
+
+#[test]
+fn test_v090_aot_turbo_alias_eval_order_utf8_aba_and_inline8_cow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("v090_edge_stress.dado");
+    std::fs::write(
+        &src,
+        r#"
+fn maybe_err_str(fail: bool) -> str! {
+  if fail { ret err("FAIL_S", "boom") }
+  "_ok"
+}
+
+fn try_concat_fail(init: str) -> str! {
+  let mut x = init
+  x = x + maybe_err_str(true)?
+  x
+}
+
+fn boxed_eval_order() -> any {
+  let mut x = 1
+  let r1 = x + {
+    x = 10
+    2
+  }
+  let mut xs = [7, 8]
+  let r2 = xs[{
+    xs = [99]
+    0
+  }]
+  let mut s = "abc"
+  let r3 = s + {
+    s = "xyz"
+    "!"
+  }
+  { r1:, x_after: x, r2:, xs_after: xs, r3:, s_after: s }
+}
+
+cell check_is_int {
+  in  { v: int }
+  out { is_i: bool }
+  run { { is_i: true } }
+}
+
+cell coerce_shared_list {
+  in  { xs: list<{ a: float, b: int?, c: str?, d: bool? }> }
+  out { first_plus_half: float, opt_vals: list<any> }
+  run {
+    {
+      first_plus_half: xs[0].a + 0.5,
+      opt_vals: [xs[0].b, xs[0].c, xs[0].d, xs[1].b, xs[1].c, xs[1].d]
+    }
+  }
+}
+
+wire main {
+  out {
+    alias_res: any,
+    eval_res: any,
+    utf8_res: any,
+    inline8_res: any,
+    cow_res: any,
+    json_ctrl_ok: bool
+  }
+
+  // Group 3: Self-append s = s + s (inline -> heap), xs = xs + xs, and `!?` fallback preserving x
+  let mut s = "ab"
+  let mut si = 0
+  while si < 8 {
+    s = s + s
+    si = si + 1
+  }
+  let mut heap_s = txt.join(items: ["0123456789", "abcdefghij", "0123456789", "abcdefghij", "0123456789", "abcdefghij", "0123456789", "abcdefghij", "0123456789", "abcdefghij", "0123456789", "abcdefghij", "0123456789"], sep: "-")
+  heap_s = heap_s + heap_s
+  let mut xs = [1, 2]
+  let mut xi = 0
+  while xi < 4 {
+    xs = xs + xs
+    xi = xi + 1
+  }
+  let mut keep = "preserved"
+  let fb1 = try_concat_fail(keep) !? keep
+  let mut keep2 = "base"
+  let fb2 = {
+    keep2 = keep2 + maybe_err_str(true)?
+    keep2
+  } !? (keep2 + "_safe")
+
+  // Group 4: Borrow-side-effect evaluation order
+  let eval_res = boxed_eval_order()
+
+  // Group 5: UTF-8 slice cache invalidation & ABA across slab pool reuse
+  let mut u = "甲乙丙丁戊己庚辛🚀🔥中文测试"
+  let u1 = txt.slice(text: u, start: 2, end: 5)
+  let u2 = txt.slice(text: u, start: 5, end: 10)
+  let u3 = txt.slice(text: u, start: 8, end: 12)
+  u = u + "中"
+  let u4 = txt.slice(text: u, start: 10, end: 15)
+  let u5 = txt.slice(text: u, start: 0, end: 4)
+  let mut aba_ok = true
+  let mut k = 0
+  while k < 32 {
+    let tmp_s = "汉" + "字" + (if k % 2 == 0 { "甲乙丙丁" } else { "戊己庚辛" })
+    let sl1 = txt.slice(text: tmp_s, start: 2, end: 4)
+    let sl2 = txt.slice(text: tmp_s, start: 4, end: 6)
+    if k % 2 == 0 {
+      if sl1 != "甲乙" || sl2 != "丙丁" { aba_ok = false }
+    } else {
+      if sl1 != "戊己" || sl2 != "庚辛" { aba_ok = false }
+    }
+    k = k + 1
+  }
+
+  // Group 6a: Inline8 DadoRec expand (10 fields) -> shrink (<= 8) -> re-expand (9), dup keys & spread
+  let mut rec = { k0: 0, k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7, k8: 8, k9: 9 }
+  let r_len_10 = rec.len
+  let r_k9 = rec.k9
+  let rm1 = rec.remove("k1")
+  let rm3 = rec.remove("k3")
+  let rm5 = rec.remove("k5")
+  let rm7 = rec.remove("k7")
+  let r_len_6 = rec.len
+  let rm_miss = rec.remove("k7")
+  rec["k10"] = 10
+  rec["k11"] = 11
+  rec["k12"] = 12
+  let r_len_9 = rec.len
+  let dup = { a: 1, a: 2, b: 9 }
+  let base = { a: 10, b: 20 }
+  let sp = { ...base, a: 3, c: 30 }
+
+  // Group 6b: Shared list<{ a: int }> passed to list<{ a: float, int?, str?, bool? }> must NOT mutate caller
+  let shared = [
+    { a: 5, b: 10, c: "hi", d: true },
+    { a: 6, b: none, c: none, d: none }
+  ]
+  let coerced = coerce_shared_list(xs: shared)?
+  let caller_still_int = check_is_int(v: shared[0].a)?
+  let caller_json = data.to_json(value: shared[0].a)?
+
+  // Group 6c: Embedded NUL & control chars in data.to_json / data.from_json round-trip
+  let nul = txt.from_char_code(0)?
+  let bel = txt.from_char_code(7)?
+  let us = txt.from_char_code(31)?
+  let ctrl_s = "A" + nul + "B" + bel + "C" + us + "\n\t\"\\"
+  let ctrl_js = data.to_json(value: { s: ctrl_s })?
+  let ctrl_back = data.from_json(text: ctrl_js)?
+  let json_ctrl_ok = (ctrl_back.s == ctrl_s) && (ctrl_back.s.len == ctrl_s.len)
+
+  {
+    alias_res: {
+      s_len: s.len,
+      s_head: txt.slice(text: s, start: 0, end: 8),
+      heap_s_len: heap_s.len,
+      xs_len: xs.len,
+      xs_tail: xs[31],
+      fb1:,
+      keep:,
+      keep2:,
+      fb2:
+    },
+    eval_res:,
+    utf8_res: { u1:, u2:, u3:, u4:, u5:, aba_ok: },
+    inline8_res: {
+      r_len_10:,
+      r_k9:,
+      rm1:,
+      rm3:,
+      rm5:,
+      rm7:,
+      r_len_6:,
+      rm_miss:,
+      r_len_9:,
+      k12: rec["k12"],
+      dup_a: dup.a,
+      dup_keys_len: keys(dup).len,
+      base_a: base.a,
+      sp_a: sp.a,
+      sp_keys_len: keys(sp).len
+    },
+    cow_res: {
+      caller_still_int: caller_still_int.is_i,
+      caller_json:,
+      caller_val_after: shared[0].a,
+      callee_plus_half: coerced.first_plus_half,
+      opt_vals: coerced.opt_vals
+    },
+    json_ctrl_ok:
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Rust VM ground truth
+    let (vm_ok, vm_val) = run_dado(&["run", &src.to_string_lossy()]);
+    assert!(vm_ok && vm_val["ok"] == true, "VM v090_edge_stress failed: {}", vm_val);
+    assert_eq!(vm_val["out"]["alias_res"]["s_len"], 512);
+    assert_eq!(vm_val["out"]["alias_res"]["xs_len"], 32);
+    assert_eq!(vm_val["out"]["alias_res"]["fb1"], "preserved");
+    assert_eq!(vm_val["out"]["alias_res"]["keep2"], "base");
+    assert_eq!(vm_val["out"]["alias_res"]["fb2"], "base_safe");
+    assert_eq!(vm_val["out"]["eval_res"]["r1"], 3);
+    assert_eq!(vm_val["out"]["eval_res"]["r2"], 7);
+    assert_eq!(vm_val["out"]["eval_res"]["r3"], "abc!");
+    assert_eq!(vm_val["out"]["utf8_res"]["aba_ok"], true);
+    assert_eq!(vm_val["out"]["utf8_res"]["u4"], "中文测试中");
+    assert_eq!(vm_val["out"]["inline8_res"]["r_len_10"], 10);
+    assert_eq!(vm_val["out"]["inline8_res"]["r_len_6"], 6);
+    assert_eq!(vm_val["out"]["inline8_res"]["r_len_9"], 9);
+    assert_eq!(vm_val["out"]["inline8_res"]["dup_a"], 2);
+    assert_eq!(vm_val["out"]["inline8_res"]["dup_keys_len"], 2);
+    assert_eq!(vm_val["out"]["inline8_res"]["base_a"], 10);
+    assert_eq!(vm_val["out"]["inline8_res"]["sp_a"], 3);
+    assert_eq!(vm_val["out"]["cow_res"]["caller_still_int"], true);
+    assert_eq!(vm_val["out"]["cow_res"]["caller_json"], "5");
+    assert_eq!(vm_val["out"]["cow_res"]["callee_plus_half"], 5.5);
+    assert_eq!(vm_val["out"]["json_ctrl_ok"], true);
+
+    // 2. Emit C and compile with strict -Wall -Wextra -Werror -DDADO_RT_DEBUG_ALLOC
+    let c_path = tmp.path().join("v090_edge_stress.c");
+    let (emit_ok, eres) = run_dado(&[
+        "build",
+        &src.to_string_lossy(),
+        "--emit-c",
+        &c_path.to_string_lossy(),
+    ]);
+    assert!(emit_ok, "dado build --emit-c failed: {}", eres);
+
+    let cc = find_test_c_compiler();
+    let dbg_bin = tmp.path().join(if cfg!(windows) {
+        "v090_edge_stress_dbg.exe"
+    } else {
+        "v090_edge_stress_dbg"
+    });
+    let mut cmd = Command::new(&cc);
+    cmd.args([
+        "-std=c99",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-function",
+        "-Wno-unused-parameter",
+        "-DDADO_RT_DEBUG_ALLOC",
+    ]);
+    #[cfg(windows)]
+    cmd.arg("-Wl,--stack,16777216");
+    cmd.arg("-o").arg(&dbg_bin).arg(&c_path);
+    #[cfg(not(windows))]
+    cmd.arg("-lm");
+
+    let cc_out = cmd.output().expect("failed to invoke C compiler");
+    assert!(
+        cc_out.status.success(),
+        "strict -Werror -DDADO_RT_DEBUG_ALLOC compile failed:\n{}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let (nat_ok, nat_val, nat_err) = run_native_bin(&dbg_bin, &[]);
+    assert!(nat_ok && nat_val["ok"] == true, "native failed: {} stderr={}", nat_val, nat_err);
+    assert!(!nat_err.contains("DADO_RT_LEAK"), "memory leak detected: {}", nat_err);
+    assert!(!nat_err.contains("DADO_RT_DOUBLE_FREE"), "double-free detected: {}", nat_err);
+    assert_eq!(nat_val["out"], vm_val["out"], "native output diverged from VM!");
 }

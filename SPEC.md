@@ -1,4 +1,4 @@
-# Dado v0.8 Agent Manual (Canonical Reference)
+# Dado v0.9 Agent Manual (Canonical Reference)
 
 Dado is an Agent-first, canonical, Lego-modular programming language. Every `cell` or `wire` automatically synthesizes CLI flags, input validation, `--schema`, `--max-chars`, and compact JSON output.
 
@@ -88,7 +88,7 @@ ext = { sidecar = "./path/to/plugin", args = [], timeout_ms = 30000 }
 - `dado ast <file> [--entry-only]` / `dado run-ast <ast.json> [--schema] [--profile] [--max-chars=N] [--arg val...]` — JSON AST bridge (`run-ast` statically verifies ASTs via the embedded self-hosted `check_program` cell with strict `CAP001`).
 - `dado build <file> [-o <out.exe>] [--native] [--emit-c <out.c>] [--cc <compiler>]`:
   - Default mode: standalone single-file executable embedding a gzip-compressed precompiled AST (`[gz_ast][blake3_32][len_u64][MAGIC_16]`, zero lex/parse overhead on startup).
-  - `--native`: compiles through the self-hosted C99 AOT backend (`codegen_c.dado` + embedded zero-dependency `dado_rt.h` runtime) and invokes a host C99 compiler (`clang`, `gcc`, or `cc`, overridable via `--cc <compiler>`) with `-std=c99 -O2` to emit a standalone native executable with full CLI/JSON/ADT/closure/7-pack parity and unboxed scalar fast paths for pure numeric `fn`s.
+  - `--native`: compiles through the self-hosted C99 AOT backend (`codegen_c.dado` + embedded zero-dependency `dado_rt.h` runtime featuring 8-byte IEEE-754 NaN-Boxed `DadoVal`, slab-backed freelist pools, Inline8 `DadoRec`, UTF-8 cursor caching, borrowed/in-place RC fast paths, and unboxed scalar fast paths for pure numeric `fn`s) and invokes a host C99 compiler (`clang`, `gcc`, or `cc`, overridable via `--cc <compiler>`) with `-std=c99 -O2` to emit a standalone native executable with full CLI/JSON/ADT/closure/7-pack parity.
   - `--emit-c <out.c>`: writes the self-contained C99 translation unit (`dado_rt.h` + emitted program) to `<out.c>` (may be used alone or combined with `--native`).
   - Build diagnostics: `BLD001` (frontend check failure), `BLD002` (unbundled external sidecar packs or missing entry unit), `BLD003` (missing C99 compiler / codegen or invocation error), `BLD004` (C99 compiler returned non-zero status).
 - `dado bootstrap [entry_file] [-o <out.ast.json.gz>]` — self-hosted bootstrap compiler refresh (defaults to `selfhost/main.dado` -> `selfhost/bootstrap.ast.json.gz`): runs Stage 1 -> Stage 2 (and Stage 3 on evolution) in-process, verifies byte-for-byte fixed-point equality across all 10 modules, normalizes all paths to workspace-relative paths (zero host absolute paths), and writes a deterministic gzip AST snapshot with SHA-256 receipt.

@@ -4,11 +4,11 @@
 
 See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLMS.md) for the single-page ultra-dense LLM/Agent cheat sheet, and [packages/http](packages/http/mod.dado) (`@http`) + [examples/http_fetch](examples/http_fetch/main.dado) for the first official zero-core-bloat pure-Dado package.
 
-## Architecture (`v0.8.0-native-aot` — 2-Crate Microkernel + 10-Module Pure Self-Hosted Compiler)
+## Architecture (`v0.9.0-aot-turbo` — 2-Crate Microkernel + 10-Module Pure Self-Hosted Compiler)
 
 - **Rust 2-crate microkernel (`crates/dado-lang`, `crates/dado-cli`)**:
   - `dado-lang`: 8-module bytecode compiler & single-threaded `Rc` Perceus-lite COW VM with backward liveness move optimization, record shape cache, and `VM004`/`VM005` safety guards. Zero Rust lexer, parser, checker, or IDE crate.
-  - `dado-cli`: minimal 7-pack built-in runtime (`fs`, `txt`, `data`, `path`, `env`, `time`, `exec`) + trace hook, Sidecar JSON-RPC protocol, `@pkg` package manager, deterministic precompiled-AST bundler, native C99 AOT driver (`--native` / `--emit-c` / `--cc`) with embedded zero-dependency `dado_rt.h`, and build-time LEB128 bootstrap cache.
+  - `dado-cli`: minimal 7-pack built-in runtime (`fs`, `txt`, `data`, `path`, `env`, `time`, `exec`) + trace hook, Sidecar JSON-RPC protocol, `@pkg` package manager, deterministic precompiled-AST bundler, native C99 AOT driver (`--native` / `--emit-c` / `--cc`) with embedded zero-dependency `dado_rt.h` (8-byte IEEE-754 NaN-Boxed `DadoVal`, slab-backed freelist pools, Inline8 `DadoRec`, UTF-8 cursor cache, borrowed/in-place RC fast paths), and build-time LEB128 bootstrap cache.
 - **10-module pure-Dado self-hosted compiler, C99 AOT backend & headless IDE (`selfhost/`)**:
   Embedded in `dado` as a precompiled, host-path-free gzip AST snapshot (`selfhost/bootstrap.ast.json.gz`) and executed in-process inside `SelfhostSandboxHost`.
 
@@ -23,7 +23,7 @@ See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLM
 | `selfhost/cells/index.dado` | Shared cross-module symbol, scope & type index | pure | 320 |
 | `selfhost/cells/query.dado` | Read-only headless IDE cell (`map` / `def` / `refs` / `inspect`) | pure | 1,057 |
 | `selfhost/cells/refactor.dado` | Semantic AST rewrite cell (`refactor rename` / `refactor swap`) | pure | 1,129 |
-| `selfhost/cells/codegen_c.dado` | Self-hosted C99 AOT backend & unboxed scalar fast paths | pure | 3,229 |
+| `selfhost/cells/codegen_c.dado` | Self-hosted C99 AOT Turbo backend (NaN-Boxed RC, borrow & unboxed fast paths) | pure | 3,687 |
 
 ## Quick Start
 
@@ -46,11 +46,11 @@ cargo build --release
 ./target/release/dado bootstrap
 ```
 
-## Verified Benchmarks (`v0.8.0-native-aot`, Windows x64, `clang -O2`)
+## Verified Benchmarks (`v0.9.0-aot-turbo`, Windows x64, `clang -O2`)
 
-- **Stage 2 Bootstrap Fixed Point (`dado bootstrap`)**: `10 modules`, `105,648 tokens`, `5,811,468 B` canonical AST (`587,178 B` gzip), `stages: 2`, `fixed_point: true`.
+- **Stage 2 Bootstrap Fixed Point (`dado bootstrap`)**: `10 modules`, `109,288 tokens`, `6,054,499 B` canonical AST (`610,253 B` gzip), `stages: 2`, `fixed_point: true`.
 - **Full 10-Module Native Self-Host Compilation (`dado build selfhost/main.dado --native`)**:
-  - Codegen (`codegen_c.dado`): `1.11 s` | C99 compile (`clang -O2`): `37.09 s` | Total: `38.27 s`
-  - Standalone native self-host compiler binary: `5.06 MB` (`5,300,736 B`, zero external runtime DLLs)
-  - Self-compiling all 10 `selfhost/` modules (`12,545` lines -> `5,811,468 B` AST): `1.74 s` native vs `1.58 s` Rust VM, **100% byte-for-byte identical AST SHA-256** (`91dd6716...f100d554`).
-- **Test Suite**: `52/52` passing (`3` unit + `49` integration tests, `0` compiler warnings).
+  - Codegen (`codegen_c.dado`): `1.14 s` | C99 compile (`clang -O2`): `19.15 s` | Total: `20.35 s`
+  - Standalone native self-host compiler binary: `2.66 MB` (`2,789,376 B`, zero external runtime DLLs)
+  - Self-compiling all 10 `selfhost/` modules (`13,003` lines -> `6,054,499 B` AST, 5-run hot median): **`243.4 ms` (`0.243 s`) native** vs **`1,655.7 ms` (`1.656 s`) Rust VM** (**6.80× faster than Rust VM**, **7.15× faster than v0.8.0**), **100% byte-for-byte identical AST SHA-256** (`8407123e...504b04bdc`), **0 warnings & 0 leaks** under `-Wall -Wextra -Werror -DDADO_RT_DEBUG_ALLOC`.
+- **Test Suite**: `57/57` passing (`3` unit + `54` integration tests, `0` compiler warnings).

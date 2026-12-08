@@ -1335,7 +1335,7 @@ fn run_standalone_bundle(payload: bundle::BundlePayload) -> ExitCode {
 fn print_usage() {
     let help = serde_json::json!({
         "sdk": "dado",
-        "version": "0.8.0",
+        "version": "0.9.0",
         "frontend": "selfhost",
         "architecture": {
             "lang": "dado-lang (pure 8-module microkernel: AST, bytecode compiler, Perceus Rc COW VM, dynamic ABI)",
