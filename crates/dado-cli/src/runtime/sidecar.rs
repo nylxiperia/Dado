@@ -521,4 +521,14 @@ impl CapabilityHost for CompositeHost {
         }
         self.invoke_slice(pack, op, args)
     }
+
+    fn invoke_extern(
+        &mut self,
+        abi: &str,
+        symbol: &str,
+        cap: &str,
+        args: &[(&str, Value)],
+    ) -> Result<Value, (String, String)> {
+        self.rt_host.invoke_extern(abi, symbol, cap, args)
+    }
 }

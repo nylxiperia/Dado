@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 use dado_lang::abi::{CapabilityHost, CapabilityRegistry, EffectTag, OpSpec};
-use dado_lang::value::{BytesView, Value, base64_decode, base64_encode};
+use dado_lang::value::{
+    BytesView, Value, base64_decode, base64_encode, contains_handle, decode_mock_handle_json,
+};
 use globset::Glob;
 use regex::Regex;
 use serde_json::Value as JsonValue;
@@ -650,6 +652,12 @@ impl CapabilityHost for RuntimeHost {
             },
             ("data", "to_json") => {
                 let v = args.get("value").ok_or(("ARG_ERR".into(), "missing 'value'".into()))?;
+                if contains_handle(v) {
+                    return Err((
+                        "ISO005".into(),
+                        "opaque handle cannot be serialized or cross isolation boundary".into(),
+                    ));
+                }
                 let pretty = args.get("pretty").and_then(|b| b.as_bool()).unwrap_or(false);
                 let s = if pretty { serde_json::to_string_pretty(v) } else { serde_json::to_string(v) };
                 match s {
@@ -663,6 +671,12 @@ impl CapabilityHost for RuntimeHost {
             },
             ("data", "to_toml") => {
                 let v = args.get("value").ok_or(("ARG_ERR".into(), "missing 'value'".into()))?;
+                if contains_handle(v) {
+                    return Err((
+                        "ISO005".into(),
+                        "opaque handle cannot be serialized or cross isolation boundary".into(),
+                    ));
+                }
                 match toml::to_string_pretty(v) {
                     Ok(s) => Ok(Value::Ok(Box::new(Value::from_string(s)))),
                     Err(e) => Ok(Value::err_msg("toml_ser_err", e.to_string())),
@@ -689,6 +703,12 @@ impl CapabilityHost for RuntimeHost {
                     Some(Value::List(xs)) => xs,
                     _ => return Err(("ARG_ERR".into(), "data.to_csv expects rows: list<record>".into())),
                 };
+                if rows.iter().any(contains_handle) {
+                    return Err((
+                        "ISO005".into(),
+                        "opaque handle cannot be serialized or cross isolation boundary".into(),
+                    ));
+                }
                 if rows.is_empty() { return Ok(Value::Ok(Box::new(Value::str("")))); }
                 let mut header_set = BTreeSet::new();
                 for r in rows.iter() {
@@ -989,6 +1009,12 @@ impl CapabilityHost for RuntimeHost {
                     debug_assert_eq!((pack, op), ("data", "to_json"));
                     let v = slice_get(args, "value")
                         .ok_or_else(|| ("ARG_ERR".into(), "missing 'value'".into()))?;
+                    if contains_handle(v) {
+                        return Err((
+                            "ISO005".into(),
+                            "opaque handle cannot be serialized or cross isolation boundary".into(),
+                        ));
+                    }
                     let pretty = slice_get(args, "pretty").and_then(|b| b.as_bool()).unwrap_or(false);
                     let s = if pretty { serde_json::to_string_pretty(v) } else { serde_json::to_string(v) };
                     return match s {
@@ -1120,6 +1146,12 @@ impl CapabilityHost for RuntimeHost {
                 ("data", "to_json") => {
                     let v = slice_get(args, "value")
                         .ok_or_else(|| ("ARG_ERR".into(), "missing 'value'".into()))?;
+                    if contains_handle(v) {
+                        return Err((
+                            "ISO005".into(),
+                            "opaque handle cannot be serialized or cross isolation boundary".into(),
+                        ));
+                    }
                     let pretty = slice_get(args, "pretty")
                         .and_then(|b| b.as_bool())
                         .unwrap_or(false);
@@ -1163,6 +1195,100 @@ impl CapabilityHost for RuntimeHost {
             map.insert((*k).to_string(), v.clone());
         }
         self.invoke(pack, op, &map)
+    }
+
+    fn invoke_extern(
+        &mut self,
+        abi: &str,
+        symbol: &str,
+        cap: &str,
+        args: &[(&str, Value)],
+    ) -> Result<Value, (String, String)> {
+        if self.mode == RunMode::TestMock {
+            let fallback = format!("extern.{}", symbol);
+            let first_str_arg = args.iter().find_map(|(_, v)| v.as_str()).unwrap_or("");
+            let exact = format!("extern.{}:{}", symbol, first_str_arg);
+            *self.ops_counts.entry(fallback.clone()).or_insert(0) += 1;
+            let arg_map: BTreeMap<String, Value> = args
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect();
+            self.captured_ops.push(serde_json::json!({
+                "op": fallback,
+                "abi": abi,
+                "cap": cap,
+                "args": Value::record(arg_map).compact_summary()
+            }));
+            if let Some(mock_val) = self.mocks.take(&exact, &fallback) {
+                let is_hard_code = |c: &str| {
+                    c.starts_with("VM")
+                        || c.starts_with("DIV")
+                        || c.starts_with("OVF")
+                        || c.starts_with("ISO")
+                        || c.starts_with("CAP")
+                        || c.starts_with("EXT")
+                        || c.starts_with("SELFHOST_")
+                };
+                if let Some(obj) = mock_val.as_object() {
+                    if let Some(err_v) = obj.get("err") {
+                        if let Some(err_obj) = err_v.as_object() {
+                            if let Some(code) = err_obj.get("code").and_then(|c| c.as_str()) {
+                                let detail = match err_obj.get("detail") {
+                                    Some(d) => Some(decode_mock_handle_json(Value::from_json(d)).map_err(|e| {
+                                        (
+                                            "EXT004".into(),
+                                            format!("invalid mock handle in extern '{}': {}", symbol, e),
+                                        )
+                                    })?),
+                                    None => None,
+                                };
+                                if is_hard_code(code) {
+                                    let msg = detail
+                                        .as_ref()
+                                        .and_then(|v| v.as_str().map(|s| s.to_string()))
+                                        .or_else(|| detail.as_ref().map(|v| v.compact_summary().to_string()))
+                                        .unwrap_or_else(|| format!("mock extern '{}' hard fault", symbol));
+                                    return Err((code.to_string(), msg));
+                                }
+                                return Ok(Value::err(code, detail));
+                            }
+                        } else if let Some(code) = err_v.as_str() {
+                            let detail = match obj.get("detail") {
+                                Some(d) => Some(decode_mock_handle_json(Value::from_json(d)).map_err(|e| {
+                                    (
+                                        "EXT004".into(),
+                                        format!("invalid mock handle in extern '{}': {}", symbol, e),
+                                    )
+                                })?),
+                                None => None,
+                            };
+                            if is_hard_code(code) {
+                                let msg = detail
+                                    .as_ref()
+                                    .and_then(|v| v.as_str().map(|s| s.to_string()))
+                                    .or_else(|| detail.as_ref().map(|v| v.compact_summary().to_string()))
+                                    .unwrap_or_else(|| format!("mock extern '{}' hard fault", symbol));
+                                return Err((code.to_string(), msg));
+                            }
+                            return Ok(Value::err(code, detail));
+                        }
+                    }
+                }
+                return decode_mock_handle_json(Value::from_json(&mock_val)).map_err(|e| {
+                    (
+                        "EXT004".into(),
+                        format!("invalid mock handle in extern '{}': {}", symbol, e),
+                    )
+                });
+            }
+        }
+        Err((
+            "EXT001".into(),
+            format!(
+                "extern symbol '{}' (abi: '{}', cap: '{}') requires native compilation ('dado build --native') or 'dado test --mock-cap'",
+                symbol, abi, cap
+            ),
+        ))
     }
 }
 
@@ -2284,5 +2410,228 @@ mod tests {
         assert_eq!(parsed["n"], Value::Int(42));
         assert_eq!(parsed["b"].to_json(), serde_json::json!({"value": "SGVsbG8="}));
         assert_eq!(parsed["tree"], Value::str("Empty"));
+    }
+
+    #[test]
+    fn test_extern_mock_cap_handles_soft_errors_iso005_and_cli_synth() {
+        use crate::runtime::cli_synth::{EntrySignature, parse_tool_args, synthesize_schema};
+        use crate::runtime::sidecar::CompositeHost;
+        use dado_lang::ast::{
+            BinOp, Block, CallArg, CellDecl, Expr, ExprKind, ExternSpec, FieldSpec, FnDecl,
+            Module, RecordEntry, Stmt, TypeExpr,
+        };
+        use dado_lang::diag::Span;
+        use dado_lang::loader::Program;
+        use dado_lang::vm::Vm;
+
+        // 1. data.to_json / data.to_toml / data.to_csv reject Value::Handle with hard ISO005
+        let mut rt_run = RuntimeHost::new(RunMode::Run, MockStore::default());
+        let h = Value::handle("Db", 7);
+        let rec_with_h = Value::record(BTreeMap::from([("db".into(), h.clone())]));
+        assert_eq!(
+            rt_run.invoke_op(31, "data", "to_json", &[("value", rec_with_h.clone())]).unwrap_err().0,
+            "ISO005"
+        );
+        assert_eq!(
+            rt_run.invoke_slice("data", "to_json", &[("value", h.clone())]).unwrap_err().0,
+            "ISO005"
+        );
+        assert_eq!(
+            rt_run
+                .invoke("data", "to_json", &BTreeMap::from([("value".into(), h.clone())]))
+                .unwrap_err()
+                .0,
+            "ISO005"
+        );
+        assert_eq!(
+            rt_run
+                .invoke("data", "to_toml", &BTreeMap::from([("value".into(), rec_with_h.clone())]))
+                .unwrap_err()
+                .0,
+            "ISO005"
+        );
+        assert_eq!(
+            rt_run
+                .invoke(
+                    "data",
+                    "to_csv",
+                    &BTreeMap::from([("rows".into(), Value::list(vec![rec_with_h]))]),
+                )
+                .unwrap_err()
+                .0,
+            "ISO005"
+        );
+
+        // 2. RunMode::TestMock + CompositeHost delegates invoke_extern & decodes "$handle" + soft err
+        let mock_json = serde_json::json!({
+            "extern.db_open": { "$handle": { "tag": "Db", "id": 9 } },
+            "extern.db_query": "ok_rows",
+            "extern.db_fail": { "err": { "code": "db_locked", "detail": "busy" } }
+        });
+        let mocks = MockStore::from_json(&mock_json).unwrap();
+        let mut comp_host = CompositeHost::new(RuntimeHost::new(RunMode::TestMock, mocks), vec![]).unwrap();
+
+        let sp = Span::default();
+        let ex = |kind: ExprKind| Expr { kind, span: sp };
+        let m = Module {
+            file: "db_test.dado".into(),
+            uses: vec![],
+            types: vec![],
+            fns: vec![
+                FnDecl {
+                    name: "db_open".into(),
+                    type_params: vec![],
+                    params: vec![("url".into(), TypeExpr::Str(false))],
+                    ret_ty: Some(TypeExpr::Fallible(Box::new(TypeExpr::Handle("Db".into())))),
+                    extern_spec: Some(ExternSpec {
+                        abi: "c".into(),
+                        symbol: "db_open".into(),
+                        cap: "db.sqlite".into(),
+                    }),
+                    body: Block { stmts: vec![], tail: None, span: sp },
+                    span: sp,
+                },
+                FnDecl {
+                    name: "db_query".into(),
+                    type_params: vec![],
+                    params: vec![("conn".into(), TypeExpr::Handle("Db".into()))],
+                    ret_ty: Some(TypeExpr::Str(false)),
+                    extern_spec: Some(ExternSpec {
+                        abi: "c".into(),
+                        symbol: "db_query".into(),
+                        cap: "db.sqlite".into(),
+                    }),
+                    body: Block { stmts: vec![], tail: None, span: sp },
+                    span: sp,
+                },
+                FnDecl {
+                    name: "db_fail".into(),
+                    type_params: vec![],
+                    params: vec![],
+                    ret_ty: Some(TypeExpr::Fallible(Box::new(TypeExpr::Str(false)))),
+                    extern_spec: Some(ExternSpec {
+                        abi: "c".into(),
+                        symbol: "db_fail".into(),
+                        cap: "db.sqlite".into(),
+                    }),
+                    body: Block { stmts: vec![], tail: None, span: sp },
+                    span: sp,
+                },
+            ],
+            cells: vec![CellDecl {
+                name: "main".into(),
+                caps: vec![("db.sqlite".into(), sp)],
+                inputs: vec![],
+                outputs: vec![],
+                run: Block {
+                    stmts: vec![
+                        Stmt::Let {
+                            name: "conn".into(),
+                            mutable: false,
+                            ty: None,
+                            value: ex(ExprKind::Try(Box::new(ex(ExprKind::Call {
+                                callee: Box::new(ex(ExprKind::Ident("db_open".into()))),
+                                type_arg: None,
+                                type_args: vec![],
+                                args: vec![CallArg {
+                                    name: None,
+                                    value: ex(ExprKind::Str(":memory:".into())),
+                                    span: sp,
+                                }],
+                            })))),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "rows".into(),
+                            mutable: false,
+                            ty: None,
+                            value: ex(ExprKind::Call {
+                                callee: Box::new(ex(ExprKind::Ident("db_query".into()))),
+                                type_arg: None,
+                                type_args: vec![],
+                                args: vec![CallArg {
+                                    name: None,
+                                    value: ex(ExprKind::Ident("conn".into())),
+                                    span: sp,
+                                }],
+                            }),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "fb".into(),
+                            mutable: false,
+                            ty: None,
+                            value: ex(ExprKind::Binary {
+                                op: BinOp::ErrFallback,
+                                left: Box::new(ex(ExprKind::Call {
+                                    callee: Box::new(ex(ExprKind::Ident("db_fail".into()))),
+                                    type_arg: None,
+                                    type_args: vec![],
+                                    args: vec![],
+                                })),
+                                right: Box::new(ex(ExprKind::Str("recovered".into()))),
+                            }),
+                            span: sp,
+                        },
+                    ],
+                    tail: Some(Box::new(ex(ExprKind::Record(vec![
+                        RecordEntry::Field(
+                            "h".into(),
+                            ex(ExprKind::Call {
+                                callee: Box::new(ex(ExprKind::Ident("str".into()))),
+                                type_arg: None,
+                                type_args: vec![],
+                                args: vec![CallArg {
+                                    name: None,
+                                    value: ex(ExprKind::Ident("conn".into())),
+                                    span: sp,
+                                }],
+                            }),
+                        ),
+                        RecordEntry::Field("rows".into(), ex(ExprKind::Ident("rows".into()))),
+                        RecordEntry::Field("fb".into(), ex(ExprKind::Ident("fb".into()))),
+                    ])))),
+                    span: sp,
+                },
+                span: sp,
+            }],
+            wires: vec![],
+        };
+        let mut mods = BTreeMap::new();
+        mods.insert(PathBuf::from("db_test.dado"), m);
+        let prog = Program::from_modules(PathBuf::from("db_test.dado"), mods);
+        let out = Vm::run_entry_quiet(&prog, &mut comp_host, BTreeMap::new()).unwrap();
+        assert_eq!(
+            out.to_json(),
+            serde_json::json!({ "h": "<handle:Db#9>", "rows": "ok_rows", "fb": "recovered" })
+        );
+        assert_eq!(comp_host.rt_host.captured_ops.len(), 3);
+
+        // Unmocked extern returns EXT001
+        let unmocked = comp_host
+            .invoke_extern("c", "db_missing", "db.sqlite", &[])
+            .unwrap_err();
+        assert_eq!(unmocked.0, "EXT001");
+
+        // 3. cli_synth schema & rejection for TypeExpr::Handle
+        let sig = EntrySignature {
+            name: "demo".into(),
+            kind: "cell".into(),
+            inputs: vec![FieldSpec {
+                name: "w".into(),
+                ty: TypeExpr::Handle("Window".into()),
+                default: None,
+                span: sp,
+            }],
+            outputs: vec![],
+        };
+        let types = BTreeMap::new();
+        let schema = synthesize_schema(&sig, &types);
+        assert_eq!(
+            schema["input"]["properties"]["w"],
+            serde_json::json!({ "type": "string", "x-dado-handle": "Window" })
+        );
+        let arg_err = parse_tool_args(&["--w".into(), "foo".into()], &sig.inputs, &types).unwrap_err();
+        assert!(arg_err.contains("ISO005"), "expected ISO005, got: {}", arg_err);
     }
 }

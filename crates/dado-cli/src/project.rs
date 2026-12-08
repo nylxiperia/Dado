@@ -9,6 +9,40 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExternBuildConfig {
+    #[serde(default)]
+    pub c_sources: Vec<String>,
+    #[serde(default)]
+    pub include_dirs: Vec<String>,
+    #[serde(default)]
+    pub link_libs: Vec<String>,
+}
+
+impl ExternBuildConfig {
+    pub fn is_empty(&self) -> bool {
+        self.c_sources.is_empty()
+            && self.include_dirs.is_empty()
+            && self.link_libs.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedExternBuild {
+    pub c_sources: Vec<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
+    pub link_libs: Vec<String>,
+}
+
+impl ResolvedExternBuild {
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.c_sources.is_empty()
+            && self.include_dirs.is_empty()
+            && self.link_libs.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DadoManifest {
     #[serde(default)]
     pub project: ProjectMeta,
@@ -16,6 +50,8 @@ pub struct DadoManifest {
     pub packages: BTreeMap<String, PackageEntry>,
     #[serde(default)]
     pub capabilities: BTreeMap<String, CapabilityEntry>,
+    #[serde(default, rename = "extern", skip_serializing_if = "ExternBuildConfig::is_empty")]
+    pub extern_cfg: ExternBuildConfig,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -179,6 +215,172 @@ impl ProjectContext {
         }
         false
     }
+
+    /// Collect and strictly validate `[extern]` C build inputs from the project manifest
+    /// and any `@pkg` dependency whose modules appear in `loaded_files`.
+    pub fn collect_extern_build_inputs(
+        &self,
+        loaded_files: &[PathBuf],
+    ) -> Result<ResolvedExternBuild, String> {
+        let mut sources_to_collect: Vec<(PathBuf, ExternBuildConfig)> = Vec::new();
+        if !self.manifest.extern_cfg.is_empty() {
+            sources_to_collect.push((self.manifest_dir.clone(), self.manifest.extern_cfg.clone()));
+        }
+
+        if !self.manifest.packages.is_empty() && !loaded_files.is_empty() {
+            let canon_loaded: Vec<PathBuf> = loaded_files
+                .iter()
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+                .collect();
+            for (pkg_alias, pkg) in &self.manifest.packages {
+                let raw_root = resolve_path(&self.manifest_dir, &pkg.path);
+                let Ok(canon_root) = std::fs::canonicalize(&raw_root) else {
+                    continue;
+                };
+                if !canon_root.is_dir() {
+                    continue;
+                }
+                let pkg_used = canon_loaded
+                    .iter()
+                    .any(|f| f == &canon_root || f.starts_with(&canon_root));
+                if !pkg_used {
+                    continue;
+                }
+                let pkg_manifest_path = canon_root.join("dado.toml");
+                if !pkg_manifest_path.is_file() {
+                    continue;
+                }
+                let raw_toml = std::fs::read_to_string(&pkg_manifest_path).map_err(|e| {
+                    format!(
+                        "cannot read package '@{}' manifest '{}': {}",
+                        pkg_alias,
+                        pkg_manifest_path.display(),
+                        e
+                    )
+                })?;
+                let pkg_manifest: DadoManifest = toml::from_str(&raw_toml).map_err(|e| {
+                    format!(
+                        "invalid package '@{}' manifest '{}': {}",
+                        pkg_alias,
+                        pkg_manifest_path.display(),
+                        e
+                    )
+                })?;
+                if !pkg_manifest.extern_cfg.is_empty() {
+                    sources_to_collect.push((canon_root, pkg_manifest.extern_cfg));
+                }
+            }
+        }
+
+        let mut out = ResolvedExternBuild::default();
+        for (root_dir, cfg) in sources_to_collect {
+            let canon_root = std::fs::canonicalize(&root_dir).map_err(|e| {
+                format!(
+                    "cannot canonicalize [extern] manifest root '{}': {}",
+                    root_dir.display(),
+                    e
+                )
+            })?;
+            for raw_src in &cfg.c_sources {
+                let canon_src =
+                    validate_contained_extern_path(&canon_root, raw_src, false, "c_sources")?;
+                if !out.c_sources.contains(&canon_src) {
+                    out.c_sources.push(canon_src);
+                }
+            }
+            for raw_inc in &cfg.include_dirs {
+                let canon_inc =
+                    validate_contained_extern_path(&canon_root, raw_inc, true, "include_dirs")?;
+                if !out.include_dirs.contains(&canon_inc) {
+                    out.include_dirs.push(canon_inc);
+                }
+            }
+            for lib in &cfg.link_libs {
+                if !is_valid_link_lib(lib) {
+                    return Err(format!(
+                        "invalid [extern] link_libs entry '{}': must be non-empty, not start with '-', and contain only [A-Za-z0-9_.-]",
+                        lib
+                    ));
+                }
+                if !out.link_libs.contains(lib) {
+                    out.link_libs.push(lib.clone());
+                }
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+pub fn is_valid_link_lib(lib: &str) -> bool {
+    !lib.is_empty()
+        && !lib.starts_with('-')
+        && lib
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn validate_contained_extern_path(
+    canon_root: &Path,
+    raw: &str,
+    expect_dir: bool,
+    field_name: &str,
+) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(format!(
+            "invalid [extern] {} entry '{}': path must be non-empty",
+            field_name, raw
+        ));
+    }
+    let rel = Path::new(raw);
+    if rel.is_absolute() {
+        return Err(format!(
+            "[extern] {} path '{}' must be relative to manifest root",
+            field_name, raw
+        ));
+    }
+    for comp in rel.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(format!(
+                "[extern] {} path '{}' cannot traverse outside manifest root",
+                field_name, raw
+            ));
+        }
+    }
+    let joined = canon_root.join(rel);
+    let canon = std::fs::canonicalize(&joined).map_err(|e| {
+        format!(
+            "[extern] {} path '{}' not found under '{}': {}",
+            field_name,
+            raw,
+            canon_root.display(),
+            e
+        )
+    })?;
+    if !canon.starts_with(canon_root) {
+        return Err(format!(
+            "[extern] {} path '{}' escapes manifest root '{}' via symlink or traversal",
+            field_name,
+            raw,
+            canon_root.display()
+        ));
+    }
+    if expect_dir && !canon.is_dir() {
+        return Err(format!(
+            "[extern] {} path '{}' is not a directory",
+            field_name, raw
+        ));
+    }
+    if !expect_dir && !canon.is_file() {
+        return Err(format!(
+            "[extern] {} path '{}' is not a file",
+            field_name, raw
+        ));
+    }
+    Ok(canon)
 }
 
 pub fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
@@ -469,4 +671,127 @@ pub fn find_used_external_packs(
         walk_block(&w.body, &sidecar_set, &mut found);
     }
     found.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "dado_proj_ext_{}_{}_{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_extern_manifest_collect_pkg_and_security_rejections() {
+        let root = mk_temp_dir("ok");
+        let app_bridge = root.join("bridge");
+        let app_inc = app_bridge.join("include");
+        std::fs::create_dir_all(&app_inc).unwrap();
+        let app_c = app_bridge.join("app.c");
+        std::fs::write(&app_c, "int dado_app_ping(void) { return 1; }\n").unwrap();
+
+        // Loaded package `@ui` with its own `[extern]`
+        let ui_dir = root.join("vendor").join("ui");
+        std::fs::create_dir_all(ui_dir.join("inc")).unwrap();
+        let ui_mod = ui_dir.join("mod.dado");
+        std::fs::write(&ui_mod, "fn dummy(x: int) -> int { x }\n").unwrap();
+        let ui_c = ui_dir.join("ui_bridge.c");
+        std::fs::write(&ui_c, "int dado_ui_ping(void) { return 2; }\n").unwrap();
+        std::fs::write(
+            ui_dir.join("dado.toml"),
+            r#"
+[project]
+name = "ui"
+
+[extern]
+c_sources = ["ui_bridge.c"]
+include_dirs = ["inc"]
+link_libs = ["user32", "gtk-3", "foo.lib"]
+"#,
+        )
+        .unwrap();
+
+        // Unloaded package `@unused` with broken `[extern]` — must NOT be collected!
+        let unused_dir = root.join("vendor").join("unused");
+        std::fs::create_dir_all(&unused_dir).unwrap();
+        std::fs::write(
+            unused_dir.join("dado.toml"),
+            "[extern]\nc_sources = [\"../escape.c\"]\n",
+        )
+        .unwrap();
+
+        let manifest_path = root.join("dado.toml");
+        std::fs::write(
+            &manifest_path,
+            r#"
+[project]
+name = "demo"
+entry = "main.dado"
+
+[packages]
+ui = { path = "./vendor/ui" }
+unused = { path = "./vendor/unused" }
+
+[extern]
+c_sources = ["bridge/app.c"]
+include_dirs = ["bridge/include"]
+link_libs = ["sqlite3", "ws2_32"]
+"#,
+        )
+        .unwrap();
+
+        let ctx = ProjectContext::load_manifest_file(&manifest_path).unwrap();
+        let resolved = ctx
+            .collect_extern_build_inputs(&[root.join("main.dado"), ui_mod.clone()])
+            .unwrap();
+        assert_eq!(resolved.c_sources.len(), 2);
+        assert_eq!(resolved.c_sources[0], std::fs::canonicalize(&app_c).unwrap());
+        assert_eq!(resolved.c_sources[1], std::fs::canonicalize(&ui_c).unwrap());
+        assert_eq!(resolved.include_dirs.len(), 2);
+        assert_eq!(
+            resolved.link_libs,
+            vec!["sqlite3", "ws2_32", "user32", "gtk-3", "foo.lib"]
+        );
+
+        // Path traversal `..` rejected
+        let mut bad_trav = ctx.clone();
+        bad_trav.manifest.extern_cfg.c_sources = vec!["../outside.c".into()];
+        assert!(bad_trav.collect_extern_build_inputs(&[]).is_err());
+
+        // Absolute path rejected
+        let mut bad_abs = ctx.clone();
+        bad_abs.manifest.extern_cfg.c_sources = vec![app_c.to_string_lossy().into_owned()];
+        assert!(bad_abs.collect_extern_build_inputs(&[]).is_err());
+
+        // Missing file rejected
+        let mut bad_missing = ctx.clone();
+        bad_missing.manifest.extern_cfg.c_sources = vec!["bridge/does_not_exist.c".into()];
+        assert!(bad_missing.collect_extern_build_inputs(&[]).is_err());
+
+        // File passed as include_dir rejected
+        let mut bad_inc = ctx.clone();
+        bad_inc.manifest.extern_cfg.include_dirs = vec!["bridge/app.c".into()];
+        assert!(bad_inc.collect_extern_build_inputs(&[]).is_err());
+
+        // Link library flag/shell injection rejected
+        for bad_lib in ["", "-lm", "-L/evil", "foo;rm", "foo bar", "a/b", "a\\b"] {
+            assert!(!is_valid_link_lib(bad_lib), "expected invalid lib: {}", bad_lib);
+            let mut bad_ctx = ctx.clone();
+            bad_ctx.manifest.extern_cfg.link_libs = vec![bad_lib.into()];
+            assert!(bad_ctx.collect_extern_build_inputs(&[]).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

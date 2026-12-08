@@ -108,6 +108,7 @@ fn fmt_type(ty: any) -> str {
   }
   if tag == "Optional" { ret f"{fmt_type(v)}?" }
   if tag == "Fallible" { ret f"{fmt_type(v)}!" }
+  if tag == "Handle" { ret f"handle<{v}>" }
   "any"
 }
 
@@ -501,9 +502,18 @@ cell format_module {
       let ps = f.params |> map(pair => f"{pair[0]}: {fmt_type(pair[1])}")
       let p_str = txt.join(items: ps, sep: ", ")
       let ret_s = if f.ret_ty != none { f" -> {fmt_type(f.ret_ty)}" } else { "" }
-      let b_lines = fmt_block_lines(f.body, 1)
-      let b_str = txt.join(items: b_lines, sep: "\n")
-      blocks.push("fn " + f.name + tp_s + "(" + p_str + ")" + ret_s + " {\n" + b_str + "\n}")
+      let ext = f["extern_spec"]
+      if ext != none {
+        let abi_s = escape_str(str(ext.abi))
+        let sym_s = escape_str(str(ext.symbol))
+        let cap_s = escape_str(str(ext.cap))
+        let hdr = "@extern(abi: \"" + abi_s + "\", symbol: \"" + sym_s + "\", cap: \"" + cap_s + "\")\n"
+        blocks.push(hdr + "fn " + f.name + "(" + p_str + ")" + ret_s)
+      } else {
+        let b_lines = fmt_block_lines(f.body, 1)
+        let b_str = txt.join(items: b_lines, sep: "\n")
+        blocks.push("fn " + f.name + tp_s + "(" + p_str + ")" + ret_s + " {\n" + b_str + "\n}")
+      }
     }
 
     for c in module_ast.cells {

@@ -684,6 +684,7 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
       "&" => "Amp",
       "^" => "Caret",
       "~" => "Tilde",
+      "@" => "At",
       _ => ""
     }
     if ok1 != "" {

@@ -651,6 +651,18 @@ fn bind_inputs(
             ));
         };
 
+        if val.contains_handle() {
+            let env = build_partial_env(specs, &vals);
+            return Err(*fault_named(
+                st,
+                unit_name,
+                "ISO005",
+                spec.line,
+                "opaque handle cannot be serialized or cross isolation boundary",
+                &env,
+                None,
+            ));
+        }
         if (st.any_closure_created || st.frames.is_empty()) && val.contains_closure() {
             let env = build_partial_env(specs, &vals);
             return Err(*fault_named(
@@ -685,6 +697,38 @@ fn finalize_unit(
         ExecOutcome::Val(v) => match v {
             Value::Ok(inner) => *inner,
             Value::Err(e) => {
+                if e.detail.as_ref().is_some_and(|d| d.contains_handle()) {
+                    return Err(FaultSnapshot {
+                        ok: false,
+                        code: "ISO005".into(),
+                        cell: unit_name.to_string(),
+                        line: 0,
+                        msg: "opaque handle cannot be serialized or cross isolation boundary"
+                            .into(),
+                        detail: None,
+                        locals: serde_json::json!({}),
+                        committed_ops: st.host.committed_ops(),
+                        hint: Some(
+                            "handles are confined to the owning cell and cannot cross cell/wire boundaries"
+                                .into(),
+                        ),
+                    });
+                }
+                if st.any_closure_created
+                    && e.detail.as_ref().is_some_and(|d| d.contains_closure())
+                {
+                    return Err(FaultSnapshot {
+                        ok: false,
+                        code: "ISO004".into(),
+                        cell: unit_name.to_string(),
+                        line: 0,
+                        msg: "cannot return closure across cell/wire boundary".into(),
+                        detail: None,
+                        locals: serde_json::json!({}),
+                        committed_ops: st.host.committed_ops(),
+                        hint: Some("cells and wires exchange pure data values only".into()),
+                    });
+                }
                 return Err(FaultSnapshot {
                     ok: false,
                     code: e.code,
@@ -700,6 +744,37 @@ fn finalize_unit(
             other => other,
         },
         ExecOutcome::PropErr(code, detail) => {
+            if detail.as_ref().is_some_and(|d| d.contains_handle()) {
+                return Err(FaultSnapshot {
+                    ok: false,
+                    code: "ISO005".into(),
+                    cell: unit_name.to_string(),
+                    line: 0,
+                    msg: "opaque handle cannot be serialized or cross isolation boundary".into(),
+                    detail: None,
+                    locals: serde_json::json!({}),
+                    committed_ops: st.host.committed_ops(),
+                    hint: Some(
+                        "handles are confined to the owning cell and cannot cross cell/wire boundaries"
+                            .into(),
+                    ),
+                });
+            }
+            if st.any_closure_created
+                && detail.as_ref().is_some_and(|d| d.contains_closure())
+            {
+                return Err(FaultSnapshot {
+                    ok: false,
+                    code: "ISO004".into(),
+                    cell: unit_name.to_string(),
+                    line: 0,
+                    msg: "cannot return closure across cell/wire boundary".into(),
+                    detail: None,
+                    locals: serde_json::json!({}),
+                    committed_ops: st.host.committed_ops(),
+                    hint: Some("cells and wires exchange pure data values only".into()),
+                });
+            }
             return Err(FaultSnapshot {
                 ok: false,
                 code,
@@ -718,6 +793,19 @@ fn finalize_unit(
         ExecOutcome::Fault(f) => return Err(*f),
     };
 
+    if val.contains_handle() {
+        return Err(FaultSnapshot {
+            ok: false,
+            code: "ISO005".into(),
+            cell: unit_name.to_string(),
+            line: 0,
+            msg: "opaque handle cannot be serialized or cross isolation boundary".into(),
+            detail: None,
+            locals: serde_json::json!({}),
+            committed_ops: st.host.committed_ops(),
+            hint: Some("handles are confined to the owning cell and cannot cross cell/wire boundaries".into()),
+        });
+    }
     if st.any_closure_created && val.contains_closure() {
         return Err(FaultSnapshot {
             ok: false,
@@ -1487,6 +1575,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         Value::Str(s) | Value::Path(s) => out.push_str(s),
                         Value::Bytes(b) => out.push_str(&base64_encode(b.as_slice())),
                         Value::None => out.push_str("none"),
+                        Value::Handle(_) => out.push_str(&v.to_display_string()),
                         other => out.push_str(&other.to_json().to_string()),
                     }
                 }
@@ -3017,6 +3106,270 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     }
                 }
             }
+            Op::CallExtern { site: site_id, argc } => {
+                st.steps += 1;
+                if st.steps > MAX_STEPS {
+                    return fault_at(
+                        compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                        "VM005", format!("execution exceeded {} step limit", MAX_STEPS),
+                        Some("check for infinite 'while' loop".into()),
+                    );
+                }
+                let site = &compiled.extern_sites[site_id as usize];
+                let scope = st.frames.last().unwrap().scope;
+                match scope {
+                    RuntimeScope::Cell(cid) => {
+                        let allowed = compiled.cells[cid as usize]
+                            .caps
+                            .iter()
+                            .any(|c| st.host.registry().cap_satisfies(c, &site.cap));
+                        if !allowed {
+                            let cell_s = current_cell_name(compiled, st);
+                            return fault_at(
+                                compiled,
+                                st,
+                                min_depth,
+                                chunk_id,
+                                locals_base,
+                                op_ip,
+                                "CAP001",
+                                format!(
+                                    "extern symbol '{}' requires capability '{}' not declared in '{}'",
+                                    site.symbol, site.cap, cell_s
+                                ),
+                                None,
+                            );
+                        }
+                    }
+                    RuntimeScope::Wire => {
+                        let wire_s = current_cell_name(compiled, st);
+                        return fault_at(
+                            compiled,
+                            st,
+                            min_depth,
+                            chunk_id,
+                            locals_base,
+                            op_ip,
+                            "ISO002",
+                            format!(
+                                "wire '{}' cannot invoke @extern symbol '{}' (requires cap '{}')",
+                                wire_s, site.symbol, site.cap
+                            ),
+                            None,
+                        );
+                    }
+                    RuntimeScope::PureFn => {
+                        let fn_s = current_cell_name(compiled, st);
+                        return fault_at(
+                            compiled,
+                            st,
+                            min_depth,
+                            chunk_id,
+                            locals_base,
+                            op_ip,
+                            "ISO003",
+                            format!(
+                                "pure fn '{}' cannot invoke @extern symbol '{}' (requires cap '{}')",
+                                fn_s, site.symbol, site.cap
+                            ),
+                            None,
+                        );
+                    }
+                }
+                let n = argc as usize;
+                let arg_start = st.stack.len() - n;
+                let arg_vals: Vec<Value> = st.stack.drain(arg_start..).collect();
+                for arg_v in &arg_vals {
+                    if let Some(tag) = find_closed_handle(arg_v) {
+                        let tag_owned = tag.to_string();
+                        return fault_at(
+                            compiled,
+                            st,
+                            min_depth,
+                            chunk_id,
+                            locals_base,
+                            op_ip,
+                            "EXT002",
+                            format!("use-after-close on handle '{}'", tag_owned),
+                            None,
+                        );
+                    }
+                }
+                let pairs: Vec<(&str, Value)> = arg_vals
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let pname = site.param_names.get(i).map(|s| s.as_str()).unwrap_or("");
+                        (pname, v)
+                    })
+                    .collect();
+                match st
+                    .host
+                    .invoke_extern(&site.abi, &site.symbol, &site.cap, &pairs)
+                {
+                    Ok(val) => {
+                        if let Some(ref ret_ty) = site.ret_ty {
+                            let resolved_ret = resolve_type_cow(ret_ty, &st.prog.canon_types);
+                            match resolved_ret.as_ref() {
+                                TypeExpr::Fallible(inner) => match val {
+                                    Value::Err(e) => {
+                                        if is_hard_vm_fault(&e.code) {
+                                            let detail_msg = e
+                                                .detail
+                                                .as_ref()
+                                                .map(|d| d.compact_summary().to_string())
+                                                .unwrap_or_else(|| "extern hard error".into());
+                                            return fault_at(
+                                                compiled,
+                                                st,
+                                                min_depth,
+                                                chunk_id,
+                                                locals_base,
+                                                op_ip,
+                                                e.code,
+                                                detail_msg,
+                                                None,
+                                            );
+                                        }
+                                        st.stack.push(Value::Err(e));
+                                    }
+                                    Value::Ok(inner_v) => {
+                                        if let Err(msg) = validate_value(
+                                            &inner_v,
+                                            inner,
+                                            &st.prog.canon_types,
+                                            "return",
+                                        ) {
+                                            return fault_at(
+                                                compiled,
+                                                st,
+                                                min_depth,
+                                                chunk_id,
+                                                locals_base,
+                                                op_ip,
+                                                "EXT004",
+                                                format!(
+                                                    "extern symbol '{}' returned invalid type: {}",
+                                                    site.symbol, msg
+                                                ),
+                                                None,
+                                            );
+                                        }
+                                        st.stack.push(Value::Ok(inner_v));
+                                    }
+                                    bare => {
+                                        if let Err(msg) = validate_value(
+                                            &bare,
+                                            inner,
+                                            &st.prog.canon_types,
+                                            "return",
+                                        ) {
+                                            return fault_at(
+                                                compiled,
+                                                st,
+                                                min_depth,
+                                                chunk_id,
+                                                locals_base,
+                                                op_ip,
+                                                "EXT004",
+                                                format!(
+                                                    "extern symbol '{}' returned invalid type: {}",
+                                                    site.symbol, msg
+                                                ),
+                                                None,
+                                            );
+                                        }
+                                        st.stack.push(Value::Ok(Box::new(bare)));
+                                    }
+                                },
+                                non_fallible => match val {
+                                    Value::Err(e) => {
+                                        if is_hard_vm_fault(&e.code) {
+                                            let detail_msg = e
+                                                .detail
+                                                .as_ref()
+                                                .map(|d| d.compact_summary().to_string())
+                                                .unwrap_or_else(|| "extern hard error".into());
+                                            return fault_at(
+                                                compiled,
+                                                st,
+                                                min_depth,
+                                                chunk_id,
+                                                locals_base,
+                                                op_ip,
+                                                e.code,
+                                                detail_msg,
+                                                None,
+                                            );
+                                        }
+                                        return fault_at(
+                                            compiled,
+                                            st,
+                                            min_depth,
+                                            chunk_id,
+                                            locals_base,
+                                            op_ip,
+                                            "EXT004",
+                                            format!(
+                                                "extern symbol '{}' returned invalid type: non-fallible extern returned err('{}')",
+                                                site.symbol, e.code
+                                            ),
+                                            None,
+                                        );
+                                    }
+                                    Value::Ok(_) => {
+                                        return fault_at(
+                                            compiled,
+                                            st,
+                                            min_depth,
+                                            chunk_id,
+                                            locals_base,
+                                            op_ip,
+                                            "EXT004",
+                                            format!(
+                                                "extern symbol '{}' returned invalid type: non-fallible extern returned ok(...)",
+                                                site.symbol
+                                            ),
+                                            None,
+                                        );
+                                    }
+                                    bare => {
+                                        if let Err(msg) = validate_value(
+                                            &bare,
+                                            non_fallible,
+                                            &st.prog.canon_types,
+                                            "return",
+                                        ) {
+                                            return fault_at(
+                                                compiled,
+                                                st,
+                                                min_depth,
+                                                chunk_id,
+                                                locals_base,
+                                                op_ip,
+                                                "EXT004",
+                                                format!(
+                                                    "extern symbol '{}' returned invalid type: {}",
+                                                    site.symbol, msg
+                                                ),
+                                                None,
+                                            );
+                                        }
+                                        st.stack.push(bare);
+                                    }
+                                },
+                            }
+                        } else {
+                            st.stack.push(val);
+                        }
+                    }
+                    Err((c, m)) => {
+                        return fault_at(
+                            compiled, st, min_depth, chunk_id, locals_base, op_ip, c, m, None,
+                        );
+                    }
+                }
+            }
             Op::CallBuiltin(site_id) => {
                 st.frames.last_mut().unwrap().ip = ip;
                 match eval_builtin(compiled, st, site_id, chunk_id, locals_base, op_ip) {
@@ -3246,6 +3599,7 @@ fn eval_builtin(
             let s = match v {
                 Value::Str(s) | Value::Path(s) => Value::Str(s),
                 Value::Bytes(b) => Value::from_string(base64_encode(b.as_slice())),
+                Value::Handle(_) => Value::from_string(v.to_display_string()),
                 other => Value::from_string(other.to_json().to_string()),
             };
             ExecOutcome::Val(s)
@@ -3769,7 +4123,37 @@ fn is_hard_vm_fault(code: &str) -> bool {
         || code.starts_with("OVF")
         || code.starts_with("ISO")
         || code.starts_with("CAP")
+        || code.starts_with("EXT")
         || code.starts_with("SELFHOST_")
+}
+
+fn find_closed_handle(val: &Value) -> Option<&str> {
+    let mut stack: Vec<&Value> = vec![val];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Handle(h) if h.closed.get() => return Some(h.tag.as_ref()),
+            Value::List(xs) => stack.extend(xs.iter()),
+            Value::Record(m) => {
+                for (_, v) in m.iter() {
+                    stack.push(v);
+                }
+            }
+            Value::Ok(v) => stack.push(v),
+            Value::Err(e) => {
+                if let Some(d) = &e.detail {
+                    stack.push(d);
+                }
+            }
+            Value::Variant(v) => {
+                if let Some(p) = &v.payload {
+                    stack.push(p);
+                }
+            }
+            Value::Closure(cl) => stack.extend(cl.captures.iter()),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn slice_value(tv: Value, start_opt: Option<i64>, end_opt: Option<i64>) -> Value {
@@ -3815,6 +4199,7 @@ fn val_to_display_str(v: &Value) -> String {
         Value::Str(s) | Value::Path(s) => s.to_string(),
         Value::Bytes(b) => base64_encode(b.as_slice()),
         Value::None => "none".into(),
+        Value::Handle(_) => v.to_display_string(),
         other => other.to_json().to_string(),
     }
 }
@@ -4297,6 +4682,7 @@ mod tests {
                     type_params: vec!["T".into()],
                     params: vec![("x".into(), TypeExpr::Named("T".into()))],
                     ret_ty: Some(TypeExpr::Named("T".into())),
+                    extern_spec: None,
                     body: Block {
                         stmts: vec![],
                         tail: Some(Box::new(ex(ExprKind::Ident("x".into())))),
@@ -4318,6 +4704,7 @@ mod tests {
                         "Pair".into(),
                         vec![TypeExpr::Named("B".into()), TypeExpr::Named("A".into())],
                     )),
+                    extern_spec: None,
                     body: Block {
                         stmts: vec![],
                         tail: Some(Box::new(ex(ExprKind::Record(vec![
@@ -4492,5 +4879,363 @@ mod tests {
             swapped.to_json(),
             serde_json::json!({ "first": "two", "second": 1 })
         );
+    }
+
+    #[test]
+    fn test_vm_extern_call_cap001_iso_ext001_ext002_and_iso005() {
+        let sp = Span::default();
+
+        let make_prog = |cell_caps: Vec<(&str, Span)>,
+                         cell_inputs: Vec<FieldSpec>,
+                         cell_body: Block,
+                         extra_fns: Vec<FnDecl>,
+                         extra_wires: Vec<WireDecl>| {
+            let mut fns = vec![
+                FnDecl {
+                    name: "win_open".into(),
+                    type_params: vec![],
+                    params: vec![
+                        ("title".into(), TypeExpr::Str(false)),
+                        ("w".into(), TypeExpr::Int(None)),
+                    ],
+                    ret_ty: Some(TypeExpr::Fallible(Box::new(TypeExpr::Handle("Window".into())))),
+                    extern_spec: Some(ExternSpec {
+                        abi: "c".into(),
+                        symbol: "dado_win_open".into(),
+                        cap: "ui.window".into(),
+                    }),
+                    body: Block { stmts: vec![], tail: None, span: sp },
+                    span: sp,
+                },
+                FnDecl {
+                    name: "win_title".into(),
+                    type_params: vec![],
+                    params: vec![("h".into(), TypeExpr::Handle("Window".into()))],
+                    ret_ty: Some(TypeExpr::Str(false)),
+                    extern_spec: Some(ExternSpec {
+                        abi: "c".into(),
+                        symbol: "dado_win_title".into(),
+                        cap: "ui.window".into(),
+                    }),
+                    body: Block { stmts: vec![], tail: None, span: sp },
+                    span: sp,
+                },
+            ];
+            fns.extend(extra_fns);
+            let cell = CellDecl {
+                name: "main".into(),
+                caps: cell_caps.into_iter().map(|(c, s)| (c.to_string(), s)).collect(),
+                inputs: cell_inputs,
+                outputs: vec![],
+                run: cell_body,
+                span: sp,
+            };
+            let m = Module {
+                file: "ext.dado".into(),
+                uses: vec![],
+                types: vec![],
+                fns,
+                cells: vec![cell],
+                wires: extra_wires,
+            };
+            let mut mods = BTreeMap::new();
+            mods.insert(PathBuf::from("ext.dado"), m);
+            Program::from_modules(PathBuf::from("ext.dado"), mods)
+        };
+
+        let call_open = ex(ExprKind::Call {
+            callee: Box::new(ex(ExprKind::Ident("win_open".into()))),
+            type_arg: None,
+            type_args: vec![],
+            args: vec![
+                // Deliberately pass named args in reverse order to test binding!
+                CallArg { name: Some("w".into()), value: ex(ExprKind::Int(800)), span: sp },
+                CallArg { name: Some("title".into()), value: ex(ExprKind::Str("Demo".into())), span: sp },
+            ],
+        });
+
+        // 1. Missing cap in cell -> hard CAP001 (never swallowed by !?)
+        let prog_no_cap = make_prog(
+            vec![],
+            vec![],
+            Block {
+                stmts: vec![],
+                tail: Some(Box::new(bin(
+                    BinOp::ErrFallback,
+                    call_open.clone(),
+                    ex(ExprKind::Str("fallback".into())),
+                ))),
+                span: sp,
+            },
+            vec![],
+            vec![],
+        );
+        let mut empty_host = EmptyHost(EmptyRegistry);
+        let err = Vm::run_entry_quiet(&prog_no_cap, &mut empty_host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "CAP001");
+
+        // 2. Wire calling @extern -> hard ISO002
+        let prog_wire = make_prog(
+            vec![("ui.window", sp)],
+            vec![],
+            Block { stmts: vec![], tail: Some(Box::new(ex(ExprKind::Int(0)))), span: sp },
+            vec![],
+            vec![WireDecl {
+                name: "w_entry".into(),
+                inputs: vec![],
+                outputs: vec![],
+                body: Block { stmts: vec![], tail: Some(Box::new(call_open.clone())), span: sp },
+                span: sp,
+            }],
+        );
+        let err = Vm::run_entry_quiet(&prog_wire, &mut empty_host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "ISO002");
+
+        // 3. Pure fn calling @extern (from cell that HAS cap) -> hard ISO003
+        let helper_fn = FnDecl {
+            name: "sneaky".into(),
+            type_params: vec![],
+            params: vec![],
+            ret_ty: Some(TypeExpr::Any),
+            extern_spec: None,
+            body: Block { stmts: vec![], tail: Some(Box::new(call_open.clone())), span: sp },
+            span: sp,
+        };
+        let prog_pure_fn = make_prog(
+            vec![("ui.window", sp)],
+            vec![],
+            Block {
+                stmts: vec![],
+                tail: Some(Box::new(ex(ExprKind::Call {
+                    callee: Box::new(ex(ExprKind::Ident("sneaky".into()))),
+                    type_arg: None,
+                    type_args: vec![],
+                    args: vec![],
+                }))),
+                span: sp,
+            },
+            vec![helper_fn],
+            vec![],
+        );
+        let err = Vm::run_entry_quiet(&prog_pure_fn, &mut empty_host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "ISO003");
+        // Calling @extern directly via run_fn also triggers ISO003
+        let err_direct = Vm::run_fn_quiet(
+            &prog_pure_fn,
+            &mut empty_host,
+            "win_open",
+            vec![Value::str("Demo"), Value::Int(800)],
+        )
+        .unwrap_err();
+        assert_eq!(err_direct.code, "ISO003");
+
+        // 4. Matching prefix cap (`ui` satisfies `ui.window`) on default host -> hard EXT001 (not swallowed by !?)
+        let prog_ext001 = make_prog(
+            vec![("ui", sp)],
+            vec![],
+            Block {
+                stmts: vec![],
+                tail: Some(Box::new(bin(
+                    BinOp::ErrFallback,
+                    call_open.clone(),
+                    ex(ExprKind::Str("fallback".into())),
+                ))),
+                span: sp,
+            },
+            vec![],
+            vec![],
+        );
+        let err = Vm::run_entry_quiet(&prog_ext001, &mut empty_host, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "EXT001");
+
+        // 5. Custom extern host: verifies arg order, handle display/eq, EXT002 on closed handle, and ISO005 on cell boundary
+        struct MockExternHost {
+            reg: EmptyRegistry,
+            close_on_title: bool,
+        }
+        impl CapabilityHost for MockExternHost {
+            fn registry(&self) -> &dyn CapabilityRegistry { &self.reg }
+            fn committed_ops(&self) -> usize { 0 }
+            fn invoke(&mut self, p: &str, o: &str, _: &BTreeMap<String, Value>) -> Result<Value, (String, String)> {
+                Err(("CAP_UNKNOWN".into(), format!("{}.{}", p, o)))
+            }
+            fn invoke_extern(
+                &mut self,
+                abi: &str,
+                symbol: &str,
+                _cap: &str,
+                args: &[(&str, Value)],
+            ) -> Result<Value, (String, String)> {
+                assert_eq!(abi, "c");
+                match symbol {
+                    "dado_win_open" => {
+                        assert_eq!(args.len(), 2);
+                        assert_eq!(args[0].0, "title");
+                        assert_eq!(args[0].1, Value::str("Demo"));
+                        assert_eq!(args[1].0, "w");
+                        assert_eq!(args[1].1, Value::Int(800));
+                        Ok(Value::handle("Window", 42))
+                    }
+                    "dado_win_title" => {
+                        assert_eq!(args[0].0, "h");
+                        if let Value::Handle(ref hd) = args[0].1 {
+                            if self.close_on_title {
+                                hd.closed.set(true);
+                            }
+                            Ok(Value::str(format!("title:{}", hd.id)))
+                        } else {
+                            Err(("TYP002".into(), "expected handle".into()))
+                        }
+                    }
+                    _ => Err(("EXT001".into(), symbol.into())),
+                }
+            }
+        }
+
+        // 5a. Happy path: open handle, inspect str(h), call win_title(h), return string summary (no handle escapes!)
+        let prog_ok = make_prog(
+            vec![("ui.window", sp)],
+            vec![],
+            Block {
+                stmts: vec![
+                    Stmt::Let {
+                        name: "h".into(),
+                        mutable: false,
+                        ty: None,
+                        value: ex(ExprKind::Try(Box::new(call_open.clone()))),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "t".into(),
+                        mutable: false,
+                        ty: None,
+                        value: ex(ExprKind::Call {
+                            callee: Box::new(ex(ExprKind::Ident("win_title".into()))),
+                            type_arg: None,
+                            type_args: vec![],
+                            args: vec![CallArg {
+                                name: None,
+                                value: ex(ExprKind::Ident("h".into())),
+                                span: sp,
+                            }],
+                        }),
+                        span: sp,
+                    },
+                ],
+                tail: Some(Box::new(ex(ExprKind::Record(vec![
+                    RecordEntry::Field(
+                        "disp".into(),
+                        ex(ExprKind::Call {
+                            callee: Box::new(ex(ExprKind::Ident("str".into()))),
+                            type_arg: None,
+                            type_args: vec![],
+                            args: vec![CallArg {
+                                name: None,
+                                value: ex(ExprKind::Ident("h".into())),
+                                span: sp,
+                            }],
+                        }),
+                    ),
+                    RecordEntry::Field("title".into(), ex(ExprKind::Ident("t".into()))),
+                ])))),
+                span: sp,
+            },
+            vec![],
+            vec![],
+        );
+        let mut mhost = MockExternHost { reg: EmptyRegistry, close_on_title: false };
+        let ok_val = Vm::run_entry_quiet(&prog_ok, &mut mhost, BTreeMap::new()).unwrap();
+        assert_eq!(
+            ok_val.to_json(),
+            serde_json::json!({ "disp": "<handle:Window#42>", "title": "title:42" })
+        );
+
+        // 5b. Use-after-close: second win_title(h) after h is closed -> hard EXT002 (never swallowed by !?)
+        let prog_uac = make_prog(
+            vec![("ui.window", sp)],
+            vec![],
+            Block {
+                stmts: vec![
+                    Stmt::Let {
+                        name: "h".into(),
+                        mutable: false,
+                        ty: None,
+                        value: ex(ExprKind::Try(Box::new(call_open.clone()))),
+                        span: sp,
+                    },
+                    Stmt::Expr(ex(ExprKind::Call {
+                        callee: Box::new(ex(ExprKind::Ident("win_title".into()))),
+                        type_arg: None,
+                        type_args: vec![],
+                        args: vec![CallArg {
+                            name: None,
+                            value: ex(ExprKind::Ident("h".into())),
+                            span: sp,
+                        }],
+                    })),
+                ],
+                tail: Some(Box::new(bin(
+                    BinOp::ErrFallback,
+                    ex(ExprKind::Call {
+                        callee: Box::new(ex(ExprKind::Ident("win_title".into()))),
+                        type_arg: None,
+                        type_args: vec![],
+                        args: vec![CallArg {
+                            name: None,
+                            value: ex(ExprKind::Ident("h".into())),
+                            span: sp,
+                        }],
+                    }),
+                    ex(ExprKind::Str("swallowed".into())),
+                ))),
+                span: sp,
+            },
+            vec![],
+            vec![],
+        );
+        let mut mhost_close = MockExternHost { reg: EmptyRegistry, close_on_title: true };
+        let err_uac = Vm::run_entry_quiet(&prog_uac, &mut mhost_close, BTreeMap::new()).unwrap_err();
+        assert_eq!(err_uac.code, "EXT002");
+
+        // 5c. Returning handle across cell boundary -> hard ISO005
+        let prog_escape_out = make_prog(
+            vec![("ui.window", sp)],
+            vec![],
+            Block {
+                stmts: vec![],
+                tail: Some(Box::new(ex(ExprKind::Try(Box::new(call_open))))),
+                span: sp,
+            },
+            vec![],
+            vec![],
+        );
+        let mut mhost2 = MockExternHost { reg: EmptyRegistry, close_on_title: false };
+        let err_out = Vm::run_entry_quiet(&prog_escape_out, &mut mhost2, BTreeMap::new()).unwrap_err();
+        assert_eq!(err_out.code, "ISO005");
+
+        // 5d. Passing handle into cell input -> hard ISO005
+        let prog_escape_in = make_prog(
+            vec![],
+            vec![FieldSpec {
+                name: "x".into(),
+                ty: TypeExpr::Any,
+                default: None,
+                span: sp,
+            }],
+            Block {
+                stmts: vec![],
+                tail: Some(Box::new(ex(ExprKind::Int(1)))),
+                span: sp,
+            },
+            vec![],
+            vec![],
+        );
+        let err_in = Vm::run_entry_quiet(
+            &prog_escape_in,
+            &mut mhost2,
+            BTreeMap::from([("x".into(), Value::handle("Window", 1))]),
+        )
+        .unwrap_err();
+        assert_eq!(err_in.code, "ISO005");
     }
 }

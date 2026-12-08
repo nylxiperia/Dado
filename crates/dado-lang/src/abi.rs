@@ -205,6 +205,23 @@ pub trait CapabilityHost {
     ) -> Result<Value, (String, String)> {
         self.invoke_slice(pack, op, args)
     }
+
+    /// Controlled `@extern` host bridge dispatch (default VM returns hard error `EXT001`).
+    fn invoke_extern(
+        &mut self,
+        abi: &str,
+        symbol: &str,
+        cap: &str,
+        _args: &[(&str, Value)],
+    ) -> Result<Value, (String, String)> {
+        Err((
+            "EXT001".into(),
+            format!(
+                "extern symbol '{}' (abi: '{}', cap: '{}') requires native compilation ('dado build --native') or 'dado test --mock-cap'",
+                symbol, abi, cap
+            ),
+        ))
+    }
 }
 
 /// Zero-overhead optional runtime tracing hook consumed by `dado trace` (time-travel debugger).

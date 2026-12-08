@@ -217,7 +217,12 @@ fn ide_extract_map(idx: any) -> any {
       types_out.push(f"{t.name}{fmt_tparams(t["type_params"])}={display_compact_ty(t.ty)}")
     }
     for f in m.fns {
-      fns_out.push(f"{f.name}{fmt_tparams(f["type_params"])}")
+      let ext = f["extern_spec"]
+      if ext != none {
+        fns_out.push(f"@extern({ext.abi}:{ext.symbol}) {f.name}")
+      } else {
+        fns_out.push(f"{f.name}{fmt_tparams(f["type_params"])}")
+      }
     }
   }
 
@@ -397,7 +402,20 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
         for pair in fun.params {
           ps.push(f"{pair[0]}:{display_compact_ty(pair[1])}")
         }
-        defs.push({ kind: "fn", name: str(fun.name), file: f, line: get_line(fun), col: get_col(fun), sig: f"fn {fun.name}{fmt_tparams(fun["type_params"])}({txt.join(items: ps, sep: ",")})" })
+        let ext = fun["extern_spec"]
+        if ext != none {
+          let ret_s = if fun.ret_ty != none { f" -> {display_compact_ty(fun.ret_ty)}" } else { "" }
+          defs.push({
+            kind: "extern_fn",
+            name: str(fun.name),
+            file: f,
+            line: get_line(fun),
+            col: get_col(fun),
+            sig: "@extern(abi: \"" + str(ext.abi) + "\", symbol: \"" + str(ext.symbol) + "\", cap: \"" + str(ext.cap) + "\") fn " + str(fun.name) + "(" + txt.join(items: ps, sep: ",") + ")" + ret_s
+          })
+        } else {
+          defs.push({ kind: "fn", name: str(fun.name), file: f, line: get_line(fun), col: get_col(fun), sig: f"fn {fun.name}{fmt_tparams(fun["type_params"])}({txt.join(items: ps, sep: ",")})" })
+        }
       }
     }
     for c in m.cells {
@@ -1045,7 +1063,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any) -> any {
     }
   }
 
-  // 5. Pure fn definition
+  // 5. Pure fn or @extern fn definition
   if idx.flat_fns[symbol] != none {
     let item = idx.flat_fns[symbol]
     let f = item.decl
@@ -1054,6 +1072,19 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any) -> any {
       ps.push(f"{pair[0]}:{display_compact_ty(pair[1])}")
     }
     let ret_s = if f.ret_ty != none { display_compact_ty(f.ret_ty) } else { none }
+    let ext = f["extern_spec"]
+    if ext != none {
+      ret {
+        ok: true,
+        kind: "extern_fn",
+        name: str(f.name),
+        file: str(item.file),
+        line: get_line(f),
+        params: ps,
+        "ret": ret_s,
+        "extern": { abi: str(ext.abi), symbol: str(ext.symbol), "cap": str(ext.cap) }
+      }
+    }
     ret {
       ok: true,
       kind: "fn",

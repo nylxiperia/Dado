@@ -184,6 +184,7 @@ pub enum Op {
     CallFnMapped { fn_id: u32, map_id: u32 },
     CallBuiltin(u32),
     CallPack(u32),
+    CallExtern { site: u32, argc: u8 },
     CallCell(u32),
     CallWire(u32),
     CallDynamic(u16),
@@ -241,6 +242,15 @@ pub struct PackCallSite {
     pub cap: Option<String>,
     pub arg_bindings: Vec<Option<String>>,
     pub type_arg: Option<TypeExpr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternCallSite {
+    pub abi: String,
+    pub symbol: String,
+    pub cap: String,
+    pub param_names: Vec<String>,
+    pub ret_ty: Option<TypeExpr>,
 }
 
 #[derive(Debug, Clone)]
@@ -349,6 +359,7 @@ pub struct CompiledProgram {
     pub mut_paths: Vec<MutPathDesc>,
     pub str_tables: Vec<HashMap<String, u32>>,
     pub pack_sites: Vec<PackCallSite>,
+    pub extern_sites: Vec<ExternCallSite>,
     pub builtin_sites: Vec<BuiltinCallSite>,
     pub unit_sites: Vec<UnitCallSite>,
     pub fn_arg_maps: Vec<FnArgMap>,
@@ -545,6 +556,7 @@ struct Compiler<'a> {
     mut_paths: Vec<MutPathDesc>,
     str_tables: Vec<HashMap<String, u32>>,
     pack_sites: Vec<PackCallSite>,
+    extern_sites: Vec<ExternCallSite>,
     builtin_sites: Vec<BuiltinCallSite>,
     unit_sites: Vec<UnitCallSite>,
     fn_arg_maps: Vec<FnArgMap>,
@@ -585,6 +597,12 @@ fn collect_tagged_enum_names(types: &std::collections::BTreeMap<String, TypeDecl
 impl<'a> Compiler<'a> {
     fn new(prog: &'a Program, registry: &'a dyn CapabilityRegistry, trace_active: bool) -> Self {
         let tagged_enums = collect_tagged_enum_names(&prog.canon_types);
+        let extern_fns: HashSet<String> = prog
+            .canon_fns
+            .iter()
+            .filter(|(_, (_, fdecl))| fdecl.extern_spec.is_some())
+            .map(|(ckey, _)| ckey.clone())
+            .collect();
         let empty_scope = ModuleScope::default();
         let mut fn_by_canon = HashMap::new();
         let mut fn_params = Vec::new();
@@ -602,6 +620,7 @@ impl<'a> Compiler<'a> {
                 registry,
                 sc,
                 &tagged_enums,
+                &extern_fns,
             ));
         }
         let mut cell_by_canon = HashMap::new();
@@ -627,6 +646,7 @@ impl<'a> Compiler<'a> {
             mut_paths: Vec::new(),
             str_tables: Vec::new(),
             pack_sites: Vec::new(),
+            extern_sites: Vec::new(),
             builtin_sites: Vec::new(),
             unit_sites: Vec::new(),
             fn_arg_maps: Vec::new(),
@@ -2094,6 +2114,49 @@ impl<'a> Compiler<'a> {
                         .iter()
                         .enumerate()
                         .all(|(i, s)| *s == Some(i as u16));
+                if let Some(es) = self.fn_decls[fid as usize].extern_spec.clone() {
+                    let fdecl_ret = self.fn_decls[fid as usize].ret_ty.clone();
+                    let fn_mod = self.fn_mod_paths[fid as usize];
+                    let qualified_ret = fdecl_ret.map(|t| {
+                        if let Some(sc) = self.prog.scopes.get(fn_mod) {
+                            Program::qualify_type_expr_bound(
+                                &t,
+                                sc,
+                                &self.fn_decls[fid as usize].type_params,
+                            )
+                        } else {
+                            t
+                        }
+                    });
+                    if !is_direct {
+                        let mut tmp_slots = Vec::with_capacity(total_pushed);
+                        for _ in 0..total_pushed {
+                            tmp_slots.push(self.frame().alloc_raw_slot(String::new()));
+                        }
+                        for &slot in tmp_slots.iter().rev() {
+                            self.emit(Op::StoreLocal(slot), line);
+                        }
+                        for src_opt in &param_sources {
+                            if let Some(src_idx) = *src_opt {
+                                self.emit(Op::LoadLocal(tmp_slots[src_idx as usize]), line);
+                            } else {
+                                self.emit(Op::LoadNone, line);
+                            }
+                        }
+                    }
+                    let argc = u8::try_from(params.len()).unwrap_or(u8::MAX);
+                    let site_id = self.extern_sites.len() as u32;
+                    self.extern_sites.push(ExternCallSite {
+                        abi: es.abi,
+                        symbol: es.symbol,
+                        cap: es.cap,
+                        param_names: params,
+                        ret_ty: qualified_ret,
+                    });
+                    self.emit(Op::CallExtern { site: site_id, argc }, line);
+                    self.frame().stack_depth = self.frame().stack_depth + 1 - total_pushed as u16;
+                    return;
+                }
                 if is_direct {
                     // Inline small non-recursive pure leaf fn directly into callers!
                     // Safety: `fn_inlineable` verifies zero capability-gated ops and zero cell/wire calls.
@@ -2297,7 +2360,24 @@ impl CompiledProgram {
             }
             c.inlining_stack.push(fid as u32);
             c.frames.push(frame);
-            c.compile_block(&fdecl.body);
+            if let Some(es) = &fdecl.extern_spec {
+                let param_names: Vec<String> = fdecl.params.iter().map(|(p, _)| p.clone()).collect();
+                for i in 0..param_names.len() {
+                    c.emit(Op::LoadLocal(i as u16), fdecl.span.line);
+                }
+                let argc = u8::try_from(param_names.len()).unwrap_or(u8::MAX);
+                let site_id = c.extern_sites.len() as u32;
+                c.extern_sites.push(ExternCallSite {
+                    abi: es.abi.clone(),
+                    symbol: es.symbol.clone(),
+                    cap: es.cap.clone(),
+                    param_names,
+                    ret_ty: fdecl.ret_ty.as_ref().map(|t| c.qualify_type(t)),
+                });
+                c.emit(Op::CallExtern { site: site_id, argc }, fdecl.span.line);
+            } else {
+                c.compile_block(&fdecl.body);
+            }
             c.emit(Op::Return, fdecl.span.line);
             let finished = c.frames.pop().unwrap();
             c.inlining_stack.pop();
@@ -2447,6 +2527,7 @@ impl CompiledProgram {
             mut_paths: c.mut_paths,
             str_tables: c.str_tables,
             pack_sites: c.pack_sites,
+            extern_sites: c.extern_sites,
             builtin_sites: c.builtin_sites,
             unit_sites: c.unit_sites,
             fn_arg_maps: c.fn_arg_maps,
@@ -2641,6 +2722,7 @@ fn optimize_chunk_liveness(
                 | Op::CallFnMapped { .. }
                 | Op::CallBuiltin(_)
                 | Op::CallPack(_)
+                | Op::CallExtern { .. }
                 | Op::CallCell(_)
                 | Op::CallWire(_)
                 | Op::CallDynamic(_)
@@ -2777,6 +2859,7 @@ fn optimize_chunk_liveness(
                 | Op::CallFnMapped { .. }
                 | Op::CallBuiltin(_)
                 | Op::CallPack(_)
+                | Op::CallExtern { .. }
                 | Op::CallCell(_)
                 | Op::CallWire(_)
                 | Op::CallDynamic(_)
@@ -3001,8 +3084,9 @@ fn is_inlineable_fn(
     registry: &dyn CapabilityRegistry,
     mod_scope: &ModuleScope,
     tagged_enums: &HashSet<String>,
+    extern_fns: &HashSet<String>,
 ) -> bool {
-    if fdecl.body.stmts.len() > 6 {
+    if fdecl.extern_spec.is_some() || fdecl.body.stmts.len() > 6 {
         return false;
     }
     let mut bound: HashSet<&str> = HashSet::new();
@@ -3016,17 +3100,20 @@ fn is_inlineable_fn(
         registry,
         mod_scope,
         tagged_enums,
+        extern_fns,
         &bound,
         &mut node_budget,
         false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn path_inline_ok(
     path: &[PathSeg],
     registry: &dyn CapabilityRegistry,
     mod_scope: &ModuleScope,
     tagged_enums: &HashSet<String>,
+    extern_fns: &HashSet<String>,
     bound: &HashSet<&str>,
     budget: &mut usize,
 ) -> bool {
@@ -3036,7 +3123,7 @@ fn path_inline_ok(
         }
         *budget -= 1;
         if let PathSeg::Index(idx) = seg {
-            if !expr_inline_ok(idx, registry, mod_scope, tagged_enums, bound, budget, true) {
+            if !expr_inline_ok(idx, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true) {
                 return false;
             }
         }
@@ -3050,6 +3137,7 @@ fn block_inline_ok(
     registry: &dyn CapabilityRegistry,
     mod_scope: &ModuleScope,
     tagged_enums: &HashSet<String>,
+    extern_fns: &HashSet<String>,
     bound: &HashSet<&str>,
     budget: &mut usize,
     in_expr: bool,
@@ -3068,31 +3156,31 @@ fn block_inline_ok(
             }
             Stmt::Ret { value, .. } => {
                 if in_expr
-                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, bound, budget, true)
+                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
                 {
                     return false;
                 }
             }
             Stmt::Let { value, .. } => {
-                if !expr_inline_ok(value, registry, mod_scope, tagged_enums, bound, budget, true) {
+                if !expr_inline_ok(value, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true) {
                     return false;
                 }
             }
             Stmt::Assign { path, value, .. } | Stmt::Push { path, value, .. } => {
-                if !path_inline_ok(path, registry, mod_scope, tagged_enums, bound, budget)
-                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, bound, budget, true)
+                if !path_inline_ok(path, registry, mod_scope, tagged_enums, extern_fns, bound, budget)
+                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
                 {
                     return false;
                 }
             }
             Stmt::Expr(value) => {
-                if !expr_inline_ok(value, registry, mod_scope, tagged_enums, bound, budget, in_expr) {
+                if !expr_inline_ok(value, registry, mod_scope, tagged_enums, extern_fns, bound, budget, in_expr) {
                     return false;
                 }
             }
             Stmt::IndexAssign { index, value, .. } => {
-                if !expr_inline_ok(index, registry, mod_scope, tagged_enums, bound, budget, true)
-                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, bound, budget, true)
+                if !expr_inline_ok(index, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
+                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
                 {
                     return false;
                 }
@@ -3100,7 +3188,7 @@ fn block_inline_ok(
         }
     }
     match &b.tail {
-        Some(t) => expr_inline_ok(t, registry, mod_scope, tagged_enums, bound, budget, in_expr),
+        Some(t) => expr_inline_ok(t, registry, mod_scope, tagged_enums, extern_fns, bound, budget, in_expr),
         None => true,
     }
 }
@@ -3111,6 +3199,7 @@ fn expr_inline_ok(
     registry: &dyn CapabilityRegistry,
     mod_scope: &ModuleScope,
     tagged_enums: &HashSet<String>,
+    extern_fns: &HashSet<String>,
     bound: &HashSet<&str>,
     budget: &mut usize,
     in_expr: bool,
@@ -3123,35 +3212,35 @@ fn expr_inline_ok(
         ExprKind::Lambda { .. } | ExprKind::Try(_) => false,
         ExprKind::Binary { op: BinOp::ErrFallback, .. } => false,
         ExprKind::Binary { left, right, .. } => {
-            expr_inline_ok(left, registry, mod_scope, tagged_enums, bound, budget, true)
-                && expr_inline_ok(right, registry, mod_scope, tagged_enums, bound, budget, true)
+            expr_inline_ok(left, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
+                && expr_inline_ok(right, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
         }
         ExprKind::Unary { expr, .. } | ExprKind::Field { target: expr, .. } => {
-            expr_inline_ok(expr, registry, mod_scope, tagged_enums, bound, budget, true)
+            expr_inline_ok(expr, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
         }
         ExprKind::Index { target, index } => {
-            expr_inline_ok(target, registry, mod_scope, tagged_enums, bound, budget, true)
-                && expr_inline_ok(index, registry, mod_scope, tagged_enums, bound, budget, true)
+            expr_inline_ok(target, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
+                && expr_inline_ok(index, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
         }
         ExprKind::Slice { target, start, end } => {
-            expr_inline_ok(target, registry, mod_scope, tagged_enums, bound, budget, true)
+            expr_inline_ok(target, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
                 && start.as_deref().map_or(true, |s| {
-                    expr_inline_ok(s, registry, mod_scope, tagged_enums, bound, budget, true)
+                    expr_inline_ok(s, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
                 })
                 && end.as_deref().map_or(true, |s| {
-                    expr_inline_ok(s, registry, mod_scope, tagged_enums, bound, budget, true)
+                    expr_inline_ok(s, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
                 })
         }
         ExprKind::Pop { path, .. } => {
-            path_inline_ok(path, registry, mod_scope, tagged_enums, bound, budget)
+            path_inline_ok(path, registry, mod_scope, tagged_enums, extern_fns, bound, budget)
         }
         ExprKind::Remove { path, key, .. } => {
-            path_inline_ok(path, registry, mod_scope, tagged_enums, bound, budget)
-                && expr_inline_ok(key, registry, mod_scope, tagged_enums, bound, budget, true)
+            path_inline_ok(path, registry, mod_scope, tagged_enums, extern_fns, bound, budget)
+                && expr_inline_ok(key, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
         }
         ExprKind::Call { callee, args, .. } => {
-            // Only allow calls to known non-HOF pure builtins, cap-free pack ops, tagged enum constructors, or known top-level fns.
-            // Rejects dynamic/local closures (including shadowed pack/enum names), HOF builtins, cap-gated ops, and cell/wire calls.
+            // Only allow calls to known non-HOF pure builtins, cap-free pack ops, tagged enum constructors, or known non-extern top-level fns.
+            // Rejects dynamic/local closures (including shadowed pack/enum names), HOF builtins, cap-gated ops, @extern fns, and cell/wire calls.
             let callee_ok = match &callee.kind {
                 ExprKind::Field { target, field } => {
                     if let ExprKind::Ident(pack) = &target.kind {
@@ -3173,7 +3262,10 @@ fn expr_inline_ok(
                     } else if let Some(bid) = BuiltinId::from_name(name) {
                         is_non_hof_builtin(bid)
                     } else {
-                        mod_scope.fns.contains_key(name)
+                        mod_scope
+                            .fns
+                            .get(name)
+                            .is_some_and(|ck| !extern_fns.contains(ck))
                     }
                 }
                 _ => false,
@@ -3182,43 +3274,43 @@ fn expr_inline_ok(
                 return false;
             }
             args.iter().all(|a| {
-                expr_inline_ok(&a.value, registry, mod_scope, tagged_enums, bound, budget, true)
+                expr_inline_ok(&a.value, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
             })
         }
         ExprKind::If { cond, then_block, else_block } => {
-            expr_inline_ok(cond, registry, mod_scope, tagged_enums, bound, budget, true)
-                && block_inline_ok(then_block, registry, mod_scope, tagged_enums, bound, budget, in_expr)
+            expr_inline_ok(cond, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
+                && block_inline_ok(then_block, registry, mod_scope, tagged_enums, extern_fns, bound, budget, in_expr)
                 && else_block.as_ref().map_or(true, |eb| {
-                    block_inline_ok(eb, registry, mod_scope, tagged_enums, bound, budget, in_expr)
+                    block_inline_ok(eb, registry, mod_scope, tagged_enums, extern_fns, bound, budget, in_expr)
                 })
         }
         ExprKind::Block(b) => {
-            block_inline_ok(b, registry, mod_scope, tagged_enums, bound, budget, in_expr)
+            block_inline_ok(b, registry, mod_scope, tagged_enums, extern_fns, bound, budget, in_expr)
         }
         ExprKind::List(xs) => xs
             .iter()
-            .all(|x| expr_inline_ok(x, registry, mod_scope, tagged_enums, bound, budget, true)),
+            .all(|x| expr_inline_ok(x, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)),
         ExprKind::Record(entries) => entries.iter().all(|en| match en {
             RecordEntry::Field(_, v) | RecordEntry::Spread(v) => {
-                expr_inline_ok(v, registry, mod_scope, tagged_enums, bound, budget, true)
+                expr_inline_ok(v, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
             }
         }),
         ExprKind::FStr(parts) => parts.iter().all(|p| match p {
             FStrPart::Expr(sub) => {
-                expr_inline_ok(sub, registry, mod_scope, tagged_enums, bound, budget, true)
+                expr_inline_ok(sub, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
             }
             FStrPart::Lit(_) => true,
         }),
         ExprKind::Match { subject, arms } => {
-            expr_inline_ok(subject, registry, mod_scope, tagged_enums, bound, budget, true)
+            expr_inline_ok(subject, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
                 && arms.iter().all(|a| {
-                    expr_inline_ok(&a.body, registry, mod_scope, tagged_enums, bound, budget, true)
+                    expr_inline_ok(&a.body, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
                 })
         }
         ExprKind::ErrVal { code, detail } => {
-            expr_inline_ok(code, registry, mod_scope, tagged_enums, bound, budget, true)
+            expr_inline_ok(code, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
                 && detail.as_deref().map_or(true, |d| {
-                    expr_inline_ok(d, registry, mod_scope, tagged_enums, bound, budget, true)
+                    expr_inline_ok(d, registry, mod_scope, tagged_enums, extern_fns, bound, budget, true)
                 })
         }
         _ => true,

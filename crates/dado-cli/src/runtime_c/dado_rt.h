@@ -456,7 +456,8 @@ static void dado_buf_printf(DadoBuf* b, const char* fmt, ...) {
  *   0xFFFF_pppp_pppp_pppS   : Other 8-byte-aligned heap objects (subtag S in low 3 bits):
  *                             S=0: DadoStr* (PATH), S=1: DadoVar*, S=2: DadoBox* (OK),
  *                             S=3: DadoClosure*, S=4: DadoIntBox* (64-bit BigInt),
- *                             S=5: DadoBytes* (zero-copy byte buffer view)
+ *                             S=5: DadoBytes* (zero-copy byte buffer view),
+ *                             S=6: DadoHandle* (linear opaque resource handle<Tag>)
  * ============================================================================ */
 
 typedef struct DadoStr DadoStr;
@@ -469,6 +470,7 @@ typedef struct DadoBox DadoBox;
 typedef struct DadoErr DadoErr;
 typedef struct DadoClosure DadoClosure;
 typedef struct DadoIntBox DadoIntBox;
+typedef struct DadoHandle DadoHandle;
 
 typedef enum DadoTag {
     DADO_NONE = 0,
@@ -483,7 +485,8 @@ typedef enum DadoTag {
     DADO_VARIANT,
     DADO_OK,
     DADO_ERR,
-    DADO_CLOSURE
+    DADO_CLOSURE,
+    DADO_HANDLE
 } DadoTag;
 
 typedef uint64_t DadoVal;
@@ -517,6 +520,7 @@ typedef char dado_static_assert_val_size[(sizeof(DadoVal) == 8) ? 1 : -1];
 #define DADO_SUB_CLOSURE      3ULL
 #define DADO_SUB_BIGINT       4ULL
 #define DADO_SUB_BYTES        5ULL
+#define DADO_SUB_HANDLE       6ULL
 
 #define DADO_SINT_MIN         (-140737488355328LL)
 #define DADO_SINT_MAX         ( 140737488355327LL)
@@ -606,6 +610,20 @@ struct DadoClosure {
     DadoVal* env;
 };
 
+#ifndef DADO_HANDLE_DESTRUCTOR_DEFINED
+#define DADO_HANDLE_DESTRUCTOR_DEFINED 1
+typedef void (*DadoHandleDestructor)(void* ptr);
+#endif
+
+struct DadoHandle {
+    uint32_t rc;
+    uint32_t closed;
+    uint64_t id;
+    void* ptr;
+    char* tag;
+    DadoHandleDestructor dtor;
+};
+
 /* Compile-time pool-class size bounds & 8-byte alignment guarantees (NaN-Boxing low-3-bit subtag safety) */
 #define DADO_STATIC_ASSERT(name, cond) typedef char dado_static_assert_##name[(cond) ? 1 : -1]
 #define DADO_ASSERT_ALIGN8(name, T) \
@@ -623,6 +641,7 @@ DADO_STATIC_ASSERT(var_size,         sizeof(DadoVar)      <=  32u && (sizeof(Dad
 DADO_STATIC_ASSERT(box_size,         sizeof(DadoBox)      <=  32u && (sizeof(DadoBox)      % 8u) == 0u);
 DADO_STATIC_ASSERT(err_size,         sizeof(DadoErr)      <=  64u && (sizeof(DadoErr)      % 8u) == 0u);
 DADO_STATIC_ASSERT(closure_size,     sizeof(DadoClosure)  <=  32u && (sizeof(DadoClosure)  % 8u) == 0u);
+DADO_STATIC_ASSERT(handle_size,      sizeof(DadoHandle)   <=  64u && (sizeof(DadoHandle)   % 8u) == 0u);
 DADO_ASSERT_ALIGN8(pool_slab, DadoPoolSlab);
 DADO_ASSERT_ALIGN8(rec,       DadoRec);
 DADO_ASSERT_ALIGN8(str,       DadoStr);
@@ -634,6 +653,7 @@ DADO_ASSERT_ALIGN8(var,       DadoVar);
 DADO_ASSERT_ALIGN8(box,       DadoBox);
 DADO_ASSERT_ALIGN8(err,       DadoErr);
 DADO_ASSERT_ALIGN8(closure,   DadoClosure);
+DADO_ASSERT_ALIGN8(handle,    DadoHandle);
 
 /* Inline type predicates and payload extractors */
 static inline bool dado_is_float(DadoVal v)   { return v < DADO_TAG_BASE; }
@@ -654,6 +674,7 @@ static inline bool dado_is_err(DadoVal v)     { return (v & DADO_TAG_MASK) == DA
 static inline bool dado_is_variant(DadoVal v) { return (v & DADO_OTHER_MASK) == (DADO_TAG_OTHER | DADO_SUB_VARIANT); }
 static inline bool dado_is_ok(DadoVal v)      { return (v & DADO_OTHER_MASK) == (DADO_TAG_OTHER | DADO_SUB_OK); }
 static inline bool dado_is_closure(DadoVal v) { return (v & DADO_OTHER_MASK) == (DADO_TAG_OTHER | DADO_SUB_CLOSURE); }
+static inline bool dado_is_handle(DadoVal v)  { return (v & DADO_OTHER_MASK) == (DADO_TAG_OTHER | DADO_SUB_HANDLE); }
 
 static inline bool dado_as_bool(DadoVal v) { return (v & 1ULL) != 0ULL; }
 
@@ -681,6 +702,7 @@ static inline DadoVar* dado_as_var(DadoVal v)         { return (DadoVar*)(uintpt
 static inline DadoBox* dado_as_ok(DadoVal v)          { return (DadoBox*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
 static inline DadoErr* dado_as_err(DadoVal v)         { return (DadoErr*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
 static inline DadoClosure* dado_as_closure(DadoVal v) { return (DadoClosure*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
+static inline DadoHandle* dado_as_handle(DadoVal v)   { return (DadoHandle*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED); }
 
 static inline DadoTag dado_tag(DadoVal v) {
     if (v < DADO_TAG_BASE) return DADO_FLOAT;
@@ -700,6 +722,7 @@ static inline DadoTag dado_tag(DadoVal v) {
                 case DADO_SUB_CLOSURE: return DADO_CLOSURE;
                 case DADO_SUB_BIGINT:  return DADO_INT;
                 case DADO_SUB_BYTES:   return DADO_BYTES;
+                case DADO_SUB_HANDLE:  return DADO_HANDLE;
                 default:               return DADO_NONE;
             }
     }
@@ -977,6 +1000,8 @@ static inline DadoVal dado_retain(DadoVal v);
 static void dado_destroy_heap(DadoVal v);
 static inline void dado_release(DadoVal v);
 static uint32_t dado_rt_live_closures = 0u;
+static uint32_t dado_rt_live_handles = 0u;
+static uint64_t dado_next_handle_id = 1ULL;
 
 static inline DadoVal dado_none(void) {
     return DADO_VAL_NONE;
@@ -1175,6 +1200,7 @@ static bool dado_is_hard_fault_code(const char* code) {
            (strncmp(code, "OVF", 3) == 0) ||
            (strncmp(code, "ISO", 3) == 0) ||
            (strncmp(code, "CAP", 3) == 0) ||
+           (strncmp(code, "EXT", 3) == 0) ||
            (strncmp(code, "SELFHOST_", 9) == 0);
 }
 
@@ -1236,6 +1262,37 @@ static DadoVal dado_val_closure(DadoClosureFn fn, uint32_t env_len, const DadoVa
         cl->env = NULL;
     }
     return DADO_TAG_OTHER | (uint64_t)(uintptr_t)cl | DADO_SUB_CLOSURE;
+}
+
+static DadoVal dado_val_handle(const char* tag, void* ptr, DadoHandleDestructor dtor) {
+    const char* t = (tag && tag[0]) ? tag : "Handle";
+    size_t tlen = strlen(t);
+    char* tcopy = (char*)dado_malloc(tlen + 1u);
+    memcpy(tcopy, t, tlen + 1u);
+    DadoHandle* h = (DadoHandle*)dado_pool_alloc(sizeof(DadoHandle));
+    h->rc = 1u;
+    h->closed = 0u;
+    h->id = dado_next_handle_id++;
+    h->ptr = ptr;
+    h->tag = tcopy;
+    h->dtor = dtor;
+    dado_rt_live_handles++;
+    return DADO_TAG_OTHER | (uint64_t)(uintptr_t)h | DADO_SUB_HANDLE;
+}
+
+static bool dado_handle_close(DadoVal v, const char* expected_tag) {
+    if (!dado_is_handle(v)) return false;
+    DadoHandle* h = dado_as_handle(v);
+    if (expected_tag && strcmp(h->tag, expected_tag) != 0) return false;
+    if (h->closed) return false;
+    /* Mark closed BEFORE calling dtor to prevent re-entrant double-free */
+    h->closed = 1u;
+    if (h->dtor) {
+        void* p = h->ptr;
+        h->ptr = NULL;
+        h->dtor(p);
+    }
+    return true;
 }
 
 /* Ultra-lean single-threaded Perceus RC primitives (2-4 instructions on fast path!) */
@@ -1325,6 +1382,22 @@ static void dado_destroy_heap(DadoVal v) {
                     dado_pool_free(bv, sizeof(DadoBytes));
                     break;
                 }
+                case DADO_SUB_HANDLE: {
+                    DadoHandle* h = dado_as_handle(v);
+                    if (dado_rt_live_handles > 0u) dado_rt_live_handles--;
+                    if (!h->closed) {
+                        /* Mark closed BEFORE invoking dtor to guard against re-entrant double-free */
+                        h->closed = 1u;
+                        if (h->dtor) {
+                            void* p = h->ptr;
+                            h->ptr = NULL;
+                            h->dtor(p);
+                        }
+                    }
+                    dado_free(h->tag);
+                    dado_pool_free(h, sizeof(DadoHandle));
+                    break;
+                }
                 default:
                     break;
             }
@@ -1354,42 +1427,190 @@ static inline void dado_assign(DadoVal* slot, DadoVal new_val) {
     dado_release(old);
 }
 
-static bool dado_contains_closure_depth(const DadoVal* vp, int depth) {
-    if (!vp || depth > 64) return false;
-    DadoVal v = *vp;
-    if (v < DADO_RC_MIN) return false;
-    if (dado_is_closure(v)) return true;
-    if (dado_is_list(v)) {
-        const DadoList* l = dado_as_list(v);
-        for (uint32_t i = 0; i < l->len; i++) {
-            if (dado_contains_closure_depth(&l->items[i], depth + 1)) return true;
+typedef struct {
+    DadoVal local[64];
+    DadoVal* data;
+    size_t len;
+    size_t cap;
+} DadoValWorkstack;
+
+static inline void dado_ws_init(DadoValWorkstack* ws) {
+    ws->data = ws->local;
+    ws->len = 0u;
+    ws->cap = 64u;
+}
+
+static inline void dado_ws_free(DadoValWorkstack* ws) {
+    if (ws->data && ws->data != ws->local) {
+        dado_free(ws->data);
+    }
+    ws->data = NULL;
+    ws->len = 0u;
+    ws->cap = 0u;
+}
+
+static inline void dado_ws_push(DadoValWorkstack* ws, DadoVal v) {
+    if (v < DADO_RC_MIN) return;
+    if (ws->len >= ws->cap) {
+        size_t new_cap = dado_checked_mul_sz(ws->cap, 2u);
+        size_t bytes = dado_checked_mul_sz(new_cap, sizeof(DadoVal));
+        if (ws->data == ws->local) {
+            DadoVal* heap = (DadoVal*)dado_malloc(bytes);
+            memcpy(heap, ws->local, ws->len * sizeof(DadoVal));
+            ws->data = heap;
+        } else {
+            ws->data = (DadoVal*)dado_realloc(ws->data, bytes);
         }
-        return false;
+        ws->cap = new_cap;
     }
-    if (dado_is_rec(v)) {
-        const DadoRec* r = dado_as_rec(v);
-        for (uint32_t i = 0; i < r->len; i++) {
-            if (dado_contains_closure_depth(&r->entries[i].val, depth + 1)) return true;
+    ws->data[ws->len++] = v;
+}
+
+static bool dado_contains_closure_iter(DadoVal root) {
+    if (root < DADO_RC_MIN) return false;
+    DadoValWorkstack ws;
+    dado_ws_init(&ws);
+    dado_ws_push(&ws, root);
+    bool found = false;
+    while (ws.len > 0u) {
+        DadoVal v = ws.data[--ws.len];
+        if (dado_is_closure(v)) {
+            found = true;
+            break;
         }
-        return false;
+        if (dado_is_list(v)) {
+            const DadoList* l = dado_as_list(v);
+            for (uint32_t i = 0u; i < l->len; i++) {
+                dado_ws_push(&ws, l->items[i]);
+            }
+        } else if (dado_is_rec(v)) {
+            const DadoRec* r = dado_as_rec(v);
+            for (uint32_t i = 0u; i < r->len; i++) {
+                dado_ws_push(&ws, r->entries[i].val);
+            }
+        } else if (dado_is_variant(v)) {
+            const DadoVar* vd = dado_as_var(v);
+            if (vd->has_payload != 0u) {
+                dado_ws_push(&ws, vd->payload);
+            }
+        } else if (dado_is_ok(v)) {
+            dado_ws_push(&ws, dado_as_ok(v)->val);
+        } else if (dado_is_err(v)) {
+            const DadoErr* e = dado_as_err(v);
+            if (e) dado_ws_push(&ws, e->detail);
+        }
     }
-    if (dado_is_variant(v)) {
-        const DadoVar* vd = dado_as_var(v);
-        return vd->has_payload != 0u && dado_contains_closure_depth(&vd->payload, depth + 1);
-    }
-    if (dado_is_ok(v)) {
-        return dado_contains_closure_depth(&dado_as_ok(v)->val, depth + 1);
-    }
-    if (dado_is_err(v)) {
-        const DadoErr* e = dado_as_err(v);
-        return e && dado_contains_closure_depth(&e->detail, depth + 1);
-    }
-    return false;
+    dado_ws_free(&ws);
+    return found;
 }
 
 static inline bool dado_contains_closure(const DadoVal* v) {
-    if (dado_rt_live_closures == 0u) return false;
-    return dado_contains_closure_depth(v, 0);
+    if (!v || dado_rt_live_closures == 0u) return false;
+    return dado_contains_closure_iter(*v);
+}
+
+static bool dado_contains_handle_iter(DadoVal root) {
+    if (root < DADO_RC_MIN) return false;
+    DadoValWorkstack ws;
+    dado_ws_init(&ws);
+    dado_ws_push(&ws, root);
+    bool found = false;
+    while (ws.len > 0u) {
+        DadoVal v = ws.data[--ws.len];
+        if (dado_is_handle(v)) {
+            found = true;
+            break;
+        }
+        if (dado_is_list(v)) {
+            const DadoList* l = dado_as_list(v);
+            for (uint32_t i = 0u; i < l->len; i++) {
+                dado_ws_push(&ws, l->items[i]);
+            }
+        } else if (dado_is_rec(v)) {
+            const DadoRec* r = dado_as_rec(v);
+            for (uint32_t i = 0u; i < r->len; i++) {
+                dado_ws_push(&ws, r->entries[i].val);
+            }
+        } else if (dado_is_variant(v)) {
+            const DadoVar* vd = dado_as_var(v);
+            if (vd->has_payload != 0u) {
+                dado_ws_push(&ws, vd->payload);
+            }
+        } else if (dado_is_ok(v)) {
+            dado_ws_push(&ws, dado_as_ok(v)->val);
+        } else if (dado_is_err(v)) {
+            const DadoErr* e = dado_as_err(v);
+            if (e) dado_ws_push(&ws, e->detail);
+        } else if (dado_is_closure(v)) {
+            const DadoClosure* cl = dado_as_closure(v);
+            if (cl && cl->env) {
+                for (uint32_t i = 0u; i < cl->env_len; i++) {
+                    dado_ws_push(&ws, cl->env[i]);
+                }
+            }
+        }
+    }
+    dado_ws_free(&ws);
+    return found;
+}
+
+static inline bool dado_contains_handle(DadoVal v) {
+    if (dado_rt_live_handles == 0u) return false;
+    return dado_contains_handle_iter(v);
+}
+
+static const char* dado_find_closed_handle_iter(DadoVal root) {
+    if (root < DADO_RC_MIN) return NULL;
+    DadoValWorkstack ws;
+    dado_ws_init(&ws);
+    dado_ws_push(&ws, root);
+    const char* hit = NULL;
+    while (ws.len > 0u) {
+        DadoVal v = ws.data[--ws.len];
+        if (dado_is_handle(v)) {
+            const DadoHandle* h = dado_as_handle(v);
+            if (h->closed) {
+                hit = h->tag;
+                break;
+            }
+            continue;
+        }
+        if (dado_is_list(v)) {
+            const DadoList* l = dado_as_list(v);
+            for (uint32_t i = 0u; i < l->len; i++) {
+                dado_ws_push(&ws, l->items[i]);
+            }
+        } else if (dado_is_rec(v)) {
+            const DadoRec* r = dado_as_rec(v);
+            for (uint32_t i = 0u; i < r->len; i++) {
+                dado_ws_push(&ws, r->entries[i].val);
+            }
+        } else if (dado_is_variant(v)) {
+            const DadoVar* vd = dado_as_var(v);
+            if (vd->has_payload != 0u) {
+                dado_ws_push(&ws, vd->payload);
+            }
+        } else if (dado_is_ok(v)) {
+            dado_ws_push(&ws, dado_as_ok(v)->val);
+        } else if (dado_is_err(v)) {
+            const DadoErr* e = dado_as_err(v);
+            if (e) dado_ws_push(&ws, e->detail);
+        } else if (dado_is_closure(v)) {
+            const DadoClosure* cl = dado_as_closure(v);
+            if (cl && cl->env) {
+                for (uint32_t i = 0u; i < cl->env_len; i++) {
+                    dado_ws_push(&ws, cl->env[i]);
+                }
+            }
+        }
+    }
+    dado_ws_free(&ws);
+    return hit;
+}
+
+static inline bool dado_contains_closed_handle(DadoVal v) {
+    if (dado_rt_live_handles == 0u) return false;
+    return dado_find_closed_handle_iter(v) != NULL;
 }
 
 static const char* dado_type_name(DadoTag tag) {
@@ -1407,6 +1628,7 @@ static const char* dado_type_name(DadoTag tag) {
         case DADO_OK:      return "ok";
         case DADO_ERR:     return "err";
         case DADO_CLOSURE: return "fn";
+        case DADO_HANDLE:  return "handle";
         default:           return "unknown";
     }
 }
@@ -1448,6 +1670,8 @@ static void dado_rt_reset_guards(void) {
     dado_rt_depth = 0u;
     dado_rt_steps = 0ULL;
     dado_rt_live_closures = 0u;
+    dado_rt_live_handles = 0u;
+    dado_next_handle_id = 1ULL;
 #ifdef DADO_EMBED_SELFHOST
     dado_rt_max_steps = DADO_DEFAULT_MAX_STEPS;
     dado_rt_max_depth = DADO_DEFAULT_MAX_DEPTH;
@@ -2358,6 +2582,12 @@ static bool dado_eq_ref_depth(const DadoVal* ap, const DadoVal* bp, int depth) {
                 if (va->has_payload != vb->has_payload) return false;
                 if (!va->has_payload) return true;
                 return dado_eq_ref_depth(&va->payload, &vb->payload, depth + 1);
+            }
+            case DADO_HANDLE: {
+                const DadoHandle* ha = dado_as_handle(a);
+                const DadoHandle* hb = dado_as_handle(b);
+                if (ha == hb) return true;
+                return ha->id == hb->id && strcmp(ha->tag, hb->tag) == 0;
             }
             default:
                 return false;
@@ -3526,6 +3756,14 @@ static bool dado_b64_decode_raw(const char* input, size_t len, uint8_t** out_dat
 }
 
 /* Display / f-string / conversion helpers */
+static void dado_write_handle_display(DadoBuf* b, const DadoHandle* h) {
+    if (h->closed) {
+        dado_buf_printf(b, "<handle:%s#%llu:closed>", h->tag, (unsigned long long)h->id);
+    } else {
+        dado_buf_printf(b, "<handle:%s#%llu>", h->tag, (unsigned long long)h->id);
+    }
+}
+
 static void dado_write_display_val(DadoBuf* b, const DadoVal* vp) {
     DadoVal v = *vp;
     if (dado_is_strlike_v(v)) {
@@ -3534,6 +3772,8 @@ static void dado_write_display_val(DadoBuf* b, const DadoVal* vp) {
     } else if (dado_is_bytes(v)) {
         const DadoBytes* bv = dado_as_bytes(v);
         dado_b64_encode_buf(b, bv->len > 0u ? (bv->buf->data + bv->offset) : NULL, bv->len);
+    } else if (dado_is_handle(v)) {
+        dado_write_handle_display(b, dado_as_handle(v));
     } else if (dado_is_none(v)) {
         dado_buf_push_mem(b, "none", 4);
     } else {
@@ -3550,6 +3790,13 @@ static DadoVal dado_to_str(DadoVal v) {
         DadoBuf b;
         dado_buf_init(&b);
         dado_b64_encode_buf(&b, bv->len > 0u ? (bv->buf->data + bv->offset) : NULL, bv->len);
+        dado_release(v);
+        return dado_val_from_str(dado_str_from_buf(&b));
+    }
+    if (dado_is_handle(v)) {
+        DadoBuf b;
+        dado_buf_init(&b);
+        dado_write_handle_display(&b, dado_as_handle(v));
         dado_release(v);
         return dado_val_from_str(dado_str_from_buf(&b));
     }
@@ -3921,6 +4168,14 @@ static void dado_json_write_val(DadoBuf* b, const DadoVal* vp, bool pretty, int 
         case DADO_CLOSURE:
             dado_buf_push_mem(b, "\"<fn>\"", 6);
             break;
+        case DADO_HANDLE: {
+            DadoBuf hb;
+            dado_buf_init(&hb);
+            dado_write_handle_display(&hb, dado_as_handle(v));
+            dado_json_write_str(b, hb.data ? hb.data : "", hb.len);
+            dado_buf_free(&hb);
+            break;
+        }
     }
 }
 
@@ -4302,6 +4557,11 @@ static DadoVal dado_data_from_json(DadoVal text) {
 static DadoVal dado_data_to_json(DadoVal value, DadoVal pretty_val) {
     if (dado_is_hard_err(value)) { dado_release(pretty_val); return value; }
     if (dado_is_err(pretty_val)) { dado_release(value); return pretty_val; }
+    if (dado_contains_handle(value)) {
+        dado_release(value);
+        dado_release(pretty_val);
+        return dado_hard_err("ISO005", "opaque handle cannot be serialized to JSON");
+    }
     bool pretty = dado_is_bool(pretty_val) ? dado_as_bool(pretty_val) : false;
     dado_release(pretty_val);
     DadoBuf b;
@@ -4449,6 +4709,10 @@ static int dado_str_ptr_cmp(const void* a, const void* b) {
 
 static DadoVal dado_data_to_csv(DadoVal rows) {
     if (dado_is_err(rows)) return rows;
+    if (dado_contains_handle(rows)) {
+        dado_release(rows);
+        return dado_hard_err("ISO005", "opaque handle cannot be serialized to CSV");
+    }
     if (!dado_is_list(rows)) {
         dado_release(rows);
         return dado_hard_err("ARG_ERR", "data.to_csv expects rows: list<record>");
@@ -4976,6 +5240,10 @@ static void dado_toml_write_table(DadoBuf* b, const DadoRec* r, const char* pref
 
 static DadoVal dado_data_to_toml(DadoVal value) {
     if (dado_is_err(value)) return value;
+    if (dado_contains_handle(value)) {
+        dado_release(value);
+        return dado_hard_err("ISO005", "opaque handle cannot be serialized to TOML");
+    }
     if (!dado_is_rec(value)) {
         dado_release(value);
         return dado_val_err_msg("toml_ser_err", "data.to_toml expects top-level record");
@@ -5749,6 +6017,13 @@ static DadoVal dado_bi_str(DadoVal v) {
     if (dado_is_str(v)) return v;
     if (dado_is_path(v)) return dado_val_as_str_tag(v);
     if (dado_is_bytes(v)) return dado_bytes_to_base64(v);
+    if (dado_is_handle(v)) {
+        DadoBuf b;
+        dado_buf_init(&b);
+        dado_write_handle_display(&b, dado_as_handle(v));
+        dado_release(v);
+        return dado_val_from_str(dado_str_from_buf(&b));
+    }
     DadoBuf b;
     dado_buf_init(&b);
     dado_json_write_val(&b, &v, false, 0);
@@ -9813,6 +10088,32 @@ static DadoVal dado_coerce_value_slice_ex(DadoVal val, const char* td_raw, size_
         *out_failed = true;
         return dado_val_err_msg("IN003", "expected path");
     }
+    if (len > 8 && memcmp(td, "handle<", 7) == 0 && td[len - 1] == '>') {
+        size_t tlen = len - 8u;
+        if (!dado_is_handle(val)) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "expected handle<%.*s>, got %s", (int)tlen, td + 7, dado_type_name(dado_tag(val)));
+            dado_release(val);
+            *out_failed = true;
+            return dado_val_err_msg("IN003", msg);
+        }
+        const DadoHandle* h = dado_as_handle(val);
+        if (strlen(h->tag) != tlen || memcmp(h->tag, td + 7, tlen) != 0) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "expected handle<%.*s>, got handle<%s>", (int)tlen, td + 7, h->tag);
+            dado_release(val);
+            *out_failed = true;
+            return dado_val_err_msg("IN003", msg);
+        }
+        if (h->closed) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "use-after-close on handle '%s'", h->tag);
+            dado_release(val);
+            *out_failed = true;
+            return dado_hard_err("EXT002", msg);
+        }
+        return val;
+    }
     if (len == 5 && memcmp(td, "bytes", 5) == 0) {
         if (dado_is_bytes(val)) return val;
         if (dado_is_str(val)) {
@@ -10249,6 +10550,23 @@ static bool dado_validate_ref_slice(const DadoVal* vp, const char* td_raw, size_
         snprintf(err_buf, err_cap, "expected bytes, got %s", dado_type_name(dado_tag(v)));
         return false;
     }
+    if (len > 8 && memcmp(td, "handle<", 7) == 0 && td[len - 1] == '>') {
+        size_t tlen = len - 8u;
+        if (!dado_is_handle(v)) {
+            snprintf(err_buf, err_cap, "expected handle<%.*s>, got %s", (int)tlen, td + 7, dado_type_name(dado_tag(v)));
+            return false;
+        }
+        const DadoHandle* h = dado_as_handle(v);
+        if (strlen(h->tag) != tlen || memcmp(h->tag, td + 7, tlen) != 0) {
+            snprintf(err_buf, err_cap, "expected handle<%.*s>, got handle<%s>", (int)tlen, td + 7, h->tag);
+            return false;
+        }
+        if (h->closed) {
+            snprintf(err_buf, err_cap, "EXT002: use-after-close on handle '%s'", h->tag);
+            return false;
+        }
+        return true;
+    }
     if (len > 6 && memcmp(td, "list<", 5) == 0 && td[len - 1] == '>') {
         if (!dado_is_list(v)) {
             snprintf(err_buf, err_cap, "expected list, got %s", dado_type_name(dado_tag(v)));
@@ -10479,7 +10797,17 @@ static bool dado_validate_ref(const DadoVal* val, const char* td_raw, int depth,
 }
 
 static DadoVal dado_check_out(DadoVal val, const char* out_desc) {
-    if (dado_is_err(val) || !out_desc || !out_desc[0]) return val;
+    if (dado_is_hard_err(val)) return val;
+    if (dado_contains_handle(val)) {
+        dado_release(val);
+        return dado_hard_err("ISO005", "opaque handle cannot cross cell/wire boundary");
+    }
+    if (dado_contains_closure(&val)) {
+        dado_release(val);
+        return dado_hard_err("ISO004", "cannot return closure across cell/wire boundary");
+    }
+    if (dado_is_err(val)) return val;
+    if (!out_desc || !out_desc[0]) return val;
     char err_buf[256];
     err_buf[0] = '\0';
     if (!dado_validate_ref_slice(&val, out_desc, strlen(out_desc), 0, err_buf, sizeof(err_buf))) {
@@ -10968,6 +11296,185 @@ static int dado_cli_run(int argc, char** argv, const DadoEntrySpec* spec) {
     }
 #endif
     return exit_code;
+}
+
+/* ============================================================================
+ * SECTION 9: Exported C99 FFI Bridge ABI (`dado_extern.h` implementation)
+ * ============================================================================
+ * Exported ONLY in normal native binaries (stripped under DADO_EMBED_SELFHOST).
+ * Signatures match `crates/dado-cli/src/runtime_c/dado_extern.h` 1:1.
+ * ============================================================================ */
+
+DadoVal        dado_ext_retain(DadoVal v);
+void           dado_ext_release(DadoVal v);
+DadoVal        dado_ext_none(void);
+DadoVal        dado_ext_bool(bool b);
+DadoVal        dado_ext_int(int64_t n);
+DadoVal        dado_ext_float(double f);
+DadoVal        dado_ext_str(const char* utf8, size_t len);
+DadoVal        dado_ext_cstr(const char* cstr);
+DadoVal        dado_ext_bytes(const uint8_t* data, size_t len);
+DadoVal        dado_ext_ok(DadoVal inner);
+DadoVal        dado_ext_err(const char* code, const char* msg);
+DadoVal        dado_ext_hard_err(const char* code, const char* msg);
+bool           dado_ext_is_none(DadoVal v);
+bool           dado_ext_is_bool(DadoVal v);
+bool           dado_ext_is_int(DadoVal v);
+bool           dado_ext_is_float(DadoVal v);
+bool           dado_ext_is_str(DadoVal v);
+bool           dado_ext_is_bytes(DadoVal v);
+bool           dado_ext_is_list(DadoVal v);
+bool           dado_ext_is_rec(DadoVal v);
+bool           dado_ext_is_handle(DadoVal v, const char* expected_tag);
+bool           dado_ext_as_bool(DadoVal v);
+int64_t        dado_ext_as_int(DadoVal v);
+double         dado_ext_as_float(DadoVal v);
+const char*    dado_ext_as_str(DadoVal v, size_t* out_len);
+const uint8_t* dado_ext_as_bytes(DadoVal v, size_t* out_len);
+DadoVal        dado_ext_list_new(size_t cap);
+void           dado_ext_list_push(DadoVal* list_slot, DadoVal elem);
+size_t         dado_ext_list_len(DadoVal list);
+DadoVal        dado_ext_list_get(DadoVal list, size_t idx);
+DadoVal        dado_ext_rec_new(void);
+void           dado_ext_rec_set(DadoVal* rec_slot, const char* key, DadoVal val);
+bool           dado_ext_rec_has(DadoVal rec, const char* key);
+DadoVal        dado_ext_rec_get(DadoVal rec, const char* key);
+DadoVal        dado_ext_handle_new(const char* tag, void* ptr, DadoHandleDestructor dtor);
+void*          dado_ext_handle_get(DadoVal h, const char* expected_tag);
+bool           dado_ext_handle_is_closed(DadoVal h);
+bool           dado_ext_handle_close(DadoVal h, const char* expected_tag);
+
+DadoVal dado_ext_retain(DadoVal v) { return dado_retain(v); }
+void    dado_ext_release(DadoVal v) { dado_release(v); }
+
+DadoVal dado_ext_none(void) { return dado_none(); }
+DadoVal dado_ext_bool(bool b) { return dado_bool(b); }
+DadoVal dado_ext_int(int64_t n) { return dado_int(n); }
+DadoVal dado_ext_float(double f) { return dado_float(f); }
+DadoVal dado_ext_str(const char* utf8, size_t len) { return dado_val_str_len(utf8 ? utf8 : "", utf8 ? len : 0u); }
+DadoVal dado_ext_cstr(const char* cstr) { return dado_val_str(cstr ? cstr : ""); }
+DadoVal dado_ext_bytes(const uint8_t* data, size_t len) { return dado_val_bytes_copy(data, data ? len : 0u); }
+DadoVal dado_ext_ok(DadoVal inner) { return dado_val_ok(inner); }
+DadoVal dado_ext_err(const char* code, const char* msg) { return dado_val_err_msg(code, msg); }
+DadoVal dado_ext_hard_err(const char* code, const char* msg) { return dado_hard_err(code, msg); }
+
+bool dado_ext_is_none(DadoVal v)  { return dado_is_none(v); }
+bool dado_ext_is_bool(DadoVal v)  { return dado_is_bool(v); }
+bool dado_ext_is_int(DadoVal v)   { return dado_is_int(v); }
+bool dado_ext_is_float(DadoVal v) { return dado_is_float(v); }
+bool dado_ext_is_str(DadoVal v)   { return dado_is_strlike_v(v); }
+bool dado_ext_is_bytes(DadoVal v) { return dado_is_bytes(v); }
+bool dado_ext_is_list(DadoVal v)  { return dado_is_list(v); }
+bool dado_ext_is_rec(DadoVal v)   { return dado_is_rec(v); }
+
+bool dado_ext_is_handle(DadoVal v, const char* expected_tag) {
+    if (!dado_is_handle(v)) return false;
+    const DadoHandle* h = dado_as_handle(v);
+    if (expected_tag && strcmp(h->tag, expected_tag) != 0) return false;
+    return true;
+}
+
+bool dado_ext_as_bool(DadoVal v) {
+    return dado_is_bool(v) ? dado_as_bool(v) : false;
+}
+
+int64_t dado_ext_as_int(DadoVal v) {
+    return dado_is_int(v) ? dado_as_int(v) : 0;
+}
+
+double dado_ext_as_float(DadoVal v) {
+    if (dado_is_float(v)) return dado_as_float(v);
+    if (dado_is_int(v)) return (double)dado_as_int(v);
+    return 0.0;
+}
+
+const char* dado_ext_as_str(DadoVal v, size_t* out_len) {
+    if (!dado_is_strlike_v(v)) {
+        if (out_len) *out_len = 0u;
+        return NULL;
+    }
+    const DadoStr* s = dado_as_str(v);
+    if (out_len) *out_len = (size_t)s->len;
+    return s->data;
+}
+
+const uint8_t* dado_ext_as_bytes(DadoVal v, size_t* out_len) {
+    if (!dado_is_bytes(v)) {
+        if (out_len) *out_len = 0u;
+        return NULL;
+    }
+    const DadoBytes* bv = dado_as_bytes(v);
+    if (out_len) *out_len = bv->len;
+    return (bv->len > 0u) ? (bv->buf->data + bv->offset) : (const uint8_t*)"";
+}
+
+DadoVal dado_ext_list_new(size_t cap) {
+    return dado_val_list((uint32_t)(cap > UINT32_MAX ? UINT32_MAX : cap));
+}
+
+void dado_ext_list_push(DadoVal* list_slot, DadoVal elem) {
+    if (!list_slot || !dado_is_list(*list_slot)) {
+        dado_release(elem);
+        return;
+    }
+    DadoVal r = dado_list_push(list_slot, elem);
+    dado_release(r);
+}
+
+size_t dado_ext_list_len(DadoVal list) {
+    return dado_is_list(list) ? (size_t)dado_as_list(list)->len : 0u;
+}
+
+DadoVal dado_ext_list_get(DadoVal list, size_t idx) {
+    if (!dado_is_list(list)) return DADO_VAL_NONE;
+    const DadoList* l = dado_as_list(list);
+    if (idx >= (size_t)l->len) return DADO_VAL_NONE;
+    return l->items[idx];
+}
+
+DadoVal dado_ext_rec_new(void) {
+    return dado_val_rec();
+}
+
+void dado_ext_rec_set(DadoVal* rec_slot, const char* key, DadoVal val) {
+    if (!rec_slot || !key || !dado_is_rec(*rec_slot)) {
+        dado_release(val);
+        return;
+    }
+    DadoVal r = dado_rec_set_cstr(rec_slot, key, val);
+    dado_release(r);
+}
+
+bool dado_ext_rec_has(DadoVal rec, const char* key) {
+    if (!dado_is_rec(rec) || !key) return false;
+    return dado_rec_get_cstr(dado_as_rec(rec), key) != NULL;
+}
+
+DadoVal dado_ext_rec_get(DadoVal rec, const char* key) {
+    if (!dado_is_rec(rec) || !key) return DADO_VAL_NONE;
+    const DadoVal* vp = dado_rec_get_cstr(dado_as_rec(rec), key);
+    return vp ? *vp : DADO_VAL_NONE;
+}
+
+DadoVal dado_ext_handle_new(const char* tag, void* ptr, DadoHandleDestructor dtor) {
+    return dado_val_handle(tag, ptr, dtor);
+}
+
+void* dado_ext_handle_get(DadoVal h, const char* expected_tag) {
+    if (!dado_is_handle(h)) return NULL;
+    const DadoHandle* hd = dado_as_handle(h);
+    if (hd->closed) return NULL;
+    if (expected_tag && strcmp(hd->tag, expected_tag) != 0) return NULL;
+    return hd->ptr;
+}
+
+bool dado_ext_handle_is_closed(DadoVal h) {
+    if (!dado_is_handle(h)) return true;
+    return dado_as_handle(h)->closed != 0u;
+}
+
+bool dado_ext_handle_close(DadoVal h, const char* expected_tag) {
+    return dado_handle_close(h, expected_tag);
 }
 #endif /* !DADO_EMBED_SELFHOST */
 

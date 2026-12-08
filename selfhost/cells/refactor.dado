@@ -62,6 +62,10 @@ fn is_refactor_keyword(s: str) -> bool {
   }
 }
 
+fn is_builtin_type_name(s: str) -> bool {
+  s == "int" || s == "float" || s == "bool" || s == "str" || s == "bytes" || s == "path" || s == "any" || s == "list" || s == "map" || s == "enum" || s == "handle"
+}
+
 fn is_valid_ident(s: str) -> bool {
   if s.len == 0 || is_refactor_keyword(s) { ret false }
   let chs = txt.chars(s)
@@ -644,6 +648,17 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
         ok: false,
         code: "REF002",
         msg: f"top-level symbol '{old}' not found"
+      },
+      updated_modules: none
+    }
+  }
+
+  if target_type_key != none && is_builtin_type_name(new) {
+    ret {
+      result: {
+        ok: false,
+        code: "REF003",
+        msg: f"cannot rename type '{old}' to built-in type name '{new}'"
       },
       updated_modules: none
     }

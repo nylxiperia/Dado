@@ -550,6 +550,7 @@ fn ast_to_ty_in_scope(t: any, type_scope: any, bound_tparams: any) -> any {
   }
   if tag == "Optional" { ret { Optional: ast_to_ty_in_scope(v, type_scope, bound_tparams) } }
   if tag == "Fallible" { ret { Fallible: ast_to_ty_in_scope(v, type_scope, bound_tparams) } }
+  if tag == "Handle" { ret { Handle: str(v) } }
   "Any"
 }
 
@@ -609,6 +610,7 @@ fn ty_display(t: any) -> str {
   if tag == "Map" { ret f"map<{ty_display(v[0])},{ty_display(v[1])}>" }
   if tag == "Optional" { ret f"{ty_display(v)}?" }
   if tag == "Fallible" { ret f"{ty_display(v)}!" }
+  if tag == "Handle" { ret f"handle<{v}>" }
   if tag == "Record" {
     let fks = keys(v)
     let mut parts = []
@@ -623,7 +625,7 @@ fn ty_display(t: any) -> str {
 fn subst_ty(t: any, subst: any, depth: int) -> any {
   if depth > 32 { ret "Any" }
   let tag = ty_tag(t)
-  if tag == "Never" || tag == "NoneLit" || tag == "Any" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Bytes" || tag == "Path" || tag == "ErrObj" || tag == "Enum" || tag == "Named" {
+  if tag == "Never" || tag == "NoneLit" || tag == "Any" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Bytes" || tag == "Path" || tag == "ErrObj" || tag == "Enum" || tag == "Named" || tag == "Handle" {
     ret t
   }
   let v = t[tag]
@@ -671,7 +673,7 @@ fn ty_contains_typevar(t: any, depth: int) -> bool {
   if depth > 32 { ret false }
   let tag = ty_tag(t)
   if tag == "TypeVar" { ret true }
-  if tag == "Never" || tag == "NoneLit" || tag == "Any" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Bytes" || tag == "Path" || tag == "ErrObj" || tag == "Enum" || tag == "Named" {
+  if tag == "Never" || tag == "NoneLit" || tag == "Any" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Bytes" || tag == "Path" || tag == "ErrObj" || tag == "Enum" || tag == "Named" || tag == "Handle" {
     ret false
   }
   let v = t[tag]
@@ -702,6 +704,79 @@ fn ty_contains_typevar(t: any, depth: int) -> bool {
       if ty_contains_typevar(a, depth + 1) { ret true }
     }
     ret false
+  }
+  false
+}
+
+fn ty_contains_handle(t: any, type_map: any, depth: int, visited: map<str, bool>) -> bool {
+  if depth > 64 { ret false }
+  let mut vis: map<str, bool> = visited
+  let mut stack: list<any> = [t]
+  let mut steps = 0
+  while stack.len > 0 && steps < 4096 {
+    steps = steps + 1
+    let cur_opt = stack.pop()
+    if cur_opt == none { continue }
+    let cur: any = cur_opt ?? "Any"
+    let raw_tag = ty_tag(cur)
+    if raw_tag == "Handle" { ret true }
+    if raw_tag == "Named" {
+      let nk = "N:" + str(cur["Named"])
+      if vis[nk] ?? false { continue }
+      vis[nk] = true
+    } else if raw_tag == "App" {
+      let app_v = cur["App"]
+      for a in app_v[1] { stack.push(a) }
+      let ak = "A:" + str(app_v[0])
+      if vis[ak] ?? false { continue }
+      vis[ak] = true
+    }
+    let rt = resolve_ty(cur, type_map)
+    let tag = ty_tag(rt)
+    if tag == "Handle" { ret true }
+    if tag == "Never" || tag == "NoneLit" || tag == "Any" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Bytes" || tag == "Path" || tag == "ErrObj" || tag == "Enum" || tag == "TypeVar" || tag == "Named" {
+      continue
+    }
+    let v = rt[tag]
+    if tag == "List" || tag == "Optional" || tag == "Fallible" {
+      stack.push(v)
+      continue
+    }
+    if tag == "Map" {
+      stack.push(v[0])
+      stack.push(v[1])
+      continue
+    }
+    if tag == "Record" {
+      for fk in keys(v) {
+        stack.push(v[fk])
+      }
+      continue
+    }
+    if tag == "App" {
+      for a in v[1] {
+        stack.push(a)
+      }
+      continue
+    }
+    if tag == "TaggedEnum" {
+      let targs = v["type_args"] ?? []
+      for a in targs {
+        stack.push(a)
+      }
+      let mut te_key = ""
+      if v["name"] != none && str(v["name"]) != "" {
+        te_key = "E:" + str(v["name"])
+      }
+      if te_key != "" {
+        if vis[te_key] ?? false { continue }
+        vis[te_key] = true
+      }
+      for vr in v.variants {
+        if vr.payload != none { stack.push(vr.payload) }
+      }
+      continue
+    }
   }
   false
 }
@@ -807,6 +882,13 @@ fn check_assignable(got: any, want: any, type_map: any, depth: int) -> str? {
     ret f"expected {ty_display(want)}, got {ty_display(got)}"
   }
   if gt == "TypeVar" || wt == "TypeVar" {
+    ret f"expected {ty_display(want)}, got {ty_display(got)}"
+  }
+  if gt == "Handle" && wt == "Handle" {
+    if g["Handle"] == w["Handle"] { ret none }
+    ret f"expected {ty_display(want)}, got {ty_display(got)}"
+  }
+  if gt == "Handle" || wt == "Handle" {
     ret f"expected {ty_display(want)}, got {ty_display(got)}"
   }
   if gt == "Int" && (wt == "Int" || wt == "Float") { ret none }
@@ -950,6 +1032,7 @@ fn unify_ty(a: any, b: any, type_map: any, depth: int) -> any {
   if rat == "Fallible" { ret { Fallible: unify_ty(ra["Fallible"], rb, type_map, depth + 1) } }
   if rbt == "Fallible" { ret { Fallible: unify_ty(ra, rb["Fallible"], type_map, depth + 1) } }
   if rat == "TypeVar" && rbt == "TypeVar" && ra["TypeVar"] == rb["TypeVar"] { ret ra }
+  if rat == "Handle" && rbt == "Handle" && ra["Handle"] == rb["Handle"] { ret ra }
   if rat == "Int" && rbt == "Int" { ret "Int" }
   if (rat == "Int" || rat == "Float") && (rbt == "Int" || rbt == "Float") { ret "Float" }
   if rat == "Bool" && rbt == "Bool" { ret "Bool" }
@@ -1491,6 +1574,9 @@ fn resolve_mut_path_ty(root_ty: any, path: any, idx_tys: list<any>, side0: Side,
         cur = "Any"
       } else if rtt == "TypeVar" {
         side = add_span_diag(side, "TYP002", env.file, sp, f"cannot access field '.{fname}' on unconstrained type parameter '{ty_display(cur)}'")
+        cur = "Any"
+      } else if rtt == "Handle" {
+        side = add_span_diag(side, "TYP002", env.file, sp, f"cannot access field '.{fname}' on opaque handle type '{ty_display(cur)}'")
         cur = "Any"
       } else {
         side = add_span_diag(side, "FLD002", env.file, sp, f"type '{ty_display(cur)}' has no field '{fname}'")
@@ -2173,6 +2259,10 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
     }
     if rtt == "TypeVar" {
       side = add_span_diag(side, "TYP002", env.file, sp, f"cannot access field '.{fname}' on unconstrained type parameter '{ty_display(rt_res.ty)}'")
+      ret make_res("Any", side)
+    }
+    if rtt == "Handle" {
+      side = add_span_diag(side, "TYP002", env.file, sp, f"cannot access field '.{fname}' on opaque handle type '{ty_display(rt_res.ty)}'")
       ret make_res("Any", side)
     }
     side = add_span_diag(side, "FLD002", env.file, sp, f"type '{ty_display(rt_res.ty)}' has no field '{fname}'")
@@ -2858,10 +2948,17 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
       ret make_res({ Fallible: out_inner }, side)
     }
 
-    // 1c. Pure fn (resolved in current module scope)
+    // 1c. Pure fn or @extern fn (resolved in current module scope)
     let fkey = env.mod_scope.fns[cname]
     let fsig = if fkey != none { env.fn_map[fkey] } else { none }
     if fsig != none {
+      let ext = fsig["extern_spec"]
+      if ext != none {
+        let ecap = str(ext.cap)
+        if ecap != "" {
+          side.caps[ecap] = true
+        }
+      }
       let ftps = fsig["type_params"] ?? []
       let total = arg_info.len + if piped_ty != none { 1 } else { 0 }
       if total > fsig.params.len {
@@ -3115,6 +3212,16 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
           for rp in osig.req {
             if !(provided[rp] ?? false) {
               side = add_span_diag(side, "TYP002", env.file, sp, f"missing required parameter '{rp}' for '{pack}.{op}'")
+            }
+          }
+        }
+        if pack == "data" && (op == "to_json" || op == "to_toml" || op == "to_csv") {
+          if piped_ty != none && ty_contains_handle(piped_ty, env.type_map, 0, {}) {
+            side = add_span_diag(side, "ISO005", env.file, sp, f"opaque handle cannot be serialized via '{pack}.{op}'")
+          }
+          for ai in arg_info {
+            if ty_contains_handle(ai.ty, env.type_map, 0, {}) {
+              side = add_span_diag(side, "ISO005", env.file, ai.span, f"opaque handle cannot be serialized via '{pack}.{op}'")
             }
           }
         }
@@ -3630,7 +3737,7 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
           ps.push({ name: pair[0], ty: ast_to_ty_in_scope(pair[1], sc.types, ftp_set) })
         }
         let rty = if f.ret_ty != none { ast_to_ty_in_scope(f.ret_ty, sc.types, ftp_set) } else { none }
-        fn_map[ck] = { type_params: ftps, params: ps, ret_ty: rty }
+        fn_map[ck] = { type_params: ftps, params: ps, ret_ty: rty, extern_spec: f["extern_spec"] }
       }
     }
     for c in m.cells {
@@ -3661,6 +3768,7 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
   type_map["$tparams"] = type_params_map
 
   let mut all_caps = {}
+  let mut ext_sym_arity: map<str, int> = {}
   let mut wire_edges = []
   let mut wire_graph = {}
   let mut rw_by_file: map<str, map<str, str>> = {}
@@ -3695,6 +3803,23 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
         for d in check_ast_type_known(f.ret_ty, sc.types, type_params_map, ftp_set, file, fsp) { diags.push(d) }
         want_ret = ast_to_ty_in_scope(f.ret_ty, sc.types, ftp_set)
       }
+      if f["extern_spec"] != none {
+        let es = f["extern_spec"]
+        let ecap = str(es.cap)
+        if ecap != "" { all_caps[ecap] = true }
+        let eabi = str(es.abi)
+        let esym = str(es.symbol)
+        if eabi != "" && esym != "" {
+          let skey = f"{eabi}:{esym}"
+          let prev_arity = ext_sym_arity[skey]
+          if prev_arity != none && (prev_arity ?? -1) != f.params.len {
+            diags.push(mk_span_diag("EXT003", file, fsp, f"conflicting @extern arity for ({eabi}, '{esym}'): previously declared with {prev_arity} parameter(s), got {f.params.len}"))
+          } else {
+            ext_sym_arity[skey] = f.params.len
+          }
+        }
+        continue
+      }
       let fenv = { ...base_env, bound_tparams: ftp_set, scope: "fn", expected_ret: want_ret }
       let r = check_block(f.body, [fframe], fenv, 0, none)
       for d in r.diags { diags.push(d) }
@@ -3722,6 +3847,9 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
           diags.push(mk_span_diag("CLI001", file, isp, f"input '{inp.name}' collides with reserved CLI flag"))
         }
         let ity = ast_to_ty_in_scope(inp.ty, sc.types, {})
+        if ty_contains_handle(ity, type_map, 0, {}) {
+          diags.push(mk_span_diag("ISO005", file, isp, f"opaque handle cannot cross cell/wire boundary (input '{inp.name}' has type '{ty_display(ity)}')"))
+        }
         if inp.default != none {
           let dr = check_expr(inp.default, [cframe], base_env, 0, none)
           for d in dr.diags { diags.push(d) }
@@ -3741,7 +3869,11 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       for o in c.outputs {
         let osp = get_span(o)
         for d in check_ast_type_known(o.ty, sc.types, type_params_map, {}, file, osp) { diags.push(d) }
-        out_map[o.name] = ast_to_ty_in_scope(o.ty, sc.types, {})
+        let oty = ast_to_ty_in_scope(o.ty, sc.types, {})
+        if ty_contains_handle(oty, type_map, 0, {}) {
+          diags.push(mk_span_diag("ISO005", file, osp, f"opaque handle cannot cross cell/wire boundary (output '{o.name}' has type '{ty_display(oty)}')"))
+        }
+        out_map[o.name] = oty
       }
       let want_ret = if c.outputs.len == 0 { none } else { { Fallible: { Record: out_map } } }
       let decl_caps = c.caps |> map(pair => pair[0])
@@ -3778,6 +3910,9 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
           diags.push(mk_span_diag("CLI001", file, isp, f"input '{inp.name}' collides with reserved CLI flag"))
         }
         let ity = ast_to_ty_in_scope(inp.ty, sc.types, {})
+        if ty_contains_handle(ity, type_map, 0, {}) {
+          diags.push(mk_span_diag("ISO005", file, isp, f"opaque handle cannot cross cell/wire boundary (input '{inp.name}' has type '{ty_display(ity)}')"))
+        }
         if inp.default != none {
           let dr = check_expr(inp.default, [wframe], base_env, 0, none)
           for d in dr.diags { diags.push(d) }
@@ -3797,7 +3932,11 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       for o in w.outputs {
         let osp = get_span(o)
         for d in check_ast_type_known(o.ty, sc.types, type_params_map, {}, file, osp) { diags.push(d) }
-        out_map[o.name] = ast_to_ty_in_scope(o.ty, sc.types, {})
+        let oty = ast_to_ty_in_scope(o.ty, sc.types, {})
+        if ty_contains_handle(oty, type_map, 0, {}) {
+          diags.push(mk_span_diag("ISO005", file, osp, f"opaque handle cannot cross cell/wire boundary (output '{o.name}' has type '{ty_display(oty)}')"))
+        }
+        out_map[o.name] = oty
       }
       let want_ret = if w.outputs.len == 0 { none } else { { Fallible: { Record: out_map } } }
       let wenv = { ...base_env, scope: "wire", expected_ret: want_ret }

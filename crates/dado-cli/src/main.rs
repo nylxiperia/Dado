@@ -20,7 +20,7 @@ use dado_lang::vm::Vm;
 use flate2::read::GzDecoder;
 use flate2::{Compression, GzBuilder};
 use project::{
-    CapabilityEntry, DadoManifest, PackageEntry, ProjectContext, ProjectMeta,
+    CapabilityEntry, DadoManifest, ExternBuildConfig, PackageEntry, ProjectContext, ProjectMeta,
     find_used_external_packs, is_valid_pkg_alias, resolve_path, save_manifest_file,
 };
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,7 @@ use std::sync::OnceLock;
 const EMBEDDED_BOOTSTRAP_AST_BIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.ast.bin"));
 const EMBEDDED_DADO_RT_H: &str = include_str!("runtime_c/dado_rt.h");
+const EMBEDDED_DADO_EXTERN_H: &str = include_str!("runtime_c/dado_extern.h");
 const MAX_BOOTSTRAP_AST_BYTES: u64 = 64 * 1024 * 1024;
 
 static SELFHOST_PROGRAM: OnceLock<Result<Program, String>> = OnceLock::new();
@@ -431,6 +432,19 @@ impl CapabilityHost for SelfhostSandboxHost {
             )),
             _ => self.invoke_slice(pack, op, args),
         }
+    }
+
+    fn invoke_extern(
+        &mut self,
+        _abi: &str,
+        symbol: &str,
+        _cap: &str,
+        _args: &[(&str, Value)],
+    ) -> Result<Value, (String, String)> {
+        Err((
+            "CAP001".into(),
+            format!("selfhost sandbox denies @extern symbol '{}'", symbol),
+        ))
     }
 }
 
@@ -1986,7 +2000,44 @@ fn cmd_build(rest: &[String]) -> ExitCode {
         return ExitCode::from(1);
     };
 
+    let extern_fns: Vec<(&str, &dado_lang::ast::ExternSpec)> = prog
+        .canon_fns
+        .values()
+        .filter_map(|(_, f)| f.extern_spec.as_ref().map(|es| (f.name.as_str(), es)))
+        .collect();
+
+    if !want_c && !extern_fns.is_empty() {
+        let syms: Vec<&str> = extern_fns.iter().map(|(_, es)| es.symbol.as_str()).collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": false,
+                "code": "BLD002",
+                "msg": "extern declarations require native compilation ('dado build --native')",
+                "extern_symbols": syms
+            })
+        );
+        return ExitCode::from(1);
+    }
+
     if want_c {
+        if let Some((fname, es)) = extern_fns.iter().find(|(_, es)| es.abi != "c") {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "code": "BLD005",
+                    "msg": format!(
+                        "extern fn '{}' declares unsupported ABI '{}' for native C99 build (expected 'c')",
+                        fname, es.abi
+                    ),
+                    "abi": es.abi,
+                    "symbol": es.symbol
+                })
+            );
+            return ExitCode::from(1);
+        }
+
         let Some(c_body) = loaded.c_source else {
             println!("{}", serde_json::json!({"ok": false, "code": "BLD003", "msg": "selfhost C99 backend did not produce C source"}));
             return ExitCode::from(1);
@@ -2024,6 +2075,15 @@ fn cmd_build(rest: &[String]) -> ExitCode {
             }
         }
 
+        let loaded_files: Vec<PathBuf> = prog.modules.keys().cloned().collect();
+        let extern_build = match ctx.collect_extern_build_inputs(&loaded_files) {
+            Ok(eb) => eb,
+            Err(e) => {
+                println!("{}", serde_json::json!({"ok": false, "code": "BLD003", "msg": e}));
+                return ExitCode::from(1);
+            }
+        };
+
         let compiler = match detect_c_compiler(cc_override.as_deref()) {
             Ok(c) => c,
             Err(e) => {
@@ -2058,6 +2118,14 @@ fn cmd_build(rest: &[String]) -> ExitCode {
             println!("{}", serde_json::json!({"ok": false, "code": "BLD_IO", "msg": format!("cannot write temp C source: {}", e)}));
             return ExitCode::from(1);
         }
+        let has_extern_units = !extern_build.c_sources.is_empty() || !extern_fns.is_empty();
+        if has_extern_units {
+            let tmp_extern_h = tmp_dir.join("dado_extern.h");
+            if let Err(e) = std::fs::write(&tmp_extern_h, EMBEDDED_DADO_EXTERN_H.as_bytes()) {
+                println!("{}", serde_json::json!({"ok": false, "code": "BLD_IO", "msg": format!("cannot write temp dado_extern.h: {}", e)}));
+                return ExitCode::from(1);
+            }
+        }
         let tmp_bin = tmp_dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
 
         let cc_t0 = std::time::Instant::now();
@@ -2069,21 +2137,55 @@ fn cmd_build(rest: &[String]) -> ExitCode {
             "-Wextra",
             "-Wno-unused-function",
             "-Wno-unused-parameter",
-            "-o",
         ]);
-        cmd.arg(&tmp_bin);
-        cmd.arg(&tmp_c);
+        let strip_win_verbatim = |p: &std::path::Path| -> std::path::PathBuf {
+            #[cfg(windows)]
+            {
+                if let Some(s) = p.to_str() {
+                    if let Some(rest) = s.strip_prefix(r"\\?\") {
+                        if !rest.starts_with(r"UNC\") {
+                            return std::path::PathBuf::from(rest);
+                        }
+                    }
+                }
+            }
+            p.to_path_buf()
+        };
+        if has_extern_units {
+            cmd.arg("-I").arg(strip_win_verbatim(&tmp_dir));
+        }
+        for inc_dir in &extern_build.include_dirs {
+            cmd.arg("-I").arg(strip_win_verbatim(inc_dir));
+        }
+        cmd.arg("-o").arg(strip_win_verbatim(&tmp_bin));
+        cmd.arg(strip_win_verbatim(&tmp_c));
+        for c_src in &extern_build.c_sources {
+            cmd.arg(strip_win_verbatim(c_src));
+        }
         #[cfg(windows)]
         {
-            if compiler_is_msvc_target(&compiler) {
+            let is_msvc = compiler_is_msvc_target(&compiler);
+            if is_msvc {
                 cmd.arg("-Wl,/STACK:16777216");
             } else {
                 cmd.arg("-Wl,--stack,16777216");
+            }
+            for lib in &extern_build.link_libs {
+                if is_msvc && lib.ends_with(".lib") {
+                    cmd.arg(format!("-Wl,{}", lib));
+                } else {
+                    cmd.arg(format!("-l{}", lib));
+                }
             }
         }
         #[cfg(not(windows))]
         {
             cmd.arg("-lm");
+            for lib in &extern_build.link_libs {
+                if lib != "m" {
+                    cmd.arg(format!("-l{}", lib));
+                }
+            }
         }
         let cc_out = match cmd.output() {
             Ok(o) => o,
@@ -2753,6 +2855,7 @@ fn cmd_init(rest: &[String]) -> ExitCode {
         },
         packages: BTreeMap::new(),
         capabilities: BTreeMap::new(),
+        extern_cfg: ExternBuildConfig::default(),
     };
     if let Err(e) = save_manifest_file(&manifest_path, &manifest) {
         println!("{}", serde_json::json!({"ok": false, "code": "PRJ_IO", "msg": e}));
@@ -3093,6 +3196,7 @@ fn find_or_prepare_manifest(cwd: &Path) -> Result<(PathBuf, PathBuf, DadoManifes
         project: ProjectMeta { name, entry: None },
         packages: BTreeMap::new(),
         capabilities: BTreeMap::new(),
+        extern_cfg: ExternBuildConfig::default(),
     };
     Ok((manifest_path, cwd.to_path_buf(), m))
 }
@@ -4270,5 +4374,11 @@ mod tests {
             .invoke_slice("bytes", "to_hex", &[("data", b)])
             .unwrap();
         assert_eq!(hex, Value::str("6869"));
+
+        // @extern calls are strictly denied in SelfhostSandboxHost with CAP001
+        let r_ext = sandbox
+            .invoke_extern("c", "dado_win_open", "ui.window", &[])
+            .unwrap_err();
+        assert_eq!(r_ext.0, "CAP001");
     }
 }

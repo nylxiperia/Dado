@@ -121,6 +121,7 @@ fn display_compact_ty(ty: any) -> str {
   }
   if tag == "Optional" { ret f"{display_compact_ty(v)}?" }
   if tag == "Fallible" { ret f"{display_compact_ty(v)}!" }
+  if tag == "Handle" { ret f"handle<{v}>" }
   "any"
 }
 

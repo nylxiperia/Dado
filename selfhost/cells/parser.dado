@@ -617,6 +617,49 @@ fn p_type_expr(tokens: list<any>, pos0: int, diags0: list<Diag>, file: str) -> a
       pos = gt.pos
       diags = gt.diags
       base = { Map: [kr.node, vr.node] }
+    } else if name == "handle" {
+      let lt_tok = tok_at(tokens, pos)
+      if lt_tok.kind != "Lt" {
+        diags.push(mk_diag("SYN005", file, tok, "handle type requires a tag parameter, e.g. 'handle<Window>'"))
+        base = { Handle: "Invalid" }
+      } else {
+        pos = pos + 1
+        let tt = tok_at(tokens, pos)
+        if tt.kind == "Gt" {
+          diags.push(mk_diag("SYN005", file, lt_tok, "handle type requires a tag identifier inside '<...>'"))
+          pos = pos + 1
+          base = { Handle: "Invalid" }
+        } else if tt.kind != "Ident" {
+          diags.push(mk_diag("SYN005", file, tt, "handle tag must be an identifier"))
+          while tok_at(tokens, pos).kind != "Gt" && tok_at(tokens, pos).kind != "Eof" {
+            let k = tok_at(tokens, pos).kind
+            if k == "Comma" || k == "RParen" || k == "RBrace" || k == "LBrace" { break }
+            pos = pos + 1
+          }
+          if tok_at(tokens, pos).kind == "Gt" { pos = pos + 1 }
+          base = { Handle: "Invalid" }
+        } else {
+          let tag_name = str(tt.val)
+          pos = pos + 1
+          if is_builtin_type_name(tag_name) {
+            diags.push(mk_diag("SYN005", file, tt, f"built-in type name '{tag_name}' cannot be used as a handle tag"))
+          }
+          if tok_at(tokens, pos).kind == "Comma" {
+            diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "handle<Tag> accepts exactly one tag identifier"))
+            while tok_at(tokens, pos).kind != "Gt" && tok_at(tokens, pos).kind != "Eof" {
+              let k = tok_at(tokens, pos).kind
+              if k == "RParen" || k == "RBrace" || k == "LBrace" { break }
+              pos = pos + 1
+            }
+          }
+          if tok_at(tokens, pos).kind == "Gt" {
+            pos = pos + 1
+          } else {
+            diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "expected '>' closing handle<Tag>"))
+          }
+          base = { Handle: tag_name }
+        }
+      }
     } else {
       if tok_at(tokens, pos).kind == "Lt" {
         let lt_tok = tok_at(tokens, pos)
@@ -1610,7 +1653,83 @@ fn p_prefix(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>
 }
 
 fn is_builtin_type_name(name: str) -> bool {
-  name == "int" || name == "float" || name == "bool" || name == "str" || name == "bytes" || name == "path" || name == "any" || name == "list" || name == "map" || name == "enum"
+  name == "int" || name == "float" || name == "bool" || name == "str" || name == "bytes" || name == "path" || name == "any" || name == "list" || name == "map" || name == "enum" || name == "handle"
+}
+
+fn is_valid_extern_abi(abi: str) -> bool {
+  abi == "c" || abi == "js" || abi == "wasm" || abi == "jni"
+}
+
+fn is_reserved_c_extern_symbol(sym: str) -> bool {
+  if txt.starts_with(text: sym, prefix: "dado_") || sym == "main" { ret true }
+  match sym {
+    "auto" => true,
+    "break" => true,
+    "case" => true,
+    "char" => true,
+    "const" => true,
+    "continue" => true,
+    "default" => true,
+    "do" => true,
+    "double" => true,
+    "else" => true,
+    "enum" => true,
+    "extern" => true,
+    "float" => true,
+    "for" => true,
+    "goto" => true,
+    "if" => true,
+    "inline" => true,
+    "int" => true,
+    "long" => true,
+    "register" => true,
+    "restrict" => true,
+    "return" => true,
+    "short" => true,
+    "signed" => true,
+    "sizeof" => true,
+    "static" => true,
+    "struct" => true,
+    "switch" => true,
+    "typedef" => true,
+    "union" => true,
+    "unsigned" => true,
+    "void" => true,
+    "volatile" => true,
+    "while" => true,
+    "_Bool" => true,
+    "_Complex" => true,
+    "_Imaginary" => true,
+    _ => false
+  }
+}
+
+fn is_valid_c_ident(s: str) -> bool {
+  if s.len == 0 { ret false }
+  let chs = txt.chars(text: s)
+  let mut i = 0
+  while i < chs.len {
+    let code = txt.char_code(ch: chs[i])
+    let is_alpha = (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95
+    let is_digit = code >= 48 && code <= 57
+    if i == 0 {
+      if !is_alpha { ret false }
+    } else {
+      if !is_alpha && !is_digit { ret false }
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn is_valid_cap_path(s: str) -> bool {
+  if s.len == 0 { ret false }
+  let segs = txt.split(text: s, sep: ".")
+  if segs.len == 0 { ret false }
+  for seg in segs {
+    if !is_valid_c_ident(seg) { ret false }
+  }
+  true
 }
 
 fn p_type_params(tokens: list<any>, pos0: int, diags0: list<Diag>, file: str) -> any {
@@ -1755,6 +1874,172 @@ cell parse_tokens {
         continue
       }
 
+      if eff_kind == "At" {
+        let at_tok = tok
+        pos = pos + 1
+        let attr_tok = tok_at(tokens, pos)
+        if attr_tok.kind != "Ident" || str(attr_tok.val) != "extern" {
+          diags.push(mk_diag("SYN005", file, attr_tok, "expected 'extern' after '@' (only '@extern(...)' is supported)"))
+          if attr_tok.kind != "Eof" && attr_tok.kind != "Fn" && attr_tok.kind != "Type" && attr_tok.kind != "Use" {
+            pos = pos + 1
+          }
+          continue
+        }
+        pos = pos + 1
+        let mut attrs: map<str, str> = {}
+        let mut seen_attr: map<str, bool> = {}
+        if tok_at(tokens, pos).kind == "LParen" {
+          pos = pos + 1
+          while tok_at(tokens, pos).kind != "RParen" && tok_at(tokens, pos).kind != "Eof" {
+            let kt = tok_at(tokens, pos)
+            if kt.kind == "Fn" || kt.kind == "Type" || kt.kind == "Use" || kt.kind == "At" {
+              break
+            }
+            let before = pos
+            if !is_ident_or_ctx(kt.kind) {
+              diags.push(mk_diag("EXT003", file, kt, "expected attribute name ('abi', 'symbol', or 'cap') in '@extern(...)'"))
+              pos = pos + 1
+              if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+              continue
+            }
+            let aname = str(kt.val)
+            pos = pos + 1
+            let col_r = expect_tok(tokens, pos, "Colon", diags, file, "':' after @extern attribute name")
+            pos = col_r.pos
+            diags = col_r.diags
+            let vt = tok_at(tokens, pos)
+            if vt.kind != "Str" {
+              diags.push(mk_diag("EXT003", file, vt, f"@extern attribute '{aname}' must be a string literal"))
+              if vt.kind != "Comma" && vt.kind != "RParen" && vt.kind != "Fn" && vt.kind != "Type" && vt.kind != "Use" && vt.kind != "At" && vt.kind != "Eof" {
+                pos = pos + 1
+              }
+            } else {
+              pos = pos + 1
+              if aname != "abi" && aname != "symbol" && aname != "cap" {
+                diags.push(mk_diag("EXT003", file, kt, f"unknown @extern attribute '{aname}' (expected 'abi', 'symbol', or 'cap')"))
+              } else if seen_attr[aname] ?? false {
+                diags.push(mk_diag("EXT003", file, kt, f"duplicate @extern attribute '{aname}'"))
+              } else {
+                seen_attr[aname] = true
+                attrs[aname] = str(vt.val)
+              }
+            }
+            if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+            if pos <= before { pos = before + 1 }
+          }
+          let rp = expect_tok(tokens, pos, "RParen", diags, file, "')' closing '@extern(...)'")
+          pos = rp.pos
+          diags = rp.diags
+        } else {
+          diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "expected '(' after '@extern'"))
+        }
+
+        if !(seen_attr["abi"] ?? false) {
+          diags.push(mk_diag("EXT003", file, at_tok, "@extern missing required attribute 'abi'"))
+        } else if !is_valid_extern_abi(attrs["abi"] ?? "") {
+          let bad_abi = attrs["abi"] ?? ""
+          diags.push(mk_diag("EXT003", file, at_tok, f"invalid @extern abi '{bad_abi}' (expected 'c', 'js', 'wasm', or 'jni')"))
+        }
+        if !(seen_attr["symbol"] ?? false) {
+          diags.push(mk_diag("EXT003", file, at_tok, "@extern missing required attribute 'symbol'"))
+        } else if !is_valid_c_ident(attrs["symbol"] ?? "") {
+          let bad_sym = attrs["symbol"] ?? ""
+          diags.push(mk_diag("EXT003", file, at_tok, f"invalid @extern symbol '{bad_sym}' (must match [A-Za-z_][A-Za-z0-9_]*)"))
+        } else if (attrs["abi"] ?? "") == "c" && is_reserved_c_extern_symbol(attrs["symbol"] ?? "") {
+          let bad_sym = attrs["symbol"] ?? ""
+          diags.push(mk_diag("EXT003", file, at_tok, f"reserved C extern symbol '{bad_sym}' is not allowed (cannot start with 'dado_', be 'main', or be a C99 keyword)"))
+        }
+        if !(seen_attr["cap"] ?? false) {
+          diags.push(mk_diag("EXT003", file, at_tok, "@extern missing required attribute 'cap'"))
+        } else if !is_valid_cap_path(attrs["cap"] ?? "") {
+          let bad_cap = attrs["cap"] ?? ""
+          diags.push(mk_diag("EXT003", file, at_tok, f"invalid @extern cap '{bad_cap}' (must be a non-empty dotted identifier)"))
+        }
+
+        let fn_tok = tok_at(tokens, pos)
+        if fn_tok.kind != "Fn" {
+          diags.push(mk_diag("SYN005", file, fn_tok, "@extern(...) must be followed by a 'fn' declaration"))
+          continue
+        }
+        pos = pos + 1
+        let nt = tok_at(tokens, pos)
+        let mut fname = ""
+        if !is_ident_or_ctx(nt.kind) {
+          diags.push(mk_diag("SYN002", file, nt, "expected extern fn name"))
+        } else {
+          fname = str(nt.val)
+          pos = pos + 1
+        }
+        if tok_at(tokens, pos).kind == "Lt" {
+          diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "@extern fn does not support generic type parameters"))
+          pos = skip_bad_type_params(tokens, pos)
+        }
+        let lp_fn = expect_tok(tokens, pos, "LParen", diags, file, "'(' after @extern fn name")
+        pos = lp_fn.pos
+        diags = lp_fn.diags
+        let mut params = []
+        let mut scopes = [{}]
+        while tok_at(tokens, pos).kind != "RParen" && tok_at(tokens, pos).kind != "Eof" {
+          let before = pos
+          let pt = tok_at(tokens, pos)
+          if !is_ident_or_ctx(pt.kind) {
+            diags.push(mk_diag("SYN002", file, pt, "expected param name"))
+            break
+          }
+          let pn = pt.val
+          pos = pos + 1
+          let mut pty = "Any"
+          if tok_at(tokens, pos).kind == "Colon" {
+            pos = pos + 1
+            let tr = p_type_expr(tokens, pos, diags, file)
+            pos = tr.pos
+            diags = tr.diags
+            pty = tr.node
+          } else {
+            diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), f"@extern fn parameter '{pn}' requires an explicit type annotation"))
+          }
+          params.push([pn, pty])
+          scopes[0][pn] = true
+          if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+          if pos <= before { pos = before + 1 }
+        }
+        let rp_fn = expect_tok(tokens, pos, "RParen", diags, file, "')' closing @extern fn params")
+        pos = rp_fn.pos
+        diags = rp_fn.diags
+        let mut ret_ty = none
+        if tok_at(tokens, pos).kind == "Arrow" {
+          pos = pos + 1
+          let tr = p_type_expr(tokens, pos, diags, file)
+          pos = tr.pos
+          diags = tr.diags
+          ret_ty = tr.node
+        } else {
+          diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), f"@extern fn '{fname}' requires an explicit return type '-> RetTy'"))
+        }
+        if tok_at(tokens, pos).kind == "LBrace" {
+          diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), f"@extern fn '{fname}' cannot have a function body"))
+          let br = p_block(tokens, pos, scopes, diags, repairs, file, allow_repairs)
+          pos = br.pos
+          diags = br.diags
+          repairs = br.repairs
+        }
+        let ext_sp = mk_span(at_tok)
+        fns.push({
+          name: fname,
+          type_params: [],
+          params:,
+          ret_ty:,
+          extern_spec: {
+            abi: attrs["abi"] ?? "",
+            symbol: attrs["symbol"] ?? "",
+            cap: attrs["cap"] ?? ""
+          },
+          body: { stmts: [], tail: none, span: ext_sp },
+          span: ext_sp
+        })
+        continue
+      }
+
       if eff_kind == "Fn" {
         pos = pos + 1
         let nt = tok_at(tokens, pos)
@@ -1806,7 +2091,7 @@ cell parse_tokens {
         pos = br.pos
         diags = br.diags
         repairs = br.repairs
-        fns.push({ name: nt.val, type_params: tparams, params:, ret_ty:, body: br.node, span: mk_span(tok) })
+        fns.push({ name: nt.val, type_params: tparams, params:, ret_ty:, extern_spec: none, body: br.node, span: mk_span(tok) })
         continue
       }
 

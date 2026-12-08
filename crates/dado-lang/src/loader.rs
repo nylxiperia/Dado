@@ -202,6 +202,7 @@ impl Program {
                     })
                     .collect(),
             ),
+            TypeExpr::Handle(tag) => TypeExpr::Handle(tag.clone()),
             other => other.clone(),
         }
     }
@@ -370,7 +371,9 @@ impl Program {
             if let Some(rt) = &mut f.ret_ty {
                 *rt = Self::qualify_type_expr_bound(rt, scope, &f.type_params);
             }
-            Self::qualify_block_types(&mut f.body, scope, &f.type_params);
+            if f.extern_spec.is_none() {
+                Self::qualify_block_types(&mut f.body, scope, &f.type_params);
+            }
         }
         for (mpath, c) in self.canon_cells.values_mut() {
             let Some(scope) = self.scopes.get(mpath) else {

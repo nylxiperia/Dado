@@ -27,6 +27,13 @@ pub struct VariantData {
     pub payload: Option<Value>,
 }
 
+#[derive(Debug, Clone)]
+pub struct HandleData {
+    pub tag: Rc<str>,
+    pub id: u64,
+    pub closed: std::cell::Cell<bool>,
+}
+
 const B64_ENCODE_TABLE: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -666,6 +673,7 @@ pub enum Value {
     Err(Box<ErrData>),
     Variant(Rc<VariantData>),
     Closure(Rc<ClosureData>),
+    Handle(Rc<HandleData>),
 }
 
 impl PartialEq for Value {
@@ -771,8 +779,33 @@ impl Value {
             Value::Str(s) | Value::Path(s) => s.to_string(),
             Value::Bytes(b) => base64_encode(b.as_slice()),
             Value::None => "none".into(),
+            Value::Handle(h) => {
+                if h.closed.get() {
+                    format!("<handle:{}#{}:closed>", h.tag, h.id)
+                } else {
+                    format!("<handle:{}#{}>", h.tag, h.id)
+                }
+            }
             other => other.to_json().to_string(),
         }
+    }
+
+    #[inline]
+    pub fn handle(tag: impl AsRef<str>, id: u64) -> Self {
+        Value::Handle(Rc::new(HandleData {
+            tag: intern_str(tag.as_ref()),
+            id,
+            closed: std::cell::Cell::new(false),
+        }))
+    }
+
+    #[inline]
+    pub fn handle_with_closed(tag: impl AsRef<str>, id: u64, closed: bool) -> Self {
+        Value::Handle(Rc::new(HandleData {
+            tag: intern_str(tag.as_ref()),
+            id,
+            closed: std::cell::Cell::new(closed),
+        }))
     }
 
     #[inline]
@@ -826,6 +859,7 @@ impl Value {
             Value::Err(_) => "err",
             Value::Variant(_) => "variant",
             Value::Closure(_) => "fn",
+            Value::Handle(_) => "handle",
         }
     }
 
@@ -898,6 +932,7 @@ impl Value {
                 None => JsonValue::from(v.tag.as_ref()),
             },
             Value::Closure(_) => JsonValue::from("<fn>"),
+            Value::Handle(_) => JsonValue::from(self.to_display_string()),
         }
     }
 
@@ -974,15 +1009,36 @@ impl Value {
     }
 
     pub fn contains_closure(&self) -> bool {
-        match self {
-            Value::Closure(_) => true,
-            Value::List(xs) => xs.iter().any(|x| x.contains_closure()),
-            Value::Record(m) => m.iter().any(|(_, v)| v.contains_closure()),
-            Value::Ok(v) => v.contains_closure(),
-            Value::Err(e) => e.detail.as_ref().is_some_and(|d| d.contains_closure()),
-            Value::Variant(v) => v.payload.as_ref().is_some_and(|p| p.contains_closure()),
-            _ => false,
+        let mut stack: Vec<&Value> = vec![self];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Value::Closure(_) => return true,
+                Value::List(xs) => stack.extend(xs.iter()),
+                Value::Record(m) => {
+                    for (_, v) in m.iter() {
+                        stack.push(v);
+                    }
+                }
+                Value::Ok(v) => stack.push(v),
+                Value::Err(e) => {
+                    if let Some(d) = &e.detail {
+                        stack.push(d);
+                    }
+                }
+                Value::Variant(v) => {
+                    if let Some(p) = &v.payload {
+                        stack.push(p);
+                    }
+                }
+                _ => {}
+            }
         }
+        false
+    }
+
+    #[inline]
+    pub fn contains_handle(&self) -> bool {
+        contains_handle(self)
     }
 
     #[inline]
@@ -1019,9 +1075,135 @@ impl Value {
                             _ => false,
                         })
             }
+            (Value::Handle(a), Value::Handle(b)) => {
+                Rc::ptr_eq(a, b)
+                    || (a.id == b.id
+                        && (Rc::ptr_eq(&a.tag, &b.tag) || a.tag.as_ref() == b.tag.as_ref()))
+            }
             _ => false,
         }
     }
+}
+
+/// Iteratively checks whether `val` contains any opaque `Value::Handle` (including closure captures).
+pub fn contains_handle(val: &Value) -> bool {
+    let mut stack: Vec<&Value> = vec![val];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Handle(_) => return true,
+            Value::List(xs) => stack.extend(xs.iter()),
+            Value::Record(m) => {
+                for (_, v) in m.iter() {
+                    stack.push(v);
+                }
+            }
+            Value::Ok(v) => stack.push(v),
+            Value::Err(e) => {
+                if let Some(d) = &e.detail {
+                    stack.push(d);
+                }
+            }
+            Value::Variant(v) => {
+                if let Some(p) = &v.payload {
+                    stack.push(p);
+                }
+            }
+            Value::Closure(cl) => stack.extend(cl.captures.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+const MAX_MOCK_HANDLE_DECODE_DEPTH: usize = 128;
+
+fn decode_mock_handle_json_depth(v: Value, depth: usize) -> Result<Value, String> {
+    if depth > MAX_MOCK_HANDLE_DECODE_DEPTH {
+        return Err(format!(
+            "mock handle JSON exceeds maximum nesting depth ({})",
+            MAX_MOCK_HANDLE_DECODE_DEPTH
+        ));
+    }
+    match v {
+        Value::Record(m) => {
+            if let Some(hv) = m.get("$handle") {
+                if m.len() != 1 {
+                    return Err("mock '$handle' object must not contain sibling keys".into());
+                }
+                let Value::Record(inner) = hv else {
+                    return Err(
+                        "mock '$handle' value must be an object {\"tag\": \"...\", \"id\": N}"
+                            .into(),
+                    );
+                };
+                let Some(tag) = inner.get("tag").and_then(|x| x.as_str()) else {
+                    return Err("mock '$handle.tag' must be a non-empty string".into());
+                };
+                if tag.is_empty() {
+                    return Err("mock '$handle.tag' must be a non-empty string".into());
+                }
+                let Some(id) = inner.get("id").and_then(|x| x.as_int()) else {
+                    return Err("mock '$handle.id' must be a non-negative integer".into());
+                };
+                if id < 0 {
+                    return Err(format!(
+                        "mock '$handle.id' must be a non-negative integer, got {}",
+                        id
+                    ));
+                }
+                let closed = match inner.get("closed") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(other) => {
+                        return Err(format!(
+                            "mock '$handle.closed' must be a boolean, got {}",
+                            other.type_name()
+                        ));
+                    }
+                };
+                return Ok(Value::handle_with_closed(tag, id as u64, closed));
+            }
+            let mut out = BTreeMap::new();
+            for (k, fv) in m.iter() {
+                out.insert(k.clone(), decode_mock_handle_json_depth(fv.clone(), depth + 1)?);
+            }
+            Ok(Value::record_map(RecordMap::Map(out)))
+        }
+        Value::List(xs) => {
+            let mut items = Vec::with_capacity(xs.len());
+            for x in xs.iter() {
+                items.push(decode_mock_handle_json_depth(x.clone(), depth + 1)?);
+            }
+            Ok(Value::list(items))
+        }
+        Value::Ok(inner) => Ok(Value::Ok(Box::new(decode_mock_handle_json_depth(
+            *inner,
+            depth + 1,
+        )?))),
+        Value::Err(e) => {
+            let detail = match e.detail {
+                Some(d) => Some(decode_mock_handle_json_depth(d, depth + 1)?),
+                None => None,
+            };
+            Ok(Value::Err(Box::new(ErrData { code: e.code, detail })))
+        }
+        Value::Variant(vd) => {
+            let payload = match &vd.payload {
+                Some(p) => Some(decode_mock_handle_json_depth(p.clone(), depth + 1)?),
+                None => None,
+            };
+            Ok(Value::variant(vd.tag.clone(), payload))
+        }
+        other => Ok(other),
+    }
+}
+
+/// Recursively decodes mock-fixture JSON objects of the form
+/// `{"$handle": {"tag": "Tag", "id": N, "closed"?: bool}}` into `Value::Handle`.
+/// Rejects malformed `$handle` specs with a descriptive error rather than silently degrading.
+/// Intended exclusively for `dado test --mock-cap` (`RunMode::TestMock`).
+pub fn decode_mock_handle_json(v: Value) -> Result<Value, String> {
+    decode_mock_handle_json_depth(v, 0)
 }
 
 impl Serialize for Value {
@@ -1072,6 +1254,9 @@ impl Serialize for Value {
                 None => serializer.serialize_str(v.tag.as_ref()),
             },
             Value::Closure(_) => serializer.serialize_str("<fn>"),
+            Value::Handle(_) => Err(serde::ser::Error::custom(
+                "ISO005: opaque handle cannot be serialized or cross isolation boundary",
+            )),
         }
     }
 }
@@ -1738,6 +1923,32 @@ fn validate_impl<const COERCE: bool>(
                 val.type_name()
             )),
         },
+        TypeExpr::Handle(expected_tag) => match val {
+            Value::Handle(h) => {
+                if h.tag.as_ref() != expected_tag.as_str() {
+                    return Err(format!(
+                        "{}: expected handle<{}>, got handle<{}>",
+                        path.format_path(),
+                        expected_tag,
+                        h.tag
+                    ));
+                }
+                if h.closed.get() {
+                    return Err(format!(
+                        "{}: EXT002: use-after-close on handle '{}'",
+                        path.format_path(),
+                        expected_tag
+                    ));
+                }
+                Ok(None)
+            }
+            _ => Err(format!(
+                "{}: expected handle<{}>, got {}",
+                path.format_path(),
+                expected_tag,
+                val.type_name()
+            )),
+        },
         TypeExpr::Record(fields) => match val {
             Value::Record(m) => {
                 let mut updates: Vec<(&str, Value)> = Vec::new();
@@ -2067,6 +2278,7 @@ mod tests {
                 type_params: vec![],
                 params: vec![("b".into(), TypeExpr::Bytes)],
                 ret_ty: Some(TypeExpr::Int(None)),
+                extern_spec: None,
                 body: Block { stmts: vec![], tail: Some(Box::new(expr)), span: sp },
                 span: sp,
             }],
@@ -2172,6 +2384,7 @@ mod tests {
                     "Pair".into(),
                     vec![TypeExpr::Named("B".into()), TypeExpr::Named("A".into())],
                 )),
+                extern_spec: None,
                 body: Block { stmts: vec![], tail: Some(Box::new(call_expr)), span: sp },
                 span: sp,
             }],
@@ -2181,7 +2394,7 @@ mod tests {
         let mut mods = BTreeMap::new();
         mods.insert("gen.dado".into(), m);
         let blob = encode_bootstrap_bin("gen.dado", &mods);
-        assert_eq!(&blob[..8], b"DADOAST3");
+        assert_eq!(&blob[..8], b"DADOAST4");
         let (entry, decoded) = decode_bootstrap_bin(&blob).unwrap();
         assert_eq!(entry, "gen.dado");
         let dm = &decoded["gen.dado"];
@@ -2255,6 +2468,7 @@ mod tests {
                     ("it".into(), TypeExpr::Named("Item".into())),
                 ],
                 ret_ty: Some(TypeExpr::App("Box".into(), vec![TypeExpr::Named("T".into())])),
+                extern_spec: None,
                 body: Block {
                     stmts: vec![Stmt::Let {
                         name: "tmp".into(),
@@ -2533,5 +2747,173 @@ mod tests {
         )
         .unwrap_err();
         assert!(list_err.contains("depth exceeded"), "unexpected error: {}", list_err);
+    }
+
+    #[test]
+    fn test_ast_extern_handle_serde_and_dadoast4_roundtrip() {
+        use crate::ast::ExternSpec;
+        use crate::loader::Program;
+        use std::path::PathBuf;
+
+        let sp = Span::default();
+        let hty = TypeExpr::Handle("Window".into());
+        assert_eq!(hty.display_compact(), "handle<Window>");
+        assert_eq!(hty.display_canon(), "handle<Window>");
+        assert_eq!(hty.depth(), 1);
+        let hty_json = serde_json::to_string(&hty).unwrap();
+        assert_eq!(hty_json, r#"{"Handle":"Window"}"#);
+        let parsed_hty: TypeExpr = serde_json::from_str(&hty_json).unwrap();
+        assert_eq!(parsed_hty, hty);
+
+        let ext_fn = FnDecl {
+            name: "win_open".into(),
+            type_params: vec![],
+            params: vec![
+                ("title".into(), TypeExpr::Str(false)),
+                ("cfg".into(), TypeExpr::Named("Cfg".into())),
+            ],
+            ret_ty: Some(TypeExpr::Fallible(Box::new(TypeExpr::Handle("Window".into())))),
+            extern_spec: Some(ExternSpec {
+                abi: "c".into(),
+                symbol: "dado_win_open".into(),
+                cap: "ui.window".into(),
+            }),
+            body: Block { stmts: vec![], tail: None, span: sp },
+            span: sp,
+        };
+        let plain_fn = FnDecl {
+            name: "pure_id".into(),
+            type_params: vec![],
+            params: vec![("x".into(), TypeExpr::Int(None))],
+            ret_ty: Some(TypeExpr::Int(None)),
+            extern_spec: None,
+            body: Block { stmts: vec![], tail: None, span: sp },
+            span: sp,
+        };
+        // `extern_spec: None` is omitted from JSON; `Some(...)` round-trips cleanly
+        let plain_json = serde_json::to_string(&plain_fn).unwrap();
+        assert!(!plain_json.contains("extern_spec"));
+        let ext_json = serde_json::to_string(&ext_fn).unwrap();
+        assert!(ext_json.contains(r#""abi":"c""#));
+        assert!(ext_json.contains(r#""symbol":"dado_win_open""#));
+        assert!(ext_json.contains(r#""cap":"ui.window""#));
+        let parsed_ext: FnDecl = serde_json::from_str(&ext_json).unwrap();
+        assert_eq!(parsed_ext.extern_spec, ext_fn.extern_spec);
+
+        let m = Module {
+            file: "ui.dado".into(),
+            uses: vec![],
+            types: vec![crate::ast::TypeDecl {
+                name: "Cfg".into(),
+                type_params: vec![],
+                ty: TypeExpr::Record(vec![("w".into(), TypeExpr::Int(None))]),
+                span: sp,
+            }],
+            fns: vec![ext_fn.clone(), plain_fn],
+            cells: vec![],
+            wires: vec![],
+        };
+        let mut mods = BTreeMap::new();
+        mods.insert("ui.dado".into(), m.clone());
+        let blob = encode_bootstrap_bin("ui.dado", &mods);
+        assert_eq!(&blob[..8], b"DADOAST4");
+        let (entry, decoded) = decode_bootstrap_bin(&blob).unwrap();
+        assert_eq!(entry, "ui.dado");
+        let dfn = &decoded["ui.dado"].fns[0];
+        assert_eq!(dfn.extern_spec, ext_fn.extern_spec);
+        assert_eq!(
+            dfn.ret_ty,
+            Some(TypeExpr::Fallible(Box::new(TypeExpr::Handle("Window".into()))))
+        );
+        assert_eq!(decoded["ui.dado"].fns[1].extern_spec, None);
+
+        // Loader preserves extern_spec and Handle while qualifying Named params
+        let mut path_mods = BTreeMap::new();
+        path_mods.insert(PathBuf::from("ui.dado"), m);
+        let prog = Program::from_modules(PathBuf::from("ui.dado"), path_mods);
+        let ck = Program::canon_key(&PathBuf::from("ui.dado"), "win_open");
+        let qfn = &prog.canon_fns[&ck].1;
+        assert_eq!(qfn.extern_spec, ext_fn.extern_spec);
+        assert_eq!(
+            qfn.params[1].1,
+            TypeExpr::Named(Program::canon_key(&PathBuf::from("ui.dado"), "Cfg"))
+        );
+        assert_eq!(
+            qfn.ret_ty,
+            Some(TypeExpr::Fallible(Box::new(TypeExpr::Handle("Window".into()))))
+        );
+    }
+
+    #[test]
+    fn test_handle_value_eq_display_contains_validate_and_iso005_serde() {
+        assert!(std::mem::size_of::<Value>() <= 24);
+
+        let h1 = Value::handle("Window", 1);
+        let h1_same = Value::handle("Window", 1);
+        let h2 = Value::handle("Window", 2);
+        let h_other_tag = Value::handle("Db", 1);
+
+        assert_eq!(h1, h1_same);
+        assert_ne!(h1, h2);
+        assert_ne!(h1, h_other_tag);
+        assert_ne!(h1, Value::Int(1));
+        assert_ne!(h1, Value::str("<handle:Window#1>"));
+
+        assert_eq!(h1.type_name(), "handle");
+        assert_eq!(h1.to_display_string(), "<handle:Window#1>");
+
+        if let Value::Handle(ref hd) = h1 {
+            hd.closed.set(true);
+        }
+        assert_eq!(h1.to_display_string(), "<handle:Window#1:closed>");
+
+        // contains_handle recursive checks
+        assert!(contains_handle(&h2));
+        assert!(contains_handle(&Value::list(vec![Value::Int(1), h2.clone()])));
+        assert!(contains_handle(&Value::record(BTreeMap::from([("h".into(), h2.clone())]))));
+        assert!(contains_handle(&Value::Ok(Box::new(h2.clone()))));
+        assert!(contains_handle(&Value::err("e", Some(h2.clone()))));
+        assert!(contains_handle(&Value::variant(intern_str("Wrap"), Some(h2.clone()))));
+        assert!(!contains_handle(&Value::record(BTreeMap::from([("x".into(), Value::Int(1))]))));
+
+        // serde serialization rejects opaque handle with ISO005
+        let ser_err = serde_json::to_string(&h2).unwrap_err().to_string();
+        assert!(ser_err.contains("ISO005"), "expected ISO005, got: {}", ser_err);
+
+        // validate_value & validate_and_coerce_value for TypeExpr::Handle
+        let types = BTreeMap::new();
+        let win_ty = TypeExpr::Handle("Window".into());
+        assert!(validate_value(&h2, &win_ty, &types, "w").is_ok());
+        assert!(validate_value(&h_other_tag, &win_ty, &types, "w").is_err());
+        assert!(validate_value(&h1, &win_ty, &types, "w").unwrap_err().contains("EXT002"));
+        // Plain JSON object {"$handle": ...} MUST NOT coerce via validate_and_coerce_value!
+        let fake_json = Value::from_json(&serde_json::json!({"$handle": {"tag": "Window", "id": 7}}));
+        assert!(validate_and_coerce_value(fake_json.clone(), &win_ty, &types, "w").is_err());
+
+        // decode_mock_handle_json decodes {"$handle": ...} recursively for TestMock
+        let decoded = decode_mock_handle_json(fake_json).unwrap();
+        assert_eq!(decoded, Value::handle("Window", 7));
+        let nested = decode_mock_handle_json(Value::from_json(&serde_json::json!({
+            "handles": [{"$handle": {"tag": "Db", "id": 9, "closed": true}}]
+        })))
+        .unwrap();
+        if let Value::Record(m) = nested {
+            if let Some(Value::List(xs)) = m.get("handles") {
+                assert_eq!(xs[0].to_display_string(), "<handle:Db#9:closed>");
+            } else {
+                panic!("expected handles list");
+            }
+        } else {
+            panic!("expected record");
+        }
+        // Malformed $handle rejects instead of silently degrading
+        assert!(decode_mock_handle_json(Value::from_json(&serde_json::json!({
+            "$handle": {"tag": "", "id": -1}
+        })))
+        .is_err());
+        assert!(decode_mock_handle_json(Value::from_json(&serde_json::json!({
+            "$handle": {"tag": "Db", "id": 1, "closed": "yes"}
+        })))
+        .is_err());
     }
 }

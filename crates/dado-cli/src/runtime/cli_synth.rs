@@ -177,6 +177,7 @@ fn type_to_json_schema_inner(
         TypeExpr::Optional(t) | TypeExpr::Fallible(t) => {
             type_to_json_schema_inner(t, types, seen, expand_depth)
         }
+        TypeExpr::Handle(tag) => serde_json::json!({"type":"string","x-dado-handle":tag}),
     }
 }
 
@@ -277,6 +278,10 @@ fn coerce_cli_str(
             Err(_) if vs.iter().any(|v| v.name == s && v.payload.is_none()) => Ok(Value::str(s)),
             Err(e) => Err(format!("expected JSON or unit variant name for tagged enum: {}", e)),
         },
+        TypeExpr::Handle(tag) => Err(format!(
+            "ISO005: opaque handle<{}> cannot be serialized or cross isolation boundary",
+            tag
+        )),
         TypeExpr::List(_)
         | TypeExpr::Record(_)
         | TypeExpr::Map(_, _)

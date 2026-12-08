@@ -378,6 +378,7 @@ fn q_ty_compact(qt: any, strip_mod: bool) -> str {
   }
   if tag == "Optional" { ret f"{q_ty_compact(v, strip_mod)}?" }
   if tag == "Fallible" { ret f"{q_ty_compact(v, strip_mod)}!" }
+  if tag == "Handle" { ret f"handle<{v}>" }
   if tag == "Named" {
     let nm = str(v)
     ret if strip_mod { short_sym_name(nm) } else { nm }
@@ -937,6 +938,9 @@ fn q_type_to_desc(qt: any, idx: any, seen: map<str, bool>, depth: int) -> str {
   if tag == "Fallible" {
     ret q_type_to_desc(v, idx, seen, depth + 1) + "!"
   }
+  if tag == "Handle" {
+    ret f"handle<{v}>"
+  }
   if tag == "Named" {
     let ck = str(v)
     let tid = idx.type_ids[ck]
@@ -1020,6 +1024,9 @@ fn q_type_to_json_schema(qt: any, idx: any, seen: map<str, bool>, depth: int) ->
   }
   if tag == "Optional" || tag == "Fallible" {
     ret q_type_to_json_schema(v, idx, seen, depth)
+  }
+  if tag == "Handle" {
+    ret { type: "string", "x-dado-handle": str(v) }
   }
   if tag == "Named" {
     let ck = str(v)
@@ -1596,6 +1603,7 @@ fn analyze_unboxed_fns(modules: any, idx: any) -> any {
   for mk in idx.mod_keys {
     let m = modules[mk]
     for f in m.fns {
+      if f["extern_spec"] != none { continue }
       if (f["type_params"] ?? []).len > 0 { continue }
       let rpt = prim_ty_of(f.ret_ty, mk, idx)
       if rpt == none { continue }
@@ -1624,6 +1632,7 @@ fn analyze_unboxed_fns(modules: any, idx: any) -> any {
     for mk in idx.mod_keys {
       let m = modules[mk]
       for f in m.fns {
+        if f["extern_spec"] != none { continue }
         if (f["type_params"] ?? []).len > 0 { continue }
         let mut svars: map<str, str> = {}
         for p in f.params {
@@ -4489,6 +4498,133 @@ fn emit_scalar_input_check(slot: str, ty: any, cur_mod: str, idx: any) -> str? {
   none
 }
 
+fn is_reserved_c_extern_symbol(sym: str) -> bool {
+  if txt.starts_with(text: sym, prefix: "dado_") || sym == "main" { ret true }
+  match sym {
+    "auto" => true,
+    "break" => true,
+    "case" => true,
+    "char" => true,
+    "const" => true,
+    "continue" => true,
+    "default" => true,
+    "do" => true,
+    "double" => true,
+    "else" => true,
+    "enum" => true,
+    "extern" => true,
+    "float" => true,
+    "for" => true,
+    "goto" => true,
+    "if" => true,
+    "inline" => true,
+    "int" => true,
+    "long" => true,
+    "register" => true,
+    "restrict" => true,
+    "return" => true,
+    "short" => true,
+    "signed" => true,
+    "sizeof" => true,
+    "static" => true,
+    "struct" => true,
+    "switch" => true,
+    "typedef" => true,
+    "union" => true,
+    "unsigned" => true,
+    "void" => true,
+    "volatile" => true,
+    "while" => true,
+    "_Bool" => true,
+    "_Complex" => true,
+    "_Imaginary" => true,
+    _ => false
+  }
+}
+
+fn emit_extern_fn(finfo: any, idx: any) -> any {
+  let f = finfo.decl
+  let ext = f["extern_spec"]
+  let sym = str(ext.symbol)
+  let mut p_decls: list<str> = []
+  let mut p_slots: list<str> = []
+  let mut pi = 0
+  for p in f.params {
+    let ps = f"dado_ext_p{pi}"
+    p_decls.push(f"DadoVal {ps}")
+    p_slots.push(ps)
+    pi = pi + 1
+  }
+  let ext_proto = if p_decls.len == 0 {
+    f"extern DadoVal {sym}(void);\n"
+  } else {
+    f"extern DadoVal {sym}(" + txt.join(items: p_decls, sep: ", ") + ");\n"
+  }
+  let sig = if p_decls.len == 0 {
+    f"static DadoVal {finfo.c_name}(void)"
+  } else {
+    f"static DadoVal {finfo.c_name}(" + txt.join(items: p_decls, sep: ", ") + ")"
+  }
+  let mut body_parts: list<str> = []
+  body_parts.push(f"{sig} {{\n")
+  body_parts.push("  DadoVal dado_ext_ret = dado_none();\n")
+  body_parts.push("  if (!dado_step()) { dado_ext_ret = dado_step_fault(); goto cleanup_noframe; }\n")
+  body_parts.push("  if (!dado_enter_frame()) { dado_ext_ret = dado_depth_fault(); goto cleanup_noframe; }\n")
+  for ps in p_slots {
+    body_parts.push(f"  if (dado_contains_closed_handle({ps})) {{ dado_ext_ret = dado_hard_err(\"EXT002\", \"use-after-close on closed handle\"); goto cleanup; }}\n")
+  }
+  let call_args = txt.join(items: p_slots, sep: ", ")
+  body_parts.push(f"  dado_ext_ret = {sym}({call_args});\n")
+  let ret_res = resolve_type_info(f.ret_ty, str(finfo.mod), idx)
+  let sym_lit = c_str_lit(sym)
+  body_parts.push("  if (!dado_is_hard_err(dado_ext_ret)) {\n")
+  if ty_tag(ret_res.ty) == "Fallible" {
+    let inner_ty = ret_res.ty["Fallible"]
+    let inner_desc = type_to_desc(inner_ty, str(ret_res.mod), idx, {}, {})
+    body_parts.push("    if (!dado_is_err(dado_ext_ret)) {\n")
+    body_parts.push("      DadoVal dado_ext_inner = dado_is_ok(dado_ext_ret) ? dado_unwrap_ok(dado_ext_ret) : dado_ext_ret;\n")
+    body_parts.push("      char dado_ext_ebuf[256];\n")
+    body_parts.push("      dado_ext_ebuf[0] = '\\0';\n")
+    body_parts.push(f"      if (!dado_validate_ref(&dado_ext_inner, {c_str_lit(inner_desc)}, 0, dado_ext_ebuf, sizeof(dado_ext_ebuf))) {{\n")
+    body_parts.push("        char dado_ext_msg[384];\n")
+    body_parts.push(f"        snprintf(dado_ext_msg, sizeof(dado_ext_msg), \"extern symbol '%s' returned invalid type: %s\", {sym_lit}, dado_ext_ebuf[0] ? dado_ext_ebuf : \"type mismatch\");\n")
+    body_parts.push("        dado_release(dado_ext_inner);\n")
+    body_parts.push("        dado_ext_ret = dado_hard_err(\"EXT004\", dado_ext_msg);\n")
+    body_parts.push("      } else {\n")
+    body_parts.push("        dado_ext_ret = dado_val_ok(dado_ext_inner);\n")
+    body_parts.push("      }\n")
+    body_parts.push("    }\n")
+  } else {
+    let ret_desc = type_to_desc(ret_res.ty, str(ret_res.mod), idx, {}, {})
+    body_parts.push("    if (dado_is_err(dado_ext_ret) || dado_is_ok(dado_ext_ret)) {\n")
+    body_parts.push("      char dado_ext_msg[384];\n")
+    body_parts.push(f"      snprintf(dado_ext_msg, sizeof(dado_ext_msg), \"extern symbol '%s' returned invalid type: non-fallible extern returned %s\", {sym_lit}, dado_is_err(dado_ext_ret) ? \"err\" : \"ok\");\n")
+    body_parts.push("      dado_release(dado_ext_ret);\n")
+    body_parts.push("      dado_ext_ret = dado_hard_err(\"EXT004\", dado_ext_msg);\n")
+    body_parts.push("    } else {\n")
+    body_parts.push("      char dado_ext_ebuf[256];\n")
+    body_parts.push("      dado_ext_ebuf[0] = '\\0';\n")
+    body_parts.push(f"      if (!dado_validate_ref(&dado_ext_ret, {c_str_lit(ret_desc)}, 0, dado_ext_ebuf, sizeof(dado_ext_ebuf))) {{\n")
+    body_parts.push("        char dado_ext_msg[384];\n")
+    body_parts.push(f"        snprintf(dado_ext_msg, sizeof(dado_ext_msg), \"extern symbol '%s' returned invalid type: %s\", {sym_lit}, dado_ext_ebuf[0] ? dado_ext_ebuf : \"type mismatch\");\n")
+    body_parts.push("        dado_release(dado_ext_ret);\n")
+    body_parts.push("        dado_ext_ret = dado_hard_err(\"EXT004\", dado_ext_msg);\n")
+    body_parts.push("      }\n")
+    body_parts.push("    }\n")
+  }
+  body_parts.push("  }\n")
+  if p_slots.len > 0 {
+    body_parts.push("cleanup: ;\n")
+  }
+  body_parts.push("  dado_leave_frame();\n")
+  body_parts.push("cleanup_noframe: ;\n")
+  for ps in p_slots {
+    body_parts.push(f"  dado_release({ps});\n")
+  }
+  body_parts.push("  return dado_ext_ret;\n}\n")
+  { ext_sym: sym, ext_proto:, fwd: f"{sig};\n", def: txt.join(items: body_parts, sep: "") }
+}
+
 fn emit_boxed_fn(finfo: any, idx: any, ufns: map<str, any>, gen_specs: map<str, any>, next_cl: int, pool_map: map<str, int>, pool_list: list<str>) -> any {
   let f = finfo.decl
   let mut st = mk_fn_state(next_cl, pool_map, pool_list)
@@ -4535,8 +4671,9 @@ fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, ufns: map<str, any>, gen_sp
   let mut scalar_vars: map<str, str> = {}
   let mut bind_parts: list<str> = []
 
-  // Hard isolation ISO004: reject closures entering cell/wire boundary
+  // Hard isolation ISO004 / ISO005: reject closures and opaque handles entering cell/wire boundary
   bind_parts.push("  if (dado_contains_closure(&p_in)) { d_ret = dado_hard_err(\"ISO004\", \"cannot pass closure across cell/wire boundary\"); goto cleanup; }\n")
+  bind_parts.push("  if (dado_contains_handle(p_in)) { d_ret = dado_hard_err(\"ISO005\", \"opaque handle cannot cross cell/wire boundary\"); goto cleanup; }\n")
 
   for spec in uinfo.inputs {
     let nm = str(spec.name)
@@ -4595,7 +4732,7 @@ fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, ufns: map<str, any>, gen_sp
   let bind_code = txt.join(items: bind_parts, sep: "")
   let has_cleanup = txt.contains(text: bind_code, sub: "goto cleanup;") || txt.contains(text: br.code, sub: "goto cleanup;")
   let cleanup_lbl = if has_cleanup { "cleanup: ;\n" } else { "" }
-  let def = f"{sig} {{\n{decls}  if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup_noframe; }}\n  if (!dado_enter_frame()) {{ d_ret = dado_depth_fault(); goto cleanup_noframe; }}\n{bind_code}{br.code}  d_ret = dado_move(&{br.tmp_name});\n{cleanup_lbl}  if (dado_is_ok(d_ret)) {{ d_ret = dado_unwrap_ok(d_ret); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_closure(&d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"ISO004\", \"cannot return closure across cell/wire boundary\"); }}\n{out_check_c}  dado_leave_frame();\ncleanup_noframe: ;\n{rels}  return d_ret;\n}}\n"
+  let def = f"{sig} {{\n{decls}  if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup_noframe; }}\n  if (!dado_enter_frame()) {{ d_ret = dado_depth_fault(); goto cleanup_noframe; }}\n{bind_code}{br.code}  d_ret = dado_move(&{br.tmp_name});\n{cleanup_lbl}  if (dado_is_ok(d_ret)) {{ d_ret = dado_unwrap_ok(d_ret); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_handle(d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"ISO005\", \"opaque handle cannot cross cell/wire boundary\"); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_closure(&d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"ISO004\", \"cannot return closure across cell/wire boundary\"); }}\n{out_check_c}  dado_leave_frame();\ncleanup_noframe: ;\n{rels}  return d_ret;\n}}\n"
   { fwd: f"{sig};\n", def:, cl_fwds: st.cl_fwds, closures: st.closures, next_cl: st.next_cl, str_pool_map: st.str_pool_map, str_pool_list: st.str_pool_list }
 }
 
@@ -4727,6 +4864,9 @@ cell emit_c_program {
     let ufns: map<str, any> = u_an.ufns
     let gen_specs: map<str, any> = u_an.gen_specs
 
+    let mut ext_fwds: list<str> = []
+    let mut seen_ext_syms: map<str, int> = {}
+    let mut bld_diags: list<Diag> = []
     let mut fwds: list<str> = []
     let mut cl_fwds: list<str> = []
     let mut cl_defs: list<str> = []
@@ -4750,6 +4890,34 @@ cell emit_c_program {
 
       for f in m.fns {
         let finfo = sc.fns[str(f.name)]
+        let ext = f["extern_spec"]
+        if ext != none {
+          let abi_s = str(ext.abi)
+          let sym_s = str(ext.symbol)
+          let fsp = f["span"]
+          let ln = if fsp != none { fsp["line"] } else { none }
+          if abi_s != "c" {
+            bld_diags.push({ code: "BLD005", file: mk, line: ln, msg: f"C99 backend does not support extern abi '{abi_s}' on '{f.name}'" })
+            continue
+          }
+          if is_reserved_c_extern_symbol(sym_s) {
+            bld_diags.push({ code: "EXT003", file: mk, line: ln, msg: f"reserved C extern symbol '{sym_s}' is not allowed on '{f.name}'" })
+            continue
+          }
+          let prev_arity = seen_ext_syms[sym_s]
+          if prev_arity != none && (prev_arity ?? -1) != f.params.len {
+            bld_diags.push({ code: "EXT003", file: mk, line: ln, msg: f"conflicting @extern arity for (c, '{sym_s}'): previously declared with {prev_arity} parameter(s), got {f.params.len}" })
+            continue
+          }
+          let er = emit_extern_fn(finfo, idx)
+          if prev_arity == none {
+            seen_ext_syms[sym_s] = f.params.len
+            ext_fwds.push(er.ext_proto)
+          }
+          fwds.push(er.fwd)
+          fn_defs.push(er.def)
+          continue
+        }
         let ukey = f"{mk}::{f.name}"
         let uf = ufns[ukey]
         if uf != none {
@@ -4793,6 +4961,10 @@ cell emit_c_program {
       }
     }
 
+    if bld_diags.len > 0 {
+      ret { ok: false, c_source: "", diags: bld_diags }
+    }
+
     let ent = emit_entry_main(entry, modules, idx, pool_list.len)
     if !ent.ok {
       ret { ok: false, c_source: "", diags: [{ code: "BLD002", file: entry, msg: ent.msg }] }
@@ -4821,6 +4993,7 @@ cell emit_c_program {
       out_parts.push("\n};\n\n")
     }
     out_parts.push("/* Forward Declarations */\n")
+    for s in ext_fwds { out_parts.push(s) }
     for s in fwds { out_parts.push(s) }
     for s in cl_fwds { out_parts.push(s) }
     out_parts.push("\n/* Closures */\n")

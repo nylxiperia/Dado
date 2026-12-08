@@ -61,6 +61,7 @@ pub enum TypeExpr {
     App(String, Vec<TypeExpr>),
     Optional(Box<TypeExpr>),
     Fallible(Box<TypeExpr>),
+    Handle(String),
 }
 
 impl TypeExpr {
@@ -111,6 +112,7 @@ impl TypeExpr {
             }
             TypeExpr::Optional(t) => format!("{}?", t.display_compact()),
             TypeExpr::Fallible(t) => format!("{}!", t.display_compact()),
+            TypeExpr::Handle(tag) => format!("handle<{}>", tag),
         }
     }
 
@@ -160,6 +162,7 @@ impl TypeExpr {
             }
             TypeExpr::Optional(t) => format!("{}?", t.display_canon()),
             TypeExpr::Fallible(t) => format!("{}!", t.display_canon()),
+            TypeExpr::Handle(tag) => format!("handle<{}>", tag),
         }
     }
 
@@ -191,6 +194,13 @@ pub struct FieldSpec {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternSpec {
+    pub abi: String,
+    pub symbol: String,
+    pub cap: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FnDecl {
     pub name: String,
@@ -200,6 +210,8 @@ pub struct FnDecl {
     pub params: Vec<(String, TypeExpr)>,
     #[serde(default)]
     pub ret_ty: Option<TypeExpr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extern_spec: Option<ExternSpec>,
     pub body: Block,
     #[serde(default)]
     pub span: Span,
@@ -536,7 +548,7 @@ pub fn first_type_arg<'a>(
 // into a fast-loading embedded binary snapshot (`OUT_DIR/bootstrap.ast.bin`).
 // ============================================================================
 
-const BIN_AST_MAGIC: &[u8; 8] = b"DADOAST3";
+const BIN_AST_MAGIC: &[u8; 8] = b"DADOAST4";
 
 struct BinWriter {
     buf: Vec<u8>,
@@ -698,6 +710,10 @@ impl BinWriter {
                 for a in args {
                     self.write_type_expr(a);
                 }
+            }
+            TypeExpr::Handle(tag) => {
+                self.write_u8(16);
+                self.write_str(tag);
             }
         }
     }
@@ -1102,6 +1118,15 @@ impl BinWriter {
                 }
                 None => self.write_bool(false),
             }
+            match &f.extern_spec {
+                Some(es) => {
+                    self.write_bool(true);
+                    self.write_str(&es.abi);
+                    self.write_str(&es.symbol);
+                    self.write_str(&es.cap);
+                }
+                None => self.write_bool(false),
+            }
             self.write_block(&f.body);
             self.write_span(&f.span);
         }
@@ -1293,6 +1318,7 @@ impl<'a> BinReader<'a> {
                 }
                 Ok(TypeExpr::App(name, args))
             }
+            16 => Ok(TypeExpr::Handle(self.read_str()?)),
             t => Err(format!("invalid TypeExpr tag {} in binary AST", t)),
         }
     }
@@ -1642,9 +1668,18 @@ impl<'a> BinReader<'a> {
             } else {
                 None
             };
+            let extern_spec = if self.read_bool()? {
+                Some(ExternSpec {
+                    abi: self.read_str()?,
+                    symbol: self.read_str()?,
+                    cap: self.read_str()?,
+                })
+            } else {
+                None
+            };
             let body = self.read_block()?;
             let span = self.read_span()?;
-            fns.push(FnDecl { name, type_params, params, ret_ty, body, span });
+            fns.push(FnDecl { name, type_params, params, ret_ty, extern_spec, body, span });
         }
         let n_cells = self.read_usize()?;
         let mut cells = Vec::with_capacity(n_cells);
