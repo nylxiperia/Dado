@@ -1,13 +1,15 @@
-// Self-hosted Dado Compiler Frontend & Headless IDE — Top-Level 7-Module Lego Wire (Stage 2)!
+// Self-hosted Dado Compiler Frontend, C99 Backend & Headless IDE — Top-Level 10-Module Lego Wire (Stage 2)!
 // Orchestrates hard-isolated cells:
-//   read_source / file_exists -> lex_source -> parse_tokens -> check_program -> ide_query / format_module / write_ast_file
+//   read_source / file_exists -> lex_source -> parse_tokens -> check_program -> emit_c_program / query_code / refactor_code / format_module / write_ast_file
 
 use "./cells/io.dado" { read_source, file_exists, write_ast_file }
 use "./cells/lexer.dado" { lex_source }
 use "./cells/parser.dado" { parse_tokens }
 use "./cells/checker.dado" { check_module, check_program }
 use "./cells/formatter.dado" { format_module }
-use "./cells/ide.dado" { ide_query }
+use "./cells/query.dado" { query_code }
+use "./cells/refactor.dado" { refactor_code }
+use "./cells/codegen_c.dado" { emit_c_program }
 
 type Diag = { code: str, file: str, line: int?, col: int?, offset: int?, len: int?, msg: str }
 type RepairReceipt = { kind: str, file: str, line: int, from: str, to: str }
@@ -157,6 +159,10 @@ fn is_lenient_ide_action(action: str?) -> bool {
   action == "def" || action == "refs" || action == "inspect" || action == "rename" || action == "swap"
 }
 
+fn is_refactor_ide_action(action: str?) -> bool {
+  action == "rename" || action == "swap"
+}
+
 fn module_has_wire(m: any, wire_name: str) -> bool {
   if m == none { ret false }
   for w in m.wires {
@@ -203,7 +209,8 @@ wire selfhost_compile {
     case_insensitive: bool?,
     pkg_roots: any?,
     extra_packs: any?,
-    ide_req: any?
+    ide_req: any?,
+    emit_c: bool = false
   }
   out {
     ok: bool,
@@ -216,7 +223,8 @@ wire selfhost_compile {
     formatted: str?,
     formatted_modules: any?,
     ide_result: any?,
-    loaded_files: list<str>
+    loaded_files: list<str>,
+    c_source: str?
   }
 
   let ide_action: str? = match ide_req {
@@ -236,12 +244,12 @@ wire selfhost_compile {
     let lx = lex_source(file: entry_norm, src: rd.src, allow_repairs:)?
     for rp in lx.repairs { repairs.push(rp) }
     if lx.diags.len > 0 {
-      ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: lx.diags, repairs:, summary: {}, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files: }
+      ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: lx.diags, repairs:, summary: {}, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files:, c_source: none }
     }
     let pr = parse_tokens(file: entry_norm, tokens: lx.tokens, allow_repairs:)?
     for rp in pr.repairs { repairs.push(rp) }
     if pr.diags.len > 0 {
-      ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: pr.diags, repairs:, summary: {}, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files: }
+      ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: pr.diags, repairs:, summary: {}, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files:, c_source: none }
     }
     let ck = check_module(module_ast: pr.module_ast, extra_packs:, allow_repairs:)?
     for rp in ck.repairs { repairs.push(rp) }
@@ -250,20 +258,26 @@ wire selfhost_compile {
       if is_lenient_ide_action(ide_action) && !has_dup_diag(ck.diags) {
         let mut single_mods: map<str, any> = {}
         single_mods[entry_norm] = final_ast
-        let iq = ide_query(action: ide_action ?? "", symbol: ide_symbol, entry: entry_norm, modules: single_mods, module_deps: none, extra_packs:, ide_req:, new_cell_mod: none)?
-        let mut res_out = iq.result
-        if iq.updated_modules != none {
-          let um: any = iq.updated_modules ?? {}
-          let mut upd_files: map<str, str> = {}
-          for mk in keys(um) {
-            let fm = format_module(module_ast: um[mk])?
-            upd_files[mk] = fm.source
+        let mut res_out: any = none
+        if is_refactor_ide_action(ide_action) {
+          let rf = refactor_code(action: ide_action ?? "", entry: entry_norm, modules: single_mods, module_deps: none, ide_req:, new_cell_mod: none)?
+          res_out = rf.result
+          if rf.updated_modules != none {
+            let um: any = rf.updated_modules ?? {}
+            let mut upd_files: map<str, str> = {}
+            for mk in keys(um) {
+              let fm = format_module(module_ast: um[mk])?
+              upd_files[mk] = fm.source
+            }
+            res_out = { ...rf.result, updated_files: upd_files }
           }
-          res_out = { ...iq.result, updated_files: upd_files }
+        } else {
+          let iq = query_code(action: ide_action ?? "", symbol: ide_symbol, entry: entry_norm, modules: single_mods, module_deps: none, extra_packs:)?
+          res_out = iq.result
         }
-        ret { ok: true, token_count: lx.tokens.len, module_count: 1, diags: [], repairs:, summary: ck.summary, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: res_out, loaded_files: }
+        ret { ok: true, token_count: lx.tokens.len, module_count: 1, diags: [], repairs:, summary: ck.summary, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: res_out, loaded_files:, c_source: none }
       }
-      ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: ck.diags, repairs:, summary: ck.summary, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files: }
+      ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: ck.diags, repairs:, summary: ck.summary, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files:, c_source: none }
     }
     let mut formatted = none
     let mut formatted_modules = none
@@ -278,18 +292,35 @@ wire selfhost_compile {
     if ide_action != none {
       let mut single_mods: map<str, any> = {}
       single_mods[entry_norm] = final_ast
-      let iq = ide_query(action: ide_action ?? "", symbol: ide_symbol, entry: entry_norm, modules: single_mods, module_deps: none, extra_packs:, ide_req:, new_cell_mod: none)?
-      if iq.updated_modules != none {
-        let um: any = iq.updated_modules ?? {}
-        let mut upd_files: map<str, str> = {}
-        for mk in keys(um) {
-          let fm = format_module(module_ast: um[mk])?
-          upd_files[mk] = fm.source
+      if is_refactor_ide_action(ide_action) {
+        let rf = refactor_code(action: ide_action ?? "", entry: entry_norm, modules: single_mods, module_deps: none, ide_req:, new_cell_mod: none)?
+        if rf.updated_modules != none {
+          let um: any = rf.updated_modules ?? {}
+          let mut upd_files: map<str, str> = {}
+          for mk in keys(um) {
+            let fm = format_module(module_ast: um[mk])?
+            upd_files[mk] = fm.source
+          }
+          ide_result = { ...rf.result, updated_files: upd_files }
+        } else {
+          ide_result = rf.result
         }
-        ide_result = { ...iq.result, updated_files: upd_files }
       } else {
+        let iq = query_code(action: ide_action ?? "", symbol: ide_symbol, entry: entry_norm, modules: single_mods, module_deps: none, extra_packs:)?
         ide_result = iq.result
       }
+    }
+    let mut c_source: str? = none
+    if emit_c {
+      let mut single_mods: map<str, any> = {}
+      single_mods[entry_norm] = final_ast
+      let mut single_deps: map<str, list<DepRef>> = {}
+      single_deps[entry_norm] = []
+      let cg = emit_c_program(entry: entry_norm, modules: single_mods, module_deps: single_deps, extra_packs:)?
+      if !cg.ok {
+        ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: cg.diags, repairs:, summary: ck.summary, wrote_bytes: 0, formatted:, formatted_modules:, ide_result:, loaded_files:, c_source: none }
+      }
+      c_source = cg.c_source
     }
     let mut wrote_bytes = 0
     if out_ast != none {
@@ -297,7 +328,7 @@ wire selfhost_compile {
       let wr = write_ast_file(out_path: dst, module_ast: final_ast)?
       wrote_bytes = wr.bytes
     }
-    ret { ok: true, token_count: lx.tokens.len, module_count: 1, diags: [], repairs:, summary: ck.summary, wrote_bytes:, formatted:, formatted_modules:, ide_result:, loaded_files: }
+    ret { ok: true, token_count: lx.tokens.len, module_count: 1, diags: [], repairs:, summary: ck.summary, wrote_bytes:, formatted:, formatted_modules:, ide_result:, loaded_files:, c_source: }
   }
 
   // Multi-file recursive loader (iterative DFS with explicit Enter/Exit ADT frames for MOD001 cycle detection)
@@ -410,7 +441,7 @@ wire selfhost_compile {
 
   let mod_count = keys(modules).len
   if diags.len > 0 {
-    ret { ok: false, token_count: total_tokens, module_count: mod_count, diags:, repairs:, summary: {}, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files: }
+    ret { ok: false, token_count: total_tokens, module_count: mod_count, diags:, repairs:, summary: {}, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files:, c_source: none }
   }
 
   let ck = check_program(modules:, module_deps:, extra_packs:, allow_repairs:)?
@@ -418,7 +449,7 @@ wire selfhost_compile {
   let final_modules = ck.modules
   let lenient_ok = !ck.ok && is_lenient_ide_action(ide_action) && !has_dup_diag(ck.diags)
   if !ck.ok && !lenient_ok {
-    ret { ok: false, token_count: total_tokens, module_count: mod_count, diags: ck.diags, repairs:, summary: ck.summary, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files: }
+    ret { ok: false, token_count: total_tokens, module_count: mod_count, diags: ck.diags, repairs:, summary: ck.summary, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files:, c_source: none }
   }
 
   let mut formatted = none
@@ -502,27 +533,46 @@ wire selfhost_compile {
       }
     }
 
-    let iq = ide_query(
-      action: ide_action ?? "",
-      symbol: ide_symbol,
-      entry: entry_norm,
-      modules: final_modules,
-      module_deps:,
-      extra_packs:,
-      ide_req:,
-      new_cell_mod:
-    )?
-    if iq.updated_modules != none {
-      let um: any = iq.updated_modules ?? {}
-      let mut upd_files: map<str, str> = {}
-      for mk in keys(um) {
-        let fm = format_module(module_ast: um[mk])?
-        upd_files[mk] = fm.source
+    if is_refactor_ide_action(ide_action) {
+      let rf = refactor_code(
+        action: ide_action ?? "",
+        entry: entry_norm,
+        modules: final_modules,
+        module_deps:,
+        ide_req:,
+        new_cell_mod:
+      )?
+      if rf.updated_modules != none {
+        let um: any = rf.updated_modules ?? {}
+        let mut upd_files: map<str, str> = {}
+        for mk in keys(um) {
+          let fm = format_module(module_ast: um[mk])?
+          upd_files[mk] = fm.source
+        }
+        ide_result = { ...rf.result, updated_files: upd_files }
+      } else {
+        ide_result = rf.result
       }
-      ide_result = { ...iq.result, updated_files: upd_files }
     } else {
+      let iq = query_code(
+        action: ide_action ?? "",
+        symbol: ide_symbol,
+        entry: entry_norm,
+        modules: final_modules,
+        module_deps:,
+        extra_packs:
+      )?
       ide_result = iq.result
     }
+  }
+
+  let mut c_source: str? = none
+  if !lenient_ok && emit_c {
+    let cg = emit_c_program(entry: entry_norm, modules: final_modules, module_deps:, extra_packs:)?
+    if !cg.ok {
+      ret { ok: false, token_count: total_tokens, module_count: mod_count, diags: cg.diags, repairs:, summary: ck.summary, wrote_bytes: 0, formatted:, formatted_modules:, ide_result:, loaded_files:, c_source: none }
+    }
+    c_source = cg.c_source
   }
 
   let mut wrote_bytes = 0
@@ -533,5 +583,5 @@ wire selfhost_compile {
     wrote_bytes = wr.bytes
   }
 
-  { ok: true, token_count: total_tokens, module_count: mod_count, diags: [], repairs:, summary: ck.summary, wrote_bytes:, formatted:, formatted_modules:, ide_result:, loaded_files: }
+  { ok: true, token_count: total_tokens, module_count: mod_count, diags: [], repairs:, summary: ck.summary, wrote_bytes:, formatted:, formatted_modules:, ide_result:, loaded_files:, c_source: }
 }

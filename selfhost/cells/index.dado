@@ -1,0 +1,320 @@
+// Self-hosted Cross-Module Symbol, Scope & Type Index (written 100% in Dado!)
+// Shared pure zero-cap indexing, type formatting, and AST helpers for headless IDE query & refactor cells.
+
+type RefHit = { file: str, line: int, context: str, kind: str }
+type RefSearchFlags = { types: bool, callables: bool, is_tagged_enum: bool }
+type RenameFlags = { types: bool, tagged_enum: bool, callables: bool }
+type RenameOut = { node: any, count: int }
+type RefactorOutcome = { result: any, updated_modules: any? }
+type ModuleScope = {
+  types: map<str, str>,
+  fns: map<str, str>,
+  cells: map<str, str>,
+  wires: map<str, str>,
+  use_targets: list<str>
+}
+
+fn canon_sym_key(file: str, name: str) -> str {
+  f"{file}::{name}"
+}
+
+fn strip_canon_prefix(s: str) -> str {
+  let parts = txt.split(text: s, sep: "::")
+  if parts.len == 0 { ret s }
+  parts[parts.len - 1]
+}
+
+fn short_file(p: str) -> str {
+  let n = path.name(p)
+  if n == "" { p } else { n }
+}
+
+fn get_line(node: any) -> int {
+  if node == none || node["span"] == none { ret 1 }
+  let ln = node.span["line"] ?? 1
+  if ln <= 0 { 1 } else { ln }
+}
+
+fn get_col(node: any) -> int {
+  if node == none || node["span"] == none { ret 1 }
+  let c = node.span["col"] ?? 1
+  if c <= 0 { 1 } else { c }
+}
+
+fn expr_tag(e: any) -> str {
+  if e == none { ret "None" }
+  let k = e.kind
+  if k == "None" { ret "None" }
+  let ks = keys(k)
+  if ks.len == 0 { ret "None" }
+  ks[0]
+}
+
+fn display_compact_ty(ty: any) -> str {
+  if ty == none { ret "any" }
+  if ty == "Float" { ret "float" }
+  if ty == "Bool" { ret "bool" }
+  if ty == "Path" { ret "path" }
+  if ty == "Any" { ret "any" }
+  let ks = keys(ty)
+  if ks.len == 0 { ret "any" }
+  let tag = ks[0]
+  let v = ty[tag]
+  if tag == "Int" {
+    if v == none { ret "int" }
+    ret f"int({v[0]}..{v[1]})"
+  }
+  if tag == "Str" {
+    if v == true { ret "str(non_empty)" }
+    ret "str"
+  }
+  if tag == "Enum" {
+    let mut parts: list<str> = []
+    for s in v {
+      parts.push("\"" + str(s) + "\"")
+    }
+    ret f"enum({txt.join(items: parts, sep: "|")})"
+  }
+  if tag == "TaggedEnum" {
+    let mut parts: list<str> = []
+    for vr in v {
+      if vr.payload != none {
+        parts.push(f"{vr.name}({display_compact_ty(vr.payload)})")
+      } else {
+        parts.push(str(vr.name))
+      }
+    }
+    ret f"enum({txt.join(items: parts, sep: "|")})"
+  }
+  if tag == "List" { ret f"list<{display_compact_ty(v)}>" }
+  if tag == "Map" { ret f"map<{display_compact_ty(v[0])},{display_compact_ty(v[1])}>" }
+  if tag == "Record" {
+    let mut parts: list<str> = []
+    for pair in v {
+      parts.push(f"{pair[0]}:{display_compact_ty(pair[1])}")
+    }
+    ret "{" + txt.join(items: parts, sep: ",") + "}"
+  }
+  if tag == "Named" { ret strip_canon_prefix(str(v)) }
+  if tag == "Optional" { ret f"{display_compact_ty(v)}?" }
+  if tag == "Fallible" { ret f"{display_compact_ty(v)}!" }
+  "any"
+}
+
+fn qualify_ast_ty(ty: any, scope_types: map<str, str>) -> any {
+  if ty == none { ret none }
+  if ty == "Float" || ty == "Bool" || ty == "Path" || ty == "Any" { ret ty }
+  let ks = keys(ty)
+  if ks.len == 0 { ret ty }
+  let tag = ks[0]
+  let v = ty[tag]
+  if tag == "Named" {
+    let resolved = scope_types[str(v)] ?? str(v)
+    ret { Named: resolved }
+  }
+  if tag == "List" { ret { List: qualify_ast_ty(v, scope_types) } }
+  if tag == "Optional" { ret { Optional: qualify_ast_ty(v, scope_types) } }
+  if tag == "Fallible" { ret { Fallible: qualify_ast_ty(v, scope_types) } }
+  if tag == "Map" { ret { Map: [qualify_ast_ty(v[0], scope_types), qualify_ast_ty(v[1], scope_types)] } }
+  if tag == "Record" {
+    let mut fs: list<any> = []
+    for pair in v {
+      fs.push([pair[0], qualify_ast_ty(pair[1], scope_types)])
+    }
+    ret { Record: fs }
+  }
+  if tag == "TaggedEnum" {
+    let mut vs: list<any> = []
+    for vr in v {
+      let q_payload = if vr.payload != none { qualify_ast_ty(vr.payload, scope_types) } else { none }
+      vs.push({ name: vr.name, payload: q_payload })
+    }
+    ret { TaggedEnum: vs }
+  }
+  ty
+}
+
+fn scope_lookup_callable(sc: ModuleScope, name: str) -> str? {
+  if sc.fns[name] != none { ret sc.fns[name] }
+  if sc.cells[name] != none { ret sc.cells[name] }
+  if sc.wires[name] != none { ret sc.wires[name] }
+  none
+}
+
+fn resolves_to_tagged_enum(name: str, canon_types: map<str, any>) -> bool {
+  let mut cur = name
+  let mut visiting: map<str, bool> = {}
+  while !(visiting[cur] ?? false) {
+    visiting[cur] = true
+    let decl = canon_types[cur]
+    if decl == none { ret false }
+    let ty = decl.ty
+    if ty == none || ty == "Float" || ty == "Bool" || ty == "Path" || ty == "Any" { ret false }
+    let ks = keys(ty)
+    if ks.len == 0 { ret false }
+    let tag = ks[0]
+    if tag == "TaggedEnum" { ret true }
+    if tag == "Named" {
+      cur = str(ty["Named"])
+      continue
+    }
+    ret false
+  }
+  false
+}
+
+fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
+  let mod_keys = keys(modules)
+  let mut scopes: map<str, ModuleScope> = {}
+  let mut canon_types: map<str, any> = {}
+  let mut canon_fns: map<str, any> = {}
+  let mut canon_cells: map<str, any> = {}
+  let mut canon_wires: map<str, any> = {}
+
+  // Pass 1: Register each module's own top-level declarations
+  for mk in mod_keys {
+    let m = modules[mk]
+    let mut sc_types: map<str, str> = {}
+    let mut sc_fns: map<str, str> = {}
+    let mut sc_cells: map<str, str> = {}
+    let mut sc_wires: map<str, str> = {}
+    for t in m.types {
+      if sc_types[t.name] == none {
+        sc_types[t.name] = canon_sym_key(mk, t.name)
+      }
+    }
+    for f in m.fns {
+      let ck = canon_sym_key(mk, f.name)
+      if sc_fns[f.name] == none && sc_cells[f.name] == none && sc_wires[f.name] == none {
+        sc_fns[f.name] = ck
+        canon_fns[ck] = { file: mk, decl: f }
+      }
+    }
+    for c in m.cells {
+      let ck = canon_sym_key(mk, c.name)
+      if sc_fns[c.name] == none && sc_cells[c.name] == none && sc_wires[c.name] == none {
+        sc_cells[c.name] = ck
+        canon_cells[ck] = { file: mk, decl: c }
+      }
+    }
+    for w in m.wires {
+      let ck = canon_sym_key(mk, w.name)
+      if sc_fns[w.name] == none && sc_cells[w.name] == none && sc_wires[w.name] == none {
+        sc_wires[w.name] = ck
+        canon_wires[ck] = { file: mk, decl: w }
+      }
+    }
+    scopes[mk] = { types: sc_types, fns: sc_fns, cells: sc_cells, wires: sc_wires, use_targets: [] }
+  }
+
+  // Pass 2: Bind explicit `use` imports into each module's scope
+  for mk in mod_keys {
+    let deps = if module_deps != none { module_deps[mk] ?? [] } else { [] }
+    for dep in deps {
+      let target = str(dep.target)
+      scopes[mk].use_targets.push(target)
+      let dep_mod = modules[target]
+      if dep_mod == none { continue }
+      for sym in dep.names {
+        let mut has_type = false
+        for dt in dep_mod.types {
+          if dt.name == sym { has_type = true }
+        }
+        let mut has_fn = false
+        for df in dep_mod.fns {
+          if df.name == sym { has_fn = true }
+        }
+        let mut has_cell = false
+        for dc in dep_mod.cells {
+          if dc.name == sym { has_cell = true }
+        }
+        let mut has_wire = false
+        for dw in dep_mod.wires {
+          if dw.name == sym { has_wire = true }
+        }
+        let target_ck = canon_sym_key(target, sym)
+        if has_type && scopes[mk].types[sym] == none {
+          scopes[mk].types[sym] = target_ck
+        }
+        if has_fn && scope_lookup_callable(scopes[mk], sym) == none {
+          scopes[mk].fns[sym] = target_ck
+        }
+        if has_cell && scope_lookup_callable(scopes[mk], sym) == none {
+          scopes[mk].cells[sym] = target_ck
+        }
+        if has_wire && scope_lookup_callable(scopes[mk], sym) == none {
+          scopes[mk].wires[sym] = target_ck
+        }
+      }
+    }
+  }
+
+  // Pass 3: Populate canon_types with nested TypeExpr::Named qualified in declaring scope
+  for mk in mod_keys {
+    let m = modules[mk]
+    let sc = scopes[mk]
+    for t in m.types {
+      let ck = canon_sym_key(mk, t.name)
+      if canon_types[ck] == none {
+        canon_types[ck] = { name: t.name, ty: qualify_ast_ty(t.ty, sc.types), span: t.span, file: mk }
+      }
+    }
+  }
+
+  // Pass 4: Flat compatibility maps (entry-module visible symbols first, then remaining)
+  let mut flat_types: map<str, any> = {}
+  let mut flat_fns: map<str, any> = {}
+  let mut flat_cells: map<str, any> = {}
+  let mut flat_wires: map<str, any> = {}
+
+  if scopes[entry] != none {
+    let esc = scopes[entry]
+    for nm in keys(esc.types) {
+      let ck = esc.types[nm]
+      if canon_types[ck] != none { flat_types[nm] = canon_types[ck] }
+    }
+    for nm in keys(esc.fns) {
+      let ck = esc.fns[nm]
+      if canon_fns[ck] != none { flat_fns[nm] = canon_fns[ck] }
+    }
+    for nm in keys(esc.cells) {
+      let ck = esc.cells[nm]
+      if canon_cells[ck] != none { flat_cells[nm] = canon_cells[ck] }
+    }
+    for nm in keys(esc.wires) {
+      let ck = esc.wires[nm]
+      if canon_wires[ck] != none { flat_wires[nm] = canon_wires[ck] }
+    }
+  }
+
+  for ck in keys(canon_types) {
+    let t = canon_types[ck]
+    if flat_types[t.name] == none { flat_types[t.name] = t }
+  }
+  for ck in keys(canon_fns) {
+    let item = canon_fns[ck]
+    if flat_fns[item.decl.name] == none { flat_fns[item.decl.name] = item }
+  }
+  for ck in keys(canon_cells) {
+    let item = canon_cells[ck]
+    if flat_cells[item.decl.name] == none { flat_cells[item.decl.name] = item }
+  }
+  for ck in keys(canon_wires) {
+    let item = canon_wires[ck]
+    if flat_wires[item.decl.name] == none { flat_wires[item.decl.name] = item }
+  }
+
+  {
+    entry:,
+    modules:,
+    scopes:,
+    canon_types:,
+    canon_fns:,
+    canon_cells:,
+    canon_wires:,
+    flat_types:,
+    flat_fns:,
+    flat_cells:,
+    flat_wires:
+  }
+}

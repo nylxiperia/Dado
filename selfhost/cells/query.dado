@@ -1,0 +1,1057 @@
+// Self-hosted Headless Agent IDE — Read-Only Code Query & Navigation (written 100% in Dado!)
+// Pure zero-cap computation for `map`, `def`, `refs`, and `inspect`.
+
+use "./index.dado" {
+  RefHit,
+  RefSearchFlags,
+  canon_sym_key,
+  short_file,
+  get_line,
+  get_col,
+  expr_tag,
+  display_compact_ty,
+  scope_lookup_callable,
+  resolves_to_tagged_enum,
+  build_program_index
+}
+
+type IdeAction = enum(
+  | Map
+  | Def(str)
+  | Refs(str)
+  | Inspect(str)
+  | Unknown(str)
+)
+
+type DefHit = { kind: str, name: str, file: str, line: int, col: int, sig: str }
+type WireCallRes = { callee: str?, edges: list<str> }
+type WireWalkRes = { var_source: map<str, str>, edges: list<str> }
+
+fn parse_ide_action(action: str, symbol: str?) -> IdeAction {
+  let sym = symbol ?? ""
+  match action {
+    "map" => IdeAction.Map,
+    "def" => IdeAction.Def(sym),
+    "refs" => IdeAction.Refs(sym),
+    "inspect" => IdeAction.Inspect(sym),
+    _ => IdeAction.Unknown(action)
+  }
+}
+
+// ---------------- Topology Map (`dado map`) ----------------
+
+fn expr_source_label(e: any, var_source: map<str, str>) -> str? {
+  let tag = expr_tag(e)
+  if tag == "Ident" {
+    let id = str(e.kind["Ident"])
+    ret var_source[id]
+  }
+  if tag == "Field" {
+    let f = e.kind["Field"]
+    if expr_tag(f.target) == "Ident" {
+      let id = str(f.target.kind["Ident"])
+      let base = var_source[id]
+      if base != none {
+        ret f"{base}.{f.field}"
+      }
+    }
+  }
+  none
+}
+
+fn extract_cell_call_edges(e: any, cell_names: map<str, bool>, var_source: map<str, str>, arrow: str) -> WireCallRes {
+  let tag = expr_tag(e)
+  if tag == "Try" {
+    ret extract_cell_call_edges(e.kind["Try"], cell_names, var_source, arrow)
+  }
+  if tag == "Call" {
+    let call = e.kind["Call"]
+    if expr_tag(call.callee) == "Ident" {
+      let cname = str(call.callee.kind["Ident"])
+      if cell_names[cname] ?? false {
+        let mut edges: list<str> = []
+        for a in call.args {
+          let dst = if a.name != none { str(a.name) } else { "arg" }
+          let src = expr_source_label(a.value, var_source)
+          if src != none {
+            edges.push(f"{src}{arrow}{cname}.{dst}")
+          }
+        }
+        ret { callee: cname, edges: }
+      }
+    }
+  }
+  { callee: none, edges: [] }
+}
+
+fn extract_out_edges(e: any, var_source: map<str, str>, arrow: str) -> list<str> {
+  let mut edges: list<str> = []
+  if expr_tag(e) == "Record" {
+    for entry in e.kind["Record"] {
+      let tag = keys(entry)[0]
+      if tag == "Field" {
+        let pair = entry["Field"]
+        let src = expr_source_label(pair[1], var_source)
+        if src != none {
+          edges.push(f"{src}{arrow}out.{pair[0]}")
+        }
+      } else if tag == "Spread" {
+        let src = expr_source_label(entry["Spread"], var_source)
+        if src != none {
+          edges.push(f"{src}{arrow}out")
+        }
+      }
+    }
+  }
+  edges
+}
+
+fn walk_wire_expr_for_branches(e: any, cell_names: map<str, bool>, var_source: map<str, str>, edge_tag: str) -> WireWalkRes {
+  let tag = expr_tag(e)
+  let mut vs = var_source
+  let mut edges: list<str> = []
+  if tag == "If" {
+    let ie = e.kind["If"]
+    let r1 = collect_wire_edges(ie.then_block, cell_names, vs, "?")
+    vs = r1.var_source
+    for ed in r1.edges { edges.push(ed) }
+    if ie.else_block != none {
+      let r2 = collect_wire_edges(ie.else_block, cell_names, vs, "?")
+      vs = r2.var_source
+      for ed in r2.edges { edges.push(ed) }
+    }
+    ret { var_source: vs, edges: }
+  }
+  if tag == "Match" {
+    let me = e.kind["Match"]
+    for a in me.arms {
+      let cr = extract_cell_call_edges(a.body, cell_names, vs, "-?->")
+      for ed in cr.edges { edges.push(ed) }
+      for ed in extract_out_edges(a.body, vs, "-?->") { edges.push(ed) }
+    }
+    ret { var_source: vs, edges: }
+  }
+  let arrow = if edge_tag == "" { "->" } else { f"-{edge_tag}->" }
+  let cr = extract_cell_call_edges(e, cell_names, vs, arrow)
+  for ed in cr.edges { edges.push(ed) }
+  { var_source: vs, edges: }
+}
+
+fn collect_wire_edges(block: any, cell_names: map<str, bool>, var_source: map<str, str>, edge_tag: str) -> WireWalkRes {
+  let arrow = if edge_tag == "" { "->" } else { f"-{edge_tag}->" }
+  let mut vs = var_source
+  let mut edges: list<str> = []
+  for s in block.stmts {
+    let tag = keys(s)[0]
+    let v = s[tag]
+    if tag == "Let" {
+      let cr = extract_cell_call_edges(v.value, cell_names, vs, arrow)
+      for ed in cr.edges { edges.push(ed) }
+      if cr.callee != none { vs[v.name] = str(cr.callee) }
+    } else if tag == "Assign" {
+      let segs = v["path"] ?? []
+      for seg in segs {
+        if keys(seg)[0] == "Index" {
+          let ir = extract_cell_call_edges(seg["Index"], cell_names, vs, arrow)
+          for ed in ir.edges { edges.push(ed) }
+        }
+      }
+      let cr = extract_cell_call_edges(v.value, cell_names, vs, arrow)
+      for ed in cr.edges { edges.push(ed) }
+      if cr.callee != none && segs.len == 0 { vs[v.name] = str(cr.callee) }
+    } else if tag == "IndexAssign" {
+      let ir = extract_cell_call_edges(v.index, cell_names, vs, arrow)
+      for ed in ir.edges { edges.push(ed) }
+      let vr = extract_cell_call_edges(v.value, cell_names, vs, arrow)
+      for ed in vr.edges { edges.push(ed) }
+    } else if tag == "Push" {
+      let segs = v["path"] ?? []
+      for seg in segs {
+        if keys(seg)[0] == "Index" {
+          let ir = extract_cell_call_edges(seg["Index"], cell_names, vs, arrow)
+          for ed in ir.edges { edges.push(ed) }
+        }
+      }
+      let vr = extract_cell_call_edges(v.value, cell_names, vs, arrow)
+      for ed in vr.edges { edges.push(ed) }
+    } else if tag == "Ret" {
+      let cr = extract_cell_call_edges(v.value, cell_names, vs, arrow)
+      for ed in cr.edges { edges.push(ed) }
+      if cr.callee != none {
+        edges.push(f"{cr.callee}{arrow}out")
+      } else {
+        for ed in extract_out_edges(v.value, vs, arrow) { edges.push(ed) }
+      }
+    } else if tag == "For" || tag == "While" {
+      let br = collect_wire_edges(v.body, cell_names, vs, "*")
+      vs = br.var_source
+      for ed in br.edges { edges.push(ed) }
+    } else if tag == "Expr" {
+      let er = walk_wire_expr_for_branches(v, cell_names, vs, edge_tag)
+      vs = er.var_source
+      for ed in er.edges { edges.push(ed) }
+    }
+  }
+  if block.tail != none {
+    let cr = extract_cell_call_edges(block.tail, cell_names, vs, arrow)
+    for ed in cr.edges { edges.push(ed) }
+    if cr.callee != none {
+      edges.push(f"{cr.callee}{arrow}out")
+    } else {
+      for ed in extract_out_edges(block.tail, vs, arrow) { edges.push(ed) }
+    }
+  }
+  { var_source: vs, edges: }
+}
+
+fn ide_extract_map(idx: any) -> any {
+  let modules = idx.modules
+  let mod_keys = keys(modules)
+  let mut types_out: list<str> = []
+  let mut fns_out: list<str> = []
+  for mk in mod_keys {
+    let m = modules[mk]
+    for t in m.types {
+      types_out.push(f"{t.name}={display_compact_ty(t.ty)}")
+    }
+    for f in m.fns {
+      fns_out.push(str(f.name))
+    }
+  }
+
+  let mut cells_out: list<any> = []
+  for ck in keys(idx.canon_cells) {
+    let item = idx.canon_cells[ck]
+    let c = item.decl
+    let mut caps_list: list<str> = []
+    for pair in c.caps { caps_list.push(str(pair[0])) }
+    let mut in_parts: list<str> = []
+    for f in c.inputs { in_parts.push(f"{f.name}:{display_compact_ty(f.ty)}") }
+    let mut out_parts: list<str> = []
+    for f in c.outputs { out_parts.push(f"{f.name}:{display_compact_ty(f.ty)}") }
+    cells_out.push({
+      id: str(c.name),
+      file: short_file(str(item.file)),
+      line: get_line(c),
+      "cap": caps_list,
+      "in": txt.join(items: in_parts, sep: ","),
+      "out": txt.join(items: out_parts, sep: ",")
+    })
+  }
+
+  let entry_mod = modules[idx.entry]
+  if entry_mod != none {
+    if entry_mod.wires.len > 0 {
+      let w = entry_mod.wires[0]
+      let entry_wkey = canon_sym_key(str(idx.entry), str(w.name))
+      let mut visited_wires: map<str, bool> = {}
+      visited_wires[entry_wkey] = true
+      let mut queue: list<str> = [entry_wkey]
+      let mut edges: list<str> = []
+
+      while queue.len > 0 {
+        let wkey = queue.pop() ?? ""
+        let cw = idx.canon_wires[wkey]
+        if cw == none { continue }
+        let sc = idx.scopes[cw.file]
+        if sc == none { continue }
+        let mut callable_units: map<str, bool> = {}
+        for cn in keys(sc.cells) { callable_units[cn] = true }
+        for wn in keys(sc.wires) { callable_units[wn] = true }
+        let prefix = if wkey == entry_wkey { "in" } else { str(cw.decl.name) }
+        let mut var_source: map<str, str> = {}
+        for inp in cw.decl.inputs {
+          var_source[inp.name] = f"{prefix}.{inp.name}"
+        }
+        let before = edges.len
+        let walk_r = collect_wire_edges(cw.decl.body, callable_units, var_source, "")
+        for ed in walk_r.edges { edges.push(ed) }
+
+        let mut ei = before
+        while ei < edges.len {
+          let edge = edges[ei]
+          for other_local in keys(sc.wires) {
+            let other_wkey = str(sc.wires[other_local])
+            if !(visited_wires[other_wkey] ?? false) {
+              let hit_dot = txt.contains(text: edge, sub: f"->{other_local}.")
+              let hit_arr = txt.contains(text: edge, sub: f"->{other_local}->")
+              let hit_end = txt.ends_with(text: edge, suffix: f"->{other_local}")
+              if hit_dot || hit_arr || hit_end {
+                visited_wires[other_wkey] = true
+                queue.push(other_wkey)
+              }
+            }
+          }
+          ei = ei + 1
+        }
+      }
+      ret {
+        entry: str(w.name),
+        kind: "wire",
+        types: types_out,
+        fns: fns_out,
+        cells: cells_out,
+        edges:
+      }
+    }
+    if entry_mod.cells.len > 0 {
+      let c = entry_mod.cells[0]
+      ret {
+        entry: str(c.name),
+        kind: "cell",
+        types: types_out,
+        fns: fns_out,
+        cells: cells_out,
+        edges: [f"in->{c.name}->out"]
+      }
+    }
+  }
+
+  {
+    entry: "none",
+    kind: "empty",
+    types: types_out,
+    fns: fns_out,
+    cells: cells_out,
+    edges: []
+  }
+}
+
+// ---------------- Go-to-Definition (`dado def`) ----------------
+
+fn ide_find_defs(idx: any, symbol: str) -> any {
+  let modules = idx.modules
+  let mod_keys = keys(modules)
+  let mut defs: list<DefHit> = []
+
+  let dot_idx = txt.index_of(text: symbol, sub: ".")
+  if dot_idx >= 0 {
+    let unit = txt.slice(text: symbol, start: 0, end: dot_idx)
+    let field = txt.slice(text: symbol, start: dot_idx + 1)
+    for mk in mod_keys {
+      let m = modules[mk]
+      let f = str(m.file)
+      for t in m.types {
+        if t.name == unit {
+          if t.ty != none && t.ty != "Float" && t.ty != "Bool" && t.ty != "Path" && t.ty != "Any" {
+            let ks = keys(t.ty)
+            if ks.len > 0 && ks[0] == "TaggedEnum" {
+              for vr in t.ty["TaggedEnum"] {
+                if vr.name == field {
+                  let sig = if vr.payload != none {
+                    f"{t.name}.{vr.name}({display_compact_ty(vr.payload)})"
+                  } else {
+                    f"{t.name}.{vr.name}"
+                  }
+                  defs.push({ kind: "enum_variant", name: symbol, file: f, line: get_line(t), col: get_col(t), sig: })
+                }
+              }
+            }
+          }
+        }
+      }
+      for c in m.cells {
+        if c.name == unit {
+          for inp in c.inputs {
+            if inp.name == field {
+              defs.push({ kind: "cell_in", name: symbol, file: f, line: get_line(inp), col: get_col(inp), sig: f"{inp.name}: {display_compact_ty(inp.ty)}" })
+            }
+          }
+          for o in c.outputs {
+            if o.name == field {
+              defs.push({ kind: "cell_out", name: symbol, file: f, line: get_line(o), col: get_col(o), sig: f"{o.name}: {display_compact_ty(o.ty)}" })
+            }
+          }
+        }
+      }
+      for w in m.wires {
+        if w.name == unit {
+          for inp in w.inputs {
+            if inp.name == field {
+              defs.push({ kind: "wire_in", name: symbol, file: f, line: get_line(inp), col: get_col(inp), sig: f"{inp.name}: {display_compact_ty(inp.ty)}" })
+            }
+          }
+          for o in w.outputs {
+            if o.name == field {
+              defs.push({ kind: "wire_out", name: symbol, file: f, line: get_line(o), col: get_col(o), sig: f"{o.name}: {display_compact_ty(o.ty)}" })
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for mk in mod_keys {
+    let m = modules[mk]
+    let f = str(m.file)
+    for t in m.types {
+      if t.name == symbol {
+        defs.push({ kind: "type", name: str(t.name), file: f, line: get_line(t), col: get_col(t), sig: f"type {t.name} = {display_compact_ty(t.ty)}" })
+      }
+    }
+    for fun in m.fns {
+      if fun.name == symbol {
+        let mut ps: list<str> = []
+        for pair in fun.params {
+          ps.push(f"{pair[0]}:{display_compact_ty(pair[1])}")
+        }
+        defs.push({ kind: "fn", name: str(fun.name), file: f, line: get_line(fun), col: get_col(fun), sig: f"fn {fun.name}({txt.join(items: ps, sep: ",")})" })
+      }
+    }
+    for c in m.cells {
+      if c.name == symbol {
+        let mut ins: list<str> = []
+        for inp in c.inputs { ins.push(str(inp.name)) }
+        let mut outs: list<str> = []
+        for o in c.outputs { outs.push(str(o.name)) }
+        let in_s = txt.join(items: ins, sep: ",")
+        let out_s = txt.join(items: outs, sep: ",")
+        defs.push({ kind: "cell", name: str(c.name), file: f, line: get_line(c), col: get_col(c), sig: f"cell {c.name} in({{{in_s}}}) out({{{out_s}}})" })
+      }
+    }
+    for w in m.wires {
+      if w.name == symbol {
+        defs.push({ kind: "wire", name: str(w.name), file: f, line: get_line(w), col: get_col(w), sig: f"wire {w.name}" })
+      }
+    }
+  }
+
+  {
+    ok: defs.len > 0,
+    symbol:,
+    count: defs.len,
+    defs:
+  }
+}
+
+// ---------------- Find-All-References (`dado refs`) ----------------
+
+fn collect_type_refs(ty: any, sym: str, file: str, line: int, ctx: str) -> list<RefHit> {
+  if ty == none || ty == "Float" || ty == "Bool" || ty == "Path" || ty == "Any" { ret [] }
+  let ks = keys(ty)
+  if ks.len == 0 { ret [] }
+  let tag = ks[0]
+  let v = ty[tag]
+  if tag == "Named" {
+    if str(v) == sym {
+      ret [{ file:, line:, context: ctx, kind: "type_ref" }]
+    }
+    ret []
+  }
+  if tag == "List" || tag == "Optional" || tag == "Fallible" {
+    ret collect_type_refs(v, sym, file, line, ctx)
+  }
+  let mut res: list<RefHit> = []
+  if tag == "Map" {
+    for h in collect_type_refs(v[0], sym, file, line, ctx) { res.push(h) }
+    for h in collect_type_refs(v[1], sym, file, line, ctx) { res.push(h) }
+    ret res
+  }
+  if tag == "Record" {
+    for pair in v {
+      for h in collect_type_refs(pair[1], sym, file, line, ctx) { res.push(h) }
+    }
+    ret res
+  }
+  if tag == "TaggedEnum" {
+    for vr in v {
+      if vr.payload != none {
+        for h in collect_type_refs(vr.payload, sym, file, line, ctx) { res.push(h) }
+      }
+    }
+    ret res
+  }
+  []
+}
+
+fn collect_path_refs(segs: any, sym: str, flags: RefSearchFlags, shadowed: map<str, bool>, file: str, ctx: str) -> list<RefHit> {
+  let mut res: list<RefHit> = []
+  for seg in (segs ?? []) {
+    if keys(seg)[0] == "Index" {
+      for h in collect_expr_refs(seg["Index"], sym, flags, shadowed, file, ctx) { res.push(h) }
+    }
+  }
+  res
+}
+
+fn collect_block_refs(b: any, sym: str, flags: RefSearchFlags, outer_shadowed: map<str, bool>, file: str, ctx: str) -> list<RefHit> {
+  let mut shadowed = outer_shadowed
+  let mut res: list<RefHit> = []
+  for s in b.stmts {
+    let tag = keys(s)[0]
+    let v = s[tag]
+    if tag == "Let" {
+      if flags.types && v.ty != none {
+        for h in collect_type_refs(v.ty, sym, file, get_line(v), ctx) { res.push(h) }
+      }
+      for h in collect_expr_refs(v.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+      shadowed[str(v.name)] = true
+    } else if tag == "Assign" {
+      let nm = str(v.name)
+      if flags.callables && nm == sym && !(shadowed[nm] ?? false) {
+        res.push({ file:, line: get_line(v), context: ctx, kind: "ident_ref" })
+      }
+      for h in collect_path_refs(v["path"], sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+    } else if tag == "Push" {
+      let tg = str(v.target)
+      if flags.callables && tg == sym && !(shadowed[tg] ?? false) {
+        res.push({ file:, line: get_line(v), context: ctx, kind: "ident_ref" })
+      }
+      for h in collect_path_refs(v["path"], sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+    } else if tag == "Ret" {
+      for h in collect_expr_refs(v.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+    } else if tag == "IndexAssign" {
+      let tg = str(v.target)
+      if flags.callables && tg == sym && !(shadowed[tg] ?? false) {
+        res.push({ file:, line: get_line(v), context: ctx, kind: "ident_ref" })
+      }
+      for h in collect_expr_refs(v.index, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+    } else if tag == "For" {
+      for h in collect_expr_refs(v.iter, sym, flags, shadowed, file, ctx) { res.push(h) }
+      let mut inner = shadowed
+      inner[str(v.var)] = true
+      for h in collect_block_refs(v.body, sym, flags, inner, file, ctx) { res.push(h) }
+    } else if tag == "While" {
+      for h in collect_expr_refs(v.cond, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_block_refs(v.body, sym, flags, shadowed, file, ctx) { res.push(h) }
+    } else if tag == "Expr" {
+      for h in collect_expr_refs(v, sym, flags, shadowed, file, ctx) { res.push(h) }
+    }
+  }
+  if b.tail != none {
+    for h in collect_expr_refs(b.tail, sym, flags, shadowed, file, ctx) { res.push(h) }
+  }
+  res
+}
+
+fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str, bool>, file: str, ctx: str) -> list<RefHit> {
+  if e == none { ret [] }
+  let tag = expr_tag(e)
+  if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" { ret [] }
+  let v = e.kind[tag]
+  let ln = get_line(e)
+  let mut res: list<RefHit> = []
+
+  if tag == "Ident" {
+    let n = str(v)
+    if flags.callables && n == sym && !(shadowed[n] ?? false) {
+      res.push({ file:, line: ln, context: ctx, kind: "ident_ref" })
+    }
+    ret res
+  }
+  if tag == "Call" {
+    if flags.types && v.type_arg != none {
+      for h in collect_type_refs(v.type_arg, sym, file, ln, ctx) { res.push(h) }
+    }
+    let ctag = expr_tag(v.callee)
+    if ctag == "Ident" {
+      let n = str(v.callee.kind["Ident"])
+      if flags.callables && n == sym && !(shadowed[n] ?? false) {
+        res.push({ file:, line: ln, context: ctx, kind: "call" })
+      }
+    } else if ctag == "Field" && expr_tag(v.callee.kind["Field"].target) == "Ident" {
+      let n = str(v.callee.kind["Field"].target.kind["Ident"])
+      if flags.is_tagged_enum && n == sym && !(shadowed[n] ?? false) {
+        res.push({ file:, line: ln, context: ctx, kind: "type_ref" })
+      }
+    } else {
+      for h in collect_expr_refs(v.callee, sym, flags, shadowed, file, ctx) { res.push(h) }
+    }
+    for a in v.args {
+      for h in collect_expr_refs(a.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+    }
+    ret res
+  }
+  if tag == "FStr" {
+    for p in v {
+      if keys(p)[0] == "Expr" {
+        for h in collect_expr_refs(p["Expr"], sym, flags, shadowed, file, ctx) { res.push(h) }
+      }
+    }
+    ret res
+  }
+  if tag == "List" {
+    for x in v {
+      for h in collect_expr_refs(x, sym, flags, shadowed, file, ctx) { res.push(h) }
+    }
+    ret res
+  }
+  if tag == "Record" {
+    for entry in v {
+      let etag = keys(entry)[0]
+      if etag == "Field" {
+        for h in collect_expr_refs(entry["Field"][1], sym, flags, shadowed, file, ctx) { res.push(h) }
+      } else if etag == "Spread" {
+        for h in collect_expr_refs(entry["Spread"], sym, flags, shadowed, file, ctx) { res.push(h) }
+      }
+    }
+    ret res
+  }
+  if tag == "Unary" {
+    ret collect_expr_refs(v.expr, sym, flags, shadowed, file, ctx)
+  }
+  if tag == "Try" {
+    ret collect_expr_refs(v, sym, flags, shadowed, file, ctx)
+  }
+  if tag == "Binary" {
+    for h in collect_expr_refs(v.left, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.right, sym, flags, shadowed, file, ctx) { res.push(h) }
+    ret res
+  }
+  if tag == "Field" {
+    if expr_tag(v.target) == "Ident" {
+      let n = str(v.target.kind["Ident"])
+      if flags.is_tagged_enum && n == sym && !(shadowed[n] ?? false) {
+        res.push({ file:, line: ln, context: ctx, kind: "type_ref" })
+        ret res
+      }
+    }
+    ret collect_expr_refs(v.target, sym, flags, shadowed, file, ctx)
+  }
+  if tag == "Index" {
+    for h in collect_expr_refs(v.target, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.index, sym, flags, shadowed, file, ctx) { res.push(h) }
+    ret res
+  }
+  if tag == "Slice" {
+    for h in collect_expr_refs(v.target, sym, flags, shadowed, file, ctx) { res.push(h) }
+    if v.start != none {
+      for h in collect_expr_refs(v.start, sym, flags, shadowed, file, ctx) { res.push(h) }
+    }
+    if v.end != none {
+      for h in collect_expr_refs(v.end, sym, flags, shadowed, file, ctx) { res.push(h) }
+    }
+    ret res
+  }
+  if tag == "Pop" {
+    let tg = str(v.target)
+    if flags.callables && tg == sym && !(shadowed[tg] ?? false) {
+      res.push({ file:, line: ln, context: ctx, kind: "ident_ref" })
+    }
+    for h in collect_path_refs(v["path"], sym, flags, shadowed, file, ctx) { res.push(h) }
+    ret res
+  }
+  if tag == "Remove" {
+    let tg = str(v.target)
+    if flags.callables && tg == sym && !(shadowed[tg] ?? false) {
+      res.push({ file:, line: ln, context: ctx, kind: "ident_ref" })
+    }
+    for h in collect_path_refs(v["path"], sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.key, sym, flags, shadowed, file, ctx) { res.push(h) }
+    ret res
+  }
+  if tag == "ErrVal" {
+    for h in collect_expr_refs(v.code, sym, flags, shadowed, file, ctx) { res.push(h) }
+    if v.detail != none {
+      for h in collect_expr_refs(v.detail, sym, flags, shadowed, file, ctx) { res.push(h) }
+    }
+    ret res
+  }
+  if tag == "Lambda" {
+    let mut inner = shadowed
+    for p in v.params { inner[str(p)] = true }
+    ret collect_expr_refs(v.body, sym, flags, inner, file, ctx)
+  }
+  if tag == "If" {
+    for h in collect_expr_refs(v.cond, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_block_refs(v.then_block, sym, flags, shadowed, file, ctx) { res.push(h) }
+    if v.else_block != none {
+      for h in collect_block_refs(v.else_block, sym, flags, shadowed, file, ctx) { res.push(h) }
+    }
+    ret res
+  }
+  if tag == "Match" {
+    for h in collect_expr_refs(v.subject, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for a in v.arms {
+      let mut inner = shadowed
+      let p = a.pat
+      if p != "None" && p != "Wild" {
+        let pks = keys(p)
+        if pks.len > 0 {
+          let ptag = pks[0]
+          let pv = p[ptag]
+          if ptag == "Ok" || ptag == "Err" || ptag == "Some" {
+            inner[str(pv)] = true
+          } else if ptag == "Variant" {
+            if flags.types && str(pv.enum_name) == sym {
+              res.push({ file:, line: get_line(a), context: ctx, kind: "match_pat" })
+            }
+            if pv.bind != none && str(pv.bind) != "_" {
+              inner[str(pv.bind)] = true
+            }
+          }
+        }
+      }
+      for h in collect_expr_refs(a.body, sym, flags, inner, file, ctx) { res.push(h) }
+    }
+    ret res
+  }
+  if tag == "Block" {
+    ret collect_block_refs(v, sym, flags, shadowed, file, ctx)
+  }
+  []
+}
+
+fn ide_find_refs(idx: any, symbol: str) -> any {
+  let modules = idx.modules
+  let entry_sc = idx.scopes[idx.entry]
+  let target_type_key = if entry_sc != none { entry_sc.types[symbol] } else { none }
+  let target_callable_key = if entry_sc != none { scope_lookup_callable(entry_sc, symbol) } else { none }
+  let scoped_filter = target_type_key != none || target_callable_key != none
+
+  let mut hits: list<RefHit> = []
+  for mk in keys(modules) {
+    let m = modules[mk]
+    let f = str(m.file)
+    let sc = idx.scopes[mk]
+    let mod_type_key = if sc != none { sc.types[symbol] } else { none }
+    let mod_callable_key = if sc != none { scope_lookup_callable(sc, symbol) } else { none }
+
+    let match_t = target_type_key != none && mod_type_key == target_type_key
+    let match_c = target_callable_key != none && mod_callable_key == target_callable_key
+    if scoped_filter && !match_t && !match_c { continue }
+
+    let has_t = mod_type_key != none
+    let has_c = mod_callable_key != none
+    let search_types = if scoped_filter { match_t } else { has_t }
+    let search_callables = if scoped_filter { match_c } else { has_c }
+    let is_tagged_enum = search_types && mod_type_key != none && resolves_to_tagged_enum(str(mod_type_key), idx.canon_types)
+    let flags: RefSearchFlags = { types: search_types, callables: search_callables, is_tagged_enum: }
+
+    let mut u_idx = 0
+    while u_idx < m.uses.len {
+      let u = m.uses[u_idx]
+      let mut has_sym = false
+      for nm in u.names {
+        if nm == symbol { has_sym = true }
+      }
+      if has_sym {
+        let mut keep = true
+        if scoped_filter {
+          let tp = if sc != none && u_idx < sc.use_targets.len { sc.use_targets[u_idx] } else { none }
+          if tp != none {
+            let ck = canon_sym_key(str(tp), symbol)
+            keep = target_type_key == ck || target_callable_key == ck
+          } else {
+            keep = false
+          }
+        }
+        if keep {
+          hits.push({ file: f, line: get_line(u), context: "module", kind: "use_import" })
+        }
+      }
+      u_idx = u_idx + 1
+    }
+
+    if flags.types {
+      for t in m.types {
+        for h in collect_type_refs(t.ty, symbol, f, get_line(t), f"type:{t.name}") { hits.push(h) }
+      }
+    }
+
+    for fun in m.fns {
+      let ctx = f"fn:{fun.name}"
+      let mut shadowed: map<str, bool> = {}
+      for pair in fun.params {
+        shadowed[str(pair[0])] = true
+        if flags.types {
+          for h in collect_type_refs(pair[1], symbol, f, get_line(fun), ctx) { hits.push(h) }
+        }
+      }
+      if flags.types && fun.ret_ty != none {
+        for h in collect_type_refs(fun.ret_ty, symbol, f, get_line(fun), ctx) { hits.push(h) }
+      }
+      for h in collect_block_refs(fun.body, symbol, flags, shadowed, f, ctx) { hits.push(h) }
+    }
+
+    for c in m.cells {
+      let ctx = f"cell:{c.name}"
+      let mut shadowed: map<str, bool> = {}
+      for inp in c.inputs {
+        if flags.types {
+          for h in collect_type_refs(inp.ty, symbol, f, get_line(inp), ctx) { hits.push(h) }
+        }
+        if inp.default != none {
+          for h in collect_expr_refs(inp.default, symbol, flags, shadowed, f, ctx) { hits.push(h) }
+        }
+        shadowed[str(inp.name)] = true
+      }
+      if flags.types {
+        for o in c.outputs {
+          for h in collect_type_refs(o.ty, symbol, f, get_line(o), ctx) { hits.push(h) }
+        }
+      }
+      for h in collect_block_refs(c.run, symbol, flags, shadowed, f, ctx) { hits.push(h) }
+    }
+
+    for w in m.wires {
+      let ctx = f"wire:{w.name}"
+      let mut shadowed: map<str, bool> = {}
+      for inp in w.inputs {
+        if flags.types {
+          for h in collect_type_refs(inp.ty, symbol, f, get_line(inp), ctx) { hits.push(h) }
+        }
+        if inp.default != none {
+          for h in collect_expr_refs(inp.default, symbol, flags, shadowed, f, ctx) { hits.push(h) }
+        }
+        shadowed[str(inp.name)] = true
+      }
+      if flags.types {
+        for o in w.outputs {
+          for h in collect_type_refs(o.ty, symbol, f, get_line(o), ctx) { hits.push(h) }
+        }
+      }
+      for h in collect_block_refs(w.body, symbol, flags, shadowed, f, ctx) { hits.push(h) }
+    }
+  }
+
+  let total = hits.len
+  let truncated = if total > 50 { total - 50 } else { 0 }
+  let kept = if total > 50 { hits[0..50] } else { hits }
+  {
+    ok: true,
+    symbol:,
+    count: total,
+    truncated:,
+    refs: kept
+  }
+}
+
+// ---------------- Hover / Contract Introspection (`dado inspect`) ----------------
+
+fn mk_op_spec(
+  name: str,
+  req_cap: str?,
+  effect: str,
+  params: list<str>,
+  optional_params: list<str>,
+  pipe_param: str?,
+  fallible: bool,
+  sig: str
+) -> any {
+  {
+    ok: true,
+    kind: "cap_op",
+    name:,
+    "cap": req_cap,
+    effect:,
+    params:,
+    optional_params:,
+    pipe_param:,
+    fallible:,
+    sig:
+  }
+}
+
+fn lookup_std_op_spec(pack: str, op: str) -> any {
+  let full = f"{pack}.{op}"
+  if pack == "fs" {
+    if op == "find" { ret mk_op_spec(full, "fs.read", "read", ["dir", "glob"], ["exclude_dirs"], "dir", true, "fs.find(dir: path, glob: str, exclude_dirs?: list<str>) -> list<path>!") }
+    if op == "read" { ret mk_op_spec(full, "fs.read", "read", ["path"], [], "path", true, "fs.read(path: path) -> str!") }
+    if op == "exists" { ret mk_op_spec(full, "fs.read", "read", ["path"], [], "path", false, "fs.exists(path: path) -> bool") }
+    if op == "stat" { ret mk_op_spec(full, "fs.read", "read", ["path"], [], "path", true, "fs.stat(path: path) -> {size: int, is_dir: bool, exists: bool}!") }
+    if op == "write" { ret mk_op_spec(full, "fs.write", "write", ["path", "text"], [], none, true, "fs.write(path: path, text: str) -> {path: path, bytes: int}!") }
+    if op == "append" { ret mk_op_spec(full, "fs.write", "write", ["path", "text"], [], none, true, "fs.append(path: path, text: str) -> {path: path, bytes: int}!") }
+    if op == "mkdir" { ret mk_op_spec(full, "fs.write", "write", ["path"], [], "path", true, "fs.mkdir(path: path) -> bool!") }
+    if op == "move" { ret mk_op_spec(full, "fs.write", "write", ["from", "to"], [], none, true, "fs.move(from: path, to: path) -> bool!") }
+    if op == "del" { ret mk_op_spec(full, "fs.del", "destructive", ["path"], [], "path", true, "fs.del(path: path) -> bool!") }
+  }
+  if pack == "txt" {
+    if op == "contains" { ret mk_op_spec(full, none, "pure", ["text", "sub"], [], "text", false, "txt.contains(text: str, sub: str) -> bool") }
+    if op == "count" { ret mk_op_spec(full, none, "pure", ["text", "sub"], [], "text", false, "txt.count(text: str, sub: str) -> int") }
+    if op == "replace" { ret mk_op_spec(full, none, "pure", ["text", "from", "to"], [], "text", false, "txt.replace(text: str, from: str, to: str) -> str") }
+    if op == "split" { ret mk_op_spec(full, none, "pure", ["text", "sep"], [], "text", false, "txt.split(text: str, sep: str) -> list<str>") }
+    if op == "join" { ret mk_op_spec(full, none, "pure", ["items", "sep"], [], "items", false, "txt.join(items: list<str>, sep: str) -> str") }
+    if op == "trim" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.trim(text: str) -> str") }
+    if op == "lower" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.lower(text: str) -> str") }
+    if op == "upper" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.upper(text: str) -> str") }
+    if op == "lines" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.lines(text: str) -> list<str>") }
+    if op == "words" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.words(text: str) -> list<str>") }
+    if op == "starts_with" { ret mk_op_spec(full, none, "pure", ["text", "prefix"], [], "text", false, "txt.starts_with(text: str, prefix: str) -> bool") }
+    if op == "ends_with" { ret mk_op_spec(full, none, "pure", ["text", "suffix"], [], "text", false, "txt.ends_with(text: str, suffix: str) -> bool") }
+    if op == "regex_find" { ret mk_op_spec(full, none, "pure", ["text", "pattern"], [], "text", true, "txt.regex_find(text: str, pattern: str) -> list<str>!") }
+    if op == "regex_replace" { ret mk_op_spec(full, none, "pure", ["text", "pattern", "to"], [], "text", true, "txt.regex_replace(text: str, pattern: str, to: str) -> str!") }
+    if op == "chars" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.chars(text: str) -> list<str>") }
+    if op == "slice" { ret mk_op_spec(full, none, "pure", ["text", "start"], ["end"], "text", false, "txt.slice(text: str, start: int, end?: int) -> str") }
+    if op == "index_of" { ret mk_op_spec(full, none, "pure", ["text", "sub"], [], "text", false, "txt.index_of(text: str, sub: str) -> int") }
+    if op == "char_code" { ret mk_op_spec(full, none, "pure", ["ch"], [], "ch", false, "txt.char_code(ch: str) -> int") }
+    if op == "from_char_code" { ret mk_op_spec(full, none, "pure", ["code"], [], "code", true, "txt.from_char_code(code: int) -> str!") }
+  }
+  if pack == "data" {
+    if op == "from_json" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", true, "data.from_json<T>(text: str) -> T!") }
+    if op == "to_json" { ret mk_op_spec(full, none, "pure", ["value"], ["pretty"], "value", true, "data.to_json(value: any, pretty?: bool) -> str!") }
+    if op == "from_toml" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", true, "data.from_toml(text: str) -> any!") }
+    if op == "to_toml" { ret mk_op_spec(full, none, "pure", ["value"], [], "value", true, "data.to_toml(value: any) -> str!") }
+    if op == "from_csv" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", true, "data.from_csv(text: str) -> list<record>!") }
+    if op == "to_csv" { ret mk_op_spec(full, none, "pure", ["rows"], [], "rows", true, "data.to_csv(rows: list<record>) -> str!") }
+    if op == "hash" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "data.hash(text: str) -> str") }
+  }
+  if pack == "exec" && op == "run" {
+    ret mk_op_spec(full, "exec", "exec", ["bin", "args"], ["cwd", "timeout_ms", "env"], none, true, "exec.run(bin: str, args: list<str>, cwd?: path, timeout_ms?: int, env?: map<str,str>) -> {code: int, stdout: str, stderr: str}!")
+  }
+  if pack == "path" {
+    if op == "join" { ret mk_op_spec(full, none, "pure", ["base", "child"], [], "base", false, "path.join(base: path, child: str) -> path") }
+    if op == "dir" { ret mk_op_spec(full, none, "pure", ["path"], [], "path", false, "path.dir(path: path) -> path") }
+    if op == "name" { ret mk_op_spec(full, none, "pure", ["path"], [], "path", false, "path.name(path: path) -> str") }
+    if op == "stem" { ret mk_op_spec(full, none, "pure", ["path"], [], "path", false, "path.stem(path: path) -> str") }
+    if op == "ext" { ret mk_op_spec(full, none, "pure", ["path"], [], "path", false, "path.ext(path: path) -> str") }
+  }
+  if pack == "env" {
+    if op == "get" { ret mk_op_spec(full, "env.read", "read", ["name"], [], "name", false, "env.get(name: str) -> str?") }
+    if op == "cwd" { ret mk_op_spec(full, "env.read", "read", [], [], none, false, "env.cwd() -> path") }
+    if op == "os" { ret mk_op_spec(full, "env.read", "read", [], [], none, false, "env.os() -> str") }
+  }
+  if pack == "time" {
+    if op == "now" { ret mk_op_spec(full, "time", "read", [], [], none, false, "time.now() -> str") }
+    if op == "unix_ms" { ret mk_op_spec(full, "time", "read", [], [], none, false, "time.unix_ms() -> int") }
+  }
+  none
+}
+
+fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any) -> any {
+  // 1. Capability pack op (built-in or sidecar extra_packs)
+  let dot_idx = txt.index_of(text: symbol, sub: ".")
+  if dot_idx >= 0 {
+    let pack = txt.slice(text: symbol, start: 0, end: dot_idx)
+    let op = txt.slice(text: symbol, start: dot_idx + 1)
+    let std_hit = lookup_std_op_spec(pack, op)
+    if std_hit != none { ret std_hit }
+    if extra_packs != none && extra_packs[pack] != none {
+      let info = extra_packs[pack][op]
+      if info != none {
+        let eff = info["effect"] ?? (if info["pure"] ?? false { "pure" } else { "exec" })
+        let sig = info["sig"] ?? f"{pack}.{op}"
+        ret mk_op_spec(
+          symbol,
+          info["cap"],
+          str(eff),
+          info["params"] ?? [],
+          info["optional_params"] ?? [],
+          info["pipe_param"],
+          info["fallible"] ?? false,
+          str(sig)
+        )
+      }
+    }
+  }
+
+  // 2. Cell contract
+  if idx.flat_cells[symbol] != none {
+    let item = idx.flat_cells[symbol]
+    let c = item.decl
+    let mut inputs: list<any> = []
+    for f in c.inputs {
+      inputs.push({ name: str(f.name), "type": display_compact_ty(f.ty), has_default: f.default != none })
+    }
+    let mut outputs: list<any> = []
+    for f in c.outputs {
+      outputs.push({ name: str(f.name), "type": display_compact_ty(f.ty) })
+    }
+    let mut caps_list: list<str> = []
+    for pair in c.caps { caps_list.push(str(pair[0])) }
+    ret {
+      ok: true,
+      kind: "cell",
+      name: str(c.name),
+      file: str(item.file),
+      line: get_line(c),
+      caps: caps_list,
+      "in": inputs,
+      "out": outputs
+    }
+  }
+
+  // 3. Wire contract
+  if idx.flat_wires[symbol] != none {
+    let item = idx.flat_wires[symbol]
+    let w = item.decl
+    let mut inputs: list<any> = []
+    for f in w.inputs {
+      inputs.push({ name: str(f.name), "type": display_compact_ty(f.ty), has_default: f.default != none })
+    }
+    let mut outputs: list<any> = []
+    for f in w.outputs {
+      outputs.push({ name: str(f.name), "type": display_compact_ty(f.ty) })
+    }
+    ret {
+      ok: true,
+      kind: "wire",
+      name: str(w.name),
+      file: str(item.file),
+      line: get_line(w),
+      "in": inputs,
+      "out": outputs
+    }
+  }
+
+  // 4. Type definition
+  if idx.flat_types[symbol] != none {
+    let t = idx.flat_types[symbol]
+    ret {
+      ok: true,
+      kind: "type",
+      name: str(t.name),
+      file: str(t.file),
+      line: get_line(t),
+      def: display_compact_ty(t.ty)
+    }
+  }
+
+  // 5. Pure fn definition
+  if idx.flat_fns[symbol] != none {
+    let item = idx.flat_fns[symbol]
+    let f = item.decl
+    let mut ps: list<str> = []
+    for pair in f.params {
+      ps.push(f"{pair[0]}:{display_compact_ty(pair[1])}")
+    }
+    let ret_s = if f.ret_ty != none { display_compact_ty(f.ret_ty) } else { none }
+    ret {
+      ok: true,
+      kind: "fn",
+      name: str(f.name),
+      file: str(item.file),
+      line: get_line(f),
+      params: ps,
+      "ret": ret_s
+    }
+  }
+
+  {
+    ok: false,
+    code: "IDE_NOT_FOUND",
+    symbol:,
+    msg: f"symbol '{symbol}' not found in loaded program or capability registry"
+  }
+}
+
+cell query_code {
+  in  {
+    action: str,
+    symbol: str?,
+    entry: str,
+    modules: any,
+    module_deps: any?,
+    extra_packs: any?
+  }
+  out { result: any }
+  run {
+    let idx = build_program_index(entry, modules, module_deps)
+    let act = parse_ide_action(action, symbol)
+    let res: any = match act {
+      IdeAction.Map => ide_extract_map(idx),
+      IdeAction.Def(sym) => ide_find_defs(idx, sym),
+      IdeAction.Refs(sym) => ide_find_refs(idx, sym),
+      IdeAction.Inspect(sym) => ide_inspect_symbol(idx, sym, extra_packs),
+      IdeAction.Unknown(bad) => {
+        ok: false,
+        code: "IDE_ACTION",
+        msg: f"unknown ide_action '{bad}' (expected 'map', 'def', 'refs', 'inspect', 'rename', or 'swap')"
+      }
+    }
+    { result: res }
+  }
+}

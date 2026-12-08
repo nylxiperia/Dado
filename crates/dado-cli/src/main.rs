@@ -32,6 +32,7 @@ use std::sync::OnceLock;
 
 const EMBEDDED_BOOTSTRAP_AST_BIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.ast.bin"));
+const EMBEDDED_DADO_RT_H: &str = include_str!("runtime_c/dado_rt.h");
 const MAX_BOOTSTRAP_AST_BYTES: u64 = 64 * 1024 * 1024;
 
 static SELFHOST_PROGRAM: OnceLock<Result<Program, String>> = OnceLock::new();
@@ -511,6 +512,7 @@ fn invoke_selfhost_compiler(
     canon_pkg_roots: &BTreeMap<String, PathBuf>,
     want_ast: bool,
     want_formatted: bool,
+    want_c: bool,
     allow_repairs: bool,
 ) -> Result<SelfhostInvokeOutcome, String> {
     const VIRTUAL_AST_PATH: &str = "__dado_inproc_ast__.json";
@@ -526,6 +528,9 @@ fn invoke_selfhost_compiler(
     }
     inputs.insert("single_file".into(), Value::Bool(false));
     inputs.insert("format_out".into(), Value::Bool(want_formatted));
+    if want_c {
+        inputs.insert("emit_c".into(), Value::Bool(true));
+    }
     inputs.insert("allow_repairs".into(), Value::Bool(allow_repairs));
     inputs.insert("case_insensitive".into(), Value::Bool(cfg!(windows)));
     if pkg_roots_json.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
@@ -585,6 +590,7 @@ fn check_via_selfhost(file: &Path) -> Result<CheckOutcome, String> {
         &pkg_roots_json,
         &extra_packs_json,
         &canon_pkg_roots,
+        false,
         false,
         false,
         true,
@@ -673,6 +679,7 @@ struct LoadedProgram {
     prog: Program,
     effective_caps: Vec<String>,
     formatted_modules: Option<BTreeMap<PathBuf, String>>,
+    c_source: Option<String>,
 }
 
 fn extract_summary_caps(sh_out_json: &JsonValue) -> Vec<String> {
@@ -692,10 +699,18 @@ fn extract_summary_caps(sh_out_json: &JsonValue) -> Vec<String> {
 }
 
 fn load_ctx_and_prog(file: &Path) -> Result<LoadedProgram, String> {
-    load_ctx_and_prog_with_opts(file, false)
+    load_ctx_and_prog_ex(file, false, false)
 }
 
 fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<LoadedProgram, String> {
+    load_ctx_and_prog_ex(file, want_formatted, false)
+}
+
+fn load_ctx_and_prog_ex(
+    file: &Path,
+    want_formatted: bool,
+    want_c: bool,
+) -> Result<LoadedProgram, String> {
     let ctx = ProjectContext::discover_for_file(file)?;
     if !file.is_file() {
         let mut prog = Program::from_modules(file.to_path_buf(), BTreeMap::new());
@@ -710,6 +725,7 @@ fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<Load
             prog,
             effective_caps: Vec::new(),
             formatted_modules: None,
+            c_source: None,
         });
     }
 
@@ -725,6 +741,7 @@ fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<Load
         &canon_pkg_roots,
         true,
         want_formatted,
+        want_c,
         true,
     )? {
         SelfhostInvokeOutcome::Done { out_json, raw_ast } => (out_json, raw_ast),
@@ -736,6 +753,7 @@ fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<Load
                 prog,
                 effective_caps: Vec::new(),
                 formatted_modules: None,
+                c_source: None,
             });
         }
     };
@@ -751,6 +769,7 @@ fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<Load
             prog,
             effective_caps: Vec::new(),
             formatted_modules: None,
+            c_source: None,
         });
     }
 
@@ -770,6 +789,7 @@ fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<Load
                         prog,
                         effective_caps: Vec::new(),
                         formatted_modules: None,
+                        c_source: None,
                     });
                 }
                 let code = d.get("code").and_then(|v| v.as_str()).unwrap_or("SELFHOST");
@@ -797,6 +817,7 @@ fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<Load
                     prog,
                     effective_caps: Vec::new(),
                     formatted_modules: None,
+                    c_source: None,
                 });
             }
         }
@@ -813,6 +834,7 @@ fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<Load
             prog,
             effective_caps,
             formatted_modules: None,
+            c_source: None,
         });
     }
 
@@ -867,6 +889,7 @@ fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<Load
                 prog,
                 effective_caps,
                 formatted_modules: None,
+                c_source: None,
             });
         }
     }
@@ -887,11 +910,21 @@ fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<Load
         None
     };
 
+    let c_source = if want_c {
+        sh_out_json
+            .get("c_source")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
+
     Ok(LoadedProgram {
         ctx,
         prog,
         effective_caps,
         formatted_modules,
+        c_source,
     })
 }
 
@@ -1302,18 +1335,18 @@ fn run_standalone_bundle(payload: bundle::BundlePayload) -> ExitCode {
 fn print_usage() {
     let help = serde_json::json!({
         "sdk": "dado",
-        "version": "0.7.0",
+        "version": "0.8.0",
         "frontend": "selfhost",
         "architecture": {
             "lang": "dado-lang (pure 8-module microkernel: AST, bytecode compiler, Perceus Rc COW VM, dynamic ABI)",
-            "cli": "dado-cli (minimal built-in runtime, trace hook, sidecar protocol, @pkg manager, AST bundler)",
-            "selfhost": "selfhost/ (7-module self-hosted compiler, formatter & headless IDE embedded as precompiled bootstrap.ast.json.gz)"
+            "cli": "dado-cli (minimal built-in runtime, trace hook, sidecar protocol, @pkg manager, AST bundler, native C99 AOT driver)",
+            "selfhost": "selfhost/ (10-module self-hosted compiler, C99 AOT backend, formatter & headless IDE embedded as precompiled bootstrap.ast.json.gz)"
         },
         "commands": {
             "run": "dado run <file.dado> [--schema] [--profile] [--max-chars=N] [--arg val...]",
             "ast": "dado ast <file.dado> [--entry-only]",
             "run-ast": "dado run-ast <ast.json> [--schema] [--profile] [--max-chars=N] [--arg val...]",
-            "build": "dado build <file.dado> [-o <output_bin>]",
+            "build": "dado build <file.dado> [-o <output_bin>] [--native] [--emit-c <out.c>] [--cc <compiler>]",
             "bootstrap": "dado bootstrap [entry_file] [-o <out.ast.json.gz>]",
             "check": "dado check <file.dado>",
             "fix": "dado fix <file.dado>",
@@ -1667,14 +1700,91 @@ fn execute_loaded_program(
     }
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_exclusive_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    static DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cand = base.join(format!("{}_{}_{}_{}", prefix, pid, nanos, seq));
+        match std::fs::create_dir(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create temp build directory: {}", e)),
+        }
+    }
+    Err("cannot create unique temp build directory after 64 attempts".to_string())
+}
+
+#[cfg(windows)]
+fn compiler_is_msvc_target(compiler: &str) -> bool {
+    let out = match std::process::Command::new(compiler).arg("--version").output() {
+        Ok(o) => o,
+        Err(_) => return false,
+    };
+    let mut text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    text.push_str(&String::from_utf8_lossy(&out.stderr).to_lowercase());
+    text.contains("msvc") && !text.contains("gnu") && !text.contains("mingw")
+}
+
+fn detect_c_compiler(override_cc: Option<&str>) -> Result<String, String> {
+    if let Some(cc) = override_cc {
+        let ok = std::process::Command::new(cc)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Ok(cc.to_string());
+        }
+        return Err(format!(
+            "specified C compiler '{}' is not available or failed '--version'",
+            cc
+        ));
+    }
+    for cand in ["clang", "gcc", "cc"] {
+        let ok = std::process::Command::new(cand)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Ok(cand.to_string());
+        }
+    }
+    Err(
+        "no C99 compiler found (tried clang, gcc, cc); install clang or gcc, or pass --cc <compiler>"
+            .to_string(),
+    )
+}
+
 fn cmd_build(rest: &[String]) -> ExitCode {
     if rest.is_empty() {
-        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado build <file.dado> [-o <output_bin>]"}));
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "usage: dado build <file.dado> [-o <output_bin>] [--native] [--emit-c <out.c>] [--cc <compiler>]"}));
         return ExitCode::from(2);
     }
     let started = std::time::Instant::now();
     let entry_path = PathBuf::from(&rest[0]);
     let mut out_path: Option<PathBuf> = None;
+    let mut native_mode = false;
+    let mut emit_c_path: Option<PathBuf> = None;
+    let mut cc_override: Option<String> = None;
     let mut i = 1usize;
     while i < rest.len() {
         if rest[i] == "-o" || rest[i] == "--out" {
@@ -1690,6 +1800,34 @@ fn cmd_build(rest: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
             out_path = Some(PathBuf::from(v));
+        } else if rest[i] == "--native" {
+            native_mode = true;
+        } else if rest[i] == "--emit-c" {
+            if i + 1 >= rest.len() {
+                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--emit-c'"}));
+                return ExitCode::from(2);
+            }
+            i += 1;
+            emit_c_path = Some(PathBuf::from(&rest[i]));
+        } else if let Some(v) = rest[i].strip_prefix("--emit-c=") {
+            if v.is_empty() {
+                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--emit-c'"}));
+                return ExitCode::from(2);
+            }
+            emit_c_path = Some(PathBuf::from(v));
+        } else if rest[i] == "--cc" {
+            if i + 1 >= rest.len() {
+                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--cc'"}));
+                return ExitCode::from(2);
+            }
+            i += 1;
+            cc_override = Some(rest[i].clone());
+        } else if let Some(v) = rest[i].strip_prefix("--cc=") {
+            if v.is_empty() {
+                println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "missing value for '--cc'"}));
+                return ExitCode::from(2);
+            }
+            cc_override = Some(v.to_string());
         } else {
             println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown build flag '{}'", rest[i])}));
             return ExitCode::from(2);
@@ -1697,13 +1835,21 @@ fn cmd_build(rest: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let loaded = match load_ctx_and_prog(&entry_path) {
+    if cc_override.is_some() && !native_mode {
+        println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": "'--cc' can only be used together with '--native'"}));
+        return ExitCode::from(2);
+    }
+
+    let want_c = native_mode || emit_c_path.is_some();
+    let codegen_t0 = std::time::Instant::now();
+    let loaded = match load_ctx_and_prog_ex(&entry_path, false, want_c) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
             return ExitCode::from(1);
         }
     };
+    let codegen_ms = codegen_t0.elapsed().as_millis();
     let ctx = loaded.ctx;
     let prog = loaded.prog;
     if !prog.diags.is_empty() {
@@ -1741,6 +1887,169 @@ fn cmd_build(rest: &[String]) -> ExitCode {
         println!("{}", serde_json::json!({"ok": false, "code": "BLD002", "msg": "no entry cell or wire found to build"}));
         return ExitCode::from(1);
     };
+
+    if want_c {
+        let Some(c_body) = loaded.c_source else {
+            println!("{}", serde_json::json!({"ok": false, "code": "BLD003", "msg": "selfhost C99 backend did not produce C source"}));
+            return ExitCode::from(1);
+        };
+        let mut full_c = String::with_capacity(EMBEDDED_DADO_RT_H.len() + c_body.len() + 2);
+        full_c.push_str(EMBEDDED_DADO_RT_H);
+        full_c.push('\n');
+        full_c.push_str(&c_body);
+
+        if let Some(ref c_out) = emit_c_path {
+            if let Err(e) = atomic_write_file(c_out, full_c.as_bytes(), "emitc", false) {
+                println!("{}", serde_json::json!({"ok": false, "code": "BLD_IO", "msg": e}));
+                return ExitCode::from(1);
+            }
+            if !native_mode {
+                let mut resp = serde_json::json!({
+                    "ok": true,
+                    "op": "build",
+                    "mode": "emit-c",
+                    "frontend": "selfhost",
+                    "tool": sig.name,
+                    "kind": sig.kind,
+                    "c_output": c_out.display().to_string(),
+                    "modules": prog.modules.len(),
+                    "c_bytes": full_c.len(),
+                    "caps": loaded.effective_caps,
+                    "codegen_ms": codegen_ms,
+                    "build_ms": started.elapsed().as_millis()
+                });
+                if !prog.repairs.is_empty() {
+                    resp["repairs"] = serde_json::json!(compact_repairs(&prog.repairs));
+                }
+                println!("{}", resp);
+                return ExitCode::SUCCESS;
+            }
+        }
+
+        let compiler = match detect_c_compiler(cc_override.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                println!("{}", serde_json::json!({"ok": false, "code": "BLD003", "msg": e}));
+                return ExitCode::from(1);
+            }
+        };
+
+        let target_path = out_path.unwrap_or_else(|| {
+            let ext = if cfg!(windows) { ".exe" } else { "" };
+            PathBuf::from(format!("{}{}", sig.name, ext))
+        });
+        if let Some(parent) = target_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    println!("{}", serde_json::json!({"ok": false, "code": "BLD_IO", "msg": format!("cannot create output directory '{}': {}", parent.display(), e)}));
+                    return ExitCode::from(1);
+                }
+            }
+        }
+
+        let tmp_dir = match create_exclusive_temp_dir("dado_native") {
+            Ok(d) => d,
+            Err(e) => {
+                println!("{}", serde_json::json!({"ok": false, "code": "BLD_IO", "msg": e}));
+                return ExitCode::from(1);
+            }
+        };
+        let _guard = TempDirGuard(tmp_dir.clone());
+        let tmp_c = tmp_dir.join("prog.c");
+        if let Err(e) = std::fs::write(&tmp_c, full_c.as_bytes()) {
+            println!("{}", serde_json::json!({"ok": false, "code": "BLD_IO", "msg": format!("cannot write temp C source: {}", e)}));
+            return ExitCode::from(1);
+        }
+        let tmp_bin = tmp_dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
+
+        let cc_t0 = std::time::Instant::now();
+        let mut cmd = std::process::Command::new(&compiler);
+        cmd.args([
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-function",
+            "-Wno-unused-parameter",
+            "-o",
+        ]);
+        cmd.arg(&tmp_bin);
+        cmd.arg(&tmp_c);
+        #[cfg(windows)]
+        {
+            if compiler_is_msvc_target(&compiler) {
+                cmd.arg("-Wl,/STACK:16777216");
+            } else {
+                cmd.arg("-Wl,--stack,16777216");
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            cmd.arg("-lm");
+        }
+        let cc_out = match cmd.output() {
+            Ok(o) => o,
+            Err(e) => {
+                println!("{}", serde_json::json!({"ok": false, "code": "BLD003", "msg": format!("failed to invoke C compiler '{}': {}", compiler, e)}));
+                return ExitCode::from(1);
+            }
+        };
+        let cc_ms = cc_t0.elapsed().as_millis();
+        if !cc_out.status.success() {
+            let stderr_s = String::from_utf8_lossy(&cc_out.stderr).to_string();
+            let stdout_s = String::from_utf8_lossy(&cc_out.stdout).to_string();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "code": "BLD004",
+                    "compiler": compiler,
+                    "msg": "C compiler failed to build native binary",
+                    "stderr": stderr_s,
+                    "stdout": stdout_s
+                })
+            );
+            return ExitCode::from(1);
+        }
+
+        let bin_bytes = match std::fs::read(&tmp_bin) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("{}", serde_json::json!({"ok": false, "code": "BLD_IO", "msg": format!("cannot read compiled native binary: {}", e)}));
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(e) = atomic_write_file(&target_path, &bin_bytes, "native", true) {
+            println!("{}", serde_json::json!({"ok": false, "code": "BLD_IO", "msg": e}));
+            return ExitCode::from(1);
+        }
+
+        let size_bytes = bin_bytes.len() as u64;
+        let mut resp = serde_json::json!({
+            "ok": true,
+            "op": "build",
+            "mode": "native",
+            "frontend": "selfhost",
+            "compiler": compiler,
+            "tool": sig.name,
+            "kind": sig.kind,
+            "output": target_path.display().to_string(),
+            "modules": prog.modules.len(),
+            "size_bytes": size_bytes,
+            "caps": loaded.effective_caps,
+            "codegen_ms": codegen_ms,
+            "cc_ms": cc_ms,
+            "build_ms": started.elapsed().as_millis()
+        });
+        if let Some(ref c_out) = emit_c_path {
+            resp["c_output"] = serde_json::json!(c_out.display().to_string());
+        }
+        if !prog.repairs.is_empty() {
+            resp["repairs"] = serde_json::json!(compact_repairs(&prog.repairs));
+        }
+        println!("{}", resp);
+        return ExitCode::SUCCESS;
+    }
 
     let target_path = out_path.unwrap_or_else(|| {
         let ext = if cfg!(windows) { ".exe" } else { "" };
@@ -2051,6 +2360,7 @@ fn cmd_bootstrap(rest: &[String]) -> ExitCode {
         true,
         false,
         false,
+        false,
     ) {
         Ok(SelfhostInvokeOutcome::Done { out_json, raw_ast }) => (out_json, raw_ast),
         Ok(SelfhostInvokeOutcome::PkgContainmentDenied(msg)) => {
@@ -2099,6 +2409,7 @@ fn cmd_bootstrap(rest: &[String]) -> ExitCode {
         &extra_packs_json,
         &canon_pkg_roots,
         true,
+        false,
         false,
         false,
     ) {
@@ -2154,6 +2465,7 @@ fn cmd_bootstrap(rest: &[String]) -> ExitCode {
             &extra_packs_json,
             &canon_pkg_roots,
             true,
+            false,
             false,
             false,
         ) {

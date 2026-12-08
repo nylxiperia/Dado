@@ -1,0 +1,1129 @@
+// Self-hosted Headless Agent IDE — Semantic Refactoring & Cell Hot-Swap (written 100% in Dado!)
+// Pure zero-cap AST rewrite computation for `refactor rename` and `refactor swap`.
+
+use "./index.dado" {
+  RenameFlags,
+  RenameOut,
+  RefactorOutcome,
+  expr_tag,
+  display_compact_ty,
+  scope_lookup_callable,
+  resolves_to_tagged_enum,
+  build_program_index
+}
+
+type RefactorAction = enum(
+  | Rename({ from: str, to: str, apply: bool })
+  | Swap({ wire: str, old_cell: str, new_cell: str, use_path: str?, apply: bool, new_cell_mod: any? })
+  | Unknown(str)
+)
+
+fn parse_refactor_action(action: str, ide_req: any?, new_cell_mod: any?) -> RefactorAction {
+  let req: any = ide_req ?? {}
+  if action == "rename" {
+    let from = if req["from"] != none { str(req["from"]) } else { "" }
+    let to = if req["to"] != none { str(req["to"]) } else { "" }
+    let apply: bool = req["apply"] ?? false
+    ret RefactorAction.Rename({ from:, to:, apply: })
+  }
+  if action == "swap" {
+    let wire_nm = if req["wire"] != none { str(req["wire"]) } else { "" }
+    let old_c = if req["old_cell"] != none { str(req["old_cell"]) } else { "" }
+    let new_c = if req["new_cell"] != none { str(req["new_cell"]) } else { "" }
+    let up: str? = if req["use_path"] != none { str(req["use_path"]) } else { none }
+    let apply: bool = req["apply"] ?? false
+    ret RefactorAction.Swap({ wire: wire_nm, old_cell: old_c, new_cell: new_c, use_path: up, apply:, new_cell_mod: })
+  }
+  RefactorAction.Unknown(action)
+}
+
+fn is_refactor_keyword(s: str) -> bool {
+  match s {
+    "type" => true,
+    "fn" => true,
+    "in" => true,
+    "use" => true,
+    "let" => true,
+    "mut" => true,
+    "if" => true,
+    "else" => true,
+    "match" => true,
+    "for" => true,
+    "while" => true,
+    "break" => true,
+    "continue" => true,
+    "ret" => true,
+    "err" => true,
+    "true" => true,
+    "false" => true,
+    "none" => true,
+    _ => false
+  }
+}
+
+fn is_valid_ident(s: str) -> bool {
+  if s.len == 0 || is_refactor_keyword(s) { ret false }
+  let chs = txt.chars(s)
+  let mut i = 0
+  while i < chs.len {
+    let code = txt.char_code(chs[i])
+    let is_alpha = (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95
+    let is_digit = code >= 48 && code <= 57
+    if i == 0 {
+      if !is_alpha { ret false }
+    } else {
+      if !is_alpha && !is_digit { ret false }
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn is_optional_ty(ty: any) -> bool {
+  if ty == none || ty == "Float" || ty == "Bool" || ty == "Path" || ty == "Any" { ret false }
+  let ks = keys(ty)
+  ks.len > 0 && ks[0] == "Optional"
+}
+
+fn rename_in_type(ty: any, old: str, new: str) -> RenameOut {
+  if ty == none || ty == "Float" || ty == "Bool" || ty == "Path" || ty == "Any" {
+    ret { node: ty, count: 0 }
+  }
+  let ks = keys(ty)
+  if ks.len == 0 { ret { node: ty, count: 0 } }
+  let tag = ks[0]
+  let v = ty[tag]
+  if tag == "Named" {
+    if str(v) == old {
+      ret { node: { Named: new }, count: 1 }
+    }
+    ret { node: ty, count: 0 }
+  }
+  if tag == "List" {
+    let r = rename_in_type(v, old, new)
+    ret { node: { List: r.node }, count: r.count }
+  }
+  if tag == "Optional" {
+    let r = rename_in_type(v, old, new)
+    ret { node: { Optional: r.node }, count: r.count }
+  }
+  if tag == "Fallible" {
+    let r = rename_in_type(v, old, new)
+    ret { node: { Fallible: r.node }, count: r.count }
+  }
+  if tag == "Map" {
+    let rk = rename_in_type(v[0], old, new)
+    let rv = rename_in_type(v[1], old, new)
+    ret { node: { Map: [rk.node, rv.node] }, count: rk.count + rv.count }
+  }
+  if tag == "Record" {
+    let mut fs: list<any> = []
+    let mut total = 0
+    for pair in v {
+      let rt = rename_in_type(pair[1], old, new)
+      fs.push([pair[0], rt.node])
+      total = total + rt.count
+    }
+    ret { node: { Record: fs }, count: total }
+  }
+  if tag == "TaggedEnum" {
+    let mut vs: list<any> = []
+    let mut total = 0
+    for vr in v {
+      if vr.payload != none {
+        let rp = rename_in_type(vr.payload, old, new)
+        vs.push({ ...vr, payload: rp.node })
+        total = total + rp.count
+      } else {
+        vs.push(vr)
+      }
+    }
+    ret { node: { TaggedEnum: vs }, count: total }
+  }
+  { node: ty, count: 0 }
+}
+
+fn rename_in_path(segs: any, old: str, new: str, flags: RenameFlags, shadowed: map<str, bool>) -> RenameOut {
+  if segs == none { ret { node: [], count: 0 } }
+  let mut out_segs: list<any> = []
+  let mut total = 0
+  for seg in segs {
+    if keys(seg)[0] == "Index" {
+      let r = rename_in_expr(seg["Index"], old, new, flags, shadowed)
+      out_segs.push({ Index: r.node })
+      total = total + r.count
+    } else {
+      out_segs.push(seg)
+    }
+  }
+  { node: out_segs, count: total }
+}
+
+fn rename_in_block(b: any, old: str, new: str, flags: RenameFlags, outer_shadowed: map<str, bool>) -> RenameOut {
+  let mut shadowed = outer_shadowed
+  let mut total = 0
+  let mut out_stmts: list<any> = []
+  for s in b.stmts {
+    let tag = keys(s)[0]
+    let v = s[tag]
+    if tag == "Let" {
+      let mut ty_out = v.ty
+      if flags.types && v.ty != none {
+        let rt = rename_in_type(v.ty, old, new)
+        ty_out = rt.node
+        total = total + rt.count
+      }
+      let rv = rename_in_expr(v.value, old, new, flags, shadowed)
+      total = total + rv.count
+      shadowed[str(v.name)] = true
+      out_stmts.push({ Let: { ...v, ty: ty_out, value: rv.node } })
+    } else if tag == "Assign" {
+      let mut nm = str(v.name)
+      if flags.callables && nm == old && !(shadowed[nm] ?? false) {
+        nm = new
+        total = total + 1
+      }
+      let rp = rename_in_path(v["path"], old, new, flags, shadowed)
+      total = total + rp.count
+      let rv = rename_in_expr(v.value, old, new, flags, shadowed)
+      total = total + rv.count
+      out_stmts.push({ Assign: { ...v, name: nm, "path": rp.node, value: rv.node } })
+    } else if tag == "Push" {
+      let mut tg = str(v.target)
+      if flags.callables && tg == old && !(shadowed[tg] ?? false) {
+        tg = new
+        total = total + 1
+      }
+      let rp = rename_in_path(v["path"], old, new, flags, shadowed)
+      total = total + rp.count
+      let rv = rename_in_expr(v.value, old, new, flags, shadowed)
+      total = total + rv.count
+      out_stmts.push({ Push: { ...v, target: tg, "path": rp.node, value: rv.node } })
+    } else if tag == "Ret" {
+      let rv = rename_in_expr(v.value, old, new, flags, shadowed)
+      total = total + rv.count
+      out_stmts.push({ Ret: { ...v, value: rv.node } })
+    } else if tag == "IndexAssign" {
+      let mut tg = str(v.target)
+      if flags.callables && tg == old && !(shadowed[tg] ?? false) {
+        tg = new
+        total = total + 1
+      }
+      let ri = rename_in_expr(v.index, old, new, flags, shadowed)
+      total = total + ri.count
+      let rv = rename_in_expr(v.value, old, new, flags, shadowed)
+      total = total + rv.count
+      out_stmts.push({ IndexAssign: { ...v, target: tg, index: ri.node, value: rv.node } })
+    } else if tag == "For" {
+      let ri = rename_in_expr(v.iter, old, new, flags, shadowed)
+      total = total + ri.count
+      let mut inner = shadowed
+      inner[str(v.var)] = true
+      let rb = rename_in_block(v.body, old, new, flags, inner)
+      total = total + rb.count
+      out_stmts.push({ For: { ...v, iter: ri.node, body: rb.node } })
+    } else if tag == "While" {
+      let rc = rename_in_expr(v.cond, old, new, flags, shadowed)
+      total = total + rc.count
+      let rb = rename_in_block(v.body, old, new, flags, shadowed)
+      total = total + rb.count
+      out_stmts.push({ While: { ...v, cond: rc.node, body: rb.node } })
+    } else if tag == "Expr" {
+      let re = rename_in_expr(v, old, new, flags, shadowed)
+      total = total + re.count
+      out_stmts.push({ Expr: re.node })
+    } else {
+      out_stmts.push(s)
+    }
+  }
+  let mut tail_out = b.tail
+  if b.tail != none {
+    let rt = rename_in_expr(b.tail, old, new, flags, shadowed)
+    tail_out = rt.node
+    total = total + rt.count
+  }
+  { node: { ...b, stmts: out_stmts, tail: tail_out }, count: total }
+}
+
+fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<str, bool>) -> RenameOut {
+  if e == none { ret { node: e, count: 0 } }
+  let tag = expr_tag(e)
+  if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Ident" {
+    ret { node: e, count: 0 }
+  }
+  let v = e.kind[tag]
+  if tag == "Call" {
+    let mut total = 0
+    let mut ta_out = v.type_arg
+    if flags.types && v.type_arg != none {
+      let rt = rename_in_type(v.type_arg, old, new)
+      ta_out = rt.node
+      total = total + rt.count
+    }
+    let mut callee_out = v.callee
+    if expr_tag(v.callee) == "Ident" {
+      let n = str(v.callee.kind["Ident"])
+      if flags.callables && n == old && !(shadowed[n] ?? false) {
+        callee_out = { ...v.callee, kind: { Ident: new } }
+        total = total + 1
+      }
+    } else {
+      let rc = rename_in_expr(v.callee, old, new, flags, shadowed)
+      callee_out = rc.node
+      total = total + rc.count
+    }
+    let mut args_out: list<any> = []
+    for a in v.args {
+      let ra = rename_in_expr(a.value, old, new, flags, shadowed)
+      total = total + ra.count
+      args_out.push({ ...a, value: ra.node })
+    }
+    ret { node: { ...e, kind: { Call: { callee: callee_out, type_arg: ta_out, args: args_out } } }, count: total }
+  }
+  if tag == "FStr" {
+    let mut parts_out: list<any> = []
+    let mut total = 0
+    for p in v {
+      if keys(p)[0] == "Expr" {
+        let rp = rename_in_expr(p["Expr"], old, new, flags, shadowed)
+        parts_out.push({ Expr: rp.node })
+        total = total + rp.count
+      } else {
+        parts_out.push(p)
+      }
+    }
+    ret { node: { ...e, kind: { FStr: parts_out } }, count: total }
+  }
+  if tag == "List" {
+    let mut xs_out: list<any> = []
+    let mut total = 0
+    for x in v {
+      let rx = rename_in_expr(x, old, new, flags, shadowed)
+      xs_out.push(rx.node)
+      total = total + rx.count
+    }
+    ret { node: { ...e, kind: { List: xs_out } }, count: total }
+  }
+  if tag == "Record" {
+    let mut fs_out: list<any> = []
+    let mut total = 0
+    for entry in v {
+      let etag = keys(entry)[0]
+      if etag == "Field" {
+        let pair = entry["Field"]
+        let rv = rename_in_expr(pair[1], old, new, flags, shadowed)
+        fs_out.push({ Field: [pair[0], rv.node] })
+        total = total + rv.count
+      } else if etag == "Spread" {
+        let rv = rename_in_expr(entry["Spread"], old, new, flags, shadowed)
+        fs_out.push({ Spread: rv.node })
+        total = total + rv.count
+      } else {
+        fs_out.push(entry)
+      }
+    }
+    ret { node: { ...e, kind: { Record: fs_out } }, count: total }
+  }
+  if tag == "Unary" {
+    let rx = rename_in_expr(v.expr, old, new, flags, shadowed)
+    ret { node: { ...e, kind: { Unary: { ...v, expr: rx.node } } }, count: rx.count }
+  }
+  if tag == "Try" {
+    let rx = rename_in_expr(v, old, new, flags, shadowed)
+    ret { node: { ...e, kind: { Try: rx.node } }, count: rx.count }
+  }
+  if tag == "Binary" {
+    let rl = rename_in_expr(v.left, old, new, flags, shadowed)
+    let rr = rename_in_expr(v.right, old, new, flags, shadowed)
+    ret { node: { ...e, kind: { Binary: { ...v, left: rl.node, right: rr.node } } }, count: rl.count + rr.count }
+  }
+  if tag == "Field" {
+    if expr_tag(v.target) == "Ident" {
+      let n = str(v.target.kind["Ident"])
+      if flags.tagged_enum && n == old && !(shadowed[n] ?? false) {
+        let nt = { ...v.target, kind: { Ident: new } }
+        ret { node: { ...e, kind: { Field: { ...v, target: nt } } }, count: 1 }
+      }
+    }
+    let rt = rename_in_expr(v.target, old, new, flags, shadowed)
+    ret { node: { ...e, kind: { Field: { ...v, target: rt.node } } }, count: rt.count }
+  }
+  if tag == "Index" {
+    let rt = rename_in_expr(v.target, old, new, flags, shadowed)
+    let ri = rename_in_expr(v.index, old, new, flags, shadowed)
+    ret { node: { ...e, kind: { Index: { target: rt.node, index: ri.node } } }, count: rt.count + ri.count }
+  }
+  if tag == "Slice" {
+    let rt = rename_in_expr(v.target, old, new, flags, shadowed)
+    let mut total = rt.count
+    let mut st_out = v.start
+    if v.start != none {
+      let rs = rename_in_expr(v.start, old, new, flags, shadowed)
+      st_out = rs.node
+      total = total + rs.count
+    }
+    let mut en_out = v.end
+    if v.end != none {
+      let re = rename_in_expr(v.end, old, new, flags, shadowed)
+      en_out = re.node
+      total = total + re.count
+    }
+    ret { node: { ...e, kind: { Slice: { target: rt.node, start: st_out, end: en_out } } }, count: total }
+  }
+  if tag == "Remove" {
+    let mut total = 0
+    let mut tg = str(v.target)
+    if flags.callables && tg == old && !(shadowed[tg] ?? false) {
+      tg = new
+      total = total + 1
+    }
+    let rp = rename_in_path(v["path"], old, new, flags, shadowed)
+    total = total + rp.count
+    let rk = rename_in_expr(v.key, old, new, flags, shadowed)
+    total = total + rk.count
+    ret { node: { ...e, kind: { Remove: { target: tg, "path": rp.node, key: rk.node } } }, count: total }
+  }
+  if tag == "Pop" {
+    let mut total = 0
+    let mut tg = str(v.target)
+    if flags.callables && tg == old && !(shadowed[tg] ?? false) {
+      tg = new
+      total = total + 1
+    }
+    let rp = rename_in_path(v["path"], old, new, flags, shadowed)
+    total = total + rp.count
+    ret { node: { ...e, kind: { Pop: { target: tg, "path": rp.node } } }, count: total }
+  }
+  if tag == "ErrVal" {
+    let rc = rename_in_expr(v.code, old, new, flags, shadowed)
+    let mut total = rc.count
+    let mut det_out = v.detail
+    if v.detail != none {
+      let rd = rename_in_expr(v.detail, old, new, flags, shadowed)
+      det_out = rd.node
+      total = total + rd.count
+    }
+    ret { node: { ...e, kind: { ErrVal: { code: rc.node, detail: det_out } } }, count: total }
+  }
+  if tag == "Lambda" {
+    let mut inner = shadowed
+    for p in v.params { inner[str(p)] = true }
+    let rb = rename_in_expr(v.body, old, new, flags, inner)
+    ret { node: { ...e, kind: { Lambda: { ...v, body: rb.node } } }, count: rb.count }
+  }
+  if tag == "If" {
+    let rc = rename_in_expr(v.cond, old, new, flags, shadowed)
+    let rt = rename_in_block(v.then_block, old, new, flags, shadowed)
+    let mut total = rc.count + rt.count
+    let mut eb_out = v.else_block
+    if v.else_block != none {
+      let re = rename_in_block(v.else_block, old, new, flags, shadowed)
+      eb_out = re.node
+      total = total + re.count
+    }
+    ret { node: { ...e, kind: { If: { cond: rc.node, then_block: rt.node, else_block: eb_out } } }, count: total }
+  }
+  if tag == "Match" {
+    let rs = rename_in_expr(v.subject, old, new, flags, shadowed)
+    let mut total = rs.count
+    let mut arms_out: list<any> = []
+    for a in v.arms {
+      let mut inner = shadowed
+      let mut pat_out = a.pat
+      if a.pat != "None" && a.pat != "Wild" {
+        let pks = keys(a.pat)
+        if pks.len > 0 {
+          let ptag = pks[0]
+          let pv = a.pat[ptag]
+          if ptag == "Ok" || ptag == "Err" || ptag == "Some" {
+            inner[str(pv)] = true
+          } else if ptag == "Variant" {
+            if flags.types && str(pv.enum_name) == old {
+              pat_out = { Variant: { ...pv, enum_name: new } }
+              total = total + 1
+            }
+            if pv.bind != none && str(pv.bind) != "_" {
+              inner[str(pv.bind)] = true
+            }
+          }
+        }
+      }
+      let rb = rename_in_expr(a.body, old, new, flags, inner)
+      total = total + rb.count
+      arms_out.push({ ...a, pat: pat_out, body: rb.node })
+    }
+    ret { node: { ...e, kind: { Match: { subject: rs.node, arms: arms_out } } }, count: total }
+  }
+  if tag == "Block" {
+    let rb = rename_in_block(v, old, new, flags, shadowed)
+    ret { node: { ...e, kind: { Block: rb.node } }, count: rb.count }
+  }
+  { node: e, count: 0 }
+}
+
+fn path_calls_symbol(segs: any, sym: str) -> bool {
+  for seg in (segs ?? []) {
+    if keys(seg)[0] == "Index" {
+      if expr_calls_symbol(seg["Index"], sym) { ret true }
+    }
+  }
+  false
+}
+
+fn block_calls_symbol(b: any, sym: str) -> bool {
+  for s in b.stmts {
+    let tag = keys(s)[0]
+    let v = s[tag]
+    if tag == "Let" || tag == "Ret" {
+      if expr_calls_symbol(v.value, sym) { ret true }
+    } else if tag == "Expr" {
+      if expr_calls_symbol(v, sym) { ret true }
+    } else if tag == "Assign" || tag == "Push" {
+      if path_calls_symbol(v["path"], sym) || expr_calls_symbol(v.value, sym) { ret true }
+    } else if tag == "IndexAssign" {
+      if expr_calls_symbol(v.index, sym) || expr_calls_symbol(v.value, sym) { ret true }
+    } else if tag == "For" {
+      if expr_calls_symbol(v.iter, sym) || block_calls_symbol(v.body, sym) { ret true }
+    } else if tag == "While" {
+      if expr_calls_symbol(v.cond, sym) || block_calls_symbol(v.body, sym) { ret true }
+    }
+  }
+  if b.tail != none {
+    if expr_calls_symbol(b.tail, sym) { ret true }
+  }
+  false
+}
+
+fn expr_calls_symbol(e: any, sym: str) -> bool {
+  if e == none { ret false }
+  let tag = expr_tag(e)
+  if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Ident" {
+    ret false
+  }
+  let v = e.kind[tag]
+  if tag == "Call" {
+    if expr_tag(v.callee) == "Ident" && str(v.callee.kind["Ident"]) == sym { ret true }
+    if expr_calls_symbol(v.callee, sym) { ret true }
+    for a in v.args {
+      if expr_calls_symbol(a.value, sym) { ret true }
+    }
+    ret false
+  }
+  if tag == "Try" { ret expr_calls_symbol(v, sym) }
+  if tag == "Unary" { ret expr_calls_symbol(v.expr, sym) }
+  if tag == "Field" { ret expr_calls_symbol(v.target, sym) }
+  if tag == "Binary" { ret expr_calls_symbol(v.left, sym) || expr_calls_symbol(v.right, sym) }
+  if tag == "Index" { ret expr_calls_symbol(v.target, sym) || expr_calls_symbol(v.index, sym) }
+  if tag == "Slice" {
+    if expr_calls_symbol(v.target, sym) { ret true }
+    if v.start != none && expr_calls_symbol(v.start, sym) { ret true }
+    if v.end != none && expr_calls_symbol(v.end, sym) { ret true }
+    ret false
+  }
+  if tag == "Remove" { ret path_calls_symbol(v["path"], sym) || expr_calls_symbol(v.key, sym) }
+  if tag == "Pop" { ret path_calls_symbol(v["path"], sym) }
+  if tag == "FStr" {
+    for p in v {
+      if keys(p)[0] == "Expr" && expr_calls_symbol(p["Expr"], sym) { ret true }
+    }
+    ret false
+  }
+  if tag == "List" {
+    for x in v {
+      if expr_calls_symbol(x, sym) { ret true }
+    }
+    ret false
+  }
+  if tag == "Record" {
+    for entry in v {
+      let etag = keys(entry)[0]
+      if etag == "Field" {
+        if expr_calls_symbol(entry["Field"][1], sym) { ret true }
+      } else if etag == "Spread" {
+        if expr_calls_symbol(entry["Spread"], sym) { ret true }
+      }
+    }
+    ret false
+  }
+  if tag == "Lambda" { ret expr_calls_symbol(v.body, sym) }
+  if tag == "If" {
+    if expr_calls_symbol(v.cond, sym) || block_calls_symbol(v.then_block, sym) { ret true }
+    if v.else_block != none && block_calls_symbol(v.else_block, sym) { ret true }
+    ret false
+  }
+  if tag == "Match" {
+    if expr_calls_symbol(v.subject, sym) { ret true }
+    for a in v.arms {
+      if expr_calls_symbol(a.body, sym) { ret true }
+    }
+    ret false
+  }
+  if tag == "Block" { ret block_calls_symbol(v, sym) }
+  false
+}
+
+fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutcome {
+  if !is_valid_ident(new) {
+    ret {
+      result: {
+        ok: false,
+        code: "REF001",
+        msg: f"invalid or reserved target identifier '{new}'"
+      },
+      updated_modules: none
+    }
+  }
+
+  // 1. Resolve canonical target(s): prioritize entry scope; fallback to unique symbol across modules.
+  let entry_sc = idx.scopes[idx.entry]
+  let mut target_type_key: str? = if entry_sc != none { entry_sc.types[old] } else { none }
+  let mut target_callable_key: str? = if entry_sc != none { scope_lookup_callable(entry_sc, old) } else { none }
+
+  if target_type_key == none && target_callable_key == none {
+    let mut type_hits: list<str> = []
+    for k in keys(idx.canon_types) {
+      if idx.canon_types[k].name == old { type_hits.push(k) }
+    }
+    let mut callable_hits: list<str> = []
+    for k in keys(idx.canon_fns) {
+      if idx.canon_fns[k].decl.name == old { callable_hits.push(k) }
+    }
+    for k in keys(idx.canon_cells) {
+      if idx.canon_cells[k].decl.name == old { callable_hits.push(k) }
+    }
+    for k in keys(idx.canon_wires) {
+      if idx.canon_wires[k].decl.name == old { callable_hits.push(k) }
+    }
+    if type_hits.len > 1 || callable_hits.len > 1 {
+      ret {
+        result: {
+          ok: false,
+          code: "REF004",
+          msg: f"symbol '{old}' is defined privately in multiple modules; pass the declaring file"
+        },
+        updated_modules: none
+      }
+    }
+    if type_hits.len == 1 { target_type_key = type_hits[0] }
+    if callable_hits.len == 1 { target_callable_key = callable_hits[0] }
+  }
+
+  if target_type_key == none && target_callable_key == none {
+    ret {
+      result: {
+        ok: false,
+        code: "REF002",
+        msg: f"top-level symbol '{old}' not found"
+      },
+      updated_modules: none
+    }
+  }
+
+  let mut type_decl_mod: str? = none
+  if target_type_key != none {
+    let tk = str(target_type_key)
+    if idx.canon_types[tk] != none {
+      type_decl_mod = str(idx.canon_types[tk].file)
+    }
+  }
+  let mut callable_decl_mod: str? = none
+  if target_callable_key != none {
+    let ck = str(target_callable_key)
+    if idx.canon_fns[ck] != none {
+      callable_decl_mod = str(idx.canon_fns[ck].file)
+    } else if idx.canon_cells[ck] != none {
+      callable_decl_mod = str(idx.canon_cells[ck].file)
+    } else if idx.canon_wires[ck] != none {
+      callable_decl_mod = str(idx.canon_wires[ck].file)
+    }
+  }
+
+  // 2. Determine affected modules and check collisions ONLY in modules where target is visible.
+  let mut affected: map<str, any> = {}
+  for mk in keys(idx.scopes) {
+    let sc = idx.scopes[mk]
+    let sees_type = target_type_key != none && sc.types[old] == target_type_key
+    let sees_callable = target_callable_key != none && scope_lookup_callable(sc, old) == target_callable_key
+    if sees_type || sees_callable {
+      if sc.types[new] != none || scope_lookup_callable(sc, new) != none {
+        ret {
+          result: {
+            ok: false,
+            code: "REF003",
+            msg: f"target symbol '{new}' already exists in '{mk}'"
+          },
+          updated_modules: none
+        }
+      }
+      affected[mk] = { sees_type:, sees_callable: }
+    }
+  }
+
+  let is_tagged_enum = target_type_key != none && resolves_to_tagged_enum(str(target_type_key), idx.canon_types)
+  let mut files_out: list<any> = []
+  let mut updated_mods: map<str, any> = {}
+
+  for mk in keys(idx.modules) {
+    let aff = affected[mk]
+    if aff == none { continue }
+    let sees_type: bool = aff.sees_type
+    let sees_callable: bool = aff.sees_callable
+    let flags: RenameFlags = { types: sees_type, tagged_enum: sees_type && is_tagged_enum, callables: sees_callable }
+    let is_type_decl_mod = type_decl_mod == mk
+    let is_callable_decl_mod = callable_decl_mod == mk
+    let sc = idx.scopes[mk]
+    let m = idx.modules[mk]
+    let mut count = 0
+
+    let mut out_uses: list<any> = []
+    let mut u_idx = 0
+    while u_idx < m.uses.len {
+      let u = m.uses[u_idx]
+      let tp = if sc != none && u_idx < sc.use_targets.len { sc.use_targets[u_idx] } else { none }
+      let matches_use = tp != none && ((sees_type && type_decl_mod == tp) || (sees_callable && callable_decl_mod == tp))
+      if matches_use {
+        let mut new_names: list<str> = []
+        for n in u.names {
+          if n == old {
+            new_names.push(new)
+            count = count + 1
+          } else {
+            new_names.push(str(n))
+          }
+        }
+        out_uses.push({ ...u, names: new_names })
+      } else {
+        out_uses.push(u)
+      }
+      u_idx = u_idx + 1
+    }
+
+    let mut out_types: list<any> = []
+    for t in m.types {
+      let mut tname = str(t.name)
+      if flags.types && is_type_decl_mod && tname == old {
+        tname = new
+        count = count + 1
+      }
+      let mut tty = t.ty
+      if flags.types {
+        let rt = rename_in_type(t.ty, old, new)
+        tty = rt.node
+        count = count + rt.count
+      }
+      out_types.push({ ...t, name: tname, ty: tty })
+    }
+
+    let mut out_fns: list<any> = []
+    for f in m.fns {
+      let mut fname = str(f.name)
+      if flags.callables && is_callable_decl_mod && fname == old {
+        fname = new
+        count = count + 1
+      }
+      let mut shadowed: map<str, bool> = {}
+      let mut out_params: list<any> = []
+      for pair in f.params {
+        let pname = str(pair[0])
+        shadowed[pname] = true
+        if flags.types {
+          let rp = rename_in_type(pair[1], old, new)
+          count = count + rp.count
+          out_params.push([pname, rp.node])
+        } else {
+          out_params.push(pair)
+        }
+      }
+      let mut ret_out = f.ret_ty
+      if flags.types && f.ret_ty != none {
+        let rr = rename_in_type(f.ret_ty, old, new)
+        ret_out = rr.node
+        count = count + rr.count
+      }
+      let rb = rename_in_block(f.body, old, new, flags, shadowed)
+      count = count + rb.count
+      out_fns.push({ ...f, name: fname, params: out_params, ret_ty: ret_out, body: rb.node })
+    }
+
+    let mut out_cells: list<any> = []
+    for c in m.cells {
+      let mut cname = str(c.name)
+      if flags.callables && is_callable_decl_mod && cname == old {
+        cname = new
+        count = count + 1
+      }
+      let mut shadowed: map<str, bool> = {}
+      let mut out_ins: list<any> = []
+      for inp in c.inputs {
+        let mut ity = inp.ty
+        if flags.types {
+          let rt = rename_in_type(inp.ty, old, new)
+          ity = rt.node
+          count = count + rt.count
+        }
+        let mut idef = inp.default
+        if inp.default != none {
+          let rd = rename_in_expr(inp.default, old, new, flags, shadowed)
+          idef = rd.node
+          count = count + rd.count
+        }
+        shadowed[str(inp.name)] = true
+        out_ins.push({ ...inp, ty: ity, default: idef })
+      }
+      let mut out_outs: list<any> = []
+      for o in c.outputs {
+        if flags.types {
+          let rt = rename_in_type(o.ty, old, new)
+          count = count + rt.count
+          out_outs.push({ ...o, ty: rt.node })
+        } else {
+          out_outs.push(o)
+        }
+      }
+      let rr = rename_in_block(c.run, old, new, flags, shadowed)
+      count = count + rr.count
+      out_cells.push({ ...c, name: cname, inputs: out_ins, outputs: out_outs, run: rr.node })
+    }
+
+    let mut out_wires: list<any> = []
+    for w in m.wires {
+      let mut wname = str(w.name)
+      if flags.callables && is_callable_decl_mod && wname == old {
+        wname = new
+        count = count + 1
+      }
+      let mut shadowed: map<str, bool> = {}
+      let mut out_ins: list<any> = []
+      for inp in w.inputs {
+        let mut ity = inp.ty
+        if flags.types {
+          let rt = rename_in_type(inp.ty, old, new)
+          ity = rt.node
+          count = count + rt.count
+        }
+        let mut idef = inp.default
+        if inp.default != none {
+          let rd = rename_in_expr(inp.default, old, new, flags, shadowed)
+          idef = rd.node
+          count = count + rd.count
+        }
+        shadowed[str(inp.name)] = true
+        out_ins.push({ ...inp, ty: ity, default: idef })
+      }
+      let mut out_outs: list<any> = []
+      for o in w.outputs {
+        if flags.types {
+          let rt = rename_in_type(o.ty, old, new)
+          count = count + rt.count
+          out_outs.push({ ...o, ty: rt.node })
+        } else {
+          out_outs.push(o)
+        }
+      }
+      let rb = rename_in_block(w.body, old, new, flags, shadowed)
+      count = count + rb.count
+      out_wires.push({ ...w, name: wname, inputs: out_ins, outputs: out_outs, body: rb.node })
+    }
+
+    if count > 0 {
+      updated_mods[mk] = { ...m, uses: out_uses, types: out_types, fns: out_fns, cells: out_cells, wires: out_wires }
+      files_out.push({ file: mk, edits: count })
+    }
+  }
+
+  {
+    result: {
+      ok: true,
+      op: "rename",
+      mode: if apply { "apply" } else { "preview" },
+      from: old,
+      to: new,
+      files: files_out
+    },
+    updated_modules: updated_mods
+  }
+}
+
+fn ide_swap_cell(
+  idx: any,
+  wire_name: str,
+  old_cell: str,
+  new_cell: str,
+  use_path: str?,
+  apply: bool,
+  new_cell_mod: any?
+) -> RefactorOutcome {
+  // 1. Resolve wire (entry scope -> unique across modules -> flat fallback)
+  let entry_sc = idx.scopes[idx.entry]
+  let mut wire_key: str? = if entry_sc != none { entry_sc.wires[wire_name] } else { none }
+  if wire_key == none {
+    let mut hits: list<str> = []
+    for k in keys(idx.canon_wires) {
+      if idx.canon_wires[k].decl.name == wire_name { hits.push(k) }
+    }
+    if hits.len == 1 { wire_key = hits[0] }
+  }
+  let mut wire_path: str? = none
+  if wire_key != none && idx.canon_wires[str(wire_key)] != none {
+    wire_path = str(idx.canon_wires[str(wire_key)].file)
+  } else if idx.flat_wires[wire_name] != none {
+    wire_path = str(idx.flat_wires[wire_name].file)
+  }
+  if wire_path == none {
+    ret {
+      result: { ok: false, code: "SWP001", msg: f"wire '{wire_name}' not found" },
+      updated_modules: none
+    }
+  }
+  let wp = str(wire_path)
+
+  // 2. Resolve old_cell strictly in wire's module scope
+  let wire_sc = idx.scopes[wp]
+  let old_ck = if wire_sc != none { wire_sc.cells[old_cell] } else { none }
+  let old_item = if old_ck != none { idx.canon_cells[str(old_ck)] } else { none }
+  if old_item == none {
+    ret {
+      result: { ok: false, code: "SWP002", msg: f"old cell '{old_cell}' not found" },
+      updated_modules: none
+    }
+  }
+  let old_decl = old_item.decl
+
+  // 3. Resolve new_cell strictly from new_cell_mod (when use_path given) or wire_sc (when omitted)
+  let mut new_decl: any = none
+  if use_path != none {
+    let rel = str(use_path)
+    if new_cell_mod == none {
+      ret {
+        result: { ok: false, code: "SWP_DIAG", msg: f"replacement module '{rel}' could not be loaded" },
+        updated_modules: none
+      }
+    }
+    let ncm: any = new_cell_mod ?? {}
+    if !(ncm.ok ?? false) {
+      if ncm["diagnostics"] != none {
+        ret {
+          result: {
+            ok: false,
+            code: "SWP_DIAG",
+            msg: str(ncm.msg),
+            diagnostics: ncm["diagnostics"]
+          },
+          updated_modules: none
+        }
+      }
+      ret {
+        result: { ok: false, code: "SWP_DIAG", msg: str(ncm.msg) },
+        updated_modules: none
+      }
+    }
+    let repl_mod = ncm.module
+    for c in repl_mod.cells {
+      if c.name == new_cell {
+        new_decl = c
+        break
+      }
+    }
+    if new_decl == none {
+      ret {
+        result: { ok: false, code: "SWP003", msg: f"replacement cell '{new_cell}' not found in '{rel}'" },
+        updated_modules: none
+      }
+    }
+  } else {
+    let new_ck = if wire_sc != none { wire_sc.cells[new_cell] } else { none }
+    let new_item = if new_ck != none { idx.canon_cells[str(new_ck)] } else { none }
+    if new_item == none {
+      ret {
+        result: { ok: false, code: "SWP003", msg: f"replacement cell '{new_cell}' not loaded; pass --use-path <path>" },
+        updated_modules: none
+      }
+    }
+    new_decl = new_item.decl
+  }
+
+  // 4. Full Lego slot compatibility check: input types + default preservation + output types!
+  let mut old_in_map: map<str, any> = {}
+  for f in old_decl.inputs {
+    old_in_map[str(f.name)] = { ty: display_compact_ty(f.ty), has_def: f.default != none }
+  }
+  let mut new_out_map: map<str, str> = {}
+  for f in new_decl.outputs {
+    new_out_map[str(f.name)] = display_compact_ty(f.ty)
+  }
+
+  let mut incompatibilities: list<str> = []
+  for new_in in new_decl.inputs {
+    let in_name = str(new_in.name)
+    let new_ty = display_compact_ty(new_in.ty)
+    let old_entry = old_in_map[in_name]
+    if old_entry != none {
+      let old_ty = str(old_entry.ty)
+      let old_has_def: bool = old_entry.has_def
+      if old_ty != new_ty {
+        incompatibilities.push(f"input slot '{in_name}' type mismatch: old={old_ty}, new={new_ty}")
+      }
+      if old_has_def && new_in.default == none && !is_optional_ty(new_in.ty) {
+        incompatibilities.push(f"input slot '{in_name}' dropped default value required by callers")
+      }
+    } else {
+      if new_in.default == none && !is_optional_ty(new_in.ty) {
+        incompatibilities.push(f"new cell requires extra input '{in_name}'")
+      }
+    }
+  }
+  for old_out in old_decl.outputs {
+    let out_name = str(old_out.name)
+    let old_ty = display_compact_ty(old_out.ty)
+    let nty = new_out_map[out_name]
+    if nty == none {
+      incompatibilities.push(f"new cell missing output slot '{out_name}'")
+    } else if str(nty) != old_ty {
+      incompatibilities.push(f"output slot '{out_name}' type mismatch: old={old_ty}, new={nty}")
+    }
+  }
+
+  if incompatibilities.len > 0 {
+    ret {
+      result: {
+        ok: false,
+        code: "SWP_INCOMPAT",
+        wire: wire_name,
+        old_cell:,
+        new_cell:,
+        incompatibilities:
+      },
+      updated_modules: none
+    }
+  }
+
+  // 5. Rewrite target wire's module AST (preserving sibling imports & sibling wires!)
+  let m = idx.modules[wp]
+  let mut call_edits = 0
+  let mut updated_mods: map<str, any> = {}
+
+  if m != none {
+    let mut old_used_elsewhere = false
+    for w in m.wires {
+      if w.name != wire_name && block_calls_symbol(w.body, old_cell) {
+        old_used_elsewhere = true
+      }
+    }
+
+    let mut out_uses: list<any> = []
+    for u in m.uses { out_uses.push(u) }
+
+    if use_path != none {
+      let rel = str(use_path)
+      let mut in_place_rewritten = false
+      if !old_used_elsewhere {
+        let mut ui = 0
+        while ui < out_uses.len {
+          let u = out_uses[ui]
+          if u.names.len == 1 && u.names[0] == old_cell {
+            out_uses[ui] = { ...u, "path": rel, names: [new_cell] }
+            in_place_rewritten = true
+            break
+          }
+          let mut has_old = false
+          for n in u.names {
+            if n == old_cell { has_old = true }
+          }
+          if has_old {
+            let mut kept: list<str> = []
+            for n in u.names {
+              if n != old_cell { kept.push(str(n)) }
+            }
+            out_uses[ui] = { ...u, names: kept }
+            break
+          }
+          ui = ui + 1
+        }
+      }
+      if !in_place_rewritten {
+        let mut found_existing = false
+        let mut ui = 0
+        while ui < out_uses.len {
+          let u = out_uses[ui]
+          if u.path == rel {
+            found_existing = true
+            let mut already = false
+            for n in u.names {
+              if n == new_cell { already = true }
+            }
+            if !already {
+              let mut nms: list<str> = []
+              for n in u.names { nms.push(str(n)) }
+              nms.push(new_cell)
+              out_uses[ui] = { ...u, names: nms }
+            }
+            break
+          }
+          ui = ui + 1
+        }
+        if !found_existing {
+          out_uses.push({ "path": rel, names: [new_cell], span: { offset: 0, len: 0, line: 0, col: 0 } })
+        }
+      }
+    }
+
+    let swap_flags: RenameFlags = { types: false, tagged_enum: false, callables: true }
+    let mut out_wires: list<any> = []
+    for w in m.wires {
+      if w.name == wire_name {
+        let mut shadowed: map<str, bool> = {}
+        for inp in w.inputs { shadowed[str(inp.name)] = true }
+        let rb = rename_in_block(w.body, old_cell, new_cell, swap_flags, shadowed)
+        call_edits = call_edits + rb.count
+        out_wires.push({ ...w, body: rb.node })
+      } else {
+        out_wires.push(w)
+      }
+    }
+    updated_mods[wp] = { ...m, uses: out_uses, wires: out_wires }
+  }
+
+  {
+    result: {
+      ok: true,
+      op: "swap",
+      mode: if apply { "apply" } else { "preview" },
+      wire: wire_name,
+      old_cell:,
+      new_cell:,
+      slot_compatible: true,
+      call_edits:,
+      file: wp
+    },
+    updated_modules: updated_mods
+  }
+}
+
+cell refactor_code {
+  in  {
+    action: str,
+    entry: str,
+    modules: any,
+    module_deps: any?,
+    ide_req: any?,
+    new_cell_mod: any?
+  }
+  out { result: any, updated_modules: any? }
+  run {
+    let idx = build_program_index(entry, modules, module_deps)
+    let act = parse_refactor_action(action, ide_req, new_cell_mod)
+    let out: RefactorOutcome = match act {
+      RefactorAction.Rename(r) => ide_rename_symbol(idx, r.from, r.to, r.apply),
+      RefactorAction.Swap(s) => ide_swap_cell(idx, s.wire, s.old_cell, s.new_cell, s.use_path, s.apply, s.new_cell_mod),
+      RefactorAction.Unknown(bad) => {
+        result: {
+          ok: false,
+          code: "IDE_ACTION",
+          msg: f"unknown ide_action '{bad}' (expected 'map', 'def', 'refs', 'inspect', 'rename', or 'swap')"
+        },
+        updated_modules: none
+      }
+    }
+    { result: out.result, updated_modules: out.updated_modules }
+  }
+}
