@@ -1,0 +1,1383 @@
+type SymEntry = { name: str, kind: str, sig: str, start_line: int, end_line: int, line_count: int }
+type RefHit = { line: int, text: str }
+type ReplaceOut = { ok: bool, changed: bool, old_lines: int, new_lines: int, text: str, msg: str }
+type BraceScan = { delta: int, opens: int, closes: int, in_block_comment: bool }
+type LexScan = { delta: int, opens: int, closes: int, in_block_comment: bool, raw_hashes: int }
+type SliceOut = { ok: bool, entry: SymEntry?, code: str, msg: str }
+type SplitLines = { lines: list<str>, eol: str, has_trailing_nl: bool }
+type OpenSym = { out_idx: int, base_depth: int, saw_open: bool, mode: str, paren_depth: int, cancel_on_semi: bool, close_on_semi: bool, is_c_fn: bool }
+
+fn is_ascii_alpha(b: int) -> bool {
+  ((b >= 65) && (b <= 90)) || ((b >= 97) && (b <= 122))
+}
+
+fn is_ascii_digit(b: int) -> bool {
+  (b >= 48) && (b <= 57)
+}
+
+fn is_ident_start_byte(b: int) -> bool {
+  is_ascii_alpha(b) || (b == 95)
+}
+
+fn is_ident_byte(b: int) -> bool {
+  (is_ascii_alpha(b) || is_ascii_digit(b)) || (b == 95)
+}
+
+fn is_ws_byte(b: int) -> bool {
+  ((b == 32) || (b == 9)) || (b == 13)
+}
+
+fn detect_lang(file_path: str) -> str {
+  let low = txt.lower(txt.trim(file_path))
+  if txt.ends_with(text: low, suffix: ".dado") {
+    ret "dado"
+  }
+  if txt.ends_with(text: low, suffix: ".rs") {
+    ret "rust"
+  }
+  if txt.ends_with(text: low, suffix: ".c") || txt.ends_with(text: low, suffix: ".h") {
+    ret "c"
+  }
+  "generic"
+}
+
+fn split_lines_exact(src: str) -> SplitLines {
+  let eol = if txt.contains(text: src, sub: "\r\n") {
+    "\r\n"
+  } else {
+    "\n"
+  }
+  let norm = if eol == "\r\n" {
+    txt.replace(text: src, from: "\r\n", to: "\n")
+  } else {
+    src
+  }
+  if norm.len == 0 {
+    ret { lines: [], eol: eol, has_trailing_nl: false }
+  }
+  let has_nl = txt.ends_with(text: norm, suffix: "\n")
+  if has_nl {
+    let body = txt.slice(text: norm, start: 0, end: norm.len - 1)
+    if body.len == 0 {
+      ret { lines: [""], eol: eol, has_trailing_nl: true }
+    }
+    ret { lines: txt.split(text: body, sep: "\n"), eol: eol, has_trailing_nl: true }
+  }
+  { lines: txt.split(text: norm, sep: "\n"), eol: eol, has_trailing_nl: false }
+}
+
+fn count_lines(src: str) -> int {
+  let sp = split_lines_exact(src)
+  sp.lines.len
+}
+
+fn count_indent(line: str) -> int {
+  let bs = bytes.from_str(line)
+  let mut i = 0
+  while (i < bs.len) && ((bs[i] == 32) || (bs[i] == 9)) {
+    i = i + 1
+  }
+  i
+}
+
+fn scan_line_lex(line: str, in_block_comment: bool, raw_hashes: int, allow_multiline_raw: bool) -> LexScan {
+  if raw_hashes >= 0 {
+    if (raw_hashes == 0) && !txt.contains(text: line, sub: "\"") {
+      ret { delta: 0, opens: 0, closes: 0, in_block_comment: false, raw_hashes: 0 }
+    }
+    if (raw_hashes == 1) && !txt.contains(text: line, sub: "\"#") {
+      ret { delta: 0, opens: 0, closes: 0, in_block_comment: false, raw_hashes: 1 }
+    }
+    if (raw_hashes == 2) && !txt.contains(text: line, sub: "\"##") {
+      ret { delta: 0, opens: 0, closes: 0, in_block_comment: false, raw_hashes: 2 }
+    }
+  } else {
+    if in_block_comment {
+      if !txt.contains(text: line, sub: "*/") {
+        ret { delta: 0, opens: 0, closes: 0, in_block_comment: true, raw_hashes: -1 }
+      }
+    } else {
+      let has_open = txt.contains(text: line, sub: "{")
+      let has_close = txt.contains(text: line, sub: "}")
+      let has_bc = txt.contains(text: line, sub: "/*")
+      let may_raw = allow_multiline_raw && (txt.contains(text: line, sub: "r\"") || txt.contains(text: line, sub: "r#"))
+      if ((!has_open && !has_close) && !has_bc) && !may_raw {
+        ret { delta: 0, opens: 0, closes: 0, in_block_comment: false, raw_hashes: -1 }
+      }
+      if (((!has_bc && !may_raw) && !txt.contains(text: line, sub: "//")) && !txt.contains(text: line, sub: "\"")) && !txt.contains(text: line, sub: "'") {
+        let opens = if has_open {
+          txt.count(text: line, sub: "{")
+        } else {
+          0
+        }
+        let closes = if has_close {
+          txt.count(text: line, sub: "}")
+        } else {
+          0
+        }
+        ret { delta: opens - closes, opens: opens, closes: closes, in_block_comment: false, raw_hashes: -1 }
+      }
+    }
+  }
+  let bs = bytes.from_str(line)
+  let n = bs.len
+  let mut i = 0
+  let mut opens = 0
+  let mut closes = 0
+  let mut bc = in_block_comment
+  let mut rh = raw_hashes
+  while i < n {
+    if rh >= 0 {
+      if bs[i] == 34 {
+        let mut k = 0
+        while ((k < rh) && (((i + 1) + k) < n)) && (bs[(i + 1) + k] == 35) {
+          k = k + 1
+        }
+        if k == rh {
+          i = (i + 1) + rh
+          rh = -1
+          continue
+        }
+      }
+      i = i + 1
+      continue
+    }
+    if bc {
+      if ((bs[i] == 42) && ((i + 1) < n)) && (bs[i + 1] == 47) {
+        bc = false
+        i = i + 2
+      } else {
+        i = i + 1
+      }
+      continue
+    }
+    let c = bs[i]
+    if ((c == 47) && ((i + 1) < n)) && (bs[i + 1] == 47) {
+      break
+    }
+    if ((c == 47) && ((i + 1) < n)) && (bs[i + 1] == 42) {
+      bc = true
+      i = i + 2
+      continue
+    }
+    if c == 114 {
+      let mut prev_ok = (i == 0) || !is_ident_byte(bs[i - 1])
+      if !prev_ok && (bs[i - 1] == 98) {
+        prev_ok = (i == 1) || !is_ident_byte(bs[i - 2])
+      }
+      if prev_ok {
+        let mut h = 0
+        while (((i + 1) + h) < n) && (bs[(i + 1) + h] == 35) {
+          h = h + 1
+        }
+        if (((i + 1) + h) < n) && (bs[(i + 1) + h] == 34) {
+          i = ((i + 1) + h) + 1
+          if allow_multiline_raw {
+            rh = h
+            continue
+          } else {
+            while i < n {
+              if bs[i] == 34 {
+                let mut k = 0
+                while ((k < h) && (((i + 1) + k) < n)) && (bs[(i + 1) + k] == 35) {
+                  k = k + 1
+                }
+                if k == h {
+                  i = (i + 1) + h
+                  break
+                }
+              }
+              i = i + 1
+            }
+            continue
+          }
+        }
+      }
+    }
+    if c == 34 {
+      i = i + 1
+      while i < n {
+        if bs[i] == 92 {
+          i = i + 2
+        } else {
+          if bs[i] == 34 {
+            i = i + 1
+            break
+          }
+          i = i + 1
+        }
+      }
+      continue
+    }
+    if c == 39 {
+      if ((i + 1) < n) && (bs[i + 1] == 92) {
+        if ((i + 3) < n) && (bs[i + 3] == 39) {
+          i = i + 4
+          continue
+        }
+        if (((i + 5) < n) && (bs[i + 2] == 120)) && (bs[i + 5] == 39) {
+          i = i + 6
+          continue
+        }
+        if (((i + 3) < n) && (bs[i + 2] == 117)) && (bs[i + 3] == 123) {
+          let mut j = i + 4
+          let limit = if (i + 16) < n {
+            i + 16
+          } else {
+            n
+          }
+          let mut found = -1
+          while j < limit {
+            if bs[j] == 39 {
+              found = j
+              break
+            }
+            j = j + 1
+          }
+          if found > 0 {
+            i = found + 1
+            continue
+          }
+        }
+      } else {
+        if ((i + 2) < n) && (bs[i + 2] == 39) {
+          i = i + 3
+          continue
+        }
+        if ((i + 1) < n) && (bs[i + 1] >= 128) {
+          let mut j = i + 2
+          while ((j < n) && (j < (i + 5))) && (bs[j] >= 128) {
+            j = j + 1
+          }
+          if (j < n) && (bs[j] == 39) {
+            i = j + 1
+            continue
+          }
+        }
+      }
+      i = i + 1
+      continue
+    }
+    if c == 123 {
+      opens = opens + 1
+    } else {
+      if c == 125 {
+        closes = closes + 1
+      }
+    }
+    i = i + 1
+  }
+  { delta: opens - closes, opens: opens, closes: closes, in_block_comment: bc, raw_hashes: rh }
+}
+
+fn scan_line_braces(line: str, in_block_comment: bool) -> BraceScan {
+  let s = scan_line_lex(line: line, in_block_comment: in_block_comment, raw_hashes: -1, allow_multiline_raw: false)
+  { delta: s.delta, opens: s.opens, closes: s.closes, in_block_comment: s.in_block_comment }
+}
+
+fn scan_line_parens_delta(line: str) -> int {
+  if !txt.contains(text: line, sub: "(") && !txt.contains(text: line, sub: ")") {
+    ret 0
+  }
+  let bs = bytes.from_str(line)
+  let n = bs.len
+  let mut i = 0
+  let mut d = 0
+  while i < n {
+    let c = bs[i]
+    if ((c == 47) && ((i + 1) < n)) && (bs[i + 1] == 47) {
+      break
+    }
+    if c == 34 {
+      i = i + 1
+      while i < n {
+        if bs[i] == 92 {
+          i = i + 2
+        } else {
+          if bs[i] == 34 {
+            i = i + 1
+            break
+          }
+          i = i + 1
+        }
+      }
+      continue
+    }
+    if c == 40 {
+      d = d + 1
+    } else {
+      if c == 41 {
+        d = d - 1
+      }
+    }
+    i = i + 1
+  }
+  d
+}
+
+fn scan_line_brackets_delta(line: str) -> int {
+  if !txt.contains(text: line, sub: "[") && !txt.contains(text: line, sub: "]") {
+    ret 0
+  }
+  let bs = bytes.from_str(line)
+  let n = bs.len
+  let mut i = 0
+  let mut d = 0
+  while i < n {
+    let c = bs[i]
+    if ((c == 47) && ((i + 1) < n)) && (bs[i + 1] == 47) {
+      break
+    }
+    if c == 34 {
+      i = i + 1
+      while i < n {
+        if bs[i] == 92 {
+          i = i + 2
+        } else {
+          if bs[i] == 34 {
+            i = i + 1
+            break
+          }
+          i = i + 1
+        }
+      }
+      continue
+    }
+    if c == 91 {
+      d = d + 1
+    } else {
+      if c == 93 {
+        d = d - 1
+      }
+    }
+    i = i + 1
+  }
+  d
+}
+
+fn has_code_semi_before_brace(line: str) -> bool {
+  if !txt.contains(text: line, sub: ";") {
+    ret false
+  }
+  let bs = bytes.from_str(line)
+  let n = bs.len
+  let mut i = 0
+  let mut bc = false
+  while i < n {
+    let c = bs[i]
+    if bc {
+      if ((c == 42) && ((i + 1) < n)) && (bs[i + 1] == 47) {
+        bc = false
+        i = i + 2
+      } else {
+        i = i + 1
+      }
+      continue
+    }
+    if ((c == 47) && ((i + 1) < n)) && (bs[i + 1] == 47) {
+      break
+    }
+    if ((c == 47) && ((i + 1) < n)) && (bs[i + 1] == 42) {
+      bc = true
+      i = i + 2
+      continue
+    }
+    if c == 34 {
+      i = i + 1
+      while i < n {
+        if bs[i] == 92 {
+          i = i + 2
+        } else {
+          if bs[i] == 34 {
+            i = i + 1
+            break
+          }
+          i = i + 1
+        }
+      }
+      continue
+    }
+    if c == 123 {
+      ret false
+    }
+    if c == 59 {
+      ret true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn read_ident_at(bs: bytes, start: int) -> str {
+  let n = bs.len
+  let mut i = start
+  while (i < n) && is_ws_byte(bs[i]) {
+    i = i + 1
+  }
+  if (i >= n) || !is_ident_start_byte(bs[i]) {
+    ret ""
+  }
+  let mut j = i + 1
+  while (j < n) && is_ident_byte(bs[j]) {
+    j = j + 1
+  }
+  bytes.to_str(bs[i..j]) !? ""
+}
+
+fn clean_section_title(raw: str) -> str {
+  let mut s = txt.trim(raw)
+  if txt.starts_with(text: s, prefix: "/*") {
+    s = txt.trim(txt.slice(text: s, start: 2))
+  }
+  if txt.ends_with(text: s, suffix: "*/") {
+    s = txt.trim(txt.slice(text: s, start: 0, end: s.len - 2))
+  }
+  while (((txt.starts_with(text: s, prefix: "/") || txt.starts_with(text: s, prefix: "*")) || txt.starts_with(text: s, prefix: "=")) || txt.starts_with(text: s, prefix: "-")) || txt.starts_with(text: s, prefix: "#") {
+    s = txt.trim(txt.slice(text: s, start: 1))
+  }
+  while ((txt.ends_with(text: s, suffix: "=") || txt.ends_with(text: s, suffix: "-")) || txt.ends_with(text: s, suffix: "*")) || txt.ends_with(text: s, suffix: "/") {
+    s = txt.trim(txt.slice(text: s, start: 0, end: s.len - 1))
+  }
+  txt.trim(s)
+}
+
+fn strip_rust_prefixes(trimmed: str) -> str {
+  let bs = bytes.from_str(trimmed)
+  let n = bs.len
+  let mut i = 0
+  let mut progress = true
+  while progress && (i < n) {
+    progress = false
+    while (i < n) && is_ws_byte(bs[i]) {
+      i = i + 1
+    }
+    let rem = bytes.to_str(bs[i..n]) !? ""
+    if txt.starts_with(text: rem, prefix: "pub") {
+      let after = i + 3
+      if (after < n) && is_ws_byte(bs[after]) {
+        i = after + 1
+        progress = true
+        continue
+      }
+      if (after < n) && (bs[after] == 40) {
+        let mut p = after + 1
+        let mut pd = 1
+        while (p < n) && (pd > 0) {
+          if bs[p] == 40 {
+            pd = pd + 1
+          } else {
+            if bs[p] == 41 {
+              pd = pd - 1
+            }
+          }
+          p = p + 1
+        }
+        i = p
+        progress = true
+        continue
+      }
+    }
+    if txt.starts_with(text: rem, prefix: "default ") {
+      i = i + 8
+      progress = true
+      continue
+    }
+    if txt.starts_with(text: rem, prefix: "const ") {
+      i = i + 6
+      progress = true
+      continue
+    }
+    if txt.starts_with(text: rem, prefix: "async ") {
+      i = i + 6
+      progress = true
+      continue
+    }
+    if txt.starts_with(text: rem, prefix: "unsafe ") {
+      i = i + 7
+      progress = true
+      continue
+    }
+    if txt.starts_with(text: rem, prefix: "extern ") {
+      let mut p = i + 7
+      while (p < n) && is_ws_byte(bs[p]) {
+        p = p + 1
+      }
+      if (p < n) && (bs[p] == 34) {
+        p = p + 1
+        while (p < n) && (bs[p] != 34) {
+          if bs[p] == 92 {
+            p = p + 2
+          } else {
+            p = p + 1
+          }
+        }
+        if p < n {
+          p = p + 1
+        }
+      }
+      i = p
+      progress = true
+      continue
+    }
+  }
+  while (i < n) && is_ws_byte(bs[i]) {
+    i = i + 1
+  }
+  bytes.to_str(bs[i..n]) !? ""
+}
+
+fn parse_rust_impl_name(rest: str) -> str {
+  let bs = bytes.from_str(rest)
+  let n = bs.len
+  let mut i = 4
+  while (i < n) && is_ws_byte(bs[i]) {
+    i = i + 1
+  }
+  if (i < n) && (bs[i] == 60) {
+    let mut ad = 1
+    i = i + 1
+    while (i < n) && (ad > 0) {
+      if bs[i] == 60 {
+        ad = ad + 1
+      } else {
+        if bs[i] == 62 {
+          ad = ad - 1
+        }
+      }
+      i = i + 1
+    }
+    while (i < n) && is_ws_byte(bs[i]) {
+      i = i + 1
+    }
+  }
+  let mut end_i = i
+  while end_i < n {
+    if (bs[end_i] == 123) || (bs[end_i] == 59) {
+      break
+    }
+    if ((bs[end_i] == 47) && ((end_i + 1) < n)) && (bs[end_i + 1] == 47) {
+      break
+    }
+    end_i = end_i + 1
+  }
+  let mut raw = txt.trim(bytes.to_str(bs[i..end_i]) !? "")
+  let w_idx = txt.index_of(text: raw, sub: " where ")
+  if w_idx > 0 {
+    raw = txt.trim(txt.slice(text: raw, start: 0, end: w_idx))
+  }
+  if raw.len > 64 {
+    txt.trim(txt.slice(text: raw, start: 0, end: 64))
+  } else {
+    raw
+  }
+}
+
+fn is_c_excluded_ident(name: str) -> bool {
+  let bad = ["if", "else", "for", "while", "switch", "return", "sizeof", "typeof", "typedef", "struct", "enum", "union", "defined", "do", "goto", "case", "default", "static_assert", "_Static_assert"]
+  for kw in bad {
+    if name == kw {
+      ret true
+    }
+  }
+  false
+}
+
+fn extract_c_fn_name(trimmed: str) -> str {
+  if !txt.contains(text: trimmed, sub: "(") {
+    ret ""
+  }
+  if ((((((((((((((txt.starts_with(text: trimmed, prefix: "#") || txt.starts_with(text: trimmed, prefix: "typedef ")) || txt.starts_with(text: trimmed, prefix: "struct ")) || txt.starts_with(text: trimmed, prefix: "enum ")) || txt.starts_with(text: trimmed, prefix: "union ")) || txt.starts_with(text: trimmed, prefix: "return ")) || txt.starts_with(text: trimmed, prefix: "if ")) || txt.starts_with(text: trimmed, prefix: "if(")) || txt.starts_with(text: trimmed, prefix: "else")) || txt.starts_with(text: trimmed, prefix: "for ")) || txt.starts_with(text: trimmed, prefix: "for(")) || txt.starts_with(text: trimmed, prefix: "while ")) || txt.starts_with(text: trimmed, prefix: "while(")) || txt.starts_with(text: trimmed, prefix: "switch ")) || txt.starts_with(text: trimmed, prefix: "switch(")) || txt.starts_with(text: trimmed, prefix: "extern ") {
+    ret ""
+  }
+  if has_code_semi_before_brace(trimmed) {
+    ret ""
+  }
+  let bs = bytes.from_str(trimmed)
+  let n = bs.len
+  let mut i = 0
+  let mut bc = false
+  while i < n {
+    let c = bs[i]
+    if bc {
+      if ((c == 42) && ((i + 1) < n)) && (bs[i + 1] == 47) {
+        bc = false
+        i = i + 2
+      } else {
+        i = i + 1
+      }
+      continue
+    }
+    if ((c == 47) && ((i + 1) < n)) && (bs[i + 1] == 47) {
+      ret ""
+    }
+    if ((c == 47) && ((i + 1) < n)) && (bs[i + 1] == 42) {
+      bc = true
+      i = i + 2
+      continue
+    }
+    if ((c == 61) || (c == 59)) || (c == 123) {
+      ret ""
+    }
+    if c == 40 {
+      let mut j = i - 1
+      while (j >= 0) && is_ws_byte(bs[j]) {
+        j = j - 1
+      }
+      let end_id = j + 1
+      while (j >= 0) && is_ident_byte(bs[j]) {
+        j = j - 1
+      }
+      let start_id = j + 1
+      if (start_id < end_id) && is_ident_start_byte(bs[start_id]) {
+        let cand = bytes.to_str(bs[start_id..end_id]) !? ""
+        if (cand == "__attribute__") || (cand == "__declspec") {
+          let mut pd = 1
+          i = i + 1
+          while (i < n) && (pd > 0) {
+            if bs[i] == 40 {
+              pd = pd + 1
+            } else {
+              if bs[i] == 41 {
+                pd = pd - 1
+              }
+            }
+            i = i + 1
+          }
+          continue
+        }
+        if is_c_excluded_ident(cand) {
+          ret ""
+        }
+        ret cand
+      }
+      ret ""
+    }
+    i = i + 1
+  }
+  ""
+}
+
+fn extract_dado_extern_fn_name(trimmed: str) -> str {
+  let fn_pos = txt.index_of(text: trimmed, sub: ") fn ")
+  if fn_pos < 0 {
+    ret ""
+  }
+  let bs = bytes.from_str(trimmed)
+  read_ident_at(bs: bs, start: fn_pos + 5)
+}
+
+fn scan_outline_all(lines: list<str>, lang: str) -> list<SymEntry> {
+  let n = lines.len
+  let is_rust = lang == "rust"
+  let is_dado = lang == "dado"
+  let is_c = lang == "c"
+  let mut entries: list<SymEntry> = []
+  let mut open_syms: list<OpenSym> = []
+  let mut cancelled: list<bool> = []
+  let mut depth = 0
+  let mut bc = false
+  let mut rh = -1
+  let mut after_sep = false
+  let mut pending_extern_line = 0
+  let mut rust_attr_start = 0
+  let mut rust_attr_brackets = 0
+  let mut idx = 0
+  while idx < n {
+    let ln = idx + 1
+    let line = lines[idx]
+    let trimmed = txt.trim(line)
+    let bc_before = bc
+    let rh_before = rh
+    let depth_before = depth
+    let scan = scan_line_lex(line: line, in_block_comment: bc_before, raw_hashes: rh_before, allow_multiline_raw: is_rust)
+    bc = scan.in_block_comment
+    rh = scan.raw_hashes
+    depth = depth_before + scan.delta
+    if depth < 0 {
+      depth = 0
+    }
+    let in_code = !bc_before && (rh_before < 0)
+    if is_c && (bc_before || txt.starts_with(text: trimmed, prefix: "/*")) {
+      if txt.contains(text: trimmed, sub: "SECTION") {
+        let title = clean_section_title(trimmed)
+        if title.len > 0 {
+          entries.push({ name: title, kind: "section", sig: trimmed, start_line: ln, end_line: ln, line_count: 1 })
+          cancelled.push(false)
+        }
+      }
+    }
+    let mut did_emit_here = false
+    if in_code {
+      if txt.starts_with(text: trimmed, prefix: "//") {
+        if txt.contains(text: trimmed, sub: "===") {
+          let title = clean_section_title(trimmed)
+          if title.len > 0 {
+            entries.push({ name: title, kind: "section", sig: trimmed, start_line: ln, end_line: ln, line_count: 1 })
+            cancelled.push(false)
+            after_sep = false
+          } else {
+            after_sep = true
+          }
+        } else {
+          if after_sep {
+            let title = clean_section_title(trimmed)
+            if title.len > 0 {
+              entries.push({ name: title, kind: "section", sig: trimmed, start_line: ln, end_line: ln, line_count: 1 })
+              cancelled.push(false)
+            }
+            after_sep = false
+          }
+        }
+      } else {
+        if after_sep && (trimmed.len > 0) {
+          after_sep = false
+        }
+      }
+      if ((is_dado && (depth_before == 0)) && (trimmed.len > 0)) && !txt.starts_with(text: trimmed, prefix: "//") {
+        let indent = count_indent(line)
+        if indent == 0 {
+          let bs = bytes.from_str(trimmed)
+          if txt.starts_with(text: trimmed, prefix: "@extern") {
+            let inline_name = extract_dado_extern_fn_name(trimmed)
+            if inline_name.len > 0 {
+              entries.push({ name: inline_name, kind: "extern_fn", sig: trimmed, start_line: ln, end_line: ln, line_count: 1 })
+              cancelled.push(false)
+              pending_extern_line = 0
+              did_emit_here = true
+            } else {
+              pending_extern_line = ln
+            }
+          } else {
+            if txt.starts_with(text: trimmed, prefix: "fn ") {
+              let nm = read_ident_at(bs: bs, start: 3)
+              if nm.len > 0 {
+                let st_ln = if pending_extern_line > 0 {
+                  pending_extern_line
+                } else {
+                  ln
+                }
+                let kd = if pending_extern_line > 0 {
+                  "extern_fn"
+                } else {
+                  "fn"
+                }
+                let out_idx = entries.len
+                entries.push({ name: nm, kind: kd, sig: trimmed, start_line: st_ln, end_line: ln, line_count: (ln - st_ln) + 1 })
+                cancelled.push(false)
+                if kd == "fn" {
+                  let saw = scan.opens > 0
+                  if !saw || (depth > depth_before) {
+                    open_syms.push({ out_idx: out_idx, base_depth: depth_before, saw_open: saw, mode: "brace", paren_depth: 0, cancel_on_semi: false, close_on_semi: false, is_c_fn: false })
+                  }
+                }
+                pending_extern_line = 0
+                did_emit_here = true
+              }
+            } else {
+              pending_extern_line = 0
+              if txt.starts_with(text: trimmed, prefix: "type ") {
+                let nm = read_ident_at(bs: bs, start: 5)
+                if nm.len > 0 {
+                  let out_idx = entries.len
+                  entries.push({ name: nm, kind: "type", sig: trimmed, start_line: ln, end_line: ln, line_count: 1 })
+                  cancelled.push(false)
+                  if (scan.opens > 0) && (depth > depth_before) {
+                    open_syms.push({ out_idx: out_idx, base_depth: depth_before, saw_open: true, mode: "brace", paren_depth: 0, cancel_on_semi: false, close_on_semi: false, is_c_fn: false })
+                  } else {
+                    let pd = scan_line_parens_delta(trimmed)
+                    if pd > 0 {
+                      open_syms.push({ out_idx: out_idx, base_depth: depth_before, saw_open: true, mode: "paren", paren_depth: pd, cancel_on_semi: false, close_on_semi: false, is_c_fn: false })
+                    }
+                  }
+                  did_emit_here = true
+                }
+              } else {
+                if txt.starts_with(text: trimmed, prefix: "effect ") {
+                  let nm = read_ident_at(bs: bs, start: 7)
+                  if nm.len > 0 {
+                    let out_idx = entries.len
+                    entries.push({ name: nm, kind: "effect", sig: trimmed, start_line: ln, end_line: ln, line_count: 1 })
+                    cancelled.push(false)
+                    let saw = scan.opens > 0
+                    if !saw || (depth > depth_before) {
+                      open_syms.push({ out_idx: out_idx, base_depth: depth_before, saw_open: saw, mode: "brace", paren_depth: 0, cancel_on_semi: false, close_on_semi: false, is_c_fn: false })
+                    }
+                    did_emit_here = true
+                  }
+                } else {
+                  if txt.starts_with(text: trimmed, prefix: "cell ") {
+                    let nm = read_ident_at(bs: bs, start: 5)
+                    if nm.len > 0 {
+                      let out_idx = entries.len
+                      entries.push({ name: nm, kind: "cell", sig: trimmed, start_line: ln, end_line: ln, line_count: 1 })
+                      cancelled.push(false)
+                      let saw = scan.opens > 0
+                      if !saw || (depth > depth_before) {
+                        open_syms.push({ out_idx: out_idx, base_depth: depth_before, saw_open: saw, mode: "brace", paren_depth: 0, cancel_on_semi: false, close_on_semi: false, is_c_fn: false })
+                      }
+                      did_emit_here = true
+                    }
+                  } else {
+                    if txt.starts_with(text: trimmed, prefix: "wire ") {
+                      let nm = read_ident_at(bs: bs, start: 5)
+                      if nm.len > 0 {
+                        let out_idx = entries.len
+                        entries.push({ name: nm, kind: "wire", sig: trimmed, start_line: ln, end_line: ln, line_count: 1 })
+                        cancelled.push(false)
+                        let saw = scan.opens > 0
+                        if !saw || (depth > depth_before) {
+                          open_syms.push({ out_idx: out_idx, base_depth: depth_before, saw_open: saw, mode: "brace", paren_depth: 0, cancel_on_semi: false, close_on_semi: false, is_c_fn: false })
+                        }
+                        did_emit_here = true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (is_rust && (trimmed.len > 0)) && !txt.starts_with(text: trimmed, prefix: "//") {
+        if rust_attr_brackets > 0 {
+          rust_attr_brackets = rust_attr_brackets + scan_line_brackets_delta(trimmed)
+          if rust_attr_brackets < 0 {
+            rust_attr_brackets = 0
+          }
+        } else {
+          if txt.starts_with(text: trimmed, prefix: "#[") {
+            if rust_attr_start == 0 {
+              rust_attr_start = ln
+            }
+            rust_attr_brackets = scan_line_brackets_delta(trimmed)
+            if rust_attr_brackets < 0 {
+              rust_attr_brackets = 0
+            }
+          } else {
+            let st_ln = if rust_attr_start > 0 {
+              rust_attr_start
+            } else {
+              ln
+            }
+            let rest = strip_rust_prefixes(trimmed)
+            let rbs = bytes.from_str(rest)
+            let mut matched_kind = ""
+            let mut matched_name = ""
+            let mut cancel_semi = false
+            let mut close_semi = false
+            if txt.starts_with(text: rest, prefix: "fn ") {
+              matched_name = read_ident_at(bs: rbs, start: 3)
+              if matched_name.len > 0 {
+                matched_kind = "fn"
+                cancel_semi = true
+              }
+            } else {
+              if txt.starts_with(text: rest, prefix: "struct ") {
+                matched_name = read_ident_at(bs: rbs, start: 7)
+                if matched_name.len > 0 {
+                  matched_kind = "struct"
+                  close_semi = true
+                }
+              } else {
+                if txt.starts_with(text: rest, prefix: "enum ") {
+                  matched_name = read_ident_at(bs: rbs, start: 5)
+                  if matched_name.len > 0 {
+                    matched_kind = "enum"
+                    close_semi = true
+                  }
+                } else {
+                  if txt.starts_with(text: rest, prefix: "trait ") {
+                    matched_name = read_ident_at(bs: rbs, start: 6)
+                    if matched_name.len > 0 {
+                      matched_kind = "trait"
+                      cancel_semi = true
+                    }
+                  } else {
+                    if txt.starts_with(text: rest, prefix: "impl ") || txt.starts_with(text: rest, prefix: "impl<") {
+                      matched_name = parse_rust_impl_name(rest)
+                      if matched_name.len > 0 {
+                        matched_kind = "impl"
+                      }
+                    } else {
+                      if txt.starts_with(text: rest, prefix: "macro_rules!") {
+                        matched_name = read_ident_at(bs: rbs, start: 12)
+                        if matched_name.len > 0 {
+                          matched_kind = "macro"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            rust_attr_start = 0
+            if matched_kind.len > 0 {
+              let semi_first = has_code_semi_before_brace(trimmed)
+              if semi_first && cancel_semi {
+                did_emit_here = false
+              } else {
+                let out_idx = entries.len
+                entries.push({ name: matched_name, kind: matched_kind, sig: trimmed, start_line: st_ln, end_line: ln, line_count: (ln - st_ln) + 1 })
+                cancelled.push(false)
+                did_emit_here = true
+                if !semi_first {
+                  let saw = scan.opens > 0
+                  if !saw || (depth > depth_before) {
+                    open_syms.push({ out_idx: out_idx, base_depth: depth_before, saw_open: saw, mode: "brace", paren_depth: 0, cancel_on_semi: cancel_semi, close_on_semi: close_semi, is_c_fn: false })
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if ((((is_c && (depth_before == 0)) && (trimmed.len > 0)) && !txt.starts_with(text: trimmed, prefix: "//")) && !txt.starts_with(text: trimmed, prefix: "/*")) && !txt.starts_with(text: trimmed, prefix: "*") {
+        let indent = count_indent(line)
+        if indent == 0 {
+          let bs = bytes.from_str(trimmed)
+          let mut c_kind = ""
+          let mut c_name = ""
+          let mut c_fn = false
+          if txt.starts_with(text: trimmed, prefix: "typedef struct ") {
+            if !has_code_semi_before_brace(trimmed) {
+              let nm = read_ident_at(bs: bs, start: 15)
+              if nm.len > 0 {
+                c_kind = "struct"
+                c_name = nm
+              }
+            }
+          } else {
+            if txt.starts_with(text: trimmed, prefix: "struct ") {
+              if !has_code_semi_before_brace(trimmed) {
+                let nm = read_ident_at(bs: bs, start: 7)
+                if nm.len > 0 {
+                  c_kind = "struct"
+                  c_name = nm
+                }
+              }
+            } else {
+              if txt.starts_with(text: trimmed, prefix: "typedef enum ") {
+                if !has_code_semi_before_brace(trimmed) {
+                  let nm = read_ident_at(bs: bs, start: 13)
+                  if nm.len > 0 {
+                    c_kind = "enum"
+                    c_name = nm
+                  }
+                }
+              } else {
+                if txt.starts_with(text: trimmed, prefix: "enum ") {
+                  if !has_code_semi_before_brace(trimmed) {
+                    let nm = read_ident_at(bs: bs, start: 5)
+                    if nm.len > 0 {
+                      c_kind = "enum"
+                      c_name = nm
+                    }
+                  }
+                } else {
+                  let fn_nm = extract_c_fn_name(trimmed)
+                  if fn_nm.len > 0 {
+                    c_kind = "fn"
+                    c_name = fn_nm
+                    c_fn = true
+                  }
+                }
+              }
+            }
+          }
+          if c_kind.len > 0 {
+            let out_idx = entries.len
+            entries.push({ name: c_name, kind: c_kind, sig: trimmed, start_line: ln, end_line: ln, line_count: 1 })
+            cancelled.push(false)
+            did_emit_here = true
+            let saw = scan.opens > 0
+            if !saw || (depth > depth_before) {
+              open_syms.push({ out_idx: out_idx, base_depth: depth_before, saw_open: saw, mode: "brace", paren_depth: 0, cancel_on_semi: true, close_on_semi: false, is_c_fn: c_fn })
+            }
+          }
+        }
+      }
+      if (((!is_dado && !is_rust) && !is_c) && (depth_before == 0)) && (trimmed.len > 0) {
+        let bs = bytes.from_str(trimmed)
+        let mut g_kind = ""
+        let mut g_name = ""
+        if txt.starts_with(text: trimmed, prefix: "fn ") {
+          g_name = read_ident_at(bs: bs, start: 3)
+          g_kind = "fn"
+        } else {
+          if txt.starts_with(text: trimmed, prefix: "function ") {
+            g_name = read_ident_at(bs: bs, start: 9)
+            g_kind = "fn"
+          } else {
+            if txt.starts_with(text: trimmed, prefix: "def ") {
+              g_name = read_ident_at(bs: bs, start: 4)
+              g_kind = "fn"
+            } else {
+              if txt.starts_with(text: trimmed, prefix: "class ") {
+                g_name = read_ident_at(bs: bs, start: 6)
+                g_kind = "class"
+              }
+            }
+          }
+        }
+        if g_name.len > 0 {
+          let out_idx = entries.len
+          entries.push({ name: g_name, kind: g_kind, sig: trimmed, start_line: ln, end_line: ln, line_count: 1 })
+          cancelled.push(false)
+          did_emit_here = true
+          if (scan.opens > 0) && (depth > depth_before) {
+            open_syms.push({ out_idx: out_idx, base_depth: depth_before, saw_open: true, mode: "brace", paren_depth: 0, cancel_on_semi: false, close_on_semi: false, is_c_fn: false })
+          }
+        }
+      }
+    } else {
+      if is_rust && (trimmed.len == 0) {
+        rust_attr_start = 0
+      }
+    }
+    if (is_rust && (trimmed.len == 0)) && (rust_attr_brackets == 0) {
+      rust_attr_start = 0
+    }
+    let mut next_open: list<OpenSym> = []
+    let mut oi = 0
+    let newly_pushed_idx = if did_emit_here {
+      entries.len - 1
+    } else {
+      -1
+    }
+    while oi < open_syms.len {
+      let mut os = open_syms[oi]
+      let is_new = os.out_idx == newly_pushed_idx
+      if is_new {
+        next_open.push(os)
+        oi = oi + 1
+        continue
+      }
+      if os.mode == "paren" {
+        if in_code {
+          let pd = os.paren_depth + scan_line_parens_delta(trimmed)
+          if pd <= 0 {
+            let st = entries[os.out_idx].start_line
+            entries[os.out_idx].end_line = ln
+            entries[os.out_idx].line_count = (ln - st) + 1
+          } else {
+            os.paren_depth = pd
+            next_open.push(os)
+          }
+        } else {
+          next_open.push(os)
+        }
+        oi = oi + 1
+        continue
+      }
+      if !os.saw_open {
+        if in_code {
+          if os.is_c_fn && ((trimmed.len == 0) || txt.starts_with(text: trimmed, prefix: "#")) {
+            cancelled[os.out_idx] = true
+            oi = oi + 1
+            continue
+          }
+          if has_code_semi_before_brace(trimmed) {
+            if os.cancel_on_semi {
+              cancelled[os.out_idx] = true
+            } else {
+              if os.close_on_semi {
+                let st = entries[os.out_idx].start_line
+                entries[os.out_idx].end_line = ln
+                entries[os.out_idx].line_count = (ln - st) + 1
+              }
+            }
+            oi = oi + 1
+            continue
+          }
+          if scan.opens > 0 {
+            if depth <= os.base_depth {
+              let st = entries[os.out_idx].start_line
+              entries[os.out_idx].end_line = ln
+              entries[os.out_idx].line_count = (ln - st) + 1
+            } else {
+              os.saw_open = true
+              next_open.push(os)
+            }
+          } else {
+            next_open.push(os)
+          }
+        } else {
+          next_open.push(os)
+        }
+      } else {
+        if depth <= os.base_depth {
+          let st = entries[os.out_idx].start_line
+          entries[os.out_idx].end_line = ln
+          entries[os.out_idx].line_count = (ln - st) + 1
+        } else {
+          next_open.push(os)
+        }
+      }
+      oi = oi + 1
+    }
+    open_syms = next_open
+    idx = idx + 1
+  }
+  for os in open_syms {
+    if !os.saw_open && os.cancel_on_semi {
+      cancelled[os.out_idx] = true
+    } else {
+      let st = entries[os.out_idx].start_line
+      entries[os.out_idx].end_line = n
+      entries[os.out_idx].line_count = (n - st) + 1
+    }
+  }
+  let mut out: list<SymEntry> = []
+  let mut ei = 0
+  while ei < entries.len {
+    if !cancelled[ei] {
+      out.push(entries[ei])
+    }
+    ei = ei + 1
+  }
+  out
+}
+
+fn scan_outline(src: str, lang: str, name_filter: str, kind_filter: str) -> list<SymEntry> {
+  let sp = split_lines_exact(src)
+  let all = scan_outline_all(lines: sp.lines, lang: lang)
+  let nf = txt.lower(txt.trim(name_filter))
+  let kf = txt.lower(txt.trim(kind_filter))
+  if (nf.len == 0) && (kf.len == 0) {
+    ret all
+  }
+  let mut out: list<SymEntry> = []
+  for e in all {
+    if (kf.len > 0) && (txt.lower(e.kind) != kf) {
+      continue
+    }
+    if (nf.len > 0) && !txt.contains(text: txt.lower(e.name), sub: nf) {
+      continue
+    }
+    out.push(e)
+  }
+  out
+}
+
+fn fuzzy_candidates(all: list<SymEntry>, symbol: str, max_cands: int) -> list<str> {
+  let low = txt.lower(txt.trim(symbol))
+  let mut cands: list<str> = []
+  if low.len == 0 {
+    ret cands
+  }
+  for e in all {
+    if e.kind == "section" {
+      continue
+    }
+    let en = txt.lower(e.name)
+    if txt.contains(text: en, sub: low) || txt.contains(text: low, sub: en) {
+      let mut dup = false
+      for c in cands {
+        if c == e.name {
+          dup = true
+          break
+        }
+      }
+      if !dup {
+        cands.push(e.name)
+        if cands.len >= max_cands {
+          break
+        }
+      }
+    }
+  }
+  cands
+}
+
+fn find_exact_symbol(all: list<SymEntry>, symbol: str, occurrence: int) -> { entry: SymEntry?, exact_count: int } {
+  let mut seen = 0
+  let mut picked: SymEntry? = none
+  for e in all {
+    if e.name == symbol {
+      seen = seen + 1
+      if seen == occurrence {
+        picked = e
+      }
+    }
+  }
+  { entry: picked, exact_count: seen }
+}
+
+fn extract_slice(src: str, lang: str, symbol: str, occurrence: int, line_nums: bool) -> SliceOut {
+  let sym = txt.trim(symbol)
+  if sym.len == 0 {
+    ret { ok: false, entry: none, code: "", msg: "symbol is required for slice" }
+  }
+  let occ = if occurrence < 1 {
+    1
+  } else {
+    occurrence
+  }
+  let sp = split_lines_exact(src)
+  let all = scan_outline_all(lines: sp.lines, lang: lang)
+  let found = find_exact_symbol(all: all, symbol: sym, occurrence: occ)
+  match found.entry {
+    some(e) => {
+      let mut parts: list<str> = []
+      let mut ln = e.start_line
+      while (ln <= e.end_line) && (ln <= sp.lines.len) {
+        let line_txt = sp.lines[ln - 1]
+        if line_nums {
+          parts.push(f"{ln}: {line_txt}")
+        } else {
+          parts.push(line_txt)
+        }
+        ln = ln + 1
+      }
+      let code = txt.join(items: parts, sep: "\n")
+      { ok: true, entry: e, code: code, msg: f"sliced {e.kind} '{e.name}' (lines {e.start_line}..{e.end_line}, {e.line_count} lines, {found.exact_count} match(es))" }
+    },
+    none => {
+      if found.exact_count > 0 {
+        ret { ok: false, entry: none, code: "", msg: f"symbol '{sym}' has only {found.exact_count} occurrence(s), requested occurrence {occ}" }
+      }
+      let cands = fuzzy_candidates(all: all, symbol: sym, max_cands: 5)
+      let hint = if cands.len > 0 {
+        f" (candidates: {txt.join(items: cands, sep: ", ")})"
+      } else {
+        ""
+      }
+      { ok: false, entry: none, code: "", msg: f"symbol '{sym}' not found{hint}" }
+    }
+  }
+}
+
+fn has_word_match(line: str, sym_bytes: bytes) -> bool {
+  let bs = bytes.from_str(line)
+  let n = bs.len
+  let m = sym_bytes.len
+  let mut pos = 0
+  while (pos + m) <= n {
+    let rel = bytes.index_of(data: bs[pos..], sub: sym_bytes)
+    if rel < 0 {
+      ret false
+    }
+    let idx = pos + rel
+    let left_ok = (idx == 0) || !is_ident_byte(bs[idx - 1])
+    let after = idx + m
+    let right_ok = (after >= n) || !is_ident_byte(bs[after])
+    if left_ok && right_ok {
+      ret true
+    }
+    pos = idx + 1
+  }
+  false
+}
+
+fn find_refs(src: str, symbol: str, max_hits: int) -> list<RefHit> {
+  let sym = txt.trim(symbol)
+  let mut hits: list<RefHit> = []
+  if (sym.len == 0) || (max_hits <= 0) {
+    ret hits
+  }
+  let sym_bs = bytes.from_str(sym)
+  let sp = split_lines_exact(src)
+  let mut i = 0
+  while (i < sp.lines.len) && (hits.len < max_hits) {
+    let line = sp.lines[i]
+    if txt.contains(text: line, sub: sym) {
+      if has_word_match(line: line, sym_bytes: sym_bs) {
+        hits.push({ line: i + 1, text: txt.trim(line) })
+      }
+    }
+    i = i + 1
+  }
+  hits
+}
+
+fn check_replacement_balance(rep_lines: list<str>, is_rust: bool) -> { ok: bool, delta: int, min_depth: int, unclosed_bc: bool, unclosed_raw: bool } {
+  let mut depth = 0
+  let mut min_d = 0
+  let mut bc = false
+  let mut rh = -1
+  for line in rep_lines {
+    let s = scan_line_lex(line: line, in_block_comment: bc, raw_hashes: rh, allow_multiline_raw: is_rust)
+    bc = s.in_block_comment
+    rh = s.raw_hashes
+    depth = depth + s.delta
+    if depth < min_d {
+      min_d = depth
+    }
+  }
+  let ok = (((depth == 0) && (min_d >= 0)) && !bc) && (rh < 0)
+  { ok: ok, delta: depth, min_depth: min_d, unclosed_bc: bc, unclosed_raw: rh >= 0 }
+}
+
+fn replace_symbol(src: str, lang: str, symbol: str, occurrence: int, replacement: str) -> ReplaceOut {
+  let sym = txt.trim(symbol)
+  if sym.len == 0 {
+    ret { ok: false, changed: false, old_lines: 0, new_lines: 0, text: src, msg: "symbol is required for replace" }
+  }
+  let occ = if occurrence < 1 {
+    1
+  } else {
+    occurrence
+  }
+  let sp = split_lines_exact(src)
+  let all = scan_outline_all(lines: sp.lines, lang: lang)
+  let found = find_exact_symbol(all: all, symbol: sym, occurrence: occ)
+  let entry = match found.entry {
+    some(e) => e,
+    none => {
+      if found.exact_count > 0 {
+        ret { ok: false, changed: false, old_lines: 0, new_lines: 0, text: src, msg: f"symbol '{sym}' has only {found.exact_count} occurrence(s), requested occurrence {occ}" }
+      }
+      let cands = fuzzy_candidates(all: all, symbol: sym, max_cands: 5)
+      let hint = if cands.len > 0 {
+        f" (candidates: {txt.join(items: cands, sep: ", ")})"
+      } else {
+        ""
+      }
+      ret { ok: false, changed: false, old_lines: 0, new_lines: 0, text: src, msg: f"symbol '{sym}' not found{hint}" }
+    }
+  }
+  let is_rust = lang == "rust"
+  let rep_norm = txt.replace(text: replacement, from: "\r\n", to: "\n")
+  let rep_lines: list<str> = if rep_norm.len == 0 {
+    []
+  } else {
+    if txt.ends_with(text: rep_norm, suffix: "\n") {
+      let body = txt.slice(text: rep_norm, start: 0, end: rep_norm.len - 1)
+      if body.len == 0 {
+        [""]
+      } else {
+        txt.split(text: body, sep: "\n")
+      }
+    } else {
+      txt.split(text: rep_norm, sep: "\n")
+    }
+  }
+  let bal = check_replacement_balance(rep_lines: rep_lines, is_rust: is_rust)
+  if !bal.ok {
+    ret { ok: false, changed: false, old_lines: entry.line_count, new_lines: rep_lines.len, text: src, msg: f"rejected replacement for '{sym}': unbalanced braces or unclosed comment/raw-string (delta={bal.delta}, min_depth={bal.min_depth}, unclosed_comment={bal.unclosed_bc}, unclosed_raw={bal.unclosed_raw})" }
+  }
+  let mut out_lines: list<str> = []
+  let mut i = 0
+  let start_idx = entry.start_line - 1
+  let end_idx = entry.end_line
+  while (i < start_idx) && (i < sp.lines.len) {
+    out_lines.push(sp.lines[i])
+    i = i + 1
+  }
+  for rl in rep_lines {
+    out_lines.push(rl)
+  }
+  let mut j = end_idx
+  while j < sp.lines.len {
+    out_lines.push(sp.lines[j])
+    j = j + 1
+  }
+  let joined = txt.join(items: out_lines, sep: sp.eol)
+  let new_text = if sp.has_trailing_nl && (out_lines.len > 0) {
+    joined + sp.eol
+  } else {
+    joined
+  }
+  let changed = new_text != src
+  { ok: true, changed: changed, old_lines: entry.line_count, new_lines: rep_lines.len, text: new_text, msg: f"replaced {entry.kind} '{entry.name}' (lines {entry.start_line}..{entry.end_line}: {entry.line_count} -> {rep_lines.len} lines)" }
+}

@@ -14790,3 +14790,172 @@ cell p21_depth {
         );
     }
 }
+
+#[test]
+fn test_v014_official_lens_package_check_unit_and_native() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = workspace_root();
+    let lens_mod = ws.join("packages/lens/mod.dado").to_string_lossy().to_string();
+    let scanner_mod = ws.join("packages/lens/scanner.dado").to_string_lossy().to_string();
+
+    // 1. Strict `dado check` on `packages/lens/mod.dado` (0 diagnostics, 0 repairs)
+    let (ok_chk, chk_v) = run_dado(&["check", &lens_mod]);
+    assert!(ok_chk && chk_v["ok"] == true, "packages/lens/mod.dado check failed: {}", chk_v);
+    assert_eq!(chk_v["diagnostics"].as_array().unwrap().len(), 0, "lens diags: {}", chk_v);
+    assert_eq!(chk_v["repairs"].as_array().unwrap().len(), 0, "lens repairs: {}", chk_v);
+
+    // 2. Pure-fn unit tests on `packages/lens/scanner.dado`
+    // 2a. `scan_line_braces`: Rust lifetimes ('a / '_ / 'static), char literals ('{', '\''), strings, comments
+    let brace_cases = tmp.path().join("brace_cases.json");
+    std::fs::write(
+        &brace_cases,
+        serde_json::to_string(&serde_json::json!([
+            {
+                "name": "rust_lifetime_not_char",
+                "args": ["fn foo<'a>(s: &'a str, st: &mut VmState<'_>) {", false],
+                "expect": {"delta": 1, "opens": 1, "closes": 0, "in_block_comment": false}
+            },
+            {
+                "name": "char_brace_and_escape",
+                "args": ["if ch == '{' || ch == '\\'' { /* { */ }", false],
+                "expect": {"delta": 0, "opens": 1, "closes": 1, "in_block_comment": false}
+            },
+            {
+                "name": "string_braces_and_open_block_comment",
+                "args": ["let s = \"{{{\"; /* unclosed {", false],
+                "expect": {"delta": 0, "opens": 0, "closes": 0, "in_block_comment": true}
+            },
+            {
+                "name": "close_block_comment_then_brace",
+                "args": ["still comment } */ }", true],
+                "expect": {"delta": -1, "opens": 0, "closes": 1, "in_block_comment": false}
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let (ok_br, br_v) = run_dado(&[
+        "test",
+        &scanner_mod,
+        "--fn",
+        "scan_line_braces",
+        "--cases",
+        &brace_cases.to_string_lossy(),
+    ]);
+    assert!(ok_br && br_v["failed"] == 0 && br_v["passed"] == 4, "scan_line_braces failed: {}", br_v);
+
+    // 2b. `scan_outline` across .dado, .rs, .c
+    let dado_sample = "// ===\n// Core API\n// ===\ntype Box<T> = { v: T }\neffect Log {\n  emit(m: str) -> any\n}\n@extern(abi: \"c\", symbol: \"c_ping\", cap: \"host.p\")\nfn ping() -> int\nfn helper(x: int) -> int {\n  x + 1\n}\ncell run_it {\n  out { v: int }\n  run {\n    { v: 1 }\n  }\n}\n";
+    let (ok_od, od_v) = run_dado(&[
+        "test",
+        &scanner_mod,
+        "--fn",
+        "scan_outline",
+        "--args",
+        &serde_json::to_string(&serde_json::json!([dado_sample, "dado", "", ""])).unwrap(),
+    ]);
+    assert!(ok_od && od_v["ok"] == true, "dado outline test failed: {}", od_v);
+    let od_syms = od_v["out"].as_array().unwrap();
+    assert!(od_syms.iter().any(|s| s["kind"] == "section" && s["name"] == "Core API"), "missing section: {:?}", od_syms);
+    assert!(od_syms.iter().any(|s| s["kind"] == "type" && s["name"] == "Box"), "missing type Box: {:?}", od_syms);
+    assert!(od_syms.iter().any(|s| s["kind"] == "effect" && s["name"] == "Log" && s["start_line"] == 5 && s["end_line"] == 7), "missing effect Log: {:?}", od_syms);
+    assert!(od_syms.iter().any(|s| s["kind"] == "extern_fn" && s["name"] == "ping" && s["start_line"] == 8 && s["end_line"] == 9), "missing extern_fn ping: {:?}", od_syms);
+    assert!(od_syms.iter().any(|s| s["kind"] == "fn" && s["name"] == "helper" && s["start_line"] == 10 && s["end_line"] == 12), "missing fn helper: {:?}", od_syms);
+    assert!(od_syms.iter().any(|s| s["kind"] == "cell" && s["name"] == "run_it" && s["start_line"] == 13 && s["end_line"] == 18), "missing cell run_it: {:?}", od_syms);
+
+    let rust_sample = "struct Unit;\ntrait T {\n    fn decl_only(&self) -> i32;\n}\nimpl T for Unit {\n    #[inline]\n    fn decl_only(&self) -> i32 {\n        let _s = r#\"fn fake_inside_raw() {}\"#;\n        42\n    }\n}\nmacro_rules! mk {\n    () => { 1 };\n}\n";
+    let (ok_or, or_v) = run_dado(&[
+        "test",
+        &scanner_mod,
+        "--fn",
+        "scan_outline",
+        "--args",
+        &serde_json::to_string(&serde_json::json!([rust_sample, "rust", "", ""])).unwrap(),
+    ]);
+    assert!(ok_or && or_v["ok"] == true, "rust outline test failed: {}", or_v);
+    let or_syms = or_v["out"].as_array().unwrap();
+    assert!(or_syms.iter().any(|s| s["kind"] == "struct" && s["name"] == "Unit" && s["end_line"] == 1), "missing Unit: {:?}", or_syms);
+    assert!(or_syms.iter().any(|s| s["kind"] == "fn" && s["name"] == "decl_only" && s["start_line"] == 6 && s["end_line"] == 10), "missing impl fn decl_only: {:?}", or_syms);
+    assert!(!or_syms.iter().any(|s| s["name"] == "fake_inside_raw"), "raw string leaked fn: {:?}", or_syms);
+    assert!(or_syms.iter().any(|s| s["kind"] == "macro" && s["name"] == "mk" && s["start_line"] == 12 && s["end_line"] == 14), "missing macro mk: {:?}", or_syms);
+
+    let c_sample = "/* ===\n * SECTION 1: Demo\n * === */\ntypedef struct Node {\n    int v;\n} Node;\nstatic int fwd_only(int x);\nstatic inline int real_fn(int x) {\n    return x + 1;\n}\n";
+    let (ok_oc, oc_v) = run_dado(&[
+        "test",
+        &scanner_mod,
+        "--fn",
+        "scan_outline",
+        "--args",
+        &serde_json::to_string(&serde_json::json!([c_sample, "c", "", ""])).unwrap(),
+    ]);
+    assert!(ok_oc && oc_v["ok"] == true, "c outline test failed: {}", oc_v);
+    let oc_syms = oc_v["out"].as_array().unwrap();
+    assert!(oc_syms.iter().any(|s| s["kind"] == "section" && s["name"] == "SECTION 1: Demo"), "missing C section: {:?}", oc_syms);
+    assert!(oc_syms.iter().any(|s| s["kind"] == "struct" && s["name"] == "Node" && s["start_line"] == 4 && s["end_line"] == 6), "missing C struct Node: {:?}", oc_syms);
+    assert!(!oc_syms.iter().any(|s| s["name"] == "fwd_only"), "forward decl should be skipped: {:?}", oc_syms);
+    assert!(oc_syms.iter().any(|s| s["kind"] == "fn" && s["name"] == "real_fn" && s["start_line"] == 8 && s["end_line"] == 10), "missing C fn real_fn: {:?}", oc_syms);
+
+    // 2c. `find_refs`: strict word-boundary match
+    let ref_src = "let foo_bar = 1\nlet x = foo(foo_bar)\nlet bar_foo = 2\n";
+    let (ok_rf, rf_v) = run_dado(&[
+        "test",
+        &scanner_mod,
+        "--fn",
+        "find_refs",
+        "--args",
+        &serde_json::to_string(&serde_json::json!([ref_src, "foo", 10])).unwrap(),
+        "--expect",
+        &serde_json::to_string(&serde_json::json!([{"line": 2, "text": "let x = foo(foo_bar)"}])).unwrap(),
+    ]);
+    assert!(ok_rf && rf_v["passed"] == 1 && rf_v["failed"] == 0, "find_refs failed: {}", rf_v);
+
+    // 2d. `replace_symbol`: rejects unbalanced braces & unclosed block comments
+    let (ok_bad, bad_v) = run_dado(&[
+        "test",
+        &scanner_mod,
+        "--fn",
+        "replace_symbol",
+        "--args",
+        &serde_json::to_string(&serde_json::json!([dado_sample, "dado", "helper", 1, "fn helper(x: int) -> int {\n  x + 2"])).unwrap(),
+    ]);
+    assert!(ok_bad && bad_v["out"]["ok"] == false, "expected bad braces rejected: {}", bad_v);
+
+    // 3. Compile native `dado-lens` and test on real repo files + temp replace roundtrip
+    let nat_bin = tmp.path().join(if cfg!(windows) {
+        "dado_lens_test.exe"
+    } else {
+        "dado_lens_test"
+    });
+    let (bn_ok, bn_v) = run_dado(&["build", &lens_mod, "--native", "-o", &nat_bin.to_string_lossy()]);
+    assert!(bn_ok && bn_v["ok"] == true, "lens native build failed: {}", bn_v);
+
+    let rt_h = ws.join("crates/dado-cli/src/runtime_c/dado_rt.h").to_string_lossy().to_string();
+    let (ok_sec, sec_v, _) = run_native_bin(&nat_bin, &["--op", "outline", "--file", &rt_h, "--kind", "section"]);
+    assert!(ok_sec && sec_v["out"]["ok"] == true, "native outline dado_rt.h failed: {}", sec_v);
+    assert!(sec_v["out"]["count"].as_u64().unwrap() >= 10, "expected >=10 sections in dado_rt.h: {}", sec_v);
+
+    let vm_rs = ws.join("crates/dado-lang/src/vm.rs").to_string_lossy().to_string();
+    let (ok_sl, sl_v, _) = run_native_bin(&nat_bin, &["--op", "slice", "--file", &vm_rs, "--symbol", "exec_call_unit"]);
+    assert!(ok_sl && sl_v["out"]["ok"] == true, "native slice vm.rs failed: {}", sl_v);
+    let sliced_code = sl_v["out"]["slice"].as_str().unwrap();
+    assert!(sliced_code.contains("fn exec_call_unit(") && sliced_code.trim_end().ends_with('}'), "unexpected slice: {}", sliced_code);
+
+    // Temp file replace dry-run + apply
+    let edit_p = tmp.path().join("edit_me.dado");
+    std::fs::write(&edit_p, "fn a() -> int {\r\n  1\r\n}\r\nfn b() -> int {\r\n  2\r\n}\r\n").unwrap();
+    let edit_s = edit_p.to_string_lossy().to_string();
+    let (ok_dry, dry_v, _) = run_native_bin(
+        &nat_bin,
+        &["--op", "replace", "--file", &edit_s, "--symbol", "a", "--replacement", "fn a() -> int {\n  99\n}"],
+    );
+    assert!(ok_dry && dry_v["out"]["ok"] == true && dry_v["out"]["applied"] == false, "dry-run failed: {}", dry_v);
+    assert!(std::fs::read_to_string(&edit_p).unwrap().contains("  1\r\n"), "dry-run should not write disk");
+
+    let (ok_app, app_v, _) = run_native_bin(
+        &nat_bin,
+        &["--op", "replace", "--file", &edit_s, "--symbol", "a", "--replacement", "fn a() -> int {\n  99\n}", "--apply", "true"],
+    );
+    assert!(ok_app && app_v["out"]["ok"] == true && app_v["out"]["applied"] == true, "apply failed: {}", app_v);
+    let updated = std::fs::read_to_string(&edit_p).unwrap();
+    assert!(updated.contains("  99\r\n") && updated.contains("fn b()"), "apply content/CRLF mismatch: {:?}", updated);
+}

@@ -1,0 +1,52 @@
+use "./scanner.dado" { SymEntry, RefHit, detect_lang, count_lines, scan_outline, extract_slice, find_refs, replace_symbol }
+
+cell lens {
+  cap fs.read, fs.write
+  in  { op: enum("outline"|"slice"|"refs"|"replace") = "outline", file: path, symbol: str = "", kind: str = "", occurrence: int(1..1000) = 1, line_nums: bool = true, replacement: str = "", apply: bool = false, max_hits: int(1..500) = 50 }
+  out { ok: bool, op: str, file: path, lang: str, total_lines: int, count: int, symbols: list<SymEntry>, slice: str, refs: list<RefHit>, applied: bool, msg: str }
+  run {
+    let op_s = str(op)
+    let lang = detect_lang(str(file))
+    let src = match fs.read(file) {
+      ok(s) => s,
+      err(e) => {
+        ret { ok: false, op: op_s, file: file, lang: lang, total_lines: 0, count: 0, symbols: [], slice: "", refs: [], applied: false, msg: f"failed to read '{file}': {e.detail}" }
+      }
+    }
+    let total = count_lines(src)
+    if op == "outline" {
+      let syms = scan_outline(src: src, lang: lang, name_filter: symbol, kind_filter: kind)
+      ret { ok: true, op: "outline", file: file, lang: lang, total_lines: total, count: syms.len, symbols: syms, slice: "", refs: [], applied: false, msg: f"found {syms.len} symbol(s) in {total} lines ({lang})" }
+    }
+    if op == "slice" {
+      let res = extract_slice(src: src, lang: lang, symbol: symbol, occurrence: occurrence, line_nums: line_nums)
+      let syms: list<SymEntry> = match res.entry {
+        some(e) => [e],
+        none => []
+      }
+      ret { ok: res.ok, op: "slice", file: file, lang: lang, total_lines: total, count: syms.len, symbols: syms, slice: res.code, refs: [], applied: false, msg: res.msg }
+    }
+    if op == "refs" {
+      if txt.trim(symbol).len == 0 {
+        ret { ok: false, op: "refs", file: file, lang: lang, total_lines: total, count: 0, symbols: [], slice: "", refs: [], applied: false, msg: "symbol is required for refs" }
+      }
+      let hits = find_refs(src: src, symbol: symbol, max_hits: max_hits)
+      ret { ok: true, op: "refs", file: file, lang: lang, total_lines: total, count: hits.len, symbols: [], slice: "", refs: hits, applied: false, msg: f"found {hits.len} ref(s) to '{symbol}' (max_hits={max_hits})" }
+    }
+    let rep = replace_symbol(src: src, lang: lang, symbol: symbol, occurrence: occurrence, replacement: replacement)
+    if !rep.ok {
+      ret { ok: false, op: "replace", file: file, lang: lang, total_lines: total, count: 0, symbols: [], slice: "", refs: [], applied: false, msg: rep.msg }
+    }
+    if apply {
+      match fs.write(path: file, text: rep.text) {
+        ok(_) => {
+          ret { ok: true, op: "replace", file: file, lang: lang, total_lines: count_lines(rep.text), count: rep.new_lines, symbols: [], slice: replacement, refs: [], applied: true, msg: f"applied: {rep.msg}" }
+        },
+        err(e) => {
+          ret { ok: false, op: "replace", file: file, lang: lang, total_lines: total, count: 0, symbols: [], slice: "", refs: [], applied: false, msg: f"write failed: {e.detail}" }
+        }
+      }
+    }
+    { ok: true, op: "replace", file: file, lang: lang, total_lines: total, count: rep.new_lines, symbols: [], slice: replacement, refs: [], applied: false, msg: f"dry-run (pass --apply true to write): {rep.msg}" }
+  }
+}

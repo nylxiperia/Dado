@@ -16,7 +16,7 @@
 
 **Dado** (`.dado`, CLI `dado`) is designed for reliable AI-Agent and human-in-the-loop software construction: hard capability isolation (`cell` / `wire` / `cap`), **colorless algebraic effects (`effect` / `fn ... with ...` / `handle { ... } with { ... }`) with one-shot delimited continuations**, **controlled host FFI (`@extern`) & linear opaque resource handles (`handle<Tag>`)**, **lightweight parametric generics (`type / fn <T>`) with hybrid C99 codegen**, static type & ADT exhaustiveness checking, copy-on-write local mutability, **zero-copy `bytes` views with Perceus (`rc == 1`) in-place mutation**, **64-bit bitwise operators (`& | ^ << >> ~`) & `0x`/`0b` integer literals**, an **8-pack / 64-op** minimal runtime, a built-in headless Agent IDE (`map` / `def` / `refs` / `inspect` / `trace` / `refactor`), precompiled-AST single-file bundling, a self-hosted C99 AOT native compiler (`dado build --native`), and an embedded native C99 self-hosted frontend (`v0.14.0`).
 
-See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLMS.md) for the single-page ultra-dense LLM/Agent cheat sheet, and the official zero-core-bloat pure-Dado packages under `packages/`: [packages/http](packages/http/mod.dado) (`@http` + [examples/http_fetch](examples/http_fetch/main.dado)), [packages/fuzz](packages/fuzz/mod.dado) (`@fuzz`), and [packages/gate](packages/gate/mod.dado) (`@gate`).
+See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLMS.md) for the single-page ultra-dense LLM/Agent cheat sheet, and the official zero-core-bloat pure-Dado packages under `packages/`: [packages/http](packages/http/mod.dado) (`@http` + [examples/http_fetch](examples/http_fetch/main.dado)), [packages/fuzz](packages/fuzz/mod.dado) (`@fuzz`), [packages/gate](packages/gate/mod.dado) (`@gate`), and [packages/lens](packages/lens/mod.dado) (`@lens`).
 
 ## Highlights (`v0.14.0` — 4-Step General-Purpose Frontier Complete)
 
@@ -63,6 +63,7 @@ Zero-core-bloat packages built purely in Dado (directly runnable or compilable t
 | `@http` | [packages/http/mod.dado](packages/http/mod.dado) | Safe HTTP client (`http_get` / `http_post`) with URL & header validation over `exec` |
 | `@fuzz` | [packages/fuzz/mod.dado](packages/fuzz/mod.dado) | Automated 3-oracle compiler fuzzer (VM-vs-Native + `-DDADO_RT_DEBUG_ALLOC` diff, `dado fix` idempotency roundtrip, malformed-input `check`/`map` no-hang mutation) + reusable `xorshift64` / `Gen<T>` property generator ([rng.dado](packages/fuzz/rng.dado)) |
 | `@gate` | [packages/gate/mod.dado](packages/gate/mod.dado) | One-click 6-step release verification pipeline (`cargo_deps_clean`, `cargo_check_strict`, 2-round `bootstrap_zero_drift`, `cargo_test_workspace`, `spec_mirror_sync`, and `privacy_scan` incl. decompressed `.gz` snapshots) |
+| `@lens` | [packages/lens/mod.dado](packages/lens/mod.dado) | Agent-first multi-language (`.dado`/`.rs`/`.c`/`.h`) symbol outline, exact symbol slice, word-boundary `refs`, and brace-balanced atomic `replace` (dry-run by default) + reusable zero-cap scanner ([scanner.dado](packages/lens/scanner.dado)) |
 
 ## Quick Start
 
@@ -104,7 +105,7 @@ DADO_FRONTEND=vm ./target/release/dado check examples/digest/main.dado
 
 - **Stage 2 Dual-Snapshot Bootstrap Fixed Point (`dado bootstrap`)**: `10 modules`, `147,637 tokens`, `8,397,669 B` canonical AST (`836,772 B` `bootstrap.ast.json.gz`, `ast_sha256` `5739c008...162d67`) + `523,249 B` `bootstrap.c.gz` (`c_sha256` `e4305f1c...a69ef2`), `stages: 2`, `fixed_point: true`, zero drift across two consecutive full release rebuild + bootstrap rounds.
 - **Native Engine Stress, Leak & Differential Fuzz Verification**: Algebraic effects (nested Fiber forwarding, RAII early-abort dtors, `EFF001..003`, `?` propagation, frame relocation) + multi-TU `@extern` + `handle<Tag>` + hybrid generics / `bytes` / bitwise regressions compiled under `-std=c99 -O2 -Wall -Wextra -Werror -Wno-unused-function -DDADO_RT_DEBUG_ALLOC` -> **0 warnings, 0 leaks, 0 double-frees**; native `@fuzz` (`--cases 24 --mode all --seed 20261208`) -> **`72/72` passing** (`24/24` VM-vs-Native + leak diff, `24/24` `dado fix` roundtrip, `24/24` malformed-input `check`/`map` mutation).
-- **Test Suite & Release Gate (`@gate`)**: **`105/105` passing** (`30` unit + `75` integration tests, `0` compiler warnings under `RUSTFLAGS="-D warnings"`), verified end-to-end by native `@gate` 6/6 steps passing (`ok: true`).
+- **Test Suite & Release Gate (`@gate`)**: **`106/106` passing** (`30` unit + `76` integration tests, `0` compiler warnings under `RUSTFLAGS="-D warnings"`), verified end-to-end by native `@gate` 6/6 steps passing (`ok: true`).
 
 ## Brand, Wordmark & Joinery Icons (`assets/wordmark/`, `assets/icons/`)
 
