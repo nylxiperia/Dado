@@ -275,6 +275,15 @@ impl Program {
         prog
     }
 
+    /// Zero-clone runtime-only constructor for precompiled bootstrap/embedded ASTs that are
+    /// only executed by `Vm` (moves `fns`/`cells`/`wires`/`types` directly into `canon_*`
+    /// without keeping 3x cloned AST copies in `modules` and flat compat maps).
+    pub fn from_modules_runtime(entry_file: PathBuf, modules: BTreeMap<PathBuf, Module>) -> Self {
+        let mut prog = Self::empty(entry_file);
+        prog.finalize_scopes_moving(modules);
+        prog
+    }
+
     /// Like `from_modules`, but uses `loader` to resolve `@pkg` and relative `use` imports into
     /// exact module scopes.
     pub fn from_modules_with(
@@ -536,5 +545,244 @@ impl Program {
         }
 
         self.rebuild_flat_compat();
+    }
+
+    fn finalize_scopes_moving(&mut self, mut modules: BTreeMap<PathBuf, Module>) {
+        self.scopes.clear();
+        self.canon_types.clear();
+        self.canon_fns.clear();
+        self.canon_cells.clear();
+        self.canon_wires.clear();
+
+        let mut norm_to_key: HashMap<String, PathBuf> = HashMap::with_capacity(modules.len());
+        for k in modules.keys() {
+            norm_to_key.insert(norm_path_key(k), k.clone());
+        }
+        if !modules.contains_key(&self.entry_file) {
+            if let Some(matched) = norm_to_key.get(&norm_path_key(&self.entry_file)) {
+                self.entry_file = matched.clone();
+            }
+        }
+
+        // Preserve entry module's first wire/cell name in a lightweight stub for `CompiledProgram::compile`.
+        let mut entry_stub = Module {
+            file: String::new(),
+            uses: Vec::new(),
+            types: Vec::new(),
+            fns: Vec::new(),
+            cells: Vec::new(),
+            wires: Vec::new(),
+        };
+        let mut has_entry = false;
+
+        // Track per-module declared symbol sets & pending uses/types so we move all AST bodies once.
+        let mut mod_uses: Vec<(PathBuf, Vec<crate::ast::UseDecl>)> = Vec::with_capacity(modules.len());
+        let mut mod_types: Vec<(PathBuf, Vec<TypeDecl>)> = Vec::with_capacity(modules.len());
+        let mut declared_syms: HashMap<PathBuf, (HashMap<String, u8>,)> =
+            HashMap::with_capacity(modules.len());
+
+        // Pass 1: Move fns/cells/wires directly into canon_* and register local scopes.
+        for (path, mut module) in std::mem::take(&mut modules) {
+            let file_s = path.display().to_string();
+            let mut scope = ModuleScope::default();
+            let mut decl_bits: HashMap<String, u8> = HashMap::new(); // bit0=type, 1=fn, 2=cell, 3=wire
+
+            if path == self.entry_file {
+                has_entry = true;
+                entry_stub.file = module.file.clone();
+                if let Some(w) = module.wires.first() {
+                    entry_stub.wires.push(WireDecl {
+                        name: w.name.clone(),
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
+                        body: crate::ast::Block {
+                            stmts: Vec::new(),
+                            tail: None,
+                            span: w.span,
+                        },
+                        span: w.span,
+                    });
+                } else if let Some(c) = module.cells.first() {
+                    entry_stub.cells.push(CellDecl {
+                        name: c.name.clone(),
+                        caps: Vec::new(),
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
+                        run: crate::ast::Block {
+                            stmts: Vec::new(),
+                            tail: None,
+                            span: c.span,
+                        },
+                        span: c.span,
+                    });
+                }
+            }
+
+            for t in &module.types {
+                if scope.types.contains_key(&t.name) {
+                    self.diags.push(Diagnostic::error(
+                        "DUP001",
+                        &file_s,
+                        t.span,
+                        format!("duplicate type definition '{}'", t.name),
+                    ));
+                } else {
+                    let ck = Self::canon_key(&path, &t.name);
+                    scope.types.insert(t.name.clone(), ck);
+                    *decl_bits.entry(t.name.clone()).or_insert(0) |= 1;
+                }
+            }
+            for f in std::mem::take(&mut module.fns) {
+                if scope.has_callable(&f.name) {
+                    self.diags.push(Diagnostic::error(
+                        "DUP001",
+                        &file_s,
+                        f.span,
+                        format!("duplicate fn definition '{}'", f.name),
+                    ));
+                } else {
+                    let ck = Self::canon_key(&path, &f.name);
+                    *decl_bits.entry(f.name.clone()).or_insert(0) |= 2;
+                    scope.fns.insert(f.name.clone(), ck.clone());
+                    self.canon_fns.insert(ck, (path.clone(), f));
+                }
+            }
+            for c in std::mem::take(&mut module.cells) {
+                if scope.has_callable(&c.name) {
+                    self.diags.push(Diagnostic::error(
+                        "DUP001",
+                        &file_s,
+                        c.span,
+                        format!("duplicate cell definition '{}'", c.name),
+                    ));
+                } else {
+                    let ck = Self::canon_key(&path, &c.name);
+                    *decl_bits.entry(c.name.clone()).or_insert(0) |= 4;
+                    scope.cells.insert(c.name.clone(), ck.clone());
+                    self.canon_cells.insert(ck, (path.clone(), c));
+                }
+            }
+            for w in std::mem::take(&mut module.wires) {
+                if scope.has_callable(&w.name) {
+                    self.diags.push(Diagnostic::error(
+                        "DUP001",
+                        &file_s,
+                        w.span,
+                        format!("duplicate wire definition '{}'", w.name),
+                    ));
+                } else {
+                    let ck = Self::canon_key(&path, &w.name);
+                    *decl_bits.entry(w.name.clone()).or_insert(0) |= 8;
+                    scope.wires.insert(w.name.clone(), ck.clone());
+                    self.canon_wires.insert(ck, (path.clone(), w));
+                }
+            }
+            mod_uses.push((path.clone(), std::mem::take(&mut module.uses)));
+            mod_types.push((path.clone(), std::mem::take(&mut module.types)));
+            declared_syms.insert(path.clone(), (decl_bits,));
+            self.scopes.insert(path, scope);
+        }
+
+        if has_entry {
+            self.modules.insert(self.entry_file.clone(), entry_stub);
+        }
+
+        // Pass 2: Resolve relative `use` imports into ModuleScope.
+        for (path, uses) in mod_uses {
+            let file_s = path.display().to_string();
+            let mut scope = self.scopes.remove(&path).unwrap_or_default();
+            for u in &uses {
+                let resolved_target: Option<PathBuf> = if u.path.starts_with('@') {
+                    None
+                } else {
+                    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+                    let joined = base_dir.join(&u.path);
+                    norm_to_key.get(&norm_path_key(&joined)).cloned()
+                };
+                scope.use_targets.push(resolved_target.clone());
+                let Some(target_path) = resolved_target else {
+                    continue;
+                };
+                let Some((dep_bits,)) = declared_syms.get(&target_path) else {
+                    continue;
+                };
+                for sym in &u.names {
+                    let bits = dep_bits.get(sym).copied().unwrap_or(0);
+                    if bits == 0 {
+                        self.diags.push(Diagnostic::error(
+                            "MOD003",
+                            &file_s,
+                            u.span,
+                            format!("symbol '{}' not found in '{}'", sym, u.path),
+                        ));
+                        continue;
+                    }
+                    let target_ck = Self::canon_key(&target_path, sym);
+                    if (bits & 1) != 0 {
+                        if scope.types.contains_key(sym) {
+                            self.diags.push(Diagnostic::error(
+                                "DUP001",
+                                &file_s,
+                                u.span,
+                                format!("duplicate imported type '{}'", sym),
+                            ));
+                        } else {
+                            scope.types.insert(sym.clone(), target_ck.clone());
+                        }
+                    }
+                    if (bits & 2) != 0 {
+                        if scope.has_callable(sym) {
+                            self.diags.push(Diagnostic::error(
+                                "DUP001",
+                                &file_s,
+                                u.span,
+                                format!("duplicate imported fn '{}'", sym),
+                            ));
+                        } else {
+                            scope.fns.insert(sym.clone(), target_ck.clone());
+                        }
+                    }
+                    if (bits & 4) != 0 {
+                        if scope.has_callable(sym) {
+                            self.diags.push(Diagnostic::error(
+                                "DUP001",
+                                &file_s,
+                                u.span,
+                                format!("duplicate imported cell '{}'", sym),
+                            ));
+                        } else {
+                            scope.cells.insert(sym.clone(), target_ck.clone());
+                        }
+                    }
+                    if (bits & 8) != 0 {
+                        if scope.has_callable(sym) {
+                            self.diags.push(Diagnostic::error(
+                                "DUP001",
+                                &file_s,
+                                u.span,
+                                format!("duplicate imported wire '{}'", sym),
+                            ));
+                        } else {
+                            scope.wires.insert(sym.clone(), target_ck);
+                        }
+                    }
+                }
+            }
+            self.scopes.insert(path, scope);
+        }
+
+        // Pass 3: Populate canon_types by moving TypeDecls.
+        for (path, types) in mod_types {
+            let Some(scope) = self.scopes.get(&path) else {
+                continue;
+            };
+            for mut t in types {
+                let ck = Self::canon_key(&path, &t.name);
+                if !self.canon_types.contains_key(&ck) {
+                    t.ty = Self::qualify_type_expr(&t.ty, scope);
+                    self.canon_types.insert(ck, t);
+                }
+            }
+        }
     }
 }

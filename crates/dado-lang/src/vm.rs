@@ -9,7 +9,7 @@ use crate::value::{
     validate_value,
 };
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::rc::Rc;
 use std::time::Instant;
 
 const MAX_STEPS: usize = 20_000_000;
@@ -911,7 +911,7 @@ fn descend_mut_path<'v>(
     mut cur: &'v mut Value,
     segs: &[PathSegDesc],
     indices: &[Value],
-    strings: &[Arc<str>],
+    strings: &[Rc<str>],
     profiler: &mut Option<Box<VmProfiler>>,
 ) -> Result<&'v mut Value, (&'static str, String)> {
     let mut idx_pos = 0usize;
@@ -921,15 +921,15 @@ fn descend_mut_path<'v>(
                 let field_arc = &strings[sid as usize];
                 match cur {
                     Value::Record(m) => {
-                        if m.get_arc(field_arc).is_none() {
+                        if m.get_rc(field_arc).is_none() {
                             return Err(("FLD002", format!("record has no field '{}'", field_arc)));
                         }
                         if let Some(p) = profiler.as_deref_mut() {
-                            if Arc::strong_count(m) > 1 {
+                            if Rc::strong_count(m) > 1 {
                                 p.cow_record_clones += 1;
                             }
                         }
-                        cur = Arc::make_mut(m).get_mut_arc(field_arc).unwrap();
+                        cur = Rc::make_mut(m).get_mut_rc(field_arc).unwrap();
                     }
                     other => {
                         return Err((
@@ -947,25 +947,25 @@ fn descend_mut_path<'v>(
                         let i = *i;
                         if i >= 0 && (i as usize) < xs.len() {
                             if let Some(p) = profiler.as_deref_mut() {
-                                if Arc::strong_count(xs) > 1 {
+                                if Rc::strong_count(xs) > 1 {
                                     p.cow_list_clones += 1;
                                 }
                             }
-                            cur = &mut Arc::make_mut(xs)[i as usize];
+                            cur = &mut Rc::make_mut(xs)[i as usize];
                         } else {
                             return Err(("IDX001", "index out of bounds in assignment".into()));
                         }
                     }
                     (Value::Record(m), Value::Str(k) | Value::Path(k)) => {
-                        if m.get_arc(k).is_none() {
+                        if m.get_rc(k).is_none() {
                             return Err(("FLD002", format!("record has no field '{}'", k)));
                         }
                         if let Some(p) = profiler.as_deref_mut() {
-                            if Arc::strong_count(m) > 1 {
+                            if Rc::strong_count(m) > 1 {
                                 p.cow_record_clones += 1;
                             }
                         }
-                        cur = Arc::make_mut(m).get_mut_arc(k).unwrap();
+                        cur = Rc::make_mut(m).get_mut_rc(k).unwrap();
                     }
                     _ => {
                         return Err(("IDX002", "invalid index in path mutation".into()));
@@ -1043,7 +1043,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
     let mut locals_base = top.locals_base;
     let mut ops: &[Op] = &compiled.chunks[chunk_id as usize].ops;
     let consts: &[Value] = &compiled.consts;
-    let strings: &[Arc<str>] = &compiled.strings;
+    let strings: &[Rc<str>] = &compiled.strings;
 
     loop {
         let op_ip = ip;
@@ -1061,6 +1061,10 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
 
             Op::LoadLocal(slot) => {
                 st.stack.push(st.locals[locals_base + slot as usize].clone());
+            }
+            Op::MoveLocal(slot) => {
+                let v = std::mem::replace(&mut st.locals[locals_base + slot as usize], Value::None);
+                st.stack.push(v);
             }
             Op::StoreLocal(slot) => {
                 let v = st.stack.pop().unwrap();
@@ -1115,7 +1119,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 let field = field_arc.as_ref();
                 let res = match &st.locals[locals_base + slot as usize] {
                     Value::Record(m) => {
-                        if let Some(v) = m.get_arc(field_arc) {
+                        if let Some(v) = m.get_rc(field_arc) {
                             v.clone()
                         } else if field == "len" {
                             Value::Int(m.len() as i64)
@@ -1135,6 +1139,55 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     Value::Err(e) if field == "detail" => e.detail.clone().unwrap_or(Value::None),
                     other => {
                         let ty = other.type_name();
+                        return fault_at(
+                            compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                            "FLD003", format!("cannot access '.{}' on {}", field, ty), None,
+                        );
+                    }
+                };
+                st.stack.push(res);
+            }
+            Op::MoveLocalField { slot, str_id } => {
+                let field_rc = &strings[str_id as usize];
+                let field = field_rc.as_ref();
+                let local_val =
+                    std::mem::replace(&mut st.locals[locals_base + slot as usize], Value::None);
+                let res = match local_val {
+                    Value::Record(mut m) => {
+                        if let Some(rm) = Rc::get_mut(&mut m) {
+                            if let Some(v) = rm.take_rc(field_rc) {
+                                v
+                            } else if field == "len" {
+                                Value::Int(rm.len() as i64)
+                            } else {
+                                st.locals[locals_base + slot as usize] = Value::Record(m);
+                                return fault_at(
+                                    compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                    "FLD002", format!("record has no field '{}'", field), None,
+                                );
+                            }
+                        } else if let Some(v) = m.get_rc(field_rc) {
+                            v.clone()
+                        } else if field == "len" {
+                            Value::Int(m.len() as i64)
+                        } else {
+                            st.locals[locals_base + slot as usize] = Value::Record(m);
+                            return fault_at(
+                                compiled, st, min_depth, chunk_id, locals_base, op_ip,
+                                "FLD002", format!("record has no field '{}'", field), None,
+                            );
+                        }
+                    }
+                    Value::List(xs) if field == "len" => Value::Int(xs.len() as i64),
+                    Value::Str(s) | Value::Path(s) if field == "len" => {
+                        let len = if s.is_ascii() { s.len() } else { s.chars().count() };
+                        Value::Int(len as i64)
+                    }
+                    Value::Err(e) if field == "code" => Value::from_string(e.code),
+                    Value::Err(e) if field == "detail" => e.detail.unwrap_or(Value::None),
+                    other => {
+                        let ty = other.type_name();
+                        st.locals[locals_base + slot as usize] = other;
                         return fault_at(
                             compiled, st, min_depth, chunk_id, locals_base, op_ip,
                             "FLD003", format!("cannot access '.{}' on {}", field, ty), None,
@@ -1204,7 +1257,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         );
                     }
                     (Value::Record(m), Value::Str(k) | Value::Path(k)) => {
-                        st.stack.push(m.get_arc(k).cloned().unwrap_or(Value::None));
+                        st.stack.push(m.get_rc(k).cloned().unwrap_or(Value::None));
                     }
                     _ => {
                         return fault_at(
@@ -1354,11 +1407,11 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 let key = strings[sid as usize].clone();
                 if let Some(Value::Record(m)) = st.stack.last_mut() {
                     if let Some(p) = st.profiler.as_deref_mut() {
-                        if Arc::strong_count(m) > 1 {
+                        if Rc::strong_count(m) > 1 {
                             p.cow_record_clones += 1;
                         }
                     }
-                    Arc::make_mut(m).insert(key, val);
+                    Rc::make_mut(m).insert(key, val);
                 }
             }
             Op::RecordSpread => {
@@ -1367,11 +1420,11 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                     Value::Record(other) => {
                         if let Some(Value::Record(m)) = st.stack.last_mut() {
                             if let Some(p) = st.profiler.as_deref_mut() {
-                                if Arc::strong_count(m) > 1 {
+                                if Rc::strong_count(m) > 1 {
                                     p.cow_record_clones += 1;
                                 }
                             }
-                            let dst = Arc::make_mut(m);
+                            let dst = Rc::make_mut(m);
                             for (k, v) in other.iter() {
                                 dst.insert(k.clone(), v.clone());
                             }
@@ -1439,7 +1492,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 let field = field_arc.as_ref();
                 let res = match tv {
                     Value::Record(m) => {
-                        if let Some(v) = m.get_arc(field_arc) {
+                        if let Some(v) = m.get_rc(field_arc) {
                             v.clone()
                         } else if field == "len" {
                             Value::Int(m.len() as i64)
@@ -1501,7 +1554,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         );
                     }
                     (Value::Record(m), Value::Str(k) | Value::Path(k)) => {
-                        st.stack.push(m.get_arc(&k).cloned().unwrap_or(Value::None));
+                        st.stack.push(m.get_rc(&k).cloned().unwrap_or(Value::None));
                     }
                     _ => {
                         return fault_at(
@@ -1517,20 +1570,20 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 match (&mut st.locals[locals_base + slot as usize], idx_v) {
                     (Value::Record(m), Value::Str(k) | Value::Path(k)) => {
                         if let Some(p) = st.profiler.as_deref_mut() {
-                            if Arc::strong_count(m) > 1 {
+                            if Rc::strong_count(m) > 1 {
                                 p.cow_record_clones += 1;
                             }
                         }
-                        Arc::make_mut(m).insert(k, val);
+                        Rc::make_mut(m).insert(k, val);
                     }
                     (Value::List(xs), Value::Int(i)) => {
                         if i >= 0 && (i as usize) < xs.len() {
                             if let Some(p) = st.profiler.as_deref_mut() {
-                                if Arc::strong_count(xs) > 1 {
+                                if Rc::strong_count(xs) > 1 {
                                     p.cow_list_clones += 1;
                                 }
                             }
-                            Arc::make_mut(xs)[i as usize] = val;
+                            Rc::make_mut(xs)[i as usize] = val;
                         } else {
                             return fault_at(
                                 compiled, st, min_depth, chunk_id, locals_base, op_ip,
@@ -1551,11 +1604,11 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 match &mut st.locals[locals_base + slot as usize] {
                     Value::List(xs) => {
                         if let Some(p) = st.profiler.as_deref_mut() {
-                            if Arc::strong_count(xs) > 1 {
+                            if Rc::strong_count(xs) > 1 {
                                 p.cow_list_clones += 1;
                             }
                         }
-                        Arc::make_mut(xs).push(val);
+                        Rc::make_mut(xs).push(val);
                     }
                     _ => {
                         let target = compiled.chunks[chunk_id as usize].var_name_at(slot, op_ip).to_string();
@@ -1569,11 +1622,11 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
             Op::LocalPop(slot) => match &mut st.locals[locals_base + slot as usize] {
                 Value::List(xs) => {
                     if let Some(p) = st.profiler.as_deref_mut() {
-                        if Arc::strong_count(xs) > 1 {
+                        if Rc::strong_count(xs) > 1 {
                             p.cow_list_clones += 1;
                         }
                     }
-                    let v = Arc::make_mut(xs).pop().unwrap_or(Value::None);
+                    let v = Rc::make_mut(xs).pop().unwrap_or(Value::None);
                     st.stack.push(v);
                 }
                 _ => {
@@ -1589,11 +1642,11 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 match (&mut st.locals[locals_base + slot as usize], kv) {
                     (Value::Record(m), Value::Str(k) | Value::Path(k)) => {
                         if let Some(p) = st.profiler.as_deref_mut() {
-                            if Arc::strong_count(m) > 1 {
+                            if Rc::strong_count(m) > 1 {
                                 p.cow_record_clones += 1;
                             }
                         }
-                        let removed = Arc::make_mut(m).remove(k.as_ref()).unwrap_or(Value::None);
+                        let removed = Rc::make_mut(m).remove(k.as_ref()).unwrap_or(Value::None);
                         st.stack.push(removed);
                     }
                     (Value::Record(_), other) => {
@@ -1651,11 +1704,11 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         match parent {
                             Value::Record(m) => {
                                 if let Some(p) = st.profiler.as_deref_mut() {
-                                    if Arc::strong_count(m) > 1 {
+                                    if Rc::strong_count(m) > 1 {
                                         p.cow_record_clones += 1;
                                     }
                                 }
-                                Arc::make_mut(m).insert(field_arc.clone(), val);
+                                Rc::make_mut(m).insert(field_arc.clone(), val);
                             }
                             other => {
                                 let ty = other.type_name();
@@ -1671,20 +1724,20 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                         match (parent, idx_v) {
                             (Value::Record(m), Value::Str(k) | Value::Path(k)) => {
                                 if let Some(p) = st.profiler.as_deref_mut() {
-                                    if Arc::strong_count(m) > 1 {
+                                    if Rc::strong_count(m) > 1 {
                                         p.cow_record_clones += 1;
                                     }
                                 }
-                                Arc::make_mut(m).insert(k, val);
+                                Rc::make_mut(m).insert(k, val);
                             }
                             (Value::List(xs), Value::Int(i)) => {
                                 if i >= 0 && (i as usize) < xs.len() {
                                     if let Some(p) = st.profiler.as_deref_mut() {
-                                        if Arc::strong_count(xs) > 1 {
+                                        if Rc::strong_count(xs) > 1 {
                                             p.cow_list_clones += 1;
                                         }
                                     }
-                                    Arc::make_mut(xs)[i as usize] = val;
+                                    Rc::make_mut(xs)[i as usize] = val;
                                 } else {
                                     return fault_at(
                                         compiled, st, min_depth, chunk_id, locals_base, op_ip,
@@ -1730,11 +1783,11 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 match leaf {
                     Value::List(xs) => {
                         if let Some(p) = st.profiler.as_deref_mut() {
-                            if Arc::strong_count(xs) > 1 {
+                            if Rc::strong_count(xs) > 1 {
                                 p.cow_list_clones += 1;
                             }
                         }
-                        Arc::make_mut(xs).push(val);
+                        Rc::make_mut(xs).push(val);
                     }
                     _ => {
                         let target = compiled.chunks[chunk_id as usize].var_name_at(slot, op_ip).to_string();
@@ -1772,11 +1825,11 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 match leaf {
                     Value::List(xs) => {
                         if let Some(p) = st.profiler.as_deref_mut() {
-                            if Arc::strong_count(xs) > 1 {
+                            if Rc::strong_count(xs) > 1 {
                                 p.cow_list_clones += 1;
                             }
                         }
-                        let v = Arc::make_mut(xs).pop().unwrap_or(Value::None);
+                        let v = Rc::make_mut(xs).pop().unwrap_or(Value::None);
                         st.stack.push(v);
                     }
                     _ => {
@@ -1816,11 +1869,11 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 match (leaf, kv) {
                     (Value::Record(m), Value::Str(k) | Value::Path(k)) => {
                         if let Some(p) = st.profiler.as_deref_mut() {
-                            if Arc::strong_count(m) > 1 {
+                            if Rc::strong_count(m) > 1 {
                                 p.cow_record_clones += 1;
                             }
                         }
-                        let removed = Arc::make_mut(m).remove(k.as_ref()).unwrap_or(Value::None);
+                        let removed = Rc::make_mut(m).remove(k.as_ref()).unwrap_or(Value::None);
                         st.stack.push(removed);
                     }
                     (Value::Record(_), other) => {
@@ -1935,11 +1988,17 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                             Value::from_string(out)
                         }
                     }
-                    (Value::List(a), Value::List(b)) => {
+                    (Value::List(mut a), Value::List(b)) => {
                         if b.is_empty() {
                             Value::List(a)
                         } else if a.is_empty() {
                             Value::List(b)
+                        } else if let Some(va) = Rc::get_mut(&mut a) {
+                            match Rc::try_unwrap(b) {
+                                Ok(vb) => va.extend(vb),
+                                Err(rb) => va.extend(rb.iter().cloned()),
+                            }
+                            Value::List(a)
                         } else {
                             let mut out = Vec::with_capacity(a.len() + b.len());
                             out.extend(a.iter().cloned());
@@ -2285,7 +2344,7 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 let target = &strings[str_id as usize];
                 let matched = match st.stack.last().unwrap() {
                     Value::Str(s) | Value::Path(s) => {
-                        Arc::ptr_eq(s, target) || s.as_ref() == target.as_ref()
+                        Rc::ptr_eq(s, target) || s.as_ref() == target.as_ref()
                     }
                     _ => false,
                 };
@@ -2324,24 +2383,24 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 let target = &strings[tag as usize];
                 let is_match = match st.stack.last().unwrap() {
                     Value::Variant(vd) => {
-                        (Arc::ptr_eq(&vd.tag, target) || vd.tag.as_ref() == target.as_ref())
+                        (Rc::ptr_eq(&vd.tag, target) || vd.tag.as_ref() == target.as_ref())
                             && vd.payload.is_some() == has_payload
                     }
                     Value::Str(s) if !has_payload => {
-                        Arc::ptr_eq(s, target) || s.as_ref() == target.as_ref()
+                        Rc::ptr_eq(s, target) || s.as_ref() == target.as_ref()
                     }
-                    Value::Record(m) if has_payload && m.len() == 1 => m.get_arc(target).is_some(),
+                    Value::Record(m) if has_payload && m.len() == 1 => m.get_rc(target).is_some(),
                     _ => false,
                 };
                 if is_match {
                     let subj = st.stack.pop().unwrap();
                     if has_payload {
                         let pval = match subj {
-                            Value::Variant(vd) => match Arc::try_unwrap(vd) {
+                            Value::Variant(vd) => match Rc::try_unwrap(vd) {
                                 Ok(inner) => inner.payload.unwrap(),
                                 Err(arc) => arc.payload.as_ref().unwrap().clone(),
                             },
-                            Value::Record(m) => m.get_arc(target).unwrap().clone(),
+                            Value::Record(m) => m.get_rc(target).unwrap().clone(),
                             _ => unreachable!(),
                         };
                         st.stack.push(pval);
@@ -2499,12 +2558,16 @@ fn exec_until(compiled: &CompiledProgram, st: &mut VmState<'_>, min_depth: usize
                 let num_locals = compiled.chunks[target_chunk as usize].num_locals as usize;
                 let map = &compiled.fn_arg_maps[map_id as usize];
                 let arg_start = st.stack.len() - map.total_pushed as usize;
-                let pushed: Vec<Value> = st.stack.drain(arg_start..).collect();
+                let mut pushed: Vec<Value> = st.stack.drain(arg_start..).collect();
                 let new_lb = st.locals.len();
                 st.locals.resize(new_lb + num_locals, Value::None);
                 for (p_idx, src_opt) in map.param_sources.iter().enumerate() {
                     if let Some(src_idx) = src_opt {
-                        st.locals[new_lb + p_idx] = pushed[*src_idx as usize].clone();
+                        st.locals[new_lb + p_idx] = if map.move_mask[p_idx] {
+                            std::mem::replace(&mut pushed[*src_idx as usize], Value::None)
+                        } else {
+                            pushed[*src_idx as usize].clone()
+                        };
                     }
                 }
                 st.frames.push(CallFrame {
@@ -2815,7 +2878,7 @@ fn exec_call_unit(
     let site = &compiled.unit_sites[site_id as usize];
     let total_pushed = site.arg_names.len() + if site.has_pipe { 1 } else { 0 };
     let arg_start = st.stack.len() - total_pushed;
-    let pushed: Vec<Value> = st.stack.drain(arg_start..).collect();
+    let mut pushed: Vec<Value> = st.stack.drain(arg_start..).collect();
     if !matches!(scope, RuntimeScope::Wire) {
         let target_name = if is_cell {
             compiled.cells[site.unit_id as usize].name.as_str()
@@ -2843,7 +2906,10 @@ fn exec_call_unit(
     let mut named = BTreeMap::new();
     for (i, n_opt) in site.arg_names.iter().enumerate() {
         if let Some(n) = n_opt {
-            named.insert(n.clone(), pushed[offset + i].clone());
+            named.insert(
+                n.clone(),
+                std::mem::replace(&mut pushed[offset + i], Value::None),
+            );
         }
     }
     let res = if is_cell {
@@ -2915,7 +2981,7 @@ fn eval_builtin(
     let list_explicit =
         site.has_pipe || site.arg_names.iter().any(|n| n.as_deref() == Some("items"));
     let second_arg = if list_explicit { get_pos(0) } else { get_pos(1) };
-    let get_list = || -> Option<Arc<Vec<Value>>> {
+    let get_list = || -> Option<Rc<Vec<Value>>> {
         let v = piped.or_else(|| get_named("items")).or_else(|| get_pos(0))?;
         if let Value::List(xs) = v { Some(xs.clone()) } else { None }
     };
@@ -3411,7 +3477,7 @@ fn eval_builtin(
                 let key_str = val_to_display_str(&kv);
                 groups.entry(key_str).or_default().push(x.clone());
             }
-            let rec: BTreeMap<Arc<str>, Value> = groups
+            let rec: BTreeMap<Rc<str>, Value> = groups
                 .into_iter()
                 .map(|(k, vs)| (intern_str(&k), Value::list(vs)))
                 .collect();

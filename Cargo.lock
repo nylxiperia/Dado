@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "dado-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "blake3",
  "dado-lang",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "dado-lang"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",

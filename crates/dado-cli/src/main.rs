@@ -30,7 +30,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
-const EMBEDDED_BOOTSTRAP_AST_GZ: &[u8] = include_bytes!("../../../selfhost/bootstrap.ast.json.gz");
+const EMBEDDED_BOOTSTRAP_AST_BIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.ast.bin"));
 const MAX_BOOTSTRAP_AST_BYTES: u64 = 64 * 1024 * 1024;
 
 static SELFHOST_PROGRAM: OnceLock<Result<Program, String>> = OnceLock::new();
@@ -229,7 +230,7 @@ fn bootstrap_ast_to_program(ast: BootstrapAst) -> Result<Program, String> {
         .into_iter()
         .map(|(k, m)| (PathBuf::from(k), m))
         .collect();
-    let prog = Program::from_modules(PathBuf::from(ast.entry), path_map);
+    let prog = Program::from_modules_runtime(PathBuf::from(ast.entry), path_map);
     if !prog.diags.is_empty() {
         return Err(format!("bootstrap AST has diagnostics: {:?}", prog.diags));
     }
@@ -247,7 +248,8 @@ fn load_selfhost_program() -> Result<&'static Program, String> {
             let raw = read_bounded_bootstrap_ast_file(&override_path)?;
             decode_bootstrap_ast_bytes(&raw)?
         } else {
-            decode_bootstrap_ast_bytes(EMBEDDED_BOOTSTRAP_AST_GZ)?
+            let (entry, modules) = dado_lang::ast::decode_bootstrap_bin(EMBEDDED_BOOTSTRAP_AST_BIN)?;
+            BootstrapAst { entry, modules }
         };
         bootstrap_ast_to_program(ast)
     });
@@ -500,21 +502,28 @@ enum SelfhostInvokeOutcome {
     PkgContainmentDenied(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn invoke_selfhost_compiler(
     sh_prog: &Program,
     clean_file: &str,
     pkg_roots_json: &JsonValue,
     extra_packs_json: &JsonValue,
     canon_pkg_roots: &BTreeMap<String, PathBuf>,
+    want_ast: bool,
     want_formatted: bool,
     allow_repairs: bool,
 ) -> Result<SelfhostInvokeOutcome, String> {
     const VIRTUAL_AST_PATH: &str = "__dado_inproc_ast__.json";
-    let mut host =
-        SelfhostSandboxHost::new_in_memory(VIRTUAL_AST_PATH.to_string(), canon_pkg_roots);
+    let mut host = if want_ast {
+        SelfhostSandboxHost::new_in_memory(VIRTUAL_AST_PATH.to_string(), canon_pkg_roots)
+    } else {
+        SelfhostSandboxHost::new_pkg_checker(canon_pkg_roots)
+    };
     let mut inputs = BTreeMap::new();
     inputs.insert("file".into(), Value::path(clean_file));
-    inputs.insert("out_ast".into(), Value::path(VIRTUAL_AST_PATH));
+    if want_ast {
+        inputs.insert("out_ast".into(), Value::path(VIRTUAL_AST_PATH));
+    }
     inputs.insert("single_file".into(), Value::Bool(false));
     inputs.insert("format_out".into(), Value::Bool(want_formatted));
     inputs.insert("allow_repairs".into(), Value::Bool(allow_repairs));
@@ -540,6 +549,123 @@ fn invoke_selfhost_compiler(
         Err(f) if f.code == "SELFHOST_MOD004" => Ok(SelfhostInvokeOutcome::PkgContainmentDenied(f.msg)),
         Err(f) => Err(format!("selfhost VM fault [{}]: {}", f.code, f.msg)),
     }
+}
+
+struct CheckOutcome {
+    diags: Vec<Diagnostic>,
+    repairs: Vec<RepairReceipt>,
+    effective_caps: Vec<String>,
+}
+
+/// Fast path for `dado check`: runs the full self-hosted lexer/parser/checker in-process with
+/// `out_ast: none` (zero 4.28 MB AST JSON serialize/deserialize overhead), while preserving
+/// every `@pkg` symlink containment guardrail, sidecar `extra_packs` context, and repair receipt.
+fn check_via_selfhost(file: &Path) -> Result<CheckOutcome, String> {
+    let ctx = ProjectContext::discover_for_file(file)?;
+    if !file.is_file() {
+        return Ok(CheckOutcome {
+            diags: vec![Diagnostic::error(
+                "MOD002",
+                file.display().to_string(),
+                Span::default(),
+                format!("cannot read module '{}': file does not exist", file.display()),
+            )],
+            repairs: Vec::new(),
+            effective_caps: Vec::new(),
+        });
+    }
+
+    let clean_file = clean_abs_path_str(file);
+    let (pkg_roots_json, extra_packs_json, canon_pkg_roots) = build_selfhost_context_inputs(&ctx)?;
+    let sh_prog = load_selfhost_program()?;
+
+    let sh_out_json = match invoke_selfhost_compiler(
+        sh_prog,
+        &clean_file,
+        &pkg_roots_json,
+        &extra_packs_json,
+        &canon_pkg_roots,
+        false,
+        false,
+        true,
+    )? {
+        SelfhostInvokeOutcome::Done { out_json, .. } => out_json,
+        SelfhostInvokeOutcome::PkgContainmentDenied(msg) => {
+            return Ok(CheckOutcome {
+                diags: vec![Diagnostic::error("MOD004", &clean_file, Span::default(), msg)],
+                repairs: Vec::new(),
+                effective_caps: Vec::new(),
+            });
+        }
+    };
+
+    let pkg_checker = SelfhostSandboxHost::new_pkg_checker(&canon_pkg_roots);
+    if let Err((code, msg)) = check_loaded_files_pkg_containment(&sh_out_json, &pkg_checker) {
+        return Ok(CheckOutcome {
+            diags: vec![Diagnostic::error(code, &clean_file, Span::default(), msg)],
+            repairs: Vec::new(),
+            effective_caps: Vec::new(),
+        });
+    }
+
+    let effective_caps = extract_summary_caps(&sh_out_json);
+    let repairs = match parse_selfhost_repairs(&sh_out_json, &clean_file, &pkg_checker) {
+        Ok(rs) => rs,
+        Err((code, msg)) => {
+            return Ok(CheckOutcome {
+                diags: vec![Diagnostic::error(code, &clean_file, Span::default(), msg)],
+                repairs: Vec::new(),
+                effective_caps: Vec::new(),
+            });
+        }
+    };
+
+    if sh_out_json.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(CheckOutcome {
+            diags: Vec::new(),
+            repairs,
+            effective_caps,
+        });
+    }
+
+    let mut diags = Vec::new();
+    if let Some(arr) = sh_out_json.get("diags").and_then(|v| v.as_array()) {
+        for d in arr {
+            let df = d.get("file").and_then(|v| v.as_str()).unwrap_or(&clean_file);
+            if let Err((code, msg)) = pkg_checker.check_pkg_containment(df) {
+                return Ok(CheckOutcome {
+                    diags: vec![Diagnostic::error(code, &clean_file, Span::default(), msg)],
+                    repairs: Vec::new(),
+                    effective_caps: Vec::new(),
+                });
+            }
+            let code = d.get("code").and_then(|v| v.as_str()).unwrap_or("SELFHOST");
+            let msg = d.get("msg").and_then(|v| v.as_str()).unwrap_or("selfhost compile error");
+            let line = d.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let col = d.get("col").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let offset = d.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let len = d.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            diags.push(Diagnostic::error(
+                code,
+                df,
+                Span { offset, len, line, col },
+                msg,
+            ));
+        }
+    }
+    if diags.is_empty() {
+        diags.push(Diagnostic::error(
+            "SELFHOST",
+            &clean_file,
+            Span::default(),
+            "selfhost frontend reported compilation failure",
+        ));
+    }
+    Ok(CheckOutcome {
+        diags,
+        repairs,
+        effective_caps,
+    })
 }
 
 struct LoadedProgram {
@@ -597,6 +723,7 @@ fn load_ctx_and_prog_with_opts(file: &Path, want_formatted: bool) -> Result<Load
         &pkg_roots_json,
         &extra_packs_json,
         &canon_pkg_roots,
+        true,
         want_formatted,
         true,
     )? {
@@ -1175,10 +1302,10 @@ fn run_standalone_bundle(payload: bundle::BundlePayload) -> ExitCode {
 fn print_usage() {
     let help = serde_json::json!({
         "sdk": "dado",
-        "version": "0.6.0",
+        "version": "0.7.0",
         "frontend": "selfhost",
         "architecture": {
-            "lang": "dado-lang (pure 8-module microkernel: AST, bytecode compiler, Arc COW VM, dynamic ABI)",
+            "lang": "dado-lang (pure 8-module microkernel: AST, bytecode compiler, Perceus Rc COW VM, dynamic ABI)",
             "cli": "dado-cli (minimal built-in runtime, trace hook, sidecar protocol, @pkg manager, AST bundler)",
             "selfhost": "selfhost/ (7-module self-hosted compiler, formatter & headless IDE embedded as precompiled bootstrap.ast.json.gz)"
         },
@@ -1921,6 +2048,7 @@ fn cmd_bootstrap(rest: &[String]) -> ExitCode {
         &pkg_roots_json,
         &extra_packs_json,
         &canon_pkg_roots,
+        true,
         false,
         false,
     ) {
@@ -1970,6 +2098,7 @@ fn cmd_bootstrap(rest: &[String]) -> ExitCode {
         &pkg_roots_json,
         &extra_packs_json,
         &canon_pkg_roots,
+        true,
         false,
         false,
     ) {
@@ -2024,6 +2153,7 @@ fn cmd_bootstrap(rest: &[String]) -> ExitCode {
             &pkg_roots_json,
             &extra_packs_json,
             &canon_pkg_roots,
+            true,
             false,
             false,
         ) {
@@ -2499,20 +2629,20 @@ fn cmd_check(rest: &[String]) -> ExitCode {
         println!("{}", serde_json::json!({"ok": false, "code": "CLI_ARG", "msg": format!("unknown flag '{}' for dado check", rest[1])}));
         return ExitCode::from(2);
     }
-    let loaded = match load_ctx_and_prog(Path::new(&rest[0])) {
+    let checked = match check_via_selfhost(Path::new(&rest[0])) {
         Ok(x) => x,
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "code": "PRJ_ERR", "msg": e}));
             return ExitCode::from(1);
         }
     };
-    let ok = loaded.prog.diags.is_empty();
+    let ok = checked.diags.is_empty();
     let resp = serde_json::json!({
         "ok": ok,
         "frontend": "selfhost",
-        "caps": loaded.effective_caps,
-        "repairs": compact_repairs(&loaded.prog.repairs),
-        "diagnostics": loaded.prog.diags
+        "caps": checked.effective_caps,
+        "repairs": compact_repairs(&checked.repairs),
+        "diagnostics": checked.diags
     });
     println!("{}", resp);
     if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }

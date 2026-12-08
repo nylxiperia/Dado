@@ -1,4 +1,4 @@
-# Dado v0.6 Agent Manual (Canonical Reference)
+# Dado v0.7 Agent Manual (Canonical Reference)
 
 Dado is an Agent-first, canonical, Lego-modular programming language. Every `cell` or `wire` automatically synthesizes CLI flags, input validation, `--schema`, `--max-chars`, and compact JSON output.
 

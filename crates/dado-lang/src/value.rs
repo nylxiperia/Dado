@@ -4,7 +4,7 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value as JsonValue};
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 pub struct ClosureData {
@@ -22,25 +22,25 @@ pub struct ErrData {
 
 #[derive(Debug, Clone)]
 pub struct VariantData {
-    pub tag: Arc<str>,
+    pub tag: Rc<str>,
     pub payload: Option<Value>,
 }
 
 /// Compact sorted record storage:
 /// - `Inline4`: single-allocation fast path for 0..=4 field literals (zero inner `Vec` alloc!).
-/// - `Shaped`: flat `Vec<Value>` sharing a compile-time sorted key table (`Arc<[Arc<str>]>`).
-/// - `Map`: dynamic `BTreeMap<Arc<str>, Value>` used after dynamic key insertion/removal or spread.
+/// - `Shaped`: flat `Vec<Value>` sharing a compile-time sorted key table (`Rc<[Rc<str>]>`).
+/// - `Map`: dynamic `BTreeMap<Rc<str>, Value>` used after dynamic key insertion/removal or spread.
 #[derive(Debug, Clone)]
 pub enum RecordMap {
     Inline4 {
-        keys: Arc<[Arc<str>]>,
+        keys: Rc<[Rc<str>]>,
         vals: [Value; 4],
     },
     Shaped {
-        keys: Arc<[Arc<str>]>,
+        keys: Rc<[Rc<str>]>,
         vals: Vec<Value>,
     },
-    Map(BTreeMap<Arc<str>, Value>),
+    Map(BTreeMap<Rc<str>, Value>),
 }
 
 impl RecordMap {
@@ -50,13 +50,13 @@ impl RecordMap {
     }
 
     #[inline]
-    pub fn from_inline4(keys: Arc<[Arc<str>]>, vals: [Value; 4]) -> Self {
+    pub fn from_inline4(keys: Rc<[Rc<str>]>, vals: [Value; 4]) -> Self {
         debug_assert!(keys.len() <= 4);
         RecordMap::Inline4 { keys, vals }
     }
 
     #[inline]
-    pub fn from_shaped(keys: Arc<[Arc<str>]>, vals: Vec<Value>) -> Self {
+    pub fn from_shaped(keys: Rc<[Rc<str>]>, vals: Vec<Value>) -> Self {
         debug_assert_eq!(keys.len(), vals.len());
         RecordMap::Shaped { keys, vals }
     }
@@ -113,11 +113,11 @@ impl RecordMap {
     }
 
     #[inline]
-    pub fn get_arc(&self, k: &Arc<str>) -> Option<&Value> {
+    pub fn get_rc(&self, k: &Rc<str>) -> Option<&Value> {
         match self {
             RecordMap::Inline4 { keys, vals } => {
                 for (i, key) in keys.iter().enumerate() {
-                    if Arc::ptr_eq(key, k) || key.as_ref() == k.as_ref() {
+                    if Rc::ptr_eq(key, k) || key.as_ref() == k.as_ref() {
                         return Some(&vals[i]);
                     }
                 }
@@ -126,7 +126,7 @@ impl RecordMap {
             RecordMap::Shaped { keys, vals } => {
                 if keys.len() <= 8 {
                     for (i, key) in keys.iter().enumerate() {
-                        if Arc::ptr_eq(key, k) || key.as_ref() == k.as_ref() {
+                        if Rc::ptr_eq(key, k) || key.as_ref() == k.as_ref() {
                             return Some(&vals[i]);
                         }
                     }
@@ -142,11 +142,11 @@ impl RecordMap {
     }
 
     #[inline]
-    pub fn get_mut_arc(&mut self, k: &Arc<str>) -> Option<&mut Value> {
+    pub fn get_mut_rc(&mut self, k: &Rc<str>) -> Option<&mut Value> {
         match self {
             RecordMap::Inline4 { keys, vals } => {
                 for (i, key) in keys.iter().enumerate() {
-                    if Arc::ptr_eq(key, k) || key.as_ref() == k.as_ref() {
+                    if Rc::ptr_eq(key, k) || key.as_ref() == k.as_ref() {
                         return Some(&mut vals[i]);
                     }
                 }
@@ -155,7 +155,7 @@ impl RecordMap {
             RecordMap::Shaped { keys, vals } => {
                 if keys.len() <= 8 {
                     for (i, key) in keys.iter().enumerate() {
-                        if Arc::ptr_eq(key, k) || key.as_ref() == k.as_ref() {
+                        if Rc::ptr_eq(key, k) || key.as_ref() == k.as_ref() {
                             return Some(&mut vals[i]);
                         }
                     }
@@ -170,7 +170,38 @@ impl RecordMap {
         }
     }
 
-    fn promote_to_map(&mut self) -> &mut BTreeMap<Arc<str>, Value> {
+    /// Move a field's value out of an exclusively owned `RecordMap` (replacing it with `Value::None`
+    /// for shaped/inline records, which are immediately dropped by `Op::MoveLocalField`).
+    #[inline]
+    pub fn take_rc(&mut self, k: &Rc<str>) -> Option<Value> {
+        match self {
+            RecordMap::Inline4 { keys, vals } => {
+                for (i, key) in keys.iter().enumerate() {
+                    if Rc::ptr_eq(key, k) || key.as_ref() == k.as_ref() {
+                        return Some(std::mem::replace(&mut vals[i], Value::None));
+                    }
+                }
+                None
+            }
+            RecordMap::Shaped { keys, vals } => {
+                if keys.len() <= 8 {
+                    for (i, key) in keys.iter().enumerate() {
+                        if Rc::ptr_eq(key, k) || key.as_ref() == k.as_ref() {
+                            return Some(std::mem::replace(&mut vals[i], Value::None));
+                        }
+                    }
+                    None
+                } else {
+                    keys.binary_search_by(|key| key.as_ref().cmp(k.as_ref()))
+                        .ok()
+                        .map(|i| std::mem::replace(&mut vals[i], Value::None))
+                }
+            }
+            RecordMap::Map(m) => m.remove(k.as_ref()),
+        }
+    }
+
+    fn promote_to_map(&mut self) -> &mut BTreeMap<Rc<str>, Value> {
         match self {
             RecordMap::Inline4 { keys, vals } => {
                 let mut m = BTreeMap::new();
@@ -198,11 +229,11 @@ impl RecordMap {
     }
 
     #[inline]
-    pub fn insert(&mut self, k: Arc<str>, v: Value) {
+    pub fn insert(&mut self, k: Rc<str>, v: Value) {
         match self {
             RecordMap::Inline4 { keys, vals } => {
                 for (i, key) in keys.iter().enumerate() {
-                    if Arc::ptr_eq(key, &k) || key.as_ref() == k.as_ref() {
+                    if Rc::ptr_eq(key, &k) || key.as_ref() == k.as_ref() {
                         vals[i] = v;
                         return;
                     }
@@ -211,7 +242,7 @@ impl RecordMap {
             RecordMap::Shaped { keys, vals } => {
                 if keys.len() <= 8 {
                     for (i, key) in keys.iter().enumerate() {
-                        if Arc::ptr_eq(key, &k) || key.as_ref() == k.as_ref() {
+                        if Rc::ptr_eq(key, &k) || key.as_ref() == k.as_ref() {
                             vals[i] = v;
                             return;
                         }
@@ -277,12 +308,12 @@ impl Default for RecordMap {
 }
 
 pub enum RecordIter<'a> {
-    Shaped(std::iter::Zip<std::slice::Iter<'a, Arc<str>>, std::slice::Iter<'a, Value>>),
-    Map(std::collections::btree_map::Iter<'a, Arc<str>, Value>),
+    Shaped(std::iter::Zip<std::slice::Iter<'a, Rc<str>>, std::slice::Iter<'a, Value>>),
+    Map(std::collections::btree_map::Iter<'a, Rc<str>, Value>),
 }
 
 impl<'a> Iterator for RecordIter<'a> {
-    type Item = (&'a Arc<str>, &'a Value);
+    type Item = (&'a Rc<str>, &'a Value);
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -297,53 +328,51 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Bool(bool),
-    Str(Arc<str>),
-    Path(Arc<str>),
+    Str(Rc<str>),
+    Path(Rc<str>),
     None,
-    List(Arc<Vec<Value>>),
-    Record(Arc<RecordMap>),
+    List(Rc<Vec<Value>>),
+    Record(Rc<RecordMap>),
     Ok(Box<Value>),
     Err(Box<ErrData>),
-    Variant(Arc<VariantData>),
-    Closure(Arc<ClosureData>),
+    Variant(Rc<VariantData>),
+    Closure(Rc<ClosureData>),
 }
 
 const _: () = assert!(std::mem::size_of::<Value>() <= 24);
 
-fn empty_arc_str() -> Arc<str> {
-    static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
-    EMPTY.get_or_init(|| Arc::from("")).clone()
-}
-
-fn ascii_table() -> &'static [Arc<str>; 128] {
-    static TABLE: OnceLock<[Arc<str>; 128]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        std::array::from_fn(|i| {
-            let b = [i as u8];
-            let s = std::str::from_utf8(&b).unwrap();
-            Arc::from(s)
-        })
-    })
+thread_local! {
+    static EMPTY_RC_STR: Rc<str> = Rc::from("");
+    static ASCII_RC_TABLE: [Rc<str>; 128] = std::array::from_fn(|i| {
+        let b = [i as u8];
+        let s = std::str::from_utf8(&b).unwrap();
+        Rc::from(s)
+    });
 }
 
 #[inline]
-pub fn intern_str(s: &str) -> Arc<str> {
+fn empty_rc_str() -> Rc<str> {
+    EMPTY_RC_STR.with(Rc::clone)
+}
+
+#[inline]
+pub fn intern_str(s: &str) -> Rc<str> {
     if s.is_empty() {
-        return empty_arc_str();
+        return empty_rc_str();
     }
     if s.len() == 1 {
         let b = s.as_bytes()[0];
         if b < 128 {
-            return ascii_table()[b as usize].clone();
+            return ASCII_RC_TABLE.with(|t| Rc::clone(&t[b as usize]));
         }
     }
-    Arc::from(s)
+    Rc::from(s)
 }
 
 #[inline]
-pub fn ascii_char_str(b: u8) -> Arc<str> {
+pub fn ascii_char_str(b: u8) -> Rc<str> {
     debug_assert!(b < 128);
-    ascii_table()[b as usize].clone()
+    ASCII_RC_TABLE.with(|t| Rc::clone(&t[b as usize]))
 }
 
 impl Value {
@@ -357,7 +386,7 @@ impl Value {
         if s.len() <= 1 {
             return Value::str(s.as_str());
         }
-        Value::Str(Arc::from(s))
+        Value::Str(Rc::from(s))
     }
 
     #[inline]
@@ -370,7 +399,7 @@ impl Value {
         if s.len() <= 1 {
             return Value::path(s.as_str());
         }
-        Value::Path(Arc::from(s))
+        Value::Path(Rc::from(s))
     }
 
     #[inline]
@@ -380,27 +409,27 @@ impl Value {
 
     #[inline]
     pub fn list(v: Vec<Value>) -> Self {
-        Value::List(Arc::new(v))
+        Value::List(Rc::new(v))
     }
 
     #[inline]
     pub fn record(m: BTreeMap<String, Value>) -> Self {
-        Value::Record(Arc::new(RecordMap::from_btree_string(m)))
+        Value::Record(Rc::new(RecordMap::from_btree_string(m)))
     }
 
     #[inline]
     pub fn record_map(m: RecordMap) -> Self {
-        Value::Record(Arc::new(m))
+        Value::Record(Rc::new(m))
     }
 
     #[inline]
     pub fn closure(data: ClosureData) -> Self {
-        Value::Closure(Arc::new(data))
+        Value::Closure(Rc::new(data))
     }
 
     #[inline]
-    pub fn variant(tag: Arc<str>, payload: Option<Value>) -> Self {
-        Value::Variant(Arc::new(VariantData { tag, payload }))
+    pub fn variant(tag: Rc<str>, payload: Option<Value>) -> Self {
+        Value::Variant(Rc::new(VariantData { tag, payload }))
     }
 
     #[inline]
@@ -592,22 +621,22 @@ impl Value {
             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Str(a) | Value::Path(a), Value::Str(b) | Value::Path(b)) => {
-                Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
+                Rc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
             }
             (Value::None, Value::None) => true,
             (Value::List(a), Value::List(b)) => {
-                Arc::ptr_eq(a, b)
+                Rc::ptr_eq(a, b)
                     || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_val(y)))
             }
             (Value::Record(a), Value::Record(b)) => {
-                Arc::ptr_eq(a, b)
+                Rc::ptr_eq(a, b)
                     || (a.len() == b.len()
                         && a.iter()
-                            .all(|(k, v)| b.get_arc(k).map(|bv| v.eq_val(bv)).unwrap_or(false)))
+                            .all(|(k, v)| b.get_rc(k).map(|bv| v.eq_val(bv)).unwrap_or(false)))
             }
             (Value::Variant(a), Value::Variant(b)) => {
-                Arc::ptr_eq(a, b)
-                    || ((Arc::ptr_eq(&a.tag, &b.tag) || a.tag.as_ref() == b.tag.as_ref())
+                Rc::ptr_eq(a, b)
+                    || ((Rc::ptr_eq(&a.tag, &b.tag) || a.tag.as_ref() == b.tag.as_ref())
                         && match (&a.payload, &b.payload) {
                             (None, None) => true,
                             (Some(pa), Some(pb)) => pa.eq_val(pb),
@@ -970,13 +999,120 @@ fn validate_impl<'a, const COERCE: bool>(
         },
         TypeExpr::List(inner) => match val {
             Value::List(xs) => {
-                if matches!(inner.as_ref(), TypeExpr::Any) {
+                if xs.is_empty() || matches!(inner.as_ref(), TypeExpr::Any) {
                     return Ok(None);
                 }
+                // Hoist type-alias resolution once per list instead of re-looking up BTreeMap per element.
+                let mut cur_ty = inner.as_ref();
+                let mut seen_names: Vec<&str> = Vec::new();
+                while let TypeExpr::Named(n) = cur_ty {
+                    if seen_names.contains(&n.as_str()) {
+                        let seg0 = PathSegRef::Index(path, 0);
+                        return Err(format!("{}: cyclic type definition '{}'", seg0.format_path(), n));
+                    }
+                    seen_names.push(n.as_str());
+                    if let Some(decl) = types.get(n) {
+                        cur_ty = &decl.ty;
+                    } else {
+                        let seg0 = PathSegRef::Index(path, 0);
+                        return Err(format!("{}: unknown type '{}'", seg0.format_path(), n));
+                    }
+                }
+                if matches!(cur_ty, TypeExpr::Any) {
+                    return Ok(None);
+                }
+
+                // Fast path for homogeneous lists of shaped/inline records (e.g., 78k lexer Tokens):
+                // cache field-name -> slot index mapping keyed by shared `Rc<[Rc<str>]>` shape identity.
+                if let TypeExpr::Record(fields) = cur_ty {
+                    let mut cached_keys: Option<Rc<[Rc<str>]>> = None;
+                    let mut cached_plan: Vec<Option<usize>> = Vec::new();
+                    let mut out: Option<Vec<Value>> = None;
+
+                    for (i, x) in xs.iter().enumerate() {
+                        let seg = PathSegRef::Index(path, i);
+                        let coerced = match x {
+                            Value::Record(m) => match &**m {
+                                RecordMap::Shaped { keys, vals } => {
+                                    let hit = cached_keys
+                                        .as_ref()
+                                        .is_some_and(|ck| Rc::ptr_eq(ck, keys));
+                                    if !hit {
+                                        cached_plan.clear();
+                                        cached_plan.reserve(fields.len());
+                                        for (fname, _) in fields {
+                                            let pos = keys
+                                                .iter()
+                                                .position(|k| k.as_ref() == fname.as_str());
+                                            cached_plan.push(pos);
+                                        }
+                                        cached_keys = Some(Rc::clone(keys));
+                                    }
+                                    validate_record_vals::<COERCE>(
+                                        m,
+                                        vals.as_slice(),
+                                        fields,
+                                        &cached_plan,
+                                        types,
+                                        &seg,
+                                    )?
+                                }
+                                RecordMap::Inline4 { keys, vals } => {
+                                    let hit = cached_keys
+                                        .as_ref()
+                                        .is_some_and(|ck| Rc::ptr_eq(ck, keys));
+                                    if !hit {
+                                        cached_plan.clear();
+                                        cached_plan.reserve(fields.len());
+                                        for (fname, _) in fields {
+                                            let pos = keys
+                                                .iter()
+                                                .position(|k| k.as_ref() == fname.as_str());
+                                            cached_plan.push(pos);
+                                        }
+                                        cached_keys = Some(Rc::clone(keys));
+                                    }
+                                    validate_record_vals::<COERCE>(
+                                        m,
+                                        &vals[..keys.len()],
+                                        fields,
+                                        &cached_plan,
+                                        types,
+                                        &seg,
+                                    )?
+                                }
+                                RecordMap::Map(_) => {
+                                    validate_impl::<COERCE>(x, cur_ty, types, &seg, None)?
+                                }
+                            },
+                            _ => {
+                                return Err(format!(
+                                    "{}: expected record, got {}",
+                                    seg.format_path(),
+                                    x.type_name()
+                                ));
+                            }
+                        };
+                        if COERCE {
+                            if let Some(new_x) = coerced {
+                                let vec = out.get_or_insert_with(|| xs[..i].to_vec());
+                                vec.push(new_x);
+                            } else if let Some(vec) = out.as_mut() {
+                                vec.push(x.clone());
+                            }
+                        }
+                    }
+                    return if COERCE {
+                        Ok(out.map(Value::list))
+                    } else {
+                        Ok(None)
+                    };
+                }
+
                 let mut out: Option<Vec<Value>> = None;
                 for (i, x) in xs.iter().enumerate() {
                     let seg = PathSegRef::Index(path, i);
-                    let coerced = validate_impl::<COERCE>(x, inner, types, &seg, None)?;
+                    let coerced = validate_impl::<COERCE>(x, cur_ty, types, &seg, None)?;
                     if COERCE {
                         if let Some(new_x) = coerced {
                             let vec = out.get_or_insert_with(|| xs[..i].to_vec());
@@ -1003,7 +1139,7 @@ fn validate_impl<'a, const COERCE: bool>(
                 if matches!(v_ty.as_ref(), TypeExpr::Any) {
                     return Ok(None);
                 }
-                let mut out: Option<BTreeMap<Arc<str>, Value>> = None;
+                let mut out: Option<BTreeMap<Rc<str>, Value>> = None;
                 for (idx, (k, v)) in m.iter().enumerate() {
                     let seg = PathSegRef::Field(path, k.as_ref());
                     let coerced = validate_impl::<COERCE>(v, v_ty, types, &seg, None)?;
@@ -1075,4 +1211,73 @@ fn validate_impl<'a, const COERCE: bool>(
             )),
         },
     }
+}
+
+#[inline]
+fn validate_record_vals<const COERCE: bool>(
+    m: &RecordMap,
+    vals: &[Value],
+    fields: &[(String, TypeExpr)],
+    plan: &[Option<usize>],
+    types: &BTreeMap<String, TypeDecl>,
+    path: &PathSegRef<'_>,
+) -> Result<Option<Value>, String> {
+    let mut updates: Option<Vec<(&str, Value)>> = None;
+    for (&slot_opt, (fname, fty)) in plan.iter().zip(fields.iter()) {
+        match slot_opt {
+            Some(idx) => {
+                let v = &vals[idx];
+                // Ultra-fast inline checks for the most common uncoerced primitive fields.
+                let fast_ok = match fty {
+                    TypeExpr::Any => true,
+                    TypeExpr::Int(None) => matches!(v, Value::Int(_)),
+                    TypeExpr::Str(false) => matches!(v, Value::Str(_) | Value::Path(_)),
+                    TypeExpr::Bool => matches!(v, Value::Bool(_)),
+                    TypeExpr::Path => matches!(v, Value::Path(_) | Value::Str(_)),
+                    TypeExpr::Float => matches!(v, Value::Float(_) | Value::Int(_)),
+                    TypeExpr::Optional(inner) => match v {
+                        Value::None => true,
+                        Value::Int(_) if matches!(inner.as_ref(), TypeExpr::Int(None)) => true,
+                        Value::Str(_) | Value::Path(_)
+                            if matches!(inner.as_ref(), TypeExpr::Str(false)) =>
+                        {
+                            true
+                        }
+                        Value::Bool(_) if matches!(inner.as_ref(), TypeExpr::Bool) => true,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if fast_ok {
+                    continue;
+                }
+                let seg = PathSegRef::Field(path, fname.as_str());
+                let coerced = validate_impl::<COERCE>(v, fty, types, &seg, None)?;
+                if COERCE {
+                    if let Some(new_v) = coerced {
+                        updates.get_or_insert_with(Vec::new).push((fname.as_str(), new_v));
+                    }
+                }
+            }
+            None => {
+                if !matches!(resolve_type_alias(fty, types), TypeExpr::Optional(_)) {
+                    return Err(format!(
+                        "{}: missing required field '{}'",
+                        path.format_path(),
+                        fname
+                    ));
+                }
+            }
+        }
+    }
+    if COERCE {
+        if let Some(upd) = updates {
+            let mut cloned = m.clone();
+            for (fname, new_v) in upd {
+                cloned.insert(intern_str(fname), new_v);
+            }
+            return Ok(Some(Value::record_map(cloned)));
+        }
+    }
+    Ok(None)
 }

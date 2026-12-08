@@ -4,7 +4,7 @@ use crate::loader::{ModuleScope, Program};
 use std::path::Path;
 use crate::value::{Value, intern_str};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -76,12 +76,14 @@ pub enum Op {
 
     // Locals (flat array slots)
     LoadLocal(u16),
+    MoveLocal(u16),
     StoreLocal(u16),
 
     // Fused zero-clone superinstructions
     IncLocal(u16),
     DecLocal(u16),
     LoadLocalField { slot: u16, str_id: u32 },
+    MoveLocalField { slot: u16, str_id: u32 },
     LoadLocalLen(u16),
     LoadLocalIndexLocal { target: u16, idx: u16 },
     LoadLocalEqConst { slot: u16, const_idx: u32 },
@@ -253,6 +255,7 @@ pub struct UnitCallSite {
 pub struct FnArgMap {
     pub total_pushed: u16,
     pub param_sources: Vec<Option<u16>>,
+    pub move_mask: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -324,7 +327,7 @@ pub struct MutPathDesc {
 
 #[derive(Debug, Clone)]
 pub struct RecordShape {
-    pub keys: Arc<[Arc<str>]>,
+    pub keys: Rc<[Rc<str>]>,
     pub eval_count: usize,
     pub eval_to_sorted: Vec<usize>,
     pub is_already_sorted: bool,
@@ -334,7 +337,7 @@ pub struct RecordShape {
 pub struct CompiledProgram {
     pub chunks: Vec<Chunk>,
     pub consts: Vec<Value>,
-    pub strings: Vec<Arc<str>>,
+    pub strings: Vec<Rc<str>>,
     pub record_shapes: Vec<RecordShape>,
     pub mut_paths: Vec<MutPathDesc>,
     pub str_tables: Vec<HashMap<String, u32>>,
@@ -528,7 +531,7 @@ struct Compiler<'a> {
     trace_active: bool,
     chunks: Vec<Chunk>,
     consts: Vec<Value>,
-    strings: Vec<Arc<str>>,
+    strings: Vec<Rc<str>>,
     string_intern: HashMap<String, u32>,
     record_shapes: Vec<RecordShape>,
     mut_paths: Vec<MutPathDesc>,
@@ -683,7 +686,7 @@ impl<'a> Compiler<'a> {
         id
     }
 
-    fn intern_arc(&mut self, s: &str) -> Arc<str> {
+    fn intern_rc(&mut self, s: &str) -> Rc<str> {
         let id = self.intern_string(s);
         self.strings[id as usize].clone()
     }
@@ -1215,11 +1218,11 @@ impl<'a> Compiler<'a> {
             ExprKind::Record(entries) => {
                 let has_spread = entries.iter().any(|e| matches!(e, RecordEntry::Spread(_)));
                 if !has_spread {
-                    let mut raw_keys: Vec<Arc<str>> = Vec::with_capacity(entries.len());
+                    let mut raw_keys: Vec<Rc<str>> = Vec::with_capacity(entries.len());
                     for entry in entries {
                         if let RecordEntry::Field(k, v) = entry {
                             self.compile_expr(v);
-                            raw_keys.push(self.intern_arc(k));
+                            raw_keys.push(self.intern_rc(k));
                         }
                     }
                     let eval_count = raw_keys.len();
@@ -2116,10 +2119,22 @@ impl<'a> Compiler<'a> {
                         line,
                     );
                 } else {
+                    let mut move_mask = vec![false; param_sources.len()];
+                    let mut seen = vec![false; total_pushed];
+                    for (p_idx, src_opt) in param_sources.iter().enumerate().rev() {
+                        if let Some(src_idx) = *src_opt {
+                            let s = src_idx as usize;
+                            if !seen[s] {
+                                seen[s] = true;
+                                move_mask[p_idx] = true;
+                            }
+                        }
+                    }
                     let map_id = self.fn_arg_maps.len() as u32;
                     self.fn_arg_maps.push(FnArgMap {
                         total_pushed: total_pushed as u16,
                         param_sources,
+                        move_mask,
                     });
                     self.emit(Op::CallFnMapped { fn_id: fid, map_id }, line);
                 }
@@ -2388,6 +2403,12 @@ impl CompiledProgram {
             wire_by_name.entry(wire.name.clone()).or_insert(id as u32);
         }
 
+        if !trace_active {
+            for chunk in &mut c.chunks {
+                optimize_chunk_liveness(chunk, &c.str_tables, &c.closure_descs);
+            }
+        }
+
         CompiledProgram {
             chunks: c.chunks,
             consts: c.consts,
@@ -2409,6 +2430,342 @@ impl CompiledProgram {
             wire_by_name,
             entry_target,
             entry_module_loaded,
+        }
+    }
+}
+
+/// Perceus-lite conservative backward liveness analysis:
+/// computes per-instruction `live_in` / `live_out` slot bitsets over the full CFG (including
+/// all conditional/loop/match branches and `PushErrHandler` exception edges), then lowers
+/// last-use `LoadLocal` -> `MoveLocal` and `LoadLocalField` -> `MoveLocalField`.
+/// Only invoked when `!trace_active` so time-travel trace snapshots always retain all locals.
+fn optimize_chunk_liveness(
+    chunk: &mut Chunk,
+    str_tables: &[HashMap<String, u32>],
+    closure_descs: &[ClosureDesc],
+) {
+    let n = chunk.ops.len();
+    let num_locals = chunk.num_locals as usize;
+    if n == 0 || num_locals == 0 {
+        return;
+    }
+    let words = (num_locals + 63) / 64;
+
+    #[inline]
+    fn set_bit(bits: &mut [u64], slot: u16, num_locals: usize) {
+        let s = slot as usize;
+        if s < num_locals {
+            bits[s >> 6] |= 1u64 << (s & 63);
+        }
+    }
+
+    #[inline]
+    fn clear_bit(bits: &mut [u64], slot: u16, num_locals: usize) {
+        let s = slot as usize;
+        if s < num_locals {
+            bits[s >> 6] &= !(1u64 << (s & 63));
+        }
+    }
+
+    #[inline]
+    fn get_bit(bits: &[u64], slot: u16, num_locals: usize) -> bool {
+        let s = slot as usize;
+        if s < num_locals {
+            (bits[s >> 6] & (1u64 << (s & 63))) != 0
+        } else {
+            true // conservative fallback
+        }
+    }
+
+    #[inline]
+    fn or_in(dst: &mut [u64], target: usize, live_in: &[u64], n: usize, words: usize) {
+        if target < n {
+            let src = &live_in[target * words..(target + 1) * words];
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d |= s;
+            }
+        }
+    }
+
+    // Collect lexical exception-handler intervals `(push_ip, catch_ip)`.
+    let mut err_spans: Vec<(usize, usize)> = Vec::new();
+    for (ip, op) in chunk.ops.iter().enumerate() {
+        if let Op::PushErrHandler(catch_ip) = *op {
+            err_spans.push((ip, catch_ip as usize));
+        }
+    }
+
+    let mut live_in = vec![0u64; n * words];
+    let mut live_out = vec![0u64; n * words];
+    let mut tmp_out = vec![0u64; words];
+    let mut tmp_in = vec![0u64; words];
+
+    loop {
+        let mut changed = false;
+        for ip in (0..n).rev() {
+            tmp_out.fill(0);
+            let op = chunk.ops[ip];
+
+            // 1. Control-flow successors (exhaustive over every Op variant)
+            match op {
+                Op::Jump(target) | Op::JumpUnwind { target, .. } => {
+                    or_in(&mut tmp_out, target as usize, &live_in, n, words);
+                }
+                Op::Return | Op::FaultMatch | Op::FaultRuntime(_) => {}
+                Op::MatchStrTable { table_id, default_ip } => {
+                    or_in(&mut tmp_out, default_ip as usize, &live_in, n, words);
+                    for &arm_ip in str_tables[table_id as usize].values() {
+                        or_in(&mut tmp_out, arm_ip as usize, &live_in, n, words);
+                    }
+                }
+                Op::JumpIfFalseIf(target)
+                | Op::JumpIfFalseWhile(target)
+                | Op::JumpIfFalseAnd(target)
+                | Op::JumpIfTrueOr(target)
+                | Op::JumpIfNotNone(target)
+                | Op::JumpIfLocalNeConst { target, .. }
+                | Op::JumpIfLocalEqConst { target, .. }
+                | Op::JumpIfLocalGeLocal { target, .. }
+                | Op::ForNext { end_ip: target, .. }
+                | Op::MatchNone(target)
+                | Op::MatchBool { miss_ip: target, .. }
+                | Op::MatchInt { miss_ip: target, .. }
+                | Op::MatchStr { miss_ip: target, .. }
+                | Op::MatchOk { miss_ip: target, .. }
+                | Op::MatchErr { miss_ip: target, .. }
+                | Op::MatchSome { miss_ip: target, .. }
+                | Op::MatchVariant { jump_if_no: target, .. }
+                | Op::PushErrHandler(target)
+                | Op::PopErrHandlerUnwrap(target) => {
+                    or_in(&mut tmp_out, ip + 1, &live_in, n, words);
+                    or_in(&mut tmp_out, target as usize, &live_in, n, words);
+                }
+                Op::LoadConst(_)
+                | Op::LoadNone
+                | Op::LoadTrue
+                | Op::LoadFalse
+                | Op::LoadInt(_)
+                | Op::LoadLocal(_)
+                | Op::MoveLocal(_)
+                | Op::StoreLocal(_)
+                | Op::IncLocal(_)
+                | Op::DecLocal(_)
+                | Op::LoadLocalField { .. }
+                | Op::MoveLocalField { .. }
+                | Op::LoadLocalLen(_)
+                | Op::LoadLocalIndexLocal { .. }
+                | Op::LoadLocalEqConst { .. }
+                | Op::LoadLocalNeConst { .. }
+                | Op::LoadLocalLtLocal { .. }
+                | Op::LoadLocalIntAdd { .. }
+                | Op::LoadLocalGeInt { .. }
+                | Op::LoadLocalLeInt { .. }
+                | Op::Pop
+                | Op::PopN(_)
+                | Op::BuildList(_)
+                | Op::BuildRecord(_)
+                | Op::NewRecord
+                | Op::RecordSetField(_)
+                | Op::RecordSpread
+                | Op::ConcatFStr(_)
+                | Op::MakeVariant { .. }
+                | Op::GetField(_)
+                | Op::GetLen
+                | Op::IndexGet
+                | Op::IndexSet(_)
+                | Op::LocalPush(_)
+                | Op::LocalPop(_)
+                | Op::LocalRemove(_)
+                | Op::PathAssign { .. }
+                | Op::PathPush { .. }
+                | Op::PathPop { .. }
+                | Op::PathRemove { .. }
+                | Op::Slice(_)
+                | Op::Not
+                | Op::Neg
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Eq
+                | Op::Ne
+                | Op::Lt
+                | Op::Le
+                | Op::Gt
+                | Op::Ge
+                | Op::AssertBoolAnd
+                | Op::AssertBoolOr
+                | Op::Tick
+                | Op::ForInit(_)
+                | Op::Try
+                | Op::MakeErr(_)
+                | Op::MakeClosure(_)
+                | Op::CallFnDirect { .. }
+                | Op::CallFnMapped { .. }
+                | Op::CallBuiltin(_)
+                | Op::CallPack(_)
+                | Op::CallCell(_)
+                | Op::CallWire(_)
+                | Op::CallDynamic(_)
+                | Op::TraceStmtLine(_)
+                | Op::TraceLet { .. }
+                | Op::TracePipe { .. } => {
+                    or_in(&mut tmp_out, ip + 1, &live_in, n, words);
+                }
+            }
+
+            // 2. Exception handler edges: any instruction inside `(push_ip .. catch_ip)` may jump
+            // to `catch_ip` on propagated error (`?`), so all variables live at `catch_ip` stay live.
+            for &(push_ip, catch_ip) in &err_spans {
+                if (catch_ip > push_ip && ip > push_ip && ip < catch_ip) || catch_ip <= push_ip {
+                    or_in(&mut tmp_out, catch_ip, &live_in, n, words);
+                }
+            }
+
+            live_out[ip * words..(ip + 1) * words].copy_from_slice(&tmp_out);
+            tmp_in.copy_from_slice(&tmp_out);
+
+            // 3. Apply DEF (kill) and USE (gen) exhaustively.
+            match op {
+                Op::StoreLocal(s) => {
+                    clear_bit(&mut tmp_in, s, num_locals);
+                }
+                Op::ForInit(base) => {
+                    clear_bit(&mut tmp_in, base, num_locals);
+                    clear_bit(&mut tmp_in, base + 1, num_locals);
+                }
+                Op::ForNext { base_slot, .. } => {
+                    set_bit(&mut tmp_in, base_slot, num_locals);
+                    set_bit(&mut tmp_in, base_slot + 1, num_locals);
+                }
+                Op::LoadLocal(s)
+                | Op::MoveLocal(s)
+                | Op::IncLocal(s)
+                | Op::DecLocal(s)
+                | Op::LoadLocalField { slot: s, .. }
+                | Op::MoveLocalField { slot: s, .. }
+                | Op::LoadLocalLen(s)
+                | Op::LoadLocalEqConst { slot: s, .. }
+                | Op::LoadLocalNeConst { slot: s, .. }
+                | Op::LoadLocalIntAdd { slot: s, .. }
+                | Op::LoadLocalGeInt { slot: s, .. }
+                | Op::LoadLocalLeInt { slot: s, .. }
+                | Op::JumpIfLocalNeConst { slot: s, .. }
+                | Op::JumpIfLocalEqConst { slot: s, .. }
+                | Op::IndexSet(s)
+                | Op::LocalPush(s)
+                | Op::LocalPop(s)
+                | Op::LocalRemove(s)
+                | Op::PathAssign { slot: s, .. }
+                | Op::PathPush { slot: s, .. }
+                | Op::PathPop { slot: s, .. }
+                | Op::PathRemove { slot: s, .. }
+                | Op::TraceLet { slot: s, .. } => {
+                    set_bit(&mut tmp_in, s, num_locals);
+                }
+                Op::LoadLocalIndexLocal { target: a, idx: b }
+                | Op::LoadLocalLtLocal { lhs: a, rhs: b }
+                | Op::JumpIfLocalGeLocal { lhs: a, rhs: b, .. } => {
+                    set_bit(&mut tmp_in, a, num_locals);
+                    set_bit(&mut tmp_in, b, num_locals);
+                }
+                Op::MakeClosure(desc_id) => {
+                    for &src_slot in &closure_descs[desc_id as usize].capture_src_slots {
+                        set_bit(&mut tmp_in, src_slot, num_locals);
+                    }
+                }
+                // MatchOk/MatchErr/MatchSome write `slot` only on match, not on miss -> keep DEF empty (conservative).
+                Op::MatchOk { .. }
+                | Op::MatchErr { .. }
+                | Op::MatchSome { .. }
+                | Op::LoadConst(_)
+                | Op::LoadNone
+                | Op::LoadTrue
+                | Op::LoadFalse
+                | Op::LoadInt(_)
+                | Op::Pop
+                | Op::PopN(_)
+                | Op::BuildList(_)
+                | Op::BuildRecord(_)
+                | Op::NewRecord
+                | Op::RecordSetField(_)
+                | Op::RecordSpread
+                | Op::ConcatFStr(_)
+                | Op::MakeVariant { .. }
+                | Op::GetField(_)
+                | Op::GetLen
+                | Op::IndexGet
+                | Op::Slice(_)
+                | Op::Not
+                | Op::Neg
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Eq
+                | Op::Ne
+                | Op::Lt
+                | Op::Le
+                | Op::Gt
+                | Op::Ge
+                | Op::Jump(_)
+                | Op::JumpUnwind { .. }
+                | Op::JumpIfFalseIf(_)
+                | Op::JumpIfFalseWhile(_)
+                | Op::JumpIfFalseAnd(_)
+                | Op::JumpIfTrueOr(_)
+                | Op::AssertBoolAnd
+                | Op::AssertBoolOr
+                | Op::JumpIfNotNone(_)
+                | Op::Tick
+                | Op::MatchStrTable { .. }
+                | Op::MatchNone(_)
+                | Op::MatchBool { .. }
+                | Op::MatchInt { .. }
+                | Op::MatchStr { .. }
+                | Op::MatchVariant { .. }
+                | Op::FaultMatch
+                | Op::Try
+                | Op::MakeErr(_)
+                | Op::PushErrHandler(_)
+                | Op::PopErrHandlerUnwrap(_)
+                | Op::CallFnDirect { .. }
+                | Op::CallFnMapped { .. }
+                | Op::CallBuiltin(_)
+                | Op::CallPack(_)
+                | Op::CallCell(_)
+                | Op::CallWire(_)
+                | Op::CallDynamic(_)
+                | Op::Return
+                | Op::FaultRuntime(_)
+                | Op::TraceStmtLine(_)
+                | Op::TracePipe { .. } => {}
+            }
+
+            let in_slice = &mut live_in[ip * words..(ip + 1) * words];
+            if in_slice != tmp_in.as_slice() {
+                in_slice.copy_from_slice(&tmp_in);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Rewrite dead-after-use local loads to zero-copy moves.
+    for ip in 0..n {
+        let out_slice = &live_out[ip * words..(ip + 1) * words];
+        match chunk.ops[ip] {
+            Op::LoadLocal(slot) if !get_bit(out_slice, slot, num_locals) => {
+                chunk.ops[ip] = Op::MoveLocal(slot);
+            }
+            Op::LoadLocalField { slot, str_id } if !get_bit(out_slice, slot, num_locals) => {
+                chunk.ops[ip] = Op::MoveLocalField { slot, str_id };
+            }
+            _ => {}
         }
     }
 }
@@ -2450,21 +2807,174 @@ fn is_non_hof_builtin(b: BuiltinId) -> bool {
     )
 }
 
+fn collect_bound_names_path<'a>(path: &'a [PathSeg], bound: &mut HashSet<&'a str>) {
+    for seg in path {
+        if let PathSeg::Index(idx) = seg {
+            collect_bound_names_expr(idx, bound);
+        }
+    }
+}
+
+fn collect_bound_names_block<'a>(b: &'a Block, bound: &mut HashSet<&'a str>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                bound.insert(name.as_str());
+                collect_bound_names_expr(value, bound);
+            }
+            Stmt::Assign { path, value, .. } | Stmt::Push { path, value, .. } => {
+                collect_bound_names_path(path, bound);
+                collect_bound_names_expr(value, bound);
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                collect_bound_names_expr(index, bound);
+                collect_bound_names_expr(value, bound);
+            }
+            Stmt::Ret { value, .. } | Stmt::Expr(value) => {
+                collect_bound_names_expr(value, bound);
+            }
+            Stmt::For { var, iter, body, .. } => {
+                bound.insert(var.as_str());
+                collect_bound_names_expr(iter, bound);
+                collect_bound_names_block(body, bound);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_bound_names_expr(cond, bound);
+                collect_bound_names_block(body, bound);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+    if let Some(t) = &b.tail {
+        collect_bound_names_expr(t, bound);
+    }
+}
+
+fn collect_bound_names_expr<'a>(e: &'a Expr, bound: &mut HashSet<&'a str>) {
+    match &e.kind {
+        ExprKind::FStr(parts) => {
+            for p in parts {
+                if let FStrPart::Expr(sub) = p {
+                    collect_bound_names_expr(sub, bound);
+                }
+            }
+        }
+        ExprKind::List(xs) => {
+            for x in xs {
+                collect_bound_names_expr(x, bound);
+            }
+        }
+        ExprKind::Record(entries) => {
+            for en in entries {
+                match en {
+                    RecordEntry::Field(_, v) | RecordEntry::Spread(v) => {
+                        collect_bound_names_expr(v, bound);
+                    }
+                }
+            }
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Field { target: expr, .. }
+        | ExprKind::Try(expr) => {
+            collect_bound_names_expr(expr, bound);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_bound_names_expr(left, bound);
+            collect_bound_names_expr(right, bound);
+        }
+        ExprKind::Index { target, index } => {
+            collect_bound_names_expr(target, bound);
+            collect_bound_names_expr(index, bound);
+        }
+        ExprKind::Slice { target, start, end } => {
+            collect_bound_names_expr(target, bound);
+            if let Some(s) = start {
+                collect_bound_names_expr(s, bound);
+            }
+            if let Some(s) = end {
+                collect_bound_names_expr(s, bound);
+            }
+        }
+        ExprKind::Pop { path, .. } => {
+            collect_bound_names_path(path, bound);
+        }
+        ExprKind::Remove { path, key, .. } => {
+            collect_bound_names_path(path, bound);
+            collect_bound_names_expr(key, bound);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            collect_bound_names_expr(callee, bound);
+            for a in args {
+                collect_bound_names_expr(&a.value, bound);
+            }
+        }
+        ExprKind::ErrVal { code, detail } => {
+            collect_bound_names_expr(code, bound);
+            if let Some(d) = detail {
+                collect_bound_names_expr(d, bound);
+            }
+        }
+        ExprKind::Lambda { params, body } => {
+            for p in params {
+                bound.insert(p.as_str());
+            }
+            collect_bound_names_expr(body, bound);
+        }
+        ExprKind::If { cond, then_block, else_block } => {
+            collect_bound_names_expr(cond, bound);
+            collect_bound_names_block(then_block, bound);
+            if let Some(eb) = else_block {
+                collect_bound_names_block(eb, bound);
+            }
+        }
+        ExprKind::Match { subject, arms } => {
+            collect_bound_names_expr(subject, bound);
+            for a in arms {
+                match &a.pat {
+                    MatchPat::Ok(b) | MatchPat::Err(b) | MatchPat::Some(b) => {
+                        bound.insert(b.as_str());
+                    }
+                    MatchPat::Variant { bind: Some(b), .. } => {
+                        bound.insert(b.as_str());
+                    }
+                    _ => {}
+                }
+                collect_bound_names_expr(&a.body, bound);
+            }
+        }
+        ExprKind::Block(b) => {
+            collect_bound_names_block(b, bound);
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::None
+        | ExprKind::Ident(_) => {}
+    }
+}
+
 fn is_inlineable_fn(
     fdecl: &FnDecl,
     registry: &dyn CapabilityRegistry,
     mod_scope: &ModuleScope,
     tagged_enums: &HashSet<String>,
 ) -> bool {
-    if fdecl.body.stmts.len() > 3 {
+    if fdecl.body.stmts.len() > 6 {
         return false;
     }
-    let mut node_budget = 40usize;
+    let mut bound: HashSet<&str> = HashSet::new();
+    for (pname, _) in &fdecl.params {
+        bound.insert(pname.as_str());
+    }
+    collect_bound_names_block(&fdecl.body, &mut bound);
+    let mut node_budget = 80usize;
     block_inline_ok(
         &fdecl.body,
         registry,
         mod_scope,
         tagged_enums,
+        &bound,
         &mut node_budget,
         false,
     )
@@ -2475,6 +2985,7 @@ fn path_inline_ok(
     registry: &dyn CapabilityRegistry,
     mod_scope: &ModuleScope,
     tagged_enums: &HashSet<String>,
+    bound: &HashSet<&str>,
     budget: &mut usize,
 ) -> bool {
     for seg in path {
@@ -2483,7 +2994,7 @@ fn path_inline_ok(
         }
         *budget -= 1;
         if let PathSeg::Index(idx) = seg {
-            if !expr_inline_ok(idx, registry, mod_scope, tagged_enums, budget, true) {
+            if !expr_inline_ok(idx, registry, mod_scope, tagged_enums, bound, budget, true) {
                 return false;
             }
         }
@@ -2497,6 +3008,7 @@ fn block_inline_ok(
     registry: &dyn CapabilityRegistry,
     mod_scope: &ModuleScope,
     tagged_enums: &HashSet<String>,
+    bound: &HashSet<&str>,
     budget: &mut usize,
     in_expr: bool,
 ) -> bool {
@@ -2514,31 +3026,31 @@ fn block_inline_ok(
             }
             Stmt::Ret { value, .. } => {
                 if in_expr
-                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, budget, true)
+                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, bound, budget, true)
                 {
                     return false;
                 }
             }
             Stmt::Let { value, .. } => {
-                if !expr_inline_ok(value, registry, mod_scope, tagged_enums, budget, true) {
+                if !expr_inline_ok(value, registry, mod_scope, tagged_enums, bound, budget, true) {
                     return false;
                 }
             }
             Stmt::Assign { path, value, .. } | Stmt::Push { path, value, .. } => {
-                if !path_inline_ok(path, registry, mod_scope, tagged_enums, budget)
-                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, budget, true)
+                if !path_inline_ok(path, registry, mod_scope, tagged_enums, bound, budget)
+                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, bound, budget, true)
                 {
                     return false;
                 }
             }
             Stmt::Expr(value) => {
-                if !expr_inline_ok(value, registry, mod_scope, tagged_enums, budget, in_expr) {
+                if !expr_inline_ok(value, registry, mod_scope, tagged_enums, bound, budget, in_expr) {
                     return false;
                 }
             }
             Stmt::IndexAssign { index, value, .. } => {
-                if !expr_inline_ok(index, registry, mod_scope, tagged_enums, budget, true)
-                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, budget, true)
+                if !expr_inline_ok(index, registry, mod_scope, tagged_enums, bound, budget, true)
+                    || !expr_inline_ok(value, registry, mod_scope, tagged_enums, bound, budget, true)
                 {
                     return false;
                 }
@@ -2546,7 +3058,7 @@ fn block_inline_ok(
         }
     }
     match &b.tail {
-        Some(t) => expr_inline_ok(t, registry, mod_scope, tagged_enums, budget, in_expr),
+        Some(t) => expr_inline_ok(t, registry, mod_scope, tagged_enums, bound, budget, in_expr),
         None => true,
     }
 }
@@ -2557,6 +3069,7 @@ fn expr_inline_ok(
     registry: &dyn CapabilityRegistry,
     mod_scope: &ModuleScope,
     tagged_enums: &HashSet<String>,
+    bound: &HashSet<&str>,
     budget: &mut usize,
     in_expr: bool,
 ) -> bool {
@@ -2568,45 +3081,46 @@ fn expr_inline_ok(
         ExprKind::Lambda { .. } | ExprKind::Try(_) => false,
         ExprKind::Binary { op: BinOp::ErrFallback, .. } => false,
         ExprKind::Binary { left, right, .. } => {
-            expr_inline_ok(left, registry, mod_scope, tagged_enums, budget, true)
-                && expr_inline_ok(right, registry, mod_scope, tagged_enums, budget, true)
+            expr_inline_ok(left, registry, mod_scope, tagged_enums, bound, budget, true)
+                && expr_inline_ok(right, registry, mod_scope, tagged_enums, bound, budget, true)
         }
         ExprKind::Unary { expr, .. } | ExprKind::Field { target: expr, .. } => {
-            expr_inline_ok(expr, registry, mod_scope, tagged_enums, budget, true)
+            expr_inline_ok(expr, registry, mod_scope, tagged_enums, bound, budget, true)
         }
         ExprKind::Index { target, index } => {
-            expr_inline_ok(target, registry, mod_scope, tagged_enums, budget, true)
-                && expr_inline_ok(index, registry, mod_scope, tagged_enums, budget, true)
+            expr_inline_ok(target, registry, mod_scope, tagged_enums, bound, budget, true)
+                && expr_inline_ok(index, registry, mod_scope, tagged_enums, bound, budget, true)
         }
         ExprKind::Slice { target, start, end } => {
-            expr_inline_ok(target, registry, mod_scope, tagged_enums, budget, true)
+            expr_inline_ok(target, registry, mod_scope, tagged_enums, bound, budget, true)
                 && start.as_deref().map_or(true, |s| {
-                    expr_inline_ok(s, registry, mod_scope, tagged_enums, budget, true)
+                    expr_inline_ok(s, registry, mod_scope, tagged_enums, bound, budget, true)
                 })
                 && end.as_deref().map_or(true, |s| {
-                    expr_inline_ok(s, registry, mod_scope, tagged_enums, budget, true)
+                    expr_inline_ok(s, registry, mod_scope, tagged_enums, bound, budget, true)
                 })
         }
         ExprKind::Pop { path, .. } => {
-            path_inline_ok(path, registry, mod_scope, tagged_enums, budget)
+            path_inline_ok(path, registry, mod_scope, tagged_enums, bound, budget)
         }
         ExprKind::Remove { path, key, .. } => {
-            path_inline_ok(path, registry, mod_scope, tagged_enums, budget)
-                && expr_inline_ok(key, registry, mod_scope, tagged_enums, budget, true)
+            path_inline_ok(path, registry, mod_scope, tagged_enums, bound, budget)
+                && expr_inline_ok(key, registry, mod_scope, tagged_enums, bound, budget, true)
         }
         ExprKind::Call { callee, args, .. } => {
             // Only allow calls to known non-HOF pure builtins, cap-free pack ops, tagged enum constructors, or known top-level fns.
-            // Rejects dynamic/local closures, HOF builtins, cap-gated ops, and cell/wire calls.
+            // Rejects dynamic/local closures (including shadowed pack/enum names), HOF builtins, cap-gated ops, and cell/wire calls.
             let callee_ok = match &callee.kind {
                 ExprKind::Field { target, field } => {
                     if let ExprKind::Ident(pack) = &target.kind {
-                        registry
-                            .lookup_op(pack, field)
-                            .is_some_and(|spec| spec.cap.is_none())
-                            || mod_scope
-                                .types
-                                .get(pack)
-                                .is_some_and(|ck| tagged_enums.contains(ck))
+                        !bound.contains(pack.as_str())
+                            && (registry
+                                .lookup_op(pack, field)
+                                .is_some_and(|spec| spec.cap.is_none())
+                                || mod_scope
+                                    .types
+                                    .get(pack)
+                                    .is_some_and(|ck| tagged_enums.contains(ck)))
                     } else {
                         false
                     }
@@ -2626,43 +3140,43 @@ fn expr_inline_ok(
                 return false;
             }
             args.iter().all(|a| {
-                expr_inline_ok(&a.value, registry, mod_scope, tagged_enums, budget, true)
+                expr_inline_ok(&a.value, registry, mod_scope, tagged_enums, bound, budget, true)
             })
         }
         ExprKind::If { cond, then_block, else_block } => {
-            expr_inline_ok(cond, registry, mod_scope, tagged_enums, budget, true)
-                && block_inline_ok(then_block, registry, mod_scope, tagged_enums, budget, in_expr)
+            expr_inline_ok(cond, registry, mod_scope, tagged_enums, bound, budget, true)
+                && block_inline_ok(then_block, registry, mod_scope, tagged_enums, bound, budget, in_expr)
                 && else_block.as_ref().map_or(true, |eb| {
-                    block_inline_ok(eb, registry, mod_scope, tagged_enums, budget, in_expr)
+                    block_inline_ok(eb, registry, mod_scope, tagged_enums, bound, budget, in_expr)
                 })
         }
         ExprKind::Block(b) => {
-            block_inline_ok(b, registry, mod_scope, tagged_enums, budget, in_expr)
+            block_inline_ok(b, registry, mod_scope, tagged_enums, bound, budget, in_expr)
         }
         ExprKind::List(xs) => xs
             .iter()
-            .all(|x| expr_inline_ok(x, registry, mod_scope, tagged_enums, budget, true)),
+            .all(|x| expr_inline_ok(x, registry, mod_scope, tagged_enums, bound, budget, true)),
         ExprKind::Record(entries) => entries.iter().all(|en| match en {
             RecordEntry::Field(_, v) | RecordEntry::Spread(v) => {
-                expr_inline_ok(v, registry, mod_scope, tagged_enums, budget, true)
+                expr_inline_ok(v, registry, mod_scope, tagged_enums, bound, budget, true)
             }
         }),
         ExprKind::FStr(parts) => parts.iter().all(|p| match p {
             FStrPart::Expr(sub) => {
-                expr_inline_ok(sub, registry, mod_scope, tagged_enums, budget, true)
+                expr_inline_ok(sub, registry, mod_scope, tagged_enums, bound, budget, true)
             }
             FStrPart::Lit(_) => true,
         }),
         ExprKind::Match { subject, arms } => {
-            expr_inline_ok(subject, registry, mod_scope, tagged_enums, budget, true)
+            expr_inline_ok(subject, registry, mod_scope, tagged_enums, bound, budget, true)
                 && arms.iter().all(|a| {
-                    expr_inline_ok(&a.body, registry, mod_scope, tagged_enums, budget, true)
+                    expr_inline_ok(&a.body, registry, mod_scope, tagged_enums, bound, budget, true)
                 })
         }
         ExprKind::ErrVal { code, detail } => {
-            expr_inline_ok(code, registry, mod_scope, tagged_enums, budget, true)
+            expr_inline_ok(code, registry, mod_scope, tagged_enums, bound, budget, true)
                 && detail.as_deref().map_or(true, |d| {
-                    expr_inline_ok(d, registry, mod_scope, tagged_enums, budget, true)
+                    expr_inline_ok(d, registry, mod_scope, tagged_enums, bound, budget, true)
                 })
         }
         _ => true,

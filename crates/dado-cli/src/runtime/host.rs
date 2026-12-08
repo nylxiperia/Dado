@@ -7,6 +7,7 @@ use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
@@ -168,6 +169,16 @@ impl MockStore {
     }
 }
 
+enum SliceCacheKind {
+    Ascii,
+    Utf8 { last_char: usize, last_byte: usize },
+}
+
+struct SliceCache {
+    text: Rc<str>,
+    kind: SliceCacheKind,
+}
+
 pub struct RuntimeHost {
     pub registry: RuntimeRegistry,
     pub mode: RunMode,
@@ -175,6 +186,7 @@ pub struct RuntimeHost {
     pub captured_ops: Vec<JsonValue>,
     pub committed_ops: usize,
     pub mocks: MockStore,
+    slice_cache: Option<SliceCache>,
 }
 
 impl RuntimeHost {
@@ -186,6 +198,113 @@ impl RuntimeHost {
             captured_ops: Vec::new(),
             committed_ops: 0,
             mocks,
+            slice_cache: None,
+        }
+    }
+
+    #[inline]
+    fn txt_slice_val(
+        &mut self,
+        text_val: &Value,
+        start: i64,
+        end_opt: Option<i64>,
+    ) -> Result<Value, (String, String)> {
+        let rc = match text_val {
+            Value::Str(s) | Value::Path(s) => s,
+            _ => return Err(("ARG_ERR".into(), "missing or non-string argument 'text'".into())),
+        };
+        let s: &str = rc.as_ref();
+        if s.len() < 64 {
+            return Ok(txt_slice_impl(s, start, end_opt));
+        }
+        let s_clamped = start.max(0) as usize;
+        if s_clamped >= s.len() {
+            return Ok(Value::str(""));
+        }
+        if let Some(e) = end_opt {
+            if e <= start.max(0) {
+                return Ok(Value::str(""));
+            }
+        }
+        let hit = self
+            .slice_cache
+            .as_ref()
+            .is_some_and(|c| Rc::ptr_eq(&c.text, rc));
+        if !hit {
+            let kind = if s.is_ascii() {
+                SliceCacheKind::Ascii
+            } else {
+                SliceCacheKind::Utf8 {
+                    last_char: 0,
+                    last_byte: 0,
+                }
+            };
+            self.slice_cache = Some(SliceCache {
+                text: Rc::clone(rc),
+                kind,
+            });
+        }
+        let cache = self.slice_cache.as_mut().unwrap();
+        match &mut cache.kind {
+            SliceCacheKind::Ascii => {
+                let e_raw = match end_opt {
+                    None => s.len(),
+                    Some(e) => (e as usize).min(s.len()),
+                };
+                Ok(Value::str(&s[s_clamped..e_raw]))
+            }
+            SliceCacheKind::Utf8 {
+                last_char,
+                last_byte,
+            } => {
+                let (base_char, base_byte) = if s_clamped >= *last_char {
+                    (*last_char, *last_byte)
+                } else {
+                    (0, 0)
+                };
+                let mut cur_char = base_char;
+                let mut iter = s[base_byte..].char_indices();
+                while cur_char < s_clamped {
+                    if iter.next().is_none() {
+                        return Ok(Value::str(""));
+                    }
+                    cur_char += 1;
+                }
+                let start_byte = match iter.next() {
+                    Some((rel_b, _)) => {
+                        let sb = base_byte + rel_b;
+                        *last_char = s_clamped;
+                        *last_byte = sb;
+                        sb
+                    }
+                    None => return Ok(Value::str("")),
+                };
+                match end_opt {
+                    None => Ok(Value::str(&s[start_byte..])),
+                    Some(e) => {
+                        let e_idx = e.max(s_clamped as i64) as usize;
+                        let need = e_idx - s_clamped;
+                        if need == 0 {
+                            return Ok(Value::str(""));
+                        }
+                        // We already consumed the char at `s_clamped`; consume `need - 1` more.
+                        let mut rem = need - 1;
+                        let mut end_byte = s.len();
+                        while rem > 0 {
+                            if iter.next().is_none() {
+                                break;
+                            }
+                            rem -= 1;
+                        }
+                        if rem == 0 {
+                            if let Some((rel_end, _)) = iter.next() {
+                                end_byte = base_byte + rel_end;
+                            }
+                        }
+                        Ok(Value::str(&s[start_byte..end_byte]))
+                    }
+                }
+            }
         }
     }
 
@@ -698,7 +817,26 @@ impl CapabilityHost for RuntimeHost {
                 // txt.slice
                 24 => {
                     debug_assert_eq!((pack, op), ("txt", "slice"));
-                    let s = slice_req_str(args, "text")?;
+                    if args.len() == 3
+                        && args[0].0 == "text"
+                        && args[1].0 == "start"
+                        && args[2].0 == "end"
+                    {
+                        let start = args[1]
+                            .1
+                            .as_int()
+                            .ok_or_else(|| ("ARG_ERR".into(), "txt.slice expects start: int".into()))?;
+                        let end_opt = match &args[2].1 {
+                            Value::None => None,
+                            v => Some(
+                                v.as_int()
+                                    .ok_or_else(|| ("ARG_ERR".into(), "txt.slice expects end: int".into()))?,
+                            ),
+                        };
+                        return self.txt_slice_val(&args[0].1, start, end_opt);
+                    }
+                    let text_v = slice_get(args, "text")
+                        .ok_or_else(|| ("ARG_ERR".into(), "missing or non-string argument 'text'".into()))?;
                     let start = slice_get(args, "start")
                         .and_then(|v| v.as_int())
                         .ok_or_else(|| ("ARG_ERR".into(), "txt.slice expects start: int".into()))?;
@@ -709,7 +847,7 @@ impl CapabilityHost for RuntimeHost {
                                 .ok_or_else(|| ("ARG_ERR".into(), "txt.slice expects end: int".into()))?,
                         ),
                     };
-                    return Ok(txt_slice_impl(s, start, end_opt));
+                    return self.txt_slice_val(text_v, start, end_opt);
                 }
                 // txt.chars
                 23 => {

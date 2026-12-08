@@ -2347,7 +2347,7 @@ fn test_v04_audit_regression_fixes() {
     use dado_lang::value::{ClosureData, Value as DadoVal};
     use dado_lang::vm::Vm;
     use std::collections::BTreeMap;
-    use std::sync::Arc;
+    use std::rc::Rc;
 
     let tmp = tempfile::tempdir().unwrap();
     let selfhost_main = workspace_root().join("selfhost/main.dado");
@@ -2968,7 +2968,7 @@ cell c { out { xs: list<int> } run {
         let mut inputs = BTreeMap::new();
         inputs.insert(
             "v".into(),
-            DadoVal::Closure(Arc::new(ClosureData {
+            DadoVal::Closure(Rc::new(ClosureData {
                 chunk_id: 0,
                 params: Vec::new(),
                 captures: Vec::new(),
@@ -5244,7 +5244,7 @@ fn test_v05_spec_audit_regression_guards() {
             assert_eq!(res_kw["symbol"], kw_sym, "symbol '{}' was coerced!", kw_sym);
         }
 
-        // ---------------- P2-4: `dado def` col & `dado inspect` type/fn file+line + version 0.6.0 ----------------
+        // ---------------- P2-4: `dado def` col & `dado inspect` type/fn file+line + version 0.7.0 ----------------
         for sym in ["Boxed", "helper", "c", "c.x"] {
             let (ok_ds, def_s) = run_dado(&["def", &sample_s, sym]);
             assert!(ok_ds, "def {} failed: {}", sym, def_s);
@@ -5259,7 +5259,7 @@ fn test_v05_spec_audit_regression_guards() {
 
         let (ok_h, help_v) = run_dado(&["--help"]);
         assert!(ok_h);
-        assert_eq!(help_v["version"], "0.6.0");
+        assert_eq!(help_v["version"], "0.7.0");
         assert!(help_v["commands"]["bootstrap"].is_string());
     }
 
@@ -6354,4 +6354,416 @@ fn test_v06_pure_selfhost_audit_regression_guards() {
     assert!(run_bin.status.success(), "built binary failed to run");
     let run_j: Value = serde_json::from_slice(&run_bin.stdout).unwrap();
     assert_eq!(run_j["out"]["v"], 1);
+}
+
+#[test]
+fn test_v07_perceus_liveness_move_local_and_cow_reduction() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Exhaustive control-flow liveness torture test:
+    //    while/for loops, nested if/else, match (string table + enum + some/ok),
+    //    short-circuit &&/||/??, error fallback !? (nested + propagated ?),
+    //    closure capture before/after use, duplicate args, early ret, and UTF-8 txt.slice cache.
+    let liveness_src = tmp.path().join("liveness.dado");
+    std::fs::write(
+        &liveness_src,
+        r#"
+type BoxVal = enum(Num(int) | Pair({ a: list<int>, b: str }) | Empty)
+
+fn fail_if_pos(xs: list<int>) -> int! {
+  if xs.len > 0 { err("BOOM", "non-empty") } else { ok(0) }
+}
+
+fn sum_pair(a: list<int>, b: list<int>) -> int {
+  a.len + b.len
+}
+
+fn tiny_tag(x: int) -> str {
+  if x < 0 { ret "neg" }
+  if x == 0 { ret "zero" }
+  if x < 10 { ret "small" }
+  if x < 100 { ret "med" }
+  "big"
+}
+
+cell torture {
+  in {}
+  out {
+    while_sum: int,
+    for_sum: int,
+    if_res: int,
+    match_res: int,
+    short_ok: bool,
+    coal_res: int,
+    err_fb_res: int,
+    nested_fb_res: int,
+    closure_res: int,
+    dup_res: int,
+    inline_res: str,
+    utf8_ok: bool
+  }
+  run {
+    let shared = [10, 20, 30]
+    let rec = { nums: [1, 2, 3], tag: "ok" }
+
+    // while loop repeatedly reads outer `shared` and `rec`
+    let mut wi = 0
+    let mut while_sum = 0
+    while wi < 3 {
+      while_sum = while_sum + shared[wi] + rec.nums[wi]
+      wi = wi + 1
+    }
+
+    // for loop repeatedly reads outer `shared` and `rec.nums`
+    let mut for_sum = 0
+    for k in [0, 1, 2] {
+      for_sum = for_sum + shared[k] + rec.nums.len
+    }
+
+    // nested if/else reading same outer variable, plus read AFTER if
+    let branch_val = if while_sum > 0 {
+      if for_sum > 0 { shared[0] } else { shared[1] }
+    } else {
+      shared[2]
+    }
+    let if_res = branch_val + shared.len
+
+    // match arms (string jump table + tagged enum + some) reading outer `shared`
+    let tag_s = rec.tag
+    let m1 = match tag_s {
+      "a" => shared[0],
+      "b" => shared[1],
+      "ok" => shared[2],
+      _ => 0
+    }
+    let bv = BoxVal.Pair({ a: shared, b: "hi" })
+    let m2 = match bv {
+      BoxVal.Num(n) => n,
+      BoxVal.Pair(p) => p.a.len + shared[0],
+      BoxVal.Empty => 0
+    }
+    let opt: int? = 7
+    let m3 = match opt {
+      some(v) => v + shared.len,
+      none => 0
+    }
+    let match_res = m1 + m2 + m3
+
+    // short-circuit &&, ||, ?? reading outer variable on both sides and after
+    let short_ok = (shared.len == 3 && shared[2] == 30) || (shared[0] == 99)
+    let maybe_none: int? = none
+    let coal_res = (maybe_none ?? shared[1]) + shared[0]
+
+    // error fallback `!?`: `fail_if_pos(shared)?` propagates error AFTER reading `shared`,
+    // handler MUST still find `shared` intact!
+    let err_fb_res = (fail_if_pos(shared)?) !? (shared[0] + shared[1] + shared[2])
+    let nested_fb_res = ((fail_if_pos(shared)?) !? (fail_if_pos(shared)?)) !? (shared.len * 100 + rec.nums[2])
+
+    // closure capture before AND after reading `shared`
+    let pre = shared[0]
+    let f = x => shared[1] + shared[2] + x
+    let post = shared[0]
+    let closure_res = f(pre + post)
+
+    // same local passed twice in one call
+    let dup_res = sum_pair(shared, shared)
+
+    // inlined 4-if pure leaf fn with early `ret`
+    let inline_res = tiny_tag(-1) + ":" + tiny_tag(0) + ":" + tiny_tag(5) + ":" + tiny_tag(42) + ":" + tiny_tag(500)
+
+    // UTF-8 txt.slice cache (>= 64 bytes with multi-byte chars, forward + backward + overlapping)
+    let u = "0123456789—é中🚀abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789—é中🚀"
+    let s1 = txt.slice(text: u, start: 10, end: 14)
+    let s2 = txt.slice(text: u, start: 14, end: 18)
+    let s3 = txt.slice(text: u, start: 10, end: 14)
+    let s4 = txt.slice(text: u, start: 76, end: 80)
+    let utf8_ok = s1 == "—é中🚀" && s2 == "abcd" && s3 == "—é中🚀" && s4 == "—é中🚀"
+
+    { while_sum:, for_sum:, if_res:, match_res:, short_ok:, coal_res:, err_fb_res:, nested_fb_res:, closure_res:, dup_res:, inline_res:, utf8_ok: }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let (ok, res) = run_dado(&["run", &liveness_src.to_string_lossy()]);
+    assert!(ok, "liveness torture test failed: {}", res);
+    let out = &res["out"];
+    assert_eq!(out["while_sum"], 66); // (10+1)+(20+2)+(30+3)
+    assert_eq!(out["for_sum"], 69); // (10+3)+(20+3)+(30+3)
+    assert_eq!(out["if_res"], 13); // 10 + 3
+    assert_eq!(out["match_res"], 53); // 30 + (3+10) + (7+3)
+    assert_eq!(out["short_ok"], true);
+    assert_eq!(out["coal_res"], 30); // 20 + 10
+    assert_eq!(out["err_fb_res"], 60); // 10+20+30
+    assert_eq!(out["nested_fb_res"], 303); // 3*100 + 3
+    assert_eq!(out["closure_res"], 70); // 20+30+(10+10)
+    assert_eq!(out["dup_res"], 6); // 3+3
+    assert_eq!(out["inline_res"], "neg:zero:small:med:big");
+    assert_eq!(out["utf8_ok"], true);
+
+    // 2. Perceus-lite zero-copy COW reduction proof:
+    //    Linearly passing list/record through pure functions and `let mut a = xs; a.push(...)`
+    //    MUST achieve `cow_list_clones == 0` and `cow_record_clones == 0`!
+    let cow_zero_src = tmp.path().join("cow_zero.dado");
+    std::fs::write(
+        &cow_zero_src,
+        r#"
+fn append_one(xs: list<int>, v: int) -> list<int> {
+  let mut a = xs
+  a.push(v)
+  a
+}
+
+fn wrap_append(r: { items: list<int>, count: int }, v: int) -> { items: list<int>, count: int } {
+  let mut items = r.items
+  items.push(v)
+  { items:, count: items.len }
+}
+
+cell zero_cow {
+  in {}
+  out { len1: int, len2: int, last2: int }
+  run {
+    let mut xs: list<int> = []
+    let mut i = 0
+    while i < 50 {
+      xs = append_one(xs, i)
+      i = i + 1
+    }
+    let len1 = xs.len
+
+    let mut box_r = { items: xs, count: len1 }
+    let mut j = 0
+    while j < 50 {
+      box_r = wrap_append(box_r, j + 100)
+      j = j + 1
+    }
+    let len2 = box_r.items.len
+    let last2 = box_r.items[len2 - 1]
+    { len1:, len2:, last2: }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let (ok, cow_res) = run_dado(&["run", &cow_zero_src.to_string_lossy(), "--profile"]);
+    assert!(ok, "zero_cow run failed: {}", cow_res);
+    assert_eq!(cow_res["out"]["len1"], 50);
+    assert_eq!(cow_res["out"]["len2"], 100);
+    assert_eq!(cow_res["out"]["last2"], 149);
+    assert_eq!(
+        cow_res["profile"]["cow_list_clones"], 0,
+        "Perceus-lite MoveLocal/MoveLocalField should eliminate all avoidable list COW clones: {}",
+        cow_res["profile"]
+    );
+    assert_eq!(
+        cow_res["profile"]["cow_record_clones"], 0,
+        "Perceus-lite should have 0 record COW clones: {}",
+        cow_res["profile"]
+    );
+
+    // 3. True shared snapshot MUST still preserve COW isolation (never mutate aliased snapshot!)
+    let cow_shared_src = tmp.path().join("cow_shared.dado");
+    std::fs::write(
+        &cow_shared_src,
+        r#"
+cell shared_cow {
+  in {}
+  out { snap_len: int, cur_len: int }
+  run {
+    let mut xs = [1, 2, 3]
+    let snap = xs
+    xs.push(4)
+    { snap_len: snap.len, cur_len: xs.len }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok, sh_res) = run_dado(&["run", &cow_shared_src.to_string_lossy(), "--profile"]);
+    assert!(ok, "shared_cow run failed: {}", sh_res);
+    assert_eq!(sh_res["out"]["snap_len"], 3);
+    assert_eq!(sh_res["out"]["cur_len"], 4);
+    assert!(
+        sh_res["profile"]["cow_list_clones"].as_u64().unwrap_or(0) >= 1,
+        "aliased mutation must trigger COW clone: {}",
+        sh_res["profile"]
+    );
+
+    // 4. `dado trace` snapshot integrity: MoveLocal MUST be disabled when tracing so `a` stays visible!
+    let trace_src = tmp.path().join("trace_keep.dado");
+    std::fs::write(
+        &trace_src,
+        r#"
+cell trace_keep {
+  in {}
+  out { n: int }
+  run {
+    let a = [1, 2, 3]
+    let mut b = a
+    b.push(4)
+    { n: b.len }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok, tr_res) = run_dado(&["trace", &trace_src.to_string_lossy(), "--line", "9"]);
+    assert!(ok, "dado trace --line 9 failed: {}", tr_res);
+    let bp = tr_res["events"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|e| e["kind"] == "breakpoint"))
+        .expect("expected breakpoint trace event on line 9");
+    assert_eq!(
+        bp["val"]["a"],
+        serde_json::json!([1, 2, 3]),
+        "dado trace breakpoint must retain local 'a' intact after last use (MoveLocal disabled under trace): {}",
+        tr_res
+    );
+}
+
+#[test]
+fn test_v07_audit_regression_fixes() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. P1-1: Leaf fn inliner MUST respect local shadowing of pack/TaggedEnum names
+    //    so `RuntimeScope::PureFn` isolation (`ISO001`) is identically enforced under `dado run` and `dado trace`.
+    let shadow_src = tmp.path().join("p1_1_pack_shadow_iso.dado");
+    std::fs::write(
+        &shadow_src,
+        r#"
+cell worker {
+  in { x: int }
+  out { y: int }
+  run { { y: x + 1 } }
+}
+
+fn run_cb(cb: any) -> any {
+  let txt = { trim: cb }
+  txt.trim(1)
+}
+
+wire entry {
+  in {}
+  out { res: any }
+  run {
+    let cb = x => worker(x: x)
+    { res: run_cb(cb) }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let shadow_s = shadow_src.to_string_lossy().to_string();
+    let (ok_run, run_v) = run_dado(&["run", &shadow_s]);
+    assert!(!ok_run, "dado run must reject cell call inside shadowed pure fn: {}", run_v);
+    assert_eq!(
+        run_v["code"], "ISO001",
+        "dado run must report ISO001 when pure fn invokes cell closure via shadowed pack name: {}",
+        run_v
+    );
+    let (ok_tr, tr_v) = run_dado(&["trace", &shadow_s]);
+    assert!(!ok_tr, "dado trace must reject cell call inside shadowed pure fn: {}", tr_v);
+    assert_eq!(
+        tr_v["fault"]["code"], "ISO001",
+        "dado trace must identically report ISO001: {}",
+        tr_v
+    );
+
+    // 2. P1-2: `Op::CallFnMapped` must not move-clobber shared `src_idx` on duplicate parameter names.
+    let dup_param_src = tmp.path().join("p1_2_dup_param_named.dado");
+    std::fs::write(
+        &dup_param_src,
+        r#"
+fn f(a: int, a: int) -> int { a }
+
+cell main {
+  in {}
+  out { v: int }
+  run { { v: f(a: 42) } }
+}
+"#,
+    )
+    .unwrap();
+    let (ok_dup, dup_v) = run_dado(&["run", &dup_param_src.to_string_lossy()]);
+    assert!(ok_dup, "named call to fn with duplicate param names must succeed: {}", dup_v);
+    assert_eq!(dup_v["out"]["v"], 42, "expected f(a: 42) == 42, got: {}", dup_v);
+
+    // 3. P2-1: `Op::MoveLocalField` cold fault paths MUST restore local slot so `FaultSnapshot.locals`
+    //    displays the actual value (not `null`) for unique Rc FLD002, shared Rc FLD002, and FLD003.
+    let move_fld_src = tmp.path().join("p2_1_move_local_field_fault.dado");
+    std::fs::write(
+        &move_fld_src,
+        r#"
+cell main {
+  in {}
+  out { v: any }
+  run {
+    let rec: any = { a: 1, b: "ok" }
+    { v: rec.missing }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok_fld, fld_v) = run_dado(&["run", &move_fld_src.to_string_lossy()]);
+    assert!(!ok_fld, "missing field access must fault FLD002: {}", fld_v);
+    assert_eq!(fld_v["code"], "FLD002", "expected FLD002 fault: {}", fld_v);
+    assert_eq!(
+        fld_v["locals"]["rec"],
+        serde_json::json!({ "a": 1, "b": "ok" }),
+        "FaultSnapshot.locals must preserve real record value instead of null: {}",
+        fld_v
+    );
+
+    let move_fld_shared_src = tmp.path().join("p2_1_move_local_field_shared_fault.dado");
+    std::fs::write(
+        &move_fld_shared_src,
+        r#"
+cell main {
+  in {}
+  out { v: any }
+  run {
+    let rec: any = { a: 1 }
+    let keep = rec
+    { v: [rec.missing, keep] }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok_flds, flds_v) = run_dado(&["run", &move_fld_shared_src.to_string_lossy()]);
+    assert!(!ok_flds && flds_v["code"] == "FLD002", "expected shared FLD002: {}", flds_v);
+    assert_eq!(
+        flds_v["locals"]["rec"],
+        serde_json::json!({ "a": 1 }),
+        "FaultSnapshot.locals must preserve shared record value: {}",
+        flds_v
+    );
+
+    let move_fld_ty_src = tmp.path().join("p2_1_move_local_field_fld003.dado");
+    std::fs::write(
+        &move_fld_ty_src,
+        r#"
+cell main {
+  in {}
+  out { v: any }
+  run {
+    let num: any = 123
+    { v: num.nope }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (ok_fld3, fld3_v) = run_dado(&["run", &move_fld_ty_src.to_string_lossy()]);
+    assert!(!ok_fld3 && fld3_v["code"] == "FLD003", "expected FLD003: {}", fld3_v);
+    assert_eq!(
+        fld3_v["locals"]["num"],
+        serde_json::json!(123),
+        "FaultSnapshot.locals must preserve non-record local value on FLD003: {}",
+        fld3_v
+    );
 }
