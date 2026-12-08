@@ -558,6 +558,9 @@ static DadoVal dado_handle_run(
 #ifndef DADO_FIBER_STACK_BYTES
 #define DADO_FIBER_STACK_BYTES 262144u
 #endif
+#ifndef DADO_FIBER_POOL_MAX
+#define DADO_FIBER_POOL_MAX 16u
+#endif
 
 typedef enum DadoFiberState {
     DADO_FIBER_READY = 0,
@@ -576,6 +579,7 @@ struct DadoFiber {
     void* stack_mem;
     uint32_t started;
 #endif
+    struct DadoFiber* next_free;
     DadoFiber* caller_dado_fiber;
     DadoHandleBodyFn body_fn;
     void* body_env;
@@ -598,6 +602,8 @@ typedef struct DadoEffActiveNode {
 } DadoEffActiveNode;
 
 static DadoFiber* dado_cur_fiber = NULL;
+static DadoFiber* dado_fiber_pool_head = NULL;
+static uint32_t dado_fiber_pool_count = 0u;
 static DadoEffActiveNode* dado_eff_handler_top = NULL;
 static uint64_t dado_next_handler_id = 1ULL;
 
@@ -612,24 +618,33 @@ static inline void dado_eff_handler_release(DadoEffHandler* h) {
 }
 
 #ifdef _WIN32
+static void* dado_main_os_fiber = NULL;
+
 static void* dado_ensure_thread_fiber(void) {
+    if (DADO_LIKELY(dado_main_os_fiber != NULL)) {
+        return dado_main_os_fiber;
+    }
     if (!IsThreadAFiber()) {
         void* f = ConvertThreadToFiber(NULL);
         if (!f) dado_oom_abort();
+        dado_main_os_fiber = f;
         return f;
     }
-    return GetCurrentFiber();
+    dado_main_os_fiber = GetCurrentFiber();
+    return dado_main_os_fiber;
 }
 
 static VOID WINAPI dado_win32_fiber_trampoline(LPVOID param) {
     DadoFiber* f = (DadoFiber*)param;
-    DadoVal res = f->body_fn(f->body_env);
-    f->result_val = res;
-    f->state = DADO_FIBER_DONE;
-    /* Win32 Fiber iron law: NEVER call DeleteFiber(GetCurrentFiber()) inside child fiber! */
-    void* back = f->caller_os_fiber;
-    dado_cur_fiber = f->caller_dado_fiber;
-    SwitchToFiber(back);
+    for (;;) {
+        DadoVal res = f->body_fn(f->body_env);
+        f->result_val = res;
+        f->state = DADO_FIBER_DONE;
+        /* Win32 Fiber iron law: NEVER call DeleteFiber(GetCurrentFiber()) inside child fiber! */
+        void* back = f->caller_os_fiber;
+        dado_cur_fiber = f->caller_dado_fiber;
+        SwitchToFiber(back);
+    }
 }
 #else
 #if defined(__APPLE__) && defined(__clang__)
@@ -641,12 +656,14 @@ static DadoFiber* dado_posix_starting_fiber = NULL;
 static void dado_posix_fiber_trampoline(void) {
     DadoFiber* f = dado_posix_starting_fiber;
     dado_posix_starting_fiber = NULL;
-    DadoVal res = f->body_fn(f->body_env);
-    f->result_val = res;
-    f->state = DADO_FIBER_DONE;
-    ucontext_t* back = f->caller_ctx;
-    dado_cur_fiber = f->caller_dado_fiber;
-    swapcontext(&f->ctx, back);
+    for (;;) {
+        DadoVal res = f->body_fn(f->body_env);
+        f->result_val = res;
+        f->state = DADO_FIBER_DONE;
+        ucontext_t* back = f->caller_ctx;
+        dado_cur_fiber = f->caller_dado_fiber;
+        swapcontext(&f->ctx, back);
+    }
 }
 #endif
 
@@ -694,10 +711,69 @@ static void dado_fiber_delete(DadoFiber* f) {
     dado_free(f);
 }
 
+static DadoFiber* dado_fiber_acquire(DadoHandleBodyFn body_fn, void* body_env) {
+    if (DADO_LIKELY(dado_fiber_pool_head != NULL)) {
+        DadoFiber* f = dado_fiber_pool_head;
+        dado_fiber_pool_head = f->next_free;
+        dado_fiber_pool_count--;
+        f->next_free = NULL;
+        f->body_fn = body_fn;
+        f->body_env = body_env;
+        f->state = DADO_FIBER_READY;
+        f->saved_depth_delta = 1u;
+        return f;
+    }
+    return dado_fiber_create(body_fn, body_env);
+}
+
+static void dado_fiber_recycle(DadoFiber* f) {
+    if (!f) return;
+    if ((f->state != DADO_FIBER_DONE && f->state != DADO_FIBER_READY) ||
+        dado_fiber_pool_count >= DADO_FIBER_POOL_MAX) {
+        dado_fiber_delete(f);
+        return;
+    }
+    dado_release(f->resume_val);
+    dado_release(f->result_val);
+#ifdef _WIN32
+    f->caller_os_fiber = NULL;
+#else
+    f->caller_ctx = NULL;
+#endif
+    f->caller_dado_fiber = NULL;
+    f->body_fn = NULL;
+    f->body_env = NULL;
+    f->state = DADO_FIBER_READY;
+    f->aborting = 0u;
+    f->entry_depth = 0u;
+    f->saved_depth_delta = 1u;
+    f->target_handler = NULL;
+    f->perform_op_idx = 0;
+    f->perform_argc = 0;
+    f->perform_argv = NULL;
+    f->resume_val = DADO_VAL_NONE;
+    f->result_val = DADO_VAL_NONE;
+    f->next_free = dado_fiber_pool_head;
+    dado_fiber_pool_head = f;
+    dado_fiber_pool_count++;
+}
+
+static void dado_fiber_pool_shutdown(void) {
+    DadoFiber* f = dado_fiber_pool_head;
+    dado_fiber_pool_head = NULL;
+    dado_fiber_pool_count = 0u;
+    while (f) {
+        DadoFiber* next = f->next_free;
+        f->next_free = NULL;
+        dado_fiber_delete(f);
+        f = next;
+    }
+}
+
 static void dado_fiber_switch_in(DadoFiber* f) {
     f->caller_dado_fiber = dado_cur_fiber;
 #ifdef _WIN32
-    f->caller_os_fiber = dado_ensure_thread_fiber();
+    f->caller_os_fiber = dado_cur_fiber ? dado_cur_fiber->os_fiber : dado_ensure_thread_fiber();
     dado_cur_fiber = f;
     SwitchToFiber(f->os_fiber);
 #else
@@ -759,7 +835,7 @@ static void dado_cont_destroy(DadoCont* cont) {
             dado_release(fiber->result_val);
             fiber->result_val = DADO_VAL_NONE;
         }
-        dado_fiber_delete(fiber);
+        dado_fiber_recycle(fiber);
     }
     if (cont->handler) {
         dado_eff_handler_release(cont->handler);
@@ -795,7 +871,7 @@ static DadoVal dado_fiber_drive(DadoFiber* fiber, DadoEffHandler* h) {
                 dado_release(fiber->resume_val);
                 fiber->resume_val = DADO_VAL_NONE;
             }
-            dado_fiber_delete(fiber);
+            dado_fiber_recycle(fiber);
             return dado_depth_fault();
         }
         fiber->entry_depth = caller_depth;
@@ -809,7 +885,7 @@ static DadoVal dado_fiber_drive(DadoFiber* fiber, DadoEffHandler* h) {
             dado_eff_handler_top = node.prev;
             DadoVal res = fiber->result_val;
             fiber->result_val = DADO_VAL_NONE;
-            dado_fiber_delete(fiber);
+            dado_fiber_recycle(fiber);
             return res;
         }
 
@@ -840,7 +916,7 @@ static DadoVal dado_fiber_drive(DadoFiber* fiber, DadoEffHandler* h) {
             dado_rt_depth = caller_depth;
             dado_release(fiber->result_val);
             fiber->result_val = DADO_VAL_NONE;
-            dado_fiber_delete(fiber);
+            dado_fiber_recycle(fiber);
             return dado_hard_err("EFF001", "unhandled effect");
         }
         uint32_t prev_live = h->live;
@@ -867,7 +943,7 @@ static DadoVal dado_fiber_drive(DadoFiber* fiber, DadoEffHandler* h) {
             dado_rt_depth = caller_depth;
             DadoVal res = fiber->result_val;
             fiber->result_val = DADO_VAL_NONE;
-            dado_fiber_delete(fiber);
+            dado_fiber_recycle(fiber);
             return res;
         }
 
@@ -900,7 +976,7 @@ static DadoVal dado_handle_run(
     h->_pad = 0;
     h->owner_fiber = dado_cur_fiber;
 
-    DadoFiber* fiber = dado_fiber_create(body_fn, body_env);
+    DadoFiber* fiber = dado_fiber_acquire(body_fn, body_env);
     DadoVal res = dado_fiber_drive(fiber, h);
     h->live = 0u;
     h->owner_fiber = NULL;
@@ -951,8 +1027,10 @@ static DadoVal dado_perform(const char* eff_canon, const char* op_name, int argc
         DadoEffHandler* h = node->handler;
         if (h && h->live) {
             for (int i = 0; i < h->op_count; i++) {
-                if (strcmp(h->ops[i].eff_canon, eff_canon) == 0 &&
-                    strcmp(h->ops[i].op_name, op_name) == 0) {
+                const char* op_eff = h->ops[i].eff_canon;
+                const char* op_nm = h->ops[i].op_name;
+                if ((op_eff == eff_canon || strcmp(op_eff, eff_canon) == 0) &&
+                    (op_nm == op_name || strcmp(op_nm, op_name) == 0)) {
                     matched_h = h;
                     matched_op = i;
                     matched_hof_depth = node->hof_depth;

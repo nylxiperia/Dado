@@ -249,7 +249,7 @@ static DadoVal dado_bytes_concat(DadoVal a, DadoVal b) {
     return dado_val_bytes_from_buf(nb, 0u, total);
 }
 
-static DadoVal dado_list_push(DadoVal* slot, DadoVal item) {
+static DadoVal dado_list_push_slow(DadoVal* slot, DadoVal item) {
     if (dado_is_hard_err(item)) return item;
     if (dado_is_bytes(*slot)) return dado_bytes_push(slot, item);
     if (!dado_is_list(*slot)) {
@@ -259,6 +259,18 @@ static DadoVal dado_list_push(DadoVal* slot, DadoVal item) {
     DadoList* l = dado_list_make_unique(slot);
     dado_list_push_raw(l, item);
     return DADO_VAL_NONE;
+}
+
+static inline DadoVal dado_list_push(DadoVal* slot, DadoVal item) {
+    DadoVal sv = *slot;
+    if (DADO_LIKELY(dado_is_list(sv) && !dado_is_hard_err(item))) {
+        DadoList* l = dado_as_list(sv);
+        if (DADO_LIKELY(l->rc == 1u && l->len < l->cap)) {
+            l->items[l->len++] = item;
+            return DADO_VAL_NONE;
+        }
+    }
+    return dado_list_push_slow(slot, item);
 }
 
 static DadoVal dado_list_pop(DadoVal* slot) {
@@ -334,7 +346,7 @@ static void dado_rec_rebuild_index(DadoRec* r, uint32_t min_buckets) {
         if (bcap > UINT32_MAX / 2u) dado_oom_abort();
         bcap *= 2u;
     }
-    int32_t* buckets = (int32_t*)dado_malloc(dado_checked_mul_sz((size_t)bcap, sizeof(int32_t)));
+    int32_t* buckets = (int32_t*)dado_pool_alloc(dado_checked_mul_sz((size_t)bcap, sizeof(int32_t)));
     for (uint32_t i = 0; i < bcap; i++) buckets[i] = -1;
     uint32_t mask = bcap - 1u;
     for (uint32_t i = 0; i < r->len; i++) {
@@ -342,7 +354,9 @@ static void dado_rec_rebuild_index(DadoRec* r, uint32_t min_buckets) {
         while (buckets[slot] >= 0) slot = (slot + 1u) & mask;
         buckets[slot] = (int32_t)i;
     }
-    dado_free(r->buckets);
+    if (r->buckets) {
+        dado_pool_free(r->buckets, (size_t)r->bucket_cap * sizeof(int32_t));
+    }
     r->buckets = buckets;
     r->bucket_cap = bcap;
 }
@@ -379,11 +393,16 @@ static int32_t dado_rec_find_str(const DadoRec* r, const DadoStr* key) {
     if (r->bucket_cap == 0) {
         const DadoRecEntry* e = r->entries;
         uint32_t n = r->len;
+        uint32_t klen = key->len;
+        uint32_t khash = key->hash;
         for (uint32_t i = 0; i < n; i++) {
-            if (e[i].key == key) return (int32_t)i;
-        }
-        for (uint32_t i = 0; i < n; i++) {
-            if (dado_str_eq(e[i].key, key)) return (int32_t)i;
+            const DadoStr* ek = e[i].key;
+            if (ek == key) return (int32_t)i;
+            if (ek->len == klen &&
+                (khash == 0u || ek->hash == 0u || ek->hash == khash) &&
+                dado_safe_memcmp(ek->data, key->data, klen) == 0) {
+                return (int32_t)i;
+            }
         }
         return -1;
     }
@@ -392,7 +411,7 @@ static int32_t dado_rec_find_str(const DadoRec* r, const DadoStr* key) {
     for (;;) {
         int32_t idx = r->buckets[slot];
         if (idx < 0) return -1;
-        if (r->entries[idx].key == key || dado_str_eq(r->entries[idx].key, key)) return idx;
+        if (dado_str_eq(r->entries[idx].key, key)) return idx;
         slot = (slot + 1u) & mask;
     }
 }
@@ -431,8 +450,6 @@ static DadoRec* dado_rec_clone(const DadoRec* src) {
     DadoRec* dst = (DadoRec*)dado_pool_alloc(sizeof(DadoRec));
     dst->rc = 1u;
     dst->len = src->len;
-    dst->bucket_cap = 0u;
-    dst->buckets = NULL;
     if (src->len <= DADO_REC_INLINE_CAP) {
         dst->cap = DADO_REC_INLINE_CAP;
         dst->entries = dst->inline_entries;
@@ -444,8 +461,17 @@ static DadoRec* dado_rec_clone(const DadoRec* src) {
         dst->entries[i].key = dado_str_retain(src->entries[i].key);
         dst->entries[i].val = dado_retain(src->entries[i].val);
     }
-    if (src->len > DADO_REC_HASH_THRESHOLD) {
-        dado_rec_rebuild_index(dst, src->len * 2u);
+    if (src->bucket_cap > 0u && src->buckets != NULL) {
+        size_t bsz = dado_checked_mul_sz((size_t)src->bucket_cap, sizeof(int32_t));
+        dst->buckets = (int32_t*)dado_pool_alloc(bsz);
+        memcpy(dst->buckets, src->buckets, bsz);
+        dst->bucket_cap = src->bucket_cap;
+    } else {
+        dst->bucket_cap = 0u;
+        dst->buckets = NULL;
+        if (src->len > DADO_REC_HASH_THRESHOLD) {
+            dado_rec_rebuild_index(dst, src->len * 2u);
+        }
     }
     return dst;
 }
@@ -496,6 +522,43 @@ static DadoVal dado_rec_set_str(DadoVal* slot, DadoStr* key, DadoVal val) {
     DadoRec* r = dado_rec_make_unique(slot);
     dado_rec_put_owned(r, dado_str_retain(key), val);
     return DADO_VAL_NONE;
+}
+
+static DadoVal dado_rec_set_str_ic_slow(DadoVal* slot, DadoStr* key, DadoVal val, uint32_t* ic) {
+    if (dado_is_hard_err(val)) return val;
+    if (!dado_is_rec(*slot)) {
+        dado_release(val);
+        return dado_hard_err("FLD003", "cannot assign field on non-record");
+    }
+    DadoRec* r = dado_rec_make_unique(slot);
+    int32_t idx = dado_rec_find_str(r, key);
+    if (idx >= 0) {
+        *ic = (uint32_t)idx;
+        dado_assign(&r->entries[idx].val, val);
+        return DADO_VAL_NONE;
+    }
+    if (r->len >= r->cap) dado_rec_grow(r);
+    uint32_t new_idx = r->len++;
+    r->entries[new_idx].key = dado_str_retain(key);
+    r->entries[new_idx].val = val;
+    if (r->len > DADO_REC_HASH_THRESHOLD) {
+        dado_rec_index_insert(r, key, new_idx);
+    }
+    *ic = new_idx;
+    return DADO_VAL_NONE;
+}
+
+static inline DadoVal dado_rec_set_str_ic(DadoVal* slot, DadoStr* key, DadoVal val, uint32_t* ic) {
+    DadoVal sv = *slot;
+    if (DADO_LIKELY(dado_is_rec(sv) && !dado_is_hard_err(val))) {
+        DadoRec* r = dado_as_rec(sv);
+        uint32_t h = *ic;
+        if (DADO_LIKELY(r->rc == 1u && h < r->len && r->entries[h].key == key)) {
+            dado_assign(&r->entries[h].val, val);
+            return DADO_VAL_NONE;
+        }
+    }
+    return dado_rec_set_str_ic_slow(slot, key, val, ic);
 }
 
 static DadoVal dado_rec_set_cstr(DadoVal* slot, const char* key, DadoVal val) {
@@ -549,9 +612,11 @@ static DadoVal dado_rec_remove(DadoVal* slot, DadoVal key) {
     }
     r->len--;
     if (r->len <= DADO_REC_HASH_THRESHOLD) {
-        dado_free(r->buckets);
-        r->buckets = NULL;
-        r->bucket_cap = 0u;
+        if (r->buckets) {
+            dado_pool_free(r->buckets, (size_t)r->bucket_cap * sizeof(int32_t));
+            r->buckets = NULL;
+            r->bucket_cap = 0u;
+        }
     } else {
         dado_rec_rebuild_index(r, r->len * 2u);
     }
@@ -568,8 +633,23 @@ static DadoVal dado_rec_spread(DadoVal* dst_slot, DadoVal src) {
         dado_release(src);
         return dado_hard_err("TYP011", "record spread '...expr' expects record");
     }
-    DadoRec* dst = dado_rec_make_unique(dst_slot);
+    DadoRec* dst0 = dado_as_rec(*dst_slot);
     DadoRec* sr = dado_as_rec(src);
+    if (DADO_LIKELY(dst0->len == 0u)) {
+        if (sr->rc == 1u) {
+            if (dst0->rc == 1u) dado_rec_free_shell(dst0);
+            else if (dst0->rc != UINT32_MAX) dst0->rc--;
+            *dst_slot = src;
+            return DADO_VAL_NONE;
+        }
+        DadoRec* cloned = dado_rec_clone(sr);
+        if (sr->rc != UINT32_MAX) sr->rc--;
+        if (dst0->rc == 1u) dado_rec_free_shell(dst0);
+        else if (dst0->rc != UINT32_MAX) dst0->rc--;
+        *dst_slot = DADO_TAG_REC | (uint64_t)(uintptr_t)cloned;
+        return DADO_VAL_NONE;
+    }
+    DadoRec* dst = dado_rec_make_unique(dst_slot);
     if (sr->rc == 1u) {
         for (uint32_t i = 0; i < sr->len; i++) {
             dado_rec_put_owned(dst, sr->entries[i].key, sr->entries[i].val);
@@ -580,7 +660,7 @@ static DadoVal dado_rec_spread(DadoVal* dst_slot, DadoVal src) {
         for (uint32_t i = 0; i < sr->len; i++) {
             dado_rec_put_owned(dst, dado_str_retain(sr->entries[i].key), dado_retain(sr->entries[i].val));
         }
-        sr->rc--;
+        if (sr->rc != UINT32_MAX) sr->rc--;
     }
     return DADO_VAL_NONE;
 }
@@ -599,6 +679,35 @@ static DadoVal* dado_mut_field_str(DadoVal* slot, const DadoStr* key, DadoVal* o
     }
     DadoRec* r = dado_rec_make_unique(slot);
     return &r->entries[idx].val;
+}
+
+static DadoVal* dado_mut_field_str_ic_slow(DadoVal* slot, const DadoStr* key, DadoVal* out_err, uint32_t* ic) {
+    *out_err = DADO_VAL_NONE;
+    if (!dado_is_rec(*slot)) {
+        *out_err = dado_hard_err("FLD003", "cannot access field on non-record");
+        return NULL;
+    }
+    int32_t idx = dado_rec_find_str(dado_as_rec(*slot), key);
+    if (idx < 0) {
+        *out_err = dado_hard_err("FLD002", "record has no such field");
+        return NULL;
+    }
+    *ic = (uint32_t)idx;
+    DadoRec* r = dado_rec_make_unique(slot);
+    return &r->entries[idx].val;
+}
+
+static inline DadoVal* dado_mut_field_str_ic(DadoVal* slot, const DadoStr* key, DadoVal* out_err, uint32_t* ic) {
+    DadoVal sv = *slot;
+    if (DADO_LIKELY(dado_is_rec(sv))) {
+        DadoRec* r = dado_as_rec(sv);
+        uint32_t h = *ic;
+        if (DADO_LIKELY(r->rc == 1u && h < r->len && r->entries[h].key == key)) {
+            *out_err = DADO_VAL_NONE;
+            return &r->entries[h].val;
+        }
+    }
+    return dado_mut_field_str_ic_slow(slot, key, out_err, ic);
 }
 
 static DadoVal* dado_mut_field(DadoVal* slot, const char* key, DadoVal* out_err) {
@@ -648,7 +757,7 @@ static DadoVal* dado_mut_index(DadoVal* slot, DadoVal idx_val, DadoVal* out_err)
     return NULL;
 }
 
-static DadoVal dado_index_set(DadoVal* slot, DadoVal idx, DadoVal val) {
+static DadoVal dado_index_set_slow(DadoVal* slot, DadoVal idx, DadoVal val) {
     if (dado_is_err(idx)) { dado_release(val); return idx; }
     if (dado_is_hard_err(val)) { dado_release(idx); return val; }
     if (dado_is_list(*slot) && dado_is_int(idx)) {
@@ -667,6 +776,30 @@ static DadoVal dado_index_set(DadoVal* slot, DadoVal idx, DadoVal val) {
     dado_release(idx);
     dado_release(val);
     return dado_hard_err("IDX002", "invalid index assignment target");
+}
+
+static inline DadoVal dado_index_set(DadoVal* slot, DadoVal idx, DadoVal val) {
+    DadoVal sv = *slot;
+    if (DADO_LIKELY(dado_is_sint(idx))) {
+        int64_t i = dado_as_sint(idx);
+        if (DADO_LIKELY(dado_is_list(sv) && !dado_is_hard_err(val))) {
+            DadoList* l = dado_as_list(sv);
+            if (DADO_LIKELY(l->rc == 1u && i >= 0 && (uint64_t)i < (uint64_t)l->len)) {
+                dado_assign(&l->items[(uint32_t)i], val);
+                return DADO_VAL_NONE;
+            }
+        } else if (dado_is_bytes(sv) && dado_is_sint(val)) {
+            DadoBytes* b = dado_as_bytes(sv);
+            int64_t n = dado_as_sint(val);
+            if (DADO_LIKELY(b->rc == 1u && b->buf->rc == 1u &&
+                            i >= 0 && (uint64_t)i < (uint64_t)b->len &&
+                            (uint64_t)n <= 255ULL)) {
+                b->buf->data[b->offset + (size_t)i] = (uint8_t)n;
+                return DADO_VAL_NONE;
+            }
+        }
+    }
+    return dado_index_set_slow(slot, idx, val);
 }
 
 /* ============================================================================
@@ -809,7 +942,7 @@ static DadoVal dado_eq_slow_borrow(DadoVal a, DadoVal b) {
 
 static inline DadoVal dado_eq_borrow(DadoVal a, DadoVal b) {
     if (a == b && a >= DADO_TAG_BASE && a < DADO_TAG_ERR) return DADO_VAL_TRUE;
-    if (dado_is_sint(a) && dado_is_sint(b)) return DADO_VAL_FALSE;
+    if (dado_both_sint(a, b)) return DADO_VAL_FALSE;
     if (dado_is_istr(a) && dado_is_istr(b)) {
         const DadoStr* sa = dado_as_str(a);
         const DadoStr* sb = dado_as_str(b);
@@ -823,7 +956,7 @@ static inline DadoVal dado_eq_borrow(DadoVal a, DadoVal b) {
 
 static inline DadoVal dado_neq_borrow(DadoVal a, DadoVal b) {
     if (a == b && a >= DADO_TAG_BASE && a < DADO_TAG_ERR) return DADO_VAL_FALSE;
-    if (dado_is_sint(a) && dado_is_sint(b)) return DADO_VAL_TRUE;
+    if (dado_both_sint(a, b)) return DADO_VAL_TRUE;
     if (dado_is_istr(a) && dado_is_istr(b)) {
         const DadoStr* sa = dado_as_str(a);
         const DadoStr* sb = dado_as_str(b);
@@ -849,22 +982,22 @@ static DadoVal dado_cmp_op_slow_borrow(DadoVal a, DadoVal b, int op_kind) {
 }
 
 static inline DadoVal dado_lt_borrow(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) return dado_bool(dado_as_sint(a) < dado_as_sint(b));
+    if (DADO_LIKELY(dado_both_sint(a, b))) return dado_bool(dado_as_sint(a) < dado_as_sint(b));
     return dado_cmp_op_slow_borrow(a, b, 0);
 }
 
 static inline DadoVal dado_le_borrow(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) return dado_bool(dado_as_sint(a) <= dado_as_sint(b));
+    if (DADO_LIKELY(dado_both_sint(a, b))) return dado_bool(dado_as_sint(a) <= dado_as_sint(b));
     return dado_cmp_op_slow_borrow(a, b, 1);
 }
 
 static inline DadoVal dado_gt_borrow(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) return dado_bool(dado_as_sint(a) > dado_as_sint(b));
+    if (DADO_LIKELY(dado_both_sint(a, b))) return dado_bool(dado_as_sint(a) > dado_as_sint(b));
     return dado_cmp_op_slow_borrow(a, b, 2);
 }
 
 static inline DadoVal dado_ge_borrow(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) return dado_bool(dado_as_sint(a) >= dado_as_sint(b));
+    if (DADO_LIKELY(dado_both_sint(a, b))) return dado_bool(dado_as_sint(a) >= dado_as_sint(b));
     return dado_cmp_op_slow_borrow(a, b, 3);
 }
 
@@ -911,18 +1044,29 @@ static inline DadoVal dado_ge(DadoVal a, DadoVal b) {
 }
 
 static inline bool dado_checked_i64_add(int64_t a, int64_t b, int64_t* out) {
+#if (defined(__GNUC__) && __GNUC__ >= 5) || defined(__clang__)
+    return !__builtin_add_overflow(a, b, out);
+#else
     if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
     *out = a + b;
     return true;
+#endif
 }
 
 static inline bool dado_checked_i64_sub(int64_t a, int64_t b, int64_t* out) {
+#if (defined(__GNUC__) && __GNUC__ >= 5) || defined(__clang__)
+    return !__builtin_sub_overflow(a, b, out);
+#else
     if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return false;
     *out = a - b;
     return true;
+#endif
 }
 
 static inline bool dado_checked_i64_mul(int64_t a, int64_t b, int64_t* out) {
+#if (defined(__GNUC__) && __GNUC__ >= 5) || defined(__clang__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
     if (a == 0 || b == 0) { *out = 0; return true; }
     if (a > 0) {
         if (b > 0) { if (a > INT64_MAX / b) return false; }
@@ -933,6 +1077,7 @@ static inline bool dado_checked_i64_mul(int64_t a, int64_t b, int64_t* out) {
     }
     *out = a * b;
     return true;
+#endif
 }
 
 /* In-place geometric string append for uniquely owned heap DadoStr (rc == 1 && cap > 0).
@@ -1050,7 +1195,7 @@ static DadoVal dado_add_slow(DadoVal a, DadoVal b) {
 }
 
 static inline DadoVal dado_add(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) {
+    if (DADO_LIKELY(dado_both_sint(a, b))) {
         return dado_int(dado_as_sint(a) + dado_as_sint(b));
     }
     return dado_add_slow(a, b);
@@ -1096,7 +1241,7 @@ static DadoVal dado_add_owned_borrow_slow(DadoVal a, DadoVal b) {
 }
 
 static inline DadoVal dado_add_owned_borrow(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) {
+    if (DADO_LIKELY(dado_both_sint(a, b))) {
         return dado_int(dado_as_sint(a) + dado_as_sint(b));
     }
     return dado_add_owned_borrow_slow(a, b);
@@ -1133,7 +1278,7 @@ static DadoVal dado_add_borrow_slow(DadoVal a, DadoVal b) {
 }
 
 static inline DadoVal dado_add_borrow(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) {
+    if (DADO_LIKELY(dado_both_sint(a, b))) {
         return dado_int(dado_as_sint(a) + dado_as_sint(b));
     }
     return dado_add_borrow_slow(a, b);
@@ -1157,14 +1302,14 @@ static DadoVal dado_sub_borrow_slow(DadoVal a, DadoVal b) {
 }
 
 static inline DadoVal dado_sub_borrow(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) {
+    if (DADO_LIKELY(dado_both_sint(a, b))) {
         return dado_int(dado_as_sint(a) - dado_as_sint(b));
     }
     return dado_sub_borrow_slow(a, b);
 }
 
 static inline DadoVal dado_sub(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) {
+    if (DADO_LIKELY(dado_both_sint(a, b))) {
         return dado_int(dado_as_sint(a) - dado_as_sint(b));
     }
     DadoVal r = dado_sub_borrow_slow(a, b);
@@ -1174,7 +1319,7 @@ static inline DadoVal dado_sub(DadoVal a, DadoVal b) {
 }
 
 static inline DadoVal dado_sub_owned_borrow(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) {
+    if (DADO_LIKELY(dado_both_sint(a, b))) {
         return dado_int(dado_as_sint(a) - dado_as_sint(b));
     }
     DadoVal r = dado_sub_borrow_slow(a, b);
@@ -1200,10 +1345,10 @@ static DadoVal dado_mul_borrow_slow(DadoVal a, DadoVal b) {
 }
 
 static inline DadoVal dado_mul_borrow(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) {
+    if (DADO_LIKELY(dado_both_sint(a, b))) {
         int64_t ia = dado_as_sint(a);
         int64_t ib = dado_as_sint(b);
-        if ((int64_t)(int32_t)ia == ia && (int64_t)(int32_t)ib == ib) {
+        if (DADO_LIKELY((int64_t)(int32_t)ia == ia && (int64_t)(int32_t)ib == ib)) {
             return dado_int(ia * ib);
         }
     }
@@ -1211,10 +1356,10 @@ static inline DadoVal dado_mul_borrow(DadoVal a, DadoVal b) {
 }
 
 static inline DadoVal dado_mul(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) {
+    if (DADO_LIKELY(dado_both_sint(a, b))) {
         int64_t ia = dado_as_sint(a);
         int64_t ib = dado_as_sint(b);
-        if ((int64_t)(int32_t)ia == ia && (int64_t)(int32_t)ib == ib) {
+        if (DADO_LIKELY((int64_t)(int32_t)ia == ia && (int64_t)(int32_t)ib == ib)) {
             return dado_int(ia * ib);
         }
     }
@@ -1283,12 +1428,12 @@ static DadoVal dado_neg_borrow_slow(DadoVal a) {
 }
 
 static inline DadoVal dado_neg_borrow(DadoVal a) {
-    if (dado_is_sint(a)) return dado_int(-dado_as_sint(a));
+    if (DADO_LIKELY(dado_is_sint(a))) return dado_int(-dado_as_sint(a));
     return dado_neg_borrow_slow(a);
 }
 
 static inline DadoVal dado_neg(DadoVal a) {
-    if (dado_is_sint(a)) return dado_int(-dado_as_sint(a));
+    if (DADO_LIKELY(dado_is_sint(a))) return dado_int(-dado_as_sint(a));
     DadoVal r = dado_neg_borrow_slow(a);
     dado_release(a);
     return r;
@@ -1300,12 +1445,12 @@ static DadoVal dado_not_borrow_slow(DadoVal a) {
 }
 
 static inline DadoVal dado_not_borrow(DadoVal a) {
-    if (dado_is_bool(a)) return a ^ 1ULL;
+    if (DADO_LIKELY(dado_is_bool(a))) return a ^ 1ULL;
     return dado_not_borrow_slow(a);
 }
 
 static inline DadoVal dado_not(DadoVal a) {
-    if (dado_is_bool(a)) return a ^ 1ULL;
+    if (DADO_LIKELY(dado_is_bool(a))) return a ^ 1ULL;
     DadoVal r = dado_not_borrow_slow(a);
     dado_release(a);
     return r;
@@ -1384,7 +1529,7 @@ static DadoVal dado_bit_and_borrow(DadoVal a, DadoVal b) {
 }
 
 static inline DadoVal dado_bit_and(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) return dado_int(dado_bit_and_i64(dado_as_sint(a), dado_as_sint(b)));
+    if (DADO_LIKELY(dado_both_sint(a, b))) return dado_int(dado_bit_and_i64(dado_as_sint(a), dado_as_sint(b)));
     DadoVal r = dado_bit_and_borrow(a, b);
     dado_release(a);
     dado_release(b);
@@ -1399,7 +1544,7 @@ static DadoVal dado_bit_or_borrow(DadoVal a, DadoVal b) {
 }
 
 static inline DadoVal dado_bit_or(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) return dado_int(dado_bit_or_i64(dado_as_sint(a), dado_as_sint(b)));
+    if (DADO_LIKELY(dado_both_sint(a, b))) return dado_int(dado_bit_or_i64(dado_as_sint(a), dado_as_sint(b)));
     DadoVal r = dado_bit_or_borrow(a, b);
     dado_release(a);
     dado_release(b);
@@ -1414,7 +1559,7 @@ static DadoVal dado_bit_xor_borrow(DadoVal a, DadoVal b) {
 }
 
 static inline DadoVal dado_bit_xor(DadoVal a, DadoVal b) {
-    if (dado_is_sint(a) && dado_is_sint(b)) return dado_int(dado_bit_xor_i64(dado_as_sint(a), dado_as_sint(b)));
+    if (DADO_LIKELY(dado_both_sint(a, b))) return dado_int(dado_bit_xor_i64(dado_as_sint(a), dado_as_sint(b)));
     DadoVal r = dado_bit_xor_borrow(a, b);
     dado_release(a);
     dado_release(b);
@@ -1492,14 +1637,12 @@ static int dado_expect_bool_slow(DadoVal v, const char* code, const char* msg, D
 }
 
 static inline int dado_expect_bool_borrow(DadoVal v, const char* code, const char* msg, DadoVal* out_err) {
-    if (v == DADO_VAL_TRUE)  { *out_err = DADO_VAL_NONE; return 1; }
-    if (v == DADO_VAL_FALSE) { *out_err = DADO_VAL_NONE; return 0; }
+    if (DADO_LIKELY(dado_is_bool(v))) { *out_err = DADO_VAL_NONE; return (int)(v & 1ULL); }
     return dado_expect_bool_slow(v, code, msg, out_err, false);
 }
 
 static inline int dado_expect_bool(DadoVal v, const char* code, const char* msg, DadoVal* out_err) {
-    if (v == DADO_VAL_TRUE)  { *out_err = DADO_VAL_NONE; return 1; }
-    if (v == DADO_VAL_FALSE) { *out_err = DADO_VAL_NONE; return 0; }
+    if (DADO_LIKELY(dado_is_bool(v))) { *out_err = DADO_VAL_NONE; return (int)(v & 1ULL); }
     return dado_expect_bool_slow(v, code, msg, out_err, true);
 }
 
@@ -1534,7 +1677,24 @@ static inline DadoVal dado_get_len(DadoVal obj) {
 }
 
 static DadoVal dado_get_field_rec_slow(const DadoRec* r, const DadoStr* key) {
-    int32_t idx = dado_rec_find_str(r, key);
+    int32_t idx = -1;
+    if (r->bucket_cap == 0u) {
+        const DadoRecEntry* e = r->entries;
+        uint32_t n = r->len;
+        uint32_t klen = key->len;
+        uint32_t khash = key->hash;
+        for (uint32_t i = 0; i < n; i++) {
+            const DadoStr* ek = e[i].key;
+            if (ek->len == klen &&
+                (khash == 0u || ek->hash == 0u || ek->hash == khash) &&
+                dado_safe_memcmp(ek->data, key->data, klen) == 0) {
+                idx = (int32_t)i;
+                break;
+            }
+        }
+    } else {
+        idx = dado_rec_find_str(r, key);
+    }
     if (idx >= 0) return dado_retain(r->entries[idx].val);
     if (key->len == 3 && memcmp(key->data, "len", 3) == 0) {
         return dado_int((int64_t)r->len);
@@ -1561,7 +1721,7 @@ static DadoVal dado_get_field_str_slow_borrow(DadoVal obj, const DadoStr* key) {
 }
 
 static inline DadoVal dado_get_field_str_borrow(DadoVal obj, const DadoStr* key) {
-    if (dado_is_rec(obj)) {
+    if (DADO_LIKELY(dado_is_rec(obj))) {
         const DadoRec* r = dado_as_rec(obj);
         if (r->bucket_cap == 0u) {
             for (uint32_t i = 0; i < r->len; i++) {
@@ -1571,6 +1731,33 @@ static inline DadoVal dado_get_field_str_borrow(DadoVal obj, const DadoStr* key)
         return dado_get_field_rec_slow(r, key);
     }
     return dado_get_field_str_slow_borrow(obj, key);
+}
+
+static DadoVal dado_get_field_str_borrow_ic_slow(DadoVal obj, const DadoStr* key, uint32_t* ic) {
+    if (dado_is_rec(obj)) {
+        const DadoRec* r = dado_as_rec(obj);
+        int32_t idx = dado_rec_find_str(r, key);
+        if (idx >= 0) {
+            *ic = (uint32_t)idx;
+            return dado_retain(r->entries[idx].val);
+        }
+        if (key->len == 3 && memcmp(key->data, "len", 3) == 0) {
+            return dado_int((int64_t)r->len);
+        }
+        return dado_hard_err("FLD002", "record has no such field");
+    }
+    return dado_get_field_str_slow_borrow(obj, key);
+}
+
+static inline DadoVal dado_get_field_str_borrow_ic(DadoVal obj, const DadoStr* key, uint32_t* ic) {
+    if (DADO_LIKELY(dado_is_rec(obj))) {
+        const DadoRec* r = dado_as_rec(obj);
+        uint32_t h = *ic;
+        if (DADO_LIKELY(h < r->len && r->entries[h].key == key)) {
+            return dado_retain(r->entries[h].val);
+        }
+    }
+    return dado_get_field_str_borrow_ic_slow(obj, key, ic);
 }
 
 static inline DadoVal dado_get_field_str(DadoVal obj, const DadoStr* key) {
@@ -1667,13 +1854,20 @@ static DadoVal dado_index_slow_borrow(DadoVal obj, DadoVal idx) {
 }
 
 static inline DadoVal dado_index_borrow(DadoVal obj, DadoVal idx) {
-    if (dado_is_list(obj) && dado_is_sint(idx)) {
+    if (DADO_LIKELY(dado_is_list(obj) && dado_is_sint(idx))) {
         const DadoList* l = dado_as_list(obj);
         int64_t i = dado_as_sint(idx);
-        if ((uint64_t)i < (uint64_t)l->len) {
+        if (DADO_LIKELY((uint64_t)i < (uint64_t)l->len)) {
             return dado_retain(l->items[(uint32_t)i]);
         }
         return dado_hard_err("IDX001", "index out of bounds");
+    }
+    if (dado_is_bytes(obj) && dado_is_sint(idx)) {
+        const DadoBytes* b = dado_as_bytes(obj);
+        int64_t i = dado_as_sint(idx);
+        if (DADO_LIKELY(i >= 0 && (uint64_t)i < (uint64_t)b->len)) {
+            return dado_sint((int64_t)b->buf->data[b->offset + (size_t)i]);
+        }
     }
     return dado_index_slow_borrow(obj, idx);
 }

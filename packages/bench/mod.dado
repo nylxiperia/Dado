@@ -1,0 +1,665 @@
+use "./workloads.dado" { BenchSpec, select_workloads, suite_requests_macro }
+use "./stats.dado" { BenchResult, CompareStatus, round2, compute_stats, compare_timing, geomean_speedup, parse_baseline_medians, format_summary_table }
+
+type RunSample = { ok: bool, checksum: int, elapsed_ms: int, error: str }
+type BuildReceipt = { ok: bool, compile_ms: int, bin_bytes: int, error: str }
+
+fn clip_msg(stdout: str, stderr: str) -> str {
+  let e = txt.trim(stderr)
+  let o = txt.trim(stdout)
+  let raw = if e.len > 0 {
+    e
+  } else {
+    o
+  }
+  let one = txt.replace(text: txt.replace(text: raw, from: "\r", to: ""), from: "\n", to: " | ")
+  if one.len <= 200 {
+    one
+  } else {
+    one[..200] + "..."
+  }
+}
+
+fn parse_run_sample(code: int, stdout: str, stderr: str) -> RunSample {
+  if code != 0 {
+    ret { ok: false, checksum: 0, elapsed_ms: 0, error: f"exit {code}: {clip_msg(stdout: stdout, stderr: stderr)}" }
+  }
+  let trimmed = txt.trim(stdout)
+  if trimmed.len == 0 {
+    ret { ok: false, checksum: 0, elapsed_ms: 0, error: "empty stdout" }
+  }
+  let parsed = match data.from_json<map<str, any>>(text: trimmed) {
+    ok(v) => v,
+    err(e) => {
+      ret { ok: false, checksum: 0, elapsed_ms: 0, error: f"invalid JSON ({e.detail})" }
+    }
+  }
+  let ok_v = parsed["ok"] == true
+  if !ok_v {
+    let err_code = str(parsed["code"] ?? "BENCH_ERR")
+    let err_msg = str(parsed["msg"] ?? parsed["detail"] ?? "ok=false")
+    ret { ok: false, checksum: 0, elapsed_ms: 0, error: f"{err_code}: {err_msg}" }
+  }
+  let payload = parsed["out"] ?? parsed
+  if payload["ok"] != true {
+    let err_code = str(payload["code"] ?? "BENCH_OUT_ERR")
+    let err_msg = str(payload["msg"] ?? payload["detail"] ?? "cell out.ok=false")
+    ret { ok: false, checksum: 0, elapsed_ms: 0, error: f"{err_code}: {err_msg}" }
+  }
+  let chk = int(payload["checksum"] ?? 0) !? 0
+  let ms = int(payload["elapsed_ms"] ?? 0) !? 0
+  { ok: true, checksum: chk, elapsed_ms: ms, error: "" }
+}
+
+fn parse_build_receipt(code: int, stdout: str, stderr: str, wall_ms: int) -> BuildReceipt {
+  if code != 0 {
+    ret { ok: false, compile_ms: wall_ms, bin_bytes: 0, error: f"build exit {code}: {clip_msg(stdout: stdout, stderr: stderr)}" }
+  }
+  let trimmed = txt.trim(stdout)
+  let parsed = match data.from_json<map<str, any>>(text: trimmed) {
+    ok(v) => v,
+    err(e) => {
+      ret { ok: false, compile_ms: wall_ms, bin_bytes: 0, error: f"invalid build JSON ({e.detail})" }
+    }
+  }
+  if parsed["ok"] != true {
+    let ec = str(parsed["code"] ?? "BLD_ERR")
+    let em = str(parsed["msg"] ?? "build ok=false")
+    ret { ok: false, compile_ms: wall_ms, bin_bytes: 0, error: f"{ec}: {em}" }
+  }
+  let sz = int(parsed["size_bytes"] ?? 0) !? 0
+  { ok: true, compile_ms: wall_ms, bin_bytes: sz, error: "" }
+}
+
+fn make_empty_result(name: str, category: str) -> BenchResult {
+  {
+    name: name,
+    category: category,
+    ok: true,
+    skipped: false,
+    error: "",
+    checksum: 0,
+    compile_ms: 0,
+    bin_bytes: 0,
+    samples_ms: [],
+    min_ms: 0,
+    median_ms: 0.0,
+    mean_ms: 0.0,
+    max_ms: 0,
+    jitter_pct: 0.0,
+    vm_ok: true,
+    vm_skipped: true,
+    vm_error: "",
+    vm_checksum: 0,
+    vm_samples_ms: [],
+    vm_median_ms: 0.0,
+    vm_speedup_x: 0.0,
+    baseline_ms: none,
+    speedup_x: none,
+    delta_pct: none,
+    status: none
+  }
+}
+
+cell bench {
+  cap fs.read, fs.write, fs.del, exec, time, env.read
+  in  {
+    dado_bin: str = "",
+    work_dir: str = "",
+    suite: str = "all",
+    engine: enum("native"|"vm"|"both") = "native",
+    warmup: int(0..10) = 1,
+    runs: int(1..30) = 5,
+    save: str = "",
+    compare: str = "",
+    include_macro: bool = false
+  }
+  out {
+    ok: bool,
+    engine: str,
+    dado_bin: str,
+    warmup: int,
+    runs: int,
+    total_elapsed_ms: int,
+    total_median_ms: float,
+    baseline_total_ms: float?,
+    geomean_speedup_x: float?,
+    total_speedup_x: float?,
+    saved_to: str,
+    compared_with: str,
+    benchmarks: list<BenchResult>,
+    summary: str
+  }
+  run {
+    let t_total_start = time.unix_ms()
+    let has_win_rel = fs.exists("target/release/dado.exe")
+    let has_unix_rel = fs.exists("target/release/dado")
+    let bin_clean = txt.trim(dado_bin)
+    let resolved_bin = if bin_clean.len > 0 {
+      bin_clean
+    } else {
+      if has_win_rel {
+        "target/release/dado.exe"
+      } else {
+        if has_unix_rel {
+          "target/release/dado"
+        } else {
+          "dado"
+        }
+      }
+    }
+    let is_win = env.os() == "windows"
+    let work_clean = txt.trim(work_dir)
+    let root_work = if work_clean.len > 0 {
+      work_clean
+    } else {
+      "./target/bench_tmp"
+    }
+    let eng_s = str(engine)
+    let want_native = (eng_s == "native") || (eng_s == "both")
+    let want_vm = (eng_s == "vm") || (eng_s == "both")
+    let save_clean = txt.trim(save)
+    let cmp_clean = txt.trim(compare)
+
+    let specs = match select_workloads(suite) {
+      ok(xs) => xs,
+      err(e) => {
+        ret {
+          ok: false,
+          engine: eng_s,
+          dado_bin: resolved_bin,
+          warmup: warmup,
+          runs: runs,
+          total_elapsed_ms: time.unix_ms() - t_total_start,
+          total_median_ms: 0.0,
+          baseline_total_ms: none,
+          geomean_speedup_x: none,
+          total_speedup_x: none,
+          saved_to: "",
+          compared_with: cmp_clean,
+          benchmarks: [],
+          summary: f"ERROR ({e.code}): {e.detail}"
+        }
+      }
+    }
+    let run_macro = suite_requests_macro(suite: suite, include_macro: include_macro)
+
+    let mut has_compare = false
+    let mut baseline_map: map<str, float> = {}
+    if cmp_clean.len > 0 {
+      let cmp_raw = match fs.read(cmp_clean) {
+        ok(s) => s,
+        err(e) => {
+          ret {
+            ok: false,
+            engine: eng_s,
+            dado_bin: resolved_bin,
+            warmup: warmup,
+            runs: runs,
+            total_elapsed_ms: time.unix_ms() - t_total_start,
+            total_median_ms: 0.0,
+            baseline_total_ms: none,
+            geomean_speedup_x: none,
+            total_speedup_x: none,
+            saved_to: "",
+            compared_with: cmp_clean,
+            benchmarks: [],
+            summary: f"ERROR: failed to read compare baseline '{cmp_clean}': {e.detail}"
+          }
+        }
+      }
+      match parse_baseline_medians(cmp_raw) {
+        ok(bm) => {
+          baseline_map = bm
+          has_compare = true
+        },
+        err(e) => {
+          ret {
+            ok: false,
+            engine: eng_s,
+            dado_bin: resolved_bin,
+            warmup: warmup,
+            runs: runs,
+            total_elapsed_ms: time.unix_ms() - t_total_start,
+            total_median_ms: 0.0,
+            baseline_total_ms: none,
+            geomean_speedup_x: none,
+            total_speedup_x: none,
+            saved_to: "",
+            compared_with: cmp_clean,
+            benchmarks: [],
+            summary: f"ERROR ({e.code}): {e.detail}"
+          }
+        }
+      }
+    }
+
+    let _mk_root = fs.mkdir(root_work)
+    let mut results: list<BenchResult> = []
+    let mut all_ok = true
+    let mut compare_ratios: list<float> = []
+    let mut total_cur_ms = 0.0
+    let mut total_cur_matched_ms = 0.0
+    let mut total_base_acc = 0.0
+    let mut matched_base_count = 0
+
+    for spec in specs {
+      let case_dir = path.join(base: root_work, child: spec.name)
+      let _mk_case = fs.mkdir(case_dir)
+      let src_path = path.join(base: case_dir, child: "main.dado")
+      let c_path = path.join(base: case_dir, child: "bench_bridge.c")
+      let toml_path = path.join(base: case_dir, child: "dado.toml")
+      let bin_name = if is_win {
+        "bench_bin.exe"
+      } else {
+        "bench_bin"
+      }
+      let bin_path = path.join(base: case_dir, child: bin_name)
+
+      let mut r = make_empty_result(name: spec.name, category: spec.category)
+
+      // Clean stale generated files before writing
+      if fs.exists(bin_path) {
+        let _d1 = fs.del(bin_path)
+      }
+      if fs.exists(toml_path) && (spec.toml_src.len == 0) {
+        let _d2 = fs.del(toml_path)
+      }
+      if fs.exists(c_path) && (spec.c_src.len == 0) {
+        let _d3 = fs.del(c_path)
+      }
+
+      let mut stage_err = ""
+      match fs.write(path: src_path, text: spec.dado_src) {
+        ok(_) => {},
+        err(e) => {
+          stage_err = f"write main.dado failed: {e.detail}"
+        }
+      }
+      if (stage_err.len == 0) && (spec.c_src.len > 0) {
+        match fs.write(path: c_path, text: spec.c_src) {
+          ok(_) => {},
+          err(e) => {
+            stage_err = f"write bench_bridge.c failed: {e.detail}"
+          }
+        }
+      }
+      if (stage_err.len == 0) && (spec.toml_src.len > 0) {
+        match fs.write(path: toml_path, text: spec.toml_src) {
+          ok(_) => {},
+          err(e) => {
+            stage_err = f"write dado.toml failed: {e.detail}"
+          }
+        }
+      }
+
+      if stage_err.len > 0 {
+        r.ok = false
+        r.error = stage_err
+        all_ok = false
+        results.push(r)
+        continue
+      }
+
+      // Native engine
+      if want_native {
+        let t_b0 = time.unix_ms()
+        let b_exec = exec.run(bin: resolved_bin, args: ["build", str(src_path), "--native", "-o", str(bin_path)], timeout_ms: 120000)
+        let b_wall = time.unix_ms() - t_b0
+        let brec = match b_exec {
+          ok(ex) => parse_build_receipt(code: ex.code, stdout: ex.stdout, stderr: ex.stderr, wall_ms: b_wall),
+          err(e) => { ok: false, compile_ms: b_wall, bin_bytes: 0, error: f"exec dado build failed: {e.detail}" }
+        }
+        r.compile_ms = brec.compile_ms
+        if !brec.ok {
+          r.ok = false
+          r.error = brec.error
+          all_ok = false
+        } else {
+          let mut bbytes = brec.bin_bytes
+          if bbytes <= 0 {
+            match fs.stat(bin_path) {
+              ok(st) => {
+                bbytes = st.size
+              },
+              err(_) => {}
+            }
+          }
+          r.bin_bytes = bbytes
+
+          let mut expected_chk = 0
+          let mut have_chk = false
+          let mut nat_err = ""
+          let mut w = 0
+          while (w < warmup) && (nat_err.len == 0) {
+            let ex_w = exec.run(bin: str(bin_path), args: [], timeout_ms: 120000)
+            let sm = match ex_w {
+              ok(ex) => parse_run_sample(code: ex.code, stdout: ex.stdout, stderr: ex.stderr),
+              err(e) => { ok: false, checksum: 0, elapsed_ms: 0, error: f"warmup exec failed: {e.detail}" }
+            }
+            if !sm.ok {
+              nat_err = f"warmup[{w}]: {sm.error}"
+            } else {
+              if !have_chk {
+                expected_chk = sm.checksum
+                have_chk = true
+              } else {
+                if sm.checksum != expected_chk {
+                  nat_err = f"warmup[{w}] checksum drift ({sm.checksum} != {expected_chk})"
+                }
+              }
+            }
+            w = w + 1
+          }
+
+          let mut samples: list<int> = []
+          let mut ri = 0
+          while (ri < runs) && (nat_err.len == 0) {
+            let ex_r = exec.run(bin: str(bin_path), args: [], timeout_ms: 120000)
+            let sm = match ex_r {
+              ok(ex) => parse_run_sample(code: ex.code, stdout: ex.stdout, stderr: ex.stderr),
+              err(e) => { ok: false, checksum: 0, elapsed_ms: 0, error: f"run exec failed: {e.detail}" }
+            }
+            if !sm.ok {
+              nat_err = f"run[{ri}]: {sm.error}"
+            } else {
+              if !have_chk {
+                expected_chk = sm.checksum
+                have_chk = true
+              } else {
+                if sm.checksum != expected_chk {
+                  nat_err = f"run[{ri}] checksum drift ({sm.checksum} != {expected_chk})"
+                }
+              }
+              samples.push(sm.elapsed_ms)
+            }
+            ri = ri + 1
+          }
+
+          if nat_err.len > 0 {
+            r.ok = false
+            r.error = nat_err
+            all_ok = false
+          } else {
+            let st = compute_stats(samples)
+            r.ok = true
+            r.checksum = expected_chk
+            r.samples_ms = samples
+            r.min_ms = st.min_ms
+            r.median_ms = st.median_ms
+            r.mean_ms = st.mean_ms
+            r.max_ms = st.max_ms
+            r.jitter_pct = st.jitter_pct
+            total_cur_ms = round2(total_cur_ms + st.median_ms)
+          }
+        }
+      } else {
+        r.skipped = true
+      }
+
+      // VM engine
+      if want_vm {
+        if !spec.supports_vm {
+          r.vm_skipped = true
+          r.vm_ok = true
+        } else {
+          r.vm_skipped = false
+          let mut vm_chk = 0
+          let mut have_vm_chk = false
+          let mut vm_err = ""
+          let mut vm_samples: list<int> = []
+          let mut vi = 0
+          while (vi < runs) && (vm_err.len == 0) {
+            let ex_v = exec.run(bin: resolved_bin, args: ["run", str(src_path)], timeout_ms: 120000)
+            let sm = match ex_v {
+              ok(ex) => parse_run_sample(code: ex.code, stdout: ex.stdout, stderr: ex.stderr),
+              err(e) => { ok: false, checksum: 0, elapsed_ms: 0, error: f"vm exec failed: {e.detail}" }
+            }
+            if !sm.ok {
+              vm_err = f"vm[{vi}]: {sm.error}"
+            } else {
+              if !have_vm_chk {
+                vm_chk = sm.checksum
+                have_vm_chk = true
+              } else {
+                if sm.checksum != vm_chk {
+                  vm_err = f"vm[{vi}] checksum drift ({sm.checksum} != {vm_chk})"
+                }
+              }
+              vm_samples.push(sm.elapsed_ms)
+            }
+            vi = vi + 1
+          }
+          if vm_err.len > 0 {
+            r.vm_ok = false
+            r.vm_error = vm_err
+            all_ok = false
+          } else {
+            let vst = compute_stats(vm_samples)
+            r.vm_ok = true
+            r.vm_checksum = vm_chk
+            r.vm_samples_ms = vm_samples
+            r.vm_median_ms = vst.median_ms
+            if want_native && r.ok && !r.skipped {
+              if r.checksum != vm_chk {
+                r.vm_ok = false
+                r.vm_error = f"native/vm checksum mismatch ({r.checksum} != {vm_chk})"
+                all_ok = false
+              } else {
+                if r.median_ms > 0.0 {
+                  r.vm_speedup_x = round2(vst.median_ms / r.median_ms)
+                }
+              }
+            } else {
+              if !want_native {
+                r.min_ms = vst.min_ms
+                r.median_ms = vst.median_ms
+                r.mean_ms = vst.mean_ms
+                r.max_ms = vst.max_ms
+                r.jitter_pct = vst.jitter_pct
+                r.checksum = vm_chk
+                r.samples_ms = vm_samples
+                r.skipped = false
+                r.ok = true
+                total_cur_ms = round2(total_cur_ms + vst.median_ms)
+              }
+            }
+          }
+        }
+      }
+
+      // Baseline comparison
+      if has_compare && r.ok && !r.skipped {
+        match baseline_map[r.name] {
+          some(b_ms) => {
+            let cm = compare_timing(current_ms: r.median_ms, baseline_ms: b_ms)
+            r.baseline_ms = cm.baseline_ms
+            r.speedup_x = cm.speedup_x
+            r.delta_pct = cm.delta_pct
+            r.status = cm.status
+            if (b_ms > 0.0) && (r.median_ms > 0.0) {
+              compare_ratios.push(b_ms / r.median_ms)
+            }
+            total_cur_matched_ms = round2(total_cur_matched_ms + r.median_ms)
+            total_base_acc = round2(total_base_acc + cm.baseline_ms)
+            matched_base_count = matched_base_count + 1
+          },
+          none => {}
+        }
+      }
+
+      results.push(r)
+    }
+
+    // Optional 9th benchmark: macro_selfhost_build
+    if run_macro {
+      let mut mr = make_empty_result(name: "macro_selfhost_build", category: "macro")
+      if !want_native {
+        mr.skipped = true
+        mr.vm_skipped = true
+      } else {
+        let lens_entry = "packages/lens/mod.dado"
+        if !fs.exists(lens_entry) {
+          mr.ok = false
+          mr.error = f"missing '{lens_entry}'"
+          all_ok = false
+        } else {
+          let m_dir = path.join(base: root_work, child: "macro_selfhost_build")
+          let _mk_m = fs.mkdir(m_dir)
+          let m_bin_name = if is_win {
+            "lens_bench.exe"
+          } else {
+            "lens_bench"
+          }
+          let m_bin = path.join(base: m_dir, child: m_bin_name)
+          let mut m_err = ""
+          let mut m_bin_bytes = 0
+          let mut mw = 0
+          while (mw < warmup) && (m_err.len == 0) {
+            if fs.exists(m_bin) {
+              let _dm = fs.del(m_bin)
+            }
+            let tw0 = time.unix_ms()
+            let ex_mw = exec.run(bin: resolved_bin, args: ["build", lens_entry, "--native", "-o", str(m_bin)], timeout_ms: 180000)
+            let tw_ms = time.unix_ms() - tw0
+            let br = match ex_mw {
+              ok(ex) => parse_build_receipt(code: ex.code, stdout: ex.stdout, stderr: ex.stderr, wall_ms: tw_ms),
+              err(e) => { ok: false, compile_ms: tw_ms, bin_bytes: 0, error: f"macro warmup exec failed: {e.detail}" }
+            }
+            if !br.ok {
+              m_err = f"warmup[{mw}]: {br.error}"
+            } else {
+              m_bin_bytes = br.bin_bytes
+            }
+            mw = mw + 1
+          }
+          let mut m_samples: list<int> = []
+          let mut mi = 0
+          while (mi < runs) && (m_err.len == 0) {
+            if fs.exists(m_bin) {
+              let _dm2 = fs.del(m_bin)
+            }
+            let tr0 = time.unix_ms()
+            let ex_mr = exec.run(bin: resolved_bin, args: ["build", lens_entry, "--native", "-o", str(m_bin)], timeout_ms: 180000)
+            let tr_ms = time.unix_ms() - tr0
+            let br = match ex_mr {
+              ok(ex) => parse_build_receipt(code: ex.code, stdout: ex.stdout, stderr: ex.stderr, wall_ms: tr_ms),
+              err(e) => { ok: false, compile_ms: tr_ms, bin_bytes: 0, error: f"macro run exec failed: {e.detail}" }
+            }
+            if !br.ok {
+              m_err = f"run[{mi}]: {br.error}"
+            } else {
+              if m_bin_bytes <= 0 {
+                m_bin_bytes = br.bin_bytes
+              }
+              m_samples.push(tr_ms)
+            }
+            mi = mi + 1
+          }
+          if m_err.len > 0 {
+            mr.ok = false
+            mr.error = m_err
+            all_ok = false
+          } else {
+            let mst = compute_stats(m_samples)
+            mr.ok = true
+            mr.checksum = m_bin_bytes
+            mr.compile_ms = int(mst.median_ms) !? 0
+            mr.bin_bytes = m_bin_bytes
+            mr.samples_ms = m_samples
+            mr.min_ms = mst.min_ms
+            mr.median_ms = mst.median_ms
+            mr.mean_ms = mst.mean_ms
+            mr.max_ms = mst.max_ms
+            mr.jitter_pct = mst.jitter_pct
+            total_cur_ms = round2(total_cur_ms + mst.median_ms)
+          }
+        }
+      }
+      if has_compare && mr.ok && !mr.skipped {
+        match baseline_map[mr.name] {
+          some(b_ms) => {
+            let cm = compare_timing(current_ms: mr.median_ms, baseline_ms: b_ms)
+            mr.baseline_ms = cm.baseline_ms
+            mr.speedup_x = cm.speedup_x
+            mr.delta_pct = cm.delta_pct
+            mr.status = cm.status
+            if (b_ms > 0.0) && (mr.median_ms > 0.0) {
+              compare_ratios.push(b_ms / mr.median_ms)
+            }
+            total_cur_matched_ms = round2(total_cur_matched_ms + mr.median_ms)
+            total_base_acc = round2(total_base_acc + cm.baseline_ms)
+            matched_base_count = matched_base_count + 1
+          },
+          none => {}
+        }
+      }
+      results.push(mr)
+    }
+
+    let gm_x = geomean_speedup(compare_ratios)
+    let base_tot: float? = if matched_base_count > 0 {
+      total_base_acc
+    } else {
+      none
+    }
+    let tot_sp_x: float? = match base_tot {
+      some(tb) => if (total_cur_matched_ms > 0.0) && (tb > 0.0) {
+        round2(tb / total_cur_matched_ms)
+      } else {
+        none
+      },
+      none => none
+    }
+    let summary = format_summary_table(results: results, engine: eng_s, has_compare: has_compare, geomean_x: gm_x, total_cur_ms: total_cur_ms, total_cur_matched_ms: total_cur_matched_ms, total_base_ms: base_tot)
+    let total_elapsed = time.unix_ms() - t_total_start
+
+    let mut saved_path_out = ""
+    if save_clean.len > 0 {
+      let save_payload = {
+        ok: all_ok,
+        engine: eng_s,
+        dado_bin: resolved_bin,
+        warmup: warmup,
+        runs: runs,
+        total_elapsed_ms: total_elapsed,
+        total_median_ms: total_cur_ms,
+        benchmarks: results
+      }
+      match data.to_json(value: save_payload) {
+        ok(json_s) => {
+          match fs.write(path: save_clean, text: json_s + "\n") {
+            ok(_) => {
+              saved_path_out = save_clean
+            },
+            err(e) => {
+              all_ok = false
+              saved_path_out = f"ERROR: {e.detail}"
+            }
+          }
+        },
+        err(e) => {
+          all_ok = false
+          saved_path_out = f"ERROR: {e.detail}"
+        }
+      }
+    }
+
+    {
+      ok: all_ok,
+      engine: eng_s,
+      dado_bin: resolved_bin,
+      warmup: warmup,
+      runs: runs,
+      total_elapsed_ms: total_elapsed,
+      total_median_ms: total_cur_ms,
+      baseline_total_ms: base_tot,
+      geomean_speedup_x: gm_x,
+      total_speedup_x: tot_sp_x,
+      saved_to: saved_path_out,
+      compared_with: cmp_clean,
+      benchmarks: results,
+      summary: summary
+    }
+  }
+}

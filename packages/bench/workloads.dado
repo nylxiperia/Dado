@@ -1,0 +1,690 @@
+type BenchSpec = { name: str, category: str, description: str, supports_vm: bool, dado_src: str, c_src: str, toml_src: str }
+
+fn join_lines(lines: list<str>) -> str {
+  txt.join(items: lines, sep: "\n") + "\n"
+}
+
+fn src_arith_fib() -> str {
+  join_lines([
+    "fn fib(n: int) -> int {",
+    "  if n <= 1 {",
+    "    n",
+    "  } else {",
+    "    fib(n - 1) + fib(n - 2)",
+    "  }",
+    "}",
+    "",
+    "fn scalar_mix(iters: int, seed: int) -> int {",
+    "  let mut a = seed",
+    "  let mut b = seed ^ 0x5A5A5A5A",
+    "  let mut c = 135792468",
+    "  let mut d = 987654321",
+    "  let mut i = 0",
+    "  while i < iters {",
+    "    a = ((a * 1103515245) + 12345) & 0x7FFFFFFF",
+    "    b = (b ^ (a >> 3)) + (i & 1023)",
+    "    c = ((c + b) * 31) & 0x7FFFFFFF",
+    "    d = (d ^ (c >> 4)) + (a & 2047)",
+    "    a = (a ^ (c >> 5)) + (b & 4095)",
+    "    b = ((b * 1664525) + 1013904223) & 0x7FFFFFFF",
+    "    c = (c ^ (a >> 7)) + (d & 8191)",
+    "    d = ((d * 22695477) + 1) & 0x7FFFFFFF",
+    "    a = ((a + c) ^ (b >> 4)) & 0x7FFFFFFF",
+    "    b = ((b + d) ^ (c >> 6)) & 0x7FFFFFFF",
+    "    c = ((c + a) ^ (d >> 5)) & 0x7FFFFFFF",
+    "    d = ((d + b) ^ (a >> 8)) & 0x7FFFFFFF",
+    "    a = ((a * 69069) + c) & 0x7FFFFFFF",
+    "    b = ((b * 1103515245) + d) & 0x7FFFFFFF",
+    "    c = (c ^ (b >> 3)) + (d & 4095)",
+    "    d = (d ^ (a >> 6)) + (c & 4095)",
+    "    i = i + 1",
+    "  }",
+    "  (a ^ b ^ c ^ d) & 0x7FFFFFFF",
+    "}",
+    "",
+    "cell bench_run {",
+    "  cap time",
+    "  out { ok: bool, checksum: int, elapsed_ms: int }",
+    "  run {",
+    "    let t0 = time.unix_ms()",
+    "    let f = fib(32)",
+    "    let m = scalar_mix(iters: 5000000, seed: f)",
+    "    let t1 = time.unix_ms()",
+    "    let checksum = (f ^ m) & 0x7FFFFFFF",
+    "    { ok: true, checksum: checksum, elapsed_ms: t1 - t0 }",
+    "  }",
+    "}"
+  ])
+}
+
+fn src_bytes_bitwise() -> str {
+  join_lines([
+    "fn mix_and_scan(buf_len: int, rounds: int) -> int! {",
+    "  let mut buf = bytes.alloc(len: buf_len)?",
+    "  let mut st = 0x123456789ABCDEF",
+    "  let mut r = 0",
+    "  while r < rounds {",
+    "    let mut i = 0",
+    "    while i < buf_len {",
+    "      st = st ^ (st << 13)",
+    "      st = st ^ (st >> 7)",
+    "      st = st ^ (st << 17)",
+    "      let b = (st ^ i ^ r) & 255",
+    "      buf[i] = b",
+    "      i = i + 1",
+    "    }",
+    "    r = r + 1",
+    "  }",
+    "  let mut chk = 0",
+    "  let win = buf_len / 4",
+    "  let mut w = 0",
+    "  while w < 4 {",
+    "    let start = w * win",
+    "    let view = bytes.slice(data: buf, start: start, end: start + win)",
+    "    let mut idx = 0",
+    "    for byte in view {",
+    "      chk = ((chk * 131) ^ ((byte << (idx & 7)) ^ (byte >> 1))) & 0x7FFFFFFF",
+    "      idx = idx + 1",
+    "    }",
+    "    w = w + 1",
+    "  }",
+    "  ok(chk)",
+    "}",
+    "",
+    "cell bench_run {",
+    "  cap time",
+    "  out { ok: bool, checksum: int, elapsed_ms: int }",
+    "  run {",
+    "    let t0 = time.unix_ms()",
+    "    let chk = mix_and_scan(buf_len: 32768, rounds: 80) !? -1",
+    "    let t1 = time.unix_ms()",
+    "    { ok: chk >= 0, checksum: chk, elapsed_ms: t1 - t0 }",
+    "  }",
+    "}"
+  ])
+}
+
+fn src_generics_poly() -> str {
+  join_lines([
+    "type Pair<A, B> = { first: A, second: B }",
+    "type Tree<T> = enum(Leaf(T) | Node({ left: Tree<T>, right: Tree<T> }))",
+    "",
+    "fn id<T>(x: T) -> T {",
+    "  x",
+    "}",
+    "",
+    "fn choose<T>(cond: bool, a: T, b: T) -> T {",
+    "  if cond {",
+    "    a",
+    "  } else {",
+    "    b",
+    "  }",
+    "}",
+    "",
+    "fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {",
+    "  { first: p.second, second: p.first }",
+    "}",
+    "",
+    "fn hot_scalar_poly(iters: int) -> int {",
+    "  let mut acc = 17",
+    "  let mut i = 0",
+    "  while i < iters {",
+    "    let a = id<int>((i * 3) + 1)",
+    "    let b = id<int>((acc ^ i) & 0xFFFF)",
+    "    let picked = choose<int>(cond: (i & 1) == 0, a: a, b: b)",
+    "    acc = ((acc * 33) ^ picked) & 0x7FFFFFFF",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "",
+    "fn build_tree(depth: int, seed: int) -> Tree<int> {",
+    "  if depth <= 0 {",
+    "    Tree.Leaf(((seed * 73) + 19) & 0xFFFF)",
+    "  } else {",
+    "    let p = swap<int, int>({ first: seed + 1, second: (seed * 3) + depth })",
+    "    Tree.Node({ left: build_tree(depth: depth - 1, seed: p.first), right: build_tree(depth: depth - 1, seed: p.second) })",
+    "  }",
+    "}",
+    "",
+    "fn eval_tree(t: Tree<int>) -> int {",
+    "  match t {",
+    "    Tree.Leaf(v) => v,",
+    "    Tree.Node(n) => {",
+    "      let lv = eval_tree(n.left)",
+    "      let rv = eval_tree(n.right)",
+    "      (((lv * 3) + (rv * 5)) + 1) & 0x7FFFFFFF",
+    "    }",
+    "  }",
+    "}",
+    "",
+    "cell bench_run {",
+    "  cap time",
+    "  out { ok: bool, checksum: int, elapsed_ms: int }",
+    "  run {",
+    "    let t0 = time.unix_ms()",
+    "    let s1 = hot_scalar_poly(1600000)",
+    "    let mut acc = s1",
+    "    let mut r = 0",
+    "    while r < 140 {",
+    "      let tree = build_tree(depth: 12, seed: r + 1)",
+    "      acc = (acc ^ eval_tree(tree)) & 0x7FFFFFFF",
+    "      r = r + 1",
+    "    }",
+    "    let t1 = time.unix_ms()",
+    "    { ok: true, checksum: acc, elapsed_ms: t1 - t0 }",
+    "  }",
+    "}"
+  ])
+}
+
+fn src_record_field() -> str {
+  join_lines([
+    "type Entity = { id: int, x: int, y: int, z: int, vx: int, vy: int, tag: int }",
+    "",
+    "fn make_entities(n: int) -> list<Entity> {",
+    "  let mut xs: list<Entity> = []",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    xs.push({ id: i, x: i * 3, y: (i * 5) + 1, z: (i * 7) + 2, vx: (i & 7) - 3, vy: ((i >> 2) & 7) - 3, tag: i & 15 })",
+    "    i = i + 1",
+    "  }",
+    "  xs",
+    "}",
+    "",
+    "fn sim_records(n: int, ticks: int) -> int {",
+    "  let mut xs = make_entities(n)",
+    "  let mut chk = 0",
+    "  let mut t = 0",
+    "  while t < ticks {",
+    "    let mut i = 0",
+    "    while i < n {",
+    "      let e = xs[i]",
+    "      let nx = (e.x + e.vx + t) & 0xFFFF",
+    "      let ny = (e.y + e.vy + e.tag) & 0xFFFF",
+    "      let nz = (e.z ^ nx ^ ny) & 0xFFFF",
+    "      let nvx = ((e.vx + 1) & 15) - 7",
+    "      let nvy = ((e.vy + 3) & 15) - 7",
+    "      let ntag = (e.tag + e.id + t) & 31",
+    "      xs[i] = { id: e.id, x: nx, y: ny, z: nz, vx: nvx, vy: nvy, tag: ntag }",
+    "      chk = (chk + nx + ny + nz + ntag) & 0x7FFFFFFF",
+    "      i = i + 1",
+    "    }",
+    "    t = t + 1",
+    "  }",
+    "  chk",
+    "}",
+    "",
+    "cell bench_run {",
+    "  cap time",
+    "  out { ok: bool, checksum: int, elapsed_ms: int }",
+    "  run {",
+    "    let t0 = time.unix_ms()",
+    "    let chk = sim_records(n: 2000, ticks: 350)",
+    "    let t1 = time.unix_ms()",
+    "    { ok: true, checksum: chk, elapsed_ms: t1 - t0 }",
+    "  }",
+    "}"
+  ])
+}
+
+fn src_list_map_cow() -> str {
+  join_lines([
+    "fn build_keys(count: int) -> list<str> {",
+    "  let mut ks: list<str> = []",
+    "  let mut i = 0",
+    "  while i < count {",
+    "    ks.push(f\"key_{i}\")",
+    "    i = i + 1",
+    "  }",
+    "  ks",
+    "}",
+    "",
+    "fn run_list_phase(rounds: int, size: int) -> int {",
+    "  let mut acc = 0",
+    "  let mut r = 0",
+    "  while r < rounds {",
+    "    let mut xs: list<int> = []",
+    "    let mut i = 0",
+    "    while i < size {",
+    "      xs.push(((i * 17) + r) & 0xFFFF)",
+    "      i = i + 1",
+    "    }",
+    "    let mut j = 0",
+    "    while j < size {",
+    "      let v = xs[j]",
+    "      xs[j] = (v ^ ((j + r) & 255)) + 1",
+    "      j = j + 1",
+    "    }",
+    "    let mut k = 0",
+    "    while k < size {",
+    "      acc = (acc + xs[k]) & 0x7FFFFFFF",
+    "      k = k + 1",
+    "    }",
+    "    r = r + 1",
+    "  }",
+    "  acc",
+    "}",
+    "",
+    "fn run_map_phase(keys: list<str>, rounds: int) -> int {",
+    "  let n = keys.len",
+    "  let mut m: map<str, int> = {}",
+    "  let mut acc = 0",
+    "  let mut r = 0",
+    "  while r < rounds {",
+    "    let mut i = 0",
+    "    while i < n {",
+    "      let k = keys[i]",
+    "      let cur = m[k] ?? 0",
+    "      let nxt = (cur + i + r + 1) & 0xFFFFFF",
+    "      m[k] = nxt",
+    "      acc = (acc ^ nxt) & 0x7FFFFFFF",
+    "      i = i + 1",
+    "    }",
+    "    if (r & 3) == 3 {",
+    "      let mut d = 0",
+    "      while d < (n / 4) {",
+    "        let _old = m.remove(keys[d])",
+    "        d = d + 1",
+    "      }",
+    "    }",
+    "    r = r + 1",
+    "  }",
+    "  acc",
+    "}",
+    "",
+    "cell bench_run {",
+    "  cap time",
+    "  out { ok: bool, checksum: int, elapsed_ms: int }",
+    "  run {",
+    "    let keys = build_keys(256)",
+    "    let t0 = time.unix_ms()",
+    "    let c1 = run_list_phase(rounds: 350, size: 4096)",
+    "    let c2 = run_map_phase(keys: keys, rounds: 700)",
+    "    let t1 = time.unix_ms()",
+    "    { ok: true, checksum: (c1 ^ c2) & 0x7FFFFFFF, elapsed_ms: t1 - t0 }",
+    "  }",
+    "}"
+  ])
+}
+
+fn src_string_scan() -> str {
+  join_lines([
+    "fn build_corpus(blocks: int) -> str {",
+    "  let mut lines: list<str> = []",
+    "  let mut i = 0",
+    "  while i < blocks {",
+    "    lines.push(f\"fn compute_item_{i}(alpha: int, beta: int) -> int {{\")",
+    "    lines.push(f\"  let local_val = ((alpha * 31) + beta + {i}) & 0xFFFF\")",
+    "    lines.push(\"  if local_val > 100 { local_val - 7 } else { local_val + 13 }\")",
+    "    lines.push(\"}\")",
+    "    i = i + 1",
+    "  }",
+    "  txt.join(items: lines, sep: \"\\n\")",
+    "}",
+    "",
+    "fn scan_corpus(src: str, rounds: int) -> int {",
+    "  let mut chk = 0",
+    "  let mut r = 0",
+    "  while r < rounds {",
+    "    let rep = txt.replace(text: src, from: \"local_val\", to: \"tmp_acc\")",
+    "    let fn_hits = txt.count(text: rep, sub: \"fn \")",
+    "    let ls = txt.lines(rep)",
+    "    let mut parts: list<str> = []",
+    "    for line in ls {",
+    "      let t = txt.trim(line)",
+    "      if txt.starts_with(text: t, prefix: \"fn \") {",
+    "        let lp = txt.index_of(text: t, sub: \"(\")",
+    "        if lp > 3 {",
+    "          let name = t[3..lp]",
+    "          parts.push(name)",
+    "          let mut ci = 0",
+    "          while ci < name.len {",
+    "            chk = ((chk * 31) + txt.char_code(name[ci])) & 0x7FFFFFFF",
+    "            ci = ci + 1",
+    "          }",
+    "        }",
+    "      } else {",
+    "        let pos = txt.index_of(text: t, sub: \"tmp_acc\")",
+    "        if pos >= 0 {",
+    "          let seg = txt.slice(text: t, start: pos, end: pos + 7)",
+    "          chk = (chk + seg.len + pos) & 0x7FFFFFFF",
+    "        }",
+    "      }",
+    "    }",
+    "    let joined = txt.join(items: parts, sep: \",\")",
+    "    chk = (chk + fn_hits + joined.len) & 0x7FFFFFFF",
+    "    r = r + 1",
+    "  }",
+    "  chk",
+    "}",
+    "",
+    "cell bench_run {",
+    "  cap time",
+    "  out { ok: bool, checksum: int, elapsed_ms: int }",
+    "  run {",
+    "    let corpus = build_corpus(80)",
+    "    let t0 = time.unix_ms()",
+    "    let chk = scan_corpus(src: corpus, rounds: 1400)",
+    "    let t1 = time.unix_ms()",
+    "    { ok: true, checksum: chk, elapsed_ms: t1 - t0 }",
+    "  }",
+    "}"
+  ])
+}
+
+fn src_extern_handle_dado() -> str {
+  join_lines([
+    "@extern(abi: \"c\", symbol: \"bench_ext_new\", cap: \"bench.ffi\")",
+    "fn counter_new(seed: int) -> handle<BenchCounter>",
+    "",
+    "@extern(abi: \"c\", symbol: \"bench_ext_add\", cap: \"bench.ffi\")",
+    "fn counter_add(h: handle<BenchCounter>, delta: int) -> int",
+    "",
+    "@extern(abi: \"c\", symbol: \"bench_ext_close\", cap: \"bench.ffi\")",
+    "fn counter_close(h: handle<BenchCounter>) -> bool",
+    "",
+    "@extern(abi: \"c\", symbol: \"bench_ext_drops\", cap: \"bench.ffi\")",
+    "fn counter_drops() -> int",
+    "",
+    "cell bench_run {",
+    "  cap time, bench.ffi",
+    "  out { ok: bool, checksum: int, elapsed_ms: int }",
+    "  run {",
+    "    let outer = 50000",
+    "    let inner = 50",
+    "    let t0 = time.unix_ms()",
+    "    let mut chk = 0",
+    "    let mut i = 0",
+    "    while i < outer {",
+    "      let h = counter_new(i + 1)",
+    "      let mut j = 0",
+    "      let mut last = 0",
+    "      while j < inner {",
+    "        last = counter_add(h: h, delta: (j * 7) + 3)",
+    "        j = j + 1",
+    "      }",
+    "      if (i & 1) == 0 {",
+    "        let closed = counter_close(h)",
+    "        if closed {",
+    "          chk = (chk ^ last) & 0x7FFFFFFF",
+    "        }",
+    "      } else {",
+    "        chk = (chk + last) & 0x7FFFFFFF",
+    "      }",
+    "      i = i + 1",
+    "    }",
+    "    let drops = counter_drops()",
+    "    let t1 = time.unix_ms()",
+    "    let ok_drops = drops == outer",
+    "    { ok: ok_drops, checksum: (chk ^ drops) & 0x7FFFFFFF, elapsed_ms: t1 - t0 }",
+    "  }",
+    "}"
+  ])
+}
+
+fn src_extern_handle_c() -> str {
+  join_lines([
+    "#include \"dado_extern.h\"",
+    "#include <stdlib.h>",
+    "",
+    "typedef struct BenchCounter {",
+    "    int64_t acc;",
+    "    int64_t ops;",
+    "} BenchCounter;",
+    "",
+    "static int64_t g_bench_drops = 0;",
+    "",
+    "static void bench_counter_dtor(void* ptr) {",
+    "    if (ptr) {",
+    "        free(ptr);",
+    "        g_bench_drops++;",
+    "    }",
+    "}",
+    "",
+    "DadoVal bench_ext_new(DadoVal seed_v) {",
+    "    if (!dado_ext_is_int(seed_v)) {",
+    "        return dado_ext_hard_err(\"EXT_ARG\", \"expected int seed\");",
+    "    }",
+    "    BenchCounter* st = (BenchCounter*)malloc(sizeof(BenchCounter));",
+    "    if (!st) return dado_ext_hard_err(\"VM_OOM\", \"oom\");",
+    "    st->acc = dado_ext_as_int(seed_v);",
+    "    st->ops = 0;",
+    "    return dado_ext_handle_new(\"BenchCounter\", st, bench_counter_dtor);",
+    "}",
+    "",
+    "DadoVal bench_ext_add(DadoVal h, DadoVal delta_v) {",
+    "    if (!dado_ext_is_handle(h, \"BenchCounter\") || dado_ext_handle_is_closed(h)) {",
+    "        return dado_ext_hard_err(\"EXT002\", \"closed BenchCounter\");",
+    "    }",
+    "    BenchCounter* st = (BenchCounter*)dado_ext_handle_get(h, \"BenchCounter\");",
+    "    if (!st) return dado_ext_hard_err(\"EXT002\", \"null BenchCounter\");",
+    "    int64_t d = dado_ext_as_int(delta_v);",
+    "    st->acc = ((st->acc * 33) ^ (d + st->ops)) & 0x7FFFFFFFLL;",
+    "    st->ops++;",
+    "    return dado_ext_int(st->acc);",
+    "}",
+    "",
+    "DadoVal bench_ext_close(DadoVal h) {",
+    "    return dado_ext_bool(dado_ext_handle_close(h, \"BenchCounter\"));",
+    "}",
+    "",
+    "DadoVal bench_ext_drops(void) {",
+    "    return dado_ext_int(g_bench_drops);",
+    "}"
+  ])
+}
+
+fn src_extern_handle_toml() -> str {
+  join_lines([
+    "[project]",
+    "name = \"bench_extern_handle\"",
+    "entry = \"main.dado\"",
+    "",
+    "[extern]",
+    "c_sources = [\"bench_bridge.c\"]"
+  ])
+}
+
+fn src_effects_fiber() -> str {
+  join_lines([
+    "effect Tick {",
+    "  step(v: int) -> int",
+    "}",
+    "",
+    "effect Bias {",
+    "  offset(k: int) -> int",
+    "}",
+    "",
+    "effect Sched {",
+    "  yield_val(v: int) -> int",
+    "}",
+    "",
+    "fn nested_worker(n: int) -> int with Tick, Bias {",
+    "  let mut acc = 0",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    let b = Bias.offset(i & 15)",
+    "    let s = Tick.step(i + b)",
+    "    acc = (acc + s) & 0x7FFFFFFF",
+    "    i = i + 1",
+    "  }",
+    "  acc",
+    "}",
+    "",
+    "fn coop_task_a(seed: int) -> int with Sched {",
+    "  let x1 = Sched.yield_val(seed + 10)",
+    "  let x2 = Sched.yield_val(x1 + 30)",
+    "  (x1 + x2) & 0x7FFFFFFF",
+    "}",
+    "",
+    "fn coop_task_b(seed: int) -> int with Sched {",
+    "  let y1 = Sched.yield_val(seed + 20)",
+    "  let y2 = Sched.yield_val(y1 + 40)",
+    "  (y1 + y2) & 0x7FFFFFFF",
+    "}",
+    "",
+    "fn run_coop_pair(seed: int) -> int {",
+    "  let mut queue: list<any> = []",
+    "  let mut started_b = false",
+    "  handle {",
+    "    coop_task_a(seed)",
+    "  } with {",
+    "    Sched.yield_val(v, resume) => {",
+    "      queue.push(resume)",
+    "      if !started_b {",
+    "        started_b = true",
+    "        handle {",
+    "          coop_task_b(seed)",
+    "        } with {",
+    "          Sched.yield_val(vb, resumeb) => {",
+    "            queue.push(resumeb)",
+    "            let next_k = queue[0]",
+    "            queue = queue[1..]",
+    "            let ra = next_k(vb + 1)",
+    "            if queue.len > 0 {",
+    "              let rem_k = queue[0]",
+    "              queue = queue[1..]",
+    "              (ra + rem_k(v + 7)) & 0x7FFFFFFF",
+    "            } else {",
+    "              ra",
+    "            }",
+    "          }",
+    "        }",
+    "      } else {",
+    "        let next_k = queue[0]",
+    "        queue = queue[1..]",
+    "        next_k(v + 1)",
+    "      }",
+    "    }",
+    "  }",
+    "}",
+    "",
+    "cell bench_run {",
+    "  cap time",
+    "  out { ok: bool, checksum: int, elapsed_ms: int }",
+    "  run {",
+    "    let t0 = time.unix_ms()",
+    "    let mut tick_state = 13",
+    "    let mut r_nested = 0",
+    "    let mut s = 0",
+    "    while s < 1500 {",
+    "      let r_one = handle {",
+    "        let mut bias_calls = 0",
+    "        let inner_val = handle {",
+    "          nested_worker(20)",
+    "        } with {",
+    "          Bias.offset(k, resume) => {",
+    "            bias_calls = bias_calls + 1",
+    "            resume(((k * 3) + 1) & 31)",
+    "          }",
+    "        }",
+    "        (inner_val ^ bias_calls) & 0x7FFFFFFF",
+    "      } with {",
+    "        Tick.step(v, resume) => {",
+    "          tick_state = (tick_state + v + 1) & 0xFFFF",
+    "          resume(tick_state)",
+    "        }",
+    "      }",
+    "      r_nested = (r_nested ^ r_one) & 0x7FFFFFFF",
+    "      s = s + 1",
+    "    }",
+    "    let mut r_coop = 0",
+    "    let mut c = 0",
+    "    while c < 1000 {",
+    "      r_coop = (r_coop + run_coop_pair(c)) & 0x7FFFFFFF",
+    "      c = c + 1",
+    "    }",
+    "    let t1 = time.unix_ms()",
+    "    { ok: true, checksum: (r_nested ^ r_coop) & 0x7FFFFFFF, elapsed_ms: t1 - t0 }",
+    "  }",
+    "}"
+  ])
+}
+
+fn all_workload_names() -> list<str> {
+  ["arith_fib", "bytes_bitwise", "generics_poly", "record_field", "list_map_cow", "string_scan", "extern_handle", "effects_fiber"]
+}
+
+fn get_workload(name: str) -> BenchSpec? {
+  if name == "arith_fib" {
+    ret { name: "arith_fib", category: "scalar", description: "unboxed int tight loop + recursive fib", supports_vm: true, dado_src: src_arith_fib(), c_src: "", toml_src: "" }
+  }
+  if name == "bytes_bitwise" {
+    ret { name: "bytes_bitwise", category: "bytes", description: "bytes.alloc + Perceus rc==1 in-place mutation + 64-bit bitwise + zero-copy slice", supports_vm: true, dado_src: src_bytes_bitwise(), c_src: "", toml_src: "" }
+  }
+  if name == "generics_poly" {
+    ret { name: "generics_poly", category: "generics", description: "generic scalar-specialized hot fn + recursive Tree<int> ADT", supports_vm: true, dado_src: src_generics_poly(), c_src: "", toml_src: "" }
+  }
+  if name == "record_field" {
+    ret { name: "record_field", category: "record", description: "7-field record allocation + field read/update + list traversal", supports_vm: true, dado_src: src_record_field(), c_src: "", toml_src: "" }
+  }
+  if name == "list_map_cow" {
+    ret { name: "list_map_cow", category: "collections", description: "list<int> push/index + map<str,int> insert/lookup/update/remove", supports_vm: true, dado_src: src_list_map_cow(), c_src: "", toml_src: "" }
+  }
+  if name == "string_scan" {
+    ret { name: "string_scan", category: "string", description: "string slicing, char_code scan, concat, and txt.* search/replace", supports_vm: true, dado_src: src_string_scan(), c_src: "", toml_src: "" }
+  }
+  if name == "extern_handle" {
+    ret { name: "extern_handle", category: "ffi", description: "@extern C99 bridge + handle<BenchCounter> lifecycle & dtor throughput", supports_vm: false, dado_src: src_extern_handle_dado(), c_src: src_extern_handle_c(), toml_src: src_extern_handle_toml() }
+  }
+  if name == "effects_fiber" {
+    ret { name: "effects_fiber", category: "effects", description: "nested algebraic effect handle/resume + cooperative queue scheduling", supports_vm: true, dado_src: src_effects_fiber(), c_src: "", toml_src: "" }
+  }
+  none
+}
+
+fn select_workloads(suite: str) -> list<BenchSpec>! {
+  let clean = txt.trim(suite)
+  if (clean.len == 0) || (clean == "all") {
+    let mut all_specs: list<BenchSpec> = []
+    for n in all_workload_names() {
+      match get_workload(n) {
+        some(sp) => {
+          all_specs.push(sp)
+        },
+        none => {}
+      }
+    }
+    ret ok(all_specs)
+  }
+  let raw_parts = txt.split(text: clean, sep: ",")
+  let mut picked: list<BenchSpec> = []
+  let mut seen: map<str, bool> = {}
+  for part in raw_parts {
+    let name = txt.trim(part)
+    if name.len == 0 {
+      continue
+    }
+    if name == "macro_selfhost_build" {
+      continue
+    }
+    if (seen[name] ?? false) {
+      continue
+    }
+    match get_workload(name) {
+      some(sp) => {
+        seen[name] = true
+        picked.push(sp)
+      },
+      none => {
+        let valid = txt.join(items: all_workload_names(), sep: ", ")
+        ret err("UNKNOWN_BENCH", f"unknown benchmark '{name}' (valid: {valid}, macro_selfhost_build)")
+      }
+    }
+  }
+  ok(picked)
+}
+
+fn suite_requests_macro(suite: str, include_macro: bool) -> bool {
+  let clean = txt.trim(suite)
+  if (clean.len == 0) || (clean == "all") {
+    ret include_macro
+  }
+  for part in txt.split(text: clean, sep: ",") {
+    if txt.trim(part) == "macro_selfhost_build" {
+      ret true
+    }
+  }
+  false
+}

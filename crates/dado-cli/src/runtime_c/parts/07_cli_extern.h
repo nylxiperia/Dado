@@ -1587,10 +1587,12 @@ static int dado_cli_run(int argc, char** argv, const DadoEntrySpec* spec) {
 /* ============================================================================
  * SECTION 9: Exported C99 FFI Bridge ABI (`dado_extern.h` implementation)
  * ============================================================================
- * Exported ONLY in normal native binaries (stripped under DADO_EMBED_SELFHOST).
+ * Exported ONLY in normal native binaries (stripped under DADO_EMBED_SELFHOST)
+ * and ONLY when DADO_ENABLE_EXTERN is defined (programs using `@extern`).
  * Signatures match `crates/dado-cli/src/runtime_c/dado_extern.h` 1:1.
  * ============================================================================ */
 
+#ifdef DADO_ENABLE_EXTERN
 DadoVal        dado_ext_retain(DadoVal v);
 void           dado_ext_release(DadoVal v);
 DadoVal        dado_ext_none(void);
@@ -1762,6 +1764,7 @@ bool dado_ext_handle_is_closed(DadoVal h) {
 bool dado_ext_handle_close(DadoVal h, const char* expected_tag) {
     return dado_handle_close(h, expected_tag);
 }
+#endif /* DADO_ENABLE_EXTERN */
 #endif /* !DADO_EMBED_SELFHOST */
 
 #endif /* DADO_RT_H */

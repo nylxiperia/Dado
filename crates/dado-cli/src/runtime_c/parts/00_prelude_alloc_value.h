@@ -136,11 +136,21 @@
  * SECTION 0: Safe Allocators, Freelist Pool, Debug Leak Tracking & Byte Buffer
  * ============================================================================ */
 
+#if defined(__GNUC__) || defined(__clang__)
+#define DADO_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define DADO_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define DADO_COLD        __attribute__((cold, noinline))
+#else
+#define DADO_LIKELY(x)   (x)
+#define DADO_UNLIKELY(x) (x)
+#define DADO_COLD
+#endif
+
 #ifdef DADO_RT_DEBUG_ALLOC
 static size_t dado_debug_live_allocs = 0;
 #endif
 
-static void dado_oom_abort(void) {
+static DADO_COLD void dado_oom_abort(void) {
     fputs("{\"ok\":false,\"code\":\"VM_OOM\",\"msg\":\"out of memory\"}\n", stderr);
     abort();
 }
@@ -334,7 +344,14 @@ static inline void dado_utf8_slice_cache_invalidate(const void* s) {
     }
 }
 
+#ifndef DADO_EMBED_SELFHOST
+static void dado_fiber_pool_shutdown(void);
+#endif
+
 static void dado_rt_shutdown_pools(void) {
+#ifndef DADO_EMBED_SELFHOST
+    dado_fiber_pool_shutdown();
+#endif
     dado_utf8_slice_cache.str = NULL;
     DadoPoolSlab* slab = dado_pool_slabs;
     while (slab) {
@@ -361,28 +378,38 @@ static inline int dado_safe_memcmp(const void* a, const void* b, size_t n) {
     return memcmp(a, b, n);
 }
 
-/* Dynamic byte buffer */
+/* Dynamic byte buffer with 256B small-buffer stack inline storage */
 typedef struct DadoBuf {
     char* data;
     size_t len;
     size_t cap;
+    char inline_buf[256];
 } DadoBuf;
 
 static inline void dado_buf_init(DadoBuf* b) {
-    b->data = NULL;
+    b->data = b->inline_buf;
     b->len = 0;
-    b->cap = 0;
+    b->cap = sizeof(b->inline_buf);
+    b->inline_buf[0] = '\0';
 }
 
 static inline void dado_buf_free(DadoBuf* b) {
-    dado_free(b->data);
+    if (b->data && b->data != b->inline_buf) {
+        dado_free(b->data);
+    }
     b->data = NULL;
     b->len = 0;
     b->cap = 0;
 }
 
 static void dado_buf_grow(DadoBuf* b, size_t need) {
-    size_t new_cap = b->cap ? b->cap : 64;
+    if (!b->data && need <= sizeof(b->inline_buf)) {
+        b->data = b->inline_buf;
+        b->cap = sizeof(b->inline_buf);
+        b->inline_buf[0] = '\0';
+        return;
+    }
+    size_t new_cap = b->cap ? b->cap : sizeof(b->inline_buf);
     while (new_cap < need) {
         if (new_cap > SIZE_MAX / 2) {
             new_cap = need;
@@ -390,7 +417,14 @@ static void dado_buf_grow(DadoBuf* b, size_t need) {
         }
         new_cap *= 2;
     }
-    b->data = (char*)dado_realloc(b->data, new_cap);
+    if (!b->data || b->data == b->inline_buf) {
+        char* nb = (char*)dado_malloc(new_cap);
+        if (b->len > 0) memcpy(nb, b->inline_buf, b->len);
+        nb[b->len] = '\0';
+        b->data = nb;
+    } else {
+        b->data = (char*)dado_realloc(b->data, new_cap);
+    }
     b->cap = new_cap;
 }
 
@@ -707,6 +741,9 @@ static inline bool dado_is_float(DadoVal v)   { return v < DADO_TAG_BASE; }
 static inline bool dado_is_none(DadoVal v)    { return v == DADO_VAL_NONE; }
 static inline bool dado_is_bool(DadoVal v)    { return (v & ~1ULL) == DADO_VAL_FALSE; }
 static inline bool dado_is_sint(DadoVal v)    { return (v & DADO_TAG_MASK) == DADO_TAG_SINT; }
+static inline bool dado_both_sint(DadoVal a, DadoVal b) {
+    return (((a ^ DADO_TAG_SINT) | (b ^ DADO_TAG_SINT)) >> 48) == 0ULL;
+}
 static inline bool dado_is_bigint(DadoVal v)  { return (v & DADO_OTHER_MASK) == (DADO_TAG_OTHER | DADO_SUB_BIGINT); }
 static inline bool dado_is_int(DadoVal v)     { return dado_is_sint(v) || dado_is_bigint(v); }
 static inline bool dado_is_istr(DadoVal v)    { return (v & DADO_TAG_MASK) == DADO_TAG_ISTR; }
@@ -905,7 +942,7 @@ static DadoStr* dado_str_from_buf(DadoBuf* b) {
         dado_buf_free(b);
         return dado_str_ascii_char(c);
     }
-    if (b->len <= 128u) {
+    if (b->data == b->inline_buf || b->len <= 128u) {
         DadoStr* ds = dado_str_new_len(b->data, b->len);
         dado_buf_free(b);
         return ds;
@@ -942,7 +979,7 @@ static inline DadoStr* dado_str_retain(DadoStr* s) {
 
 static inline void dado_str_release(DadoStr* s) {
     if (!s || s->rc == UINT32_MAX) return;
-    if (--s->rc == 0u) dado_str_free_obj(s);
+    if (DADO_UNLIKELY(--s->rc == 0u)) dado_str_free_obj(s);
 }
 
 static inline bool dado_str_eq(const DadoStr* a, const DadoStr* b) {
@@ -1047,7 +1084,7 @@ static size_t dado_utf8_encode_one(uint32_t cp, char out[4]) {
 
 /* Forward declarations for recursive retain/release and exact live closure tracking */
 static inline DadoVal dado_retain(DadoVal v);
-static void dado_destroy_heap(DadoVal v);
+static DADO_COLD void dado_destroy_heap(DadoVal v);
 static inline void dado_release(DadoVal v);
 static void dado_cont_destroy(DadoCont* cont);
 static DadoVal dado_cont_resume(DadoCont* cont, int argc, const DadoVal* argv);
@@ -1076,7 +1113,7 @@ static DadoVal dado_int_box(int64_t i) {
 }
 
 static inline DadoVal dado_int(int64_t i) {
-    if (i >= DADO_SINT_MIN && i <= DADO_SINT_MAX) {
+    if (DADO_LIKELY(((uint64_t)i - (uint64_t)DADO_SINT_MIN) <= DADO_PAYLOAD_MASK)) {
         return DADO_TAG_SINT | ((uint64_t)i & DADO_PAYLOAD_MASK);
     }
     return dado_int_box(i);
@@ -1289,7 +1326,7 @@ static DadoVal dado_val_err_msg(const char* code, const char* msg) {
     return DADO_TAG_ERR | (uint64_t)(uintptr_t)e;
 }
 
-static DadoVal dado_hard_err(const char* code, const char* msg) {
+static DADO_COLD DadoVal dado_hard_err(const char* code, const char* msg) {
     DadoStr* ms = dado_str_new(msg ? msg : "");
     DadoVal detail = dado_val_from_str(dado_str_retain(ms));
     DadoErr* e = (DadoErr*)dado_pool_alloc(sizeof(DadoErr));
@@ -1363,11 +1400,13 @@ static inline void dado_rec_free_shell(DadoRec* r) {
     if (r->entries != r->inline_entries) {
         dado_pool_free(r->entries, (size_t)r->cap * sizeof(DadoRecEntry));
     }
-    dado_free(r->buckets);
+    if (r->buckets) {
+        dado_pool_free(r->buckets, (size_t)r->bucket_cap * sizeof(int32_t));
+    }
     dado_pool_free(r, sizeof(DadoRec));
 }
 
-static void dado_destroy_heap(DadoVal v) {
+static DADO_COLD void dado_destroy_heap(DadoVal v) {
     switch (v >> 48) {
         case 0xFFFBu: /* Heap DadoStr */
             dado_str_free_obj(dado_as_str(v));
@@ -1470,7 +1509,7 @@ static void dado_destroy_heap(DadoVal v) {
 static inline void dado_release(DadoVal v) {
     if (v >= DADO_RC_MIN) {
         uint32_t* rcp = (uint32_t*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED);
-        if (*rcp != UINT32_MAX && --(*rcp) == 0u) {
+        if (*rcp != UINT32_MAX && DADO_UNLIKELY(--(*rcp) == 0u)) {
             dado_destroy_heap(v);
         }
     }
@@ -1755,8 +1794,8 @@ static const char* dado_type_name(DadoTag tag) {
 
 static uint32_t dado_rt_depth = 0u;
 static uint32_t dado_rt_max_depth = DADO_DEFAULT_MAX_DEPTH;
-static uint64_t dado_rt_steps = 0ULL;
 static uint64_t dado_rt_max_steps = DADO_DEFAULT_MAX_STEPS;
+static uint64_t dado_rt_steps_rem = DADO_DEFAULT_MAX_STEPS;
 static bool dado_prop_err_active = false;
 static inline void dado_set_prop_err(bool v) { dado_prop_err_active = v; }
 static inline bool dado_take_prop_err(void) {
@@ -1795,7 +1834,6 @@ static void dado_rt_record_op(const char* op_name) {
 
 static void dado_rt_reset_guards(void) {
     dado_rt_depth = 0u;
-    dado_rt_steps = 0ULL;
     dado_prop_err_active = false;
 #ifndef DADO_EMBED_SELFHOST
     dado_hof_depth = 0u;
@@ -1811,6 +1849,7 @@ static void dado_rt_reset_guards(void) {
     dado_rt_committed_ops = 0;
     for (size_t i = 0; i < 7; i++) dado_rt_ops_table[i].count = 0;
 #endif
+    dado_rt_steps_rem = dado_rt_max_steps;
 }
 
 static void dado_rt_init(void) {
@@ -1835,10 +1874,11 @@ static void dado_rt_init(void) {
         }
     }
 #endif
+    dado_rt_steps_rem = dado_rt_max_steps;
 }
 
 static inline bool dado_enter_frame(void) {
-    if (dado_rt_depth >= dado_rt_max_depth) return false;
+    if (DADO_UNLIKELY(dado_rt_depth >= dado_rt_max_depth)) return false;
     dado_rt_depth++;
     return true;
 }
@@ -1847,16 +1887,19 @@ static inline void dado_leave_frame(void) {
     if (dado_rt_depth > 0) dado_rt_depth--;
 }
 
-static DadoVal dado_depth_fault(void) {
+static DADO_COLD DadoVal dado_depth_fault(void) {
     return dado_hard_err("VM004", "maximum call depth exceeded");
 }
 
 static inline bool dado_step(void) {
-    if (++dado_rt_steps > dado_rt_max_steps) return false;
-    return true;
+    if (DADO_LIKELY(dado_rt_steps_rem > 0ULL)) {
+        dado_rt_steps_rem--;
+        return true;
+    }
+    return false;
 }
 
-static DadoVal dado_step_fault(void) {
+static DADO_COLD DadoVal dado_step_fault(void) {
     return dado_hard_err("VM005", "execution exceeded step limit");
 }
 

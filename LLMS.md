@@ -1,4 +1,4 @@
-# Dado v0.14 — LLM & Agent Cheat Sheet
+# Dado v0.15 — LLM & Agent Cheat Sheet
 
 Agent-first, canonical, Lego-modular language (`.dado`, CLI `dado`). Every `cell`/`wire` auto-synthesizes CLI flags (`--arg`, `@-` stdin, `@path`), validation, `--schema`, `--max-chars`, and compact JSON output. Full spec: [SPEC.md](SPEC.md).
 
@@ -54,10 +54,10 @@ Declare caps in `cell` via `cap fs.read, fs.write, exec` (or broad `cap fs`, `ca
 - **`env` (3, `env.read`)**: `get(name:) -> str?`, `cwd() -> path`, `os() -> str`.
 - **`time` (2, `time`)**: `now() -> str` (RFC3339), `unix_ms() -> int`.
 - **`exec` (1, `exec`)**: `run(bin:,args:,cwd?:,timeout_ms?:,env?:) -> {code,stdout,stderr}!`.
-- **Official `@http` (`packages/http/`)**: `http_request`, `http_get`, `http_post_json` (pure-Dado over `cap exec` + `curl`).
+- **Official Pure-Dado Packages (`packages/`)**: `@http` (`http_request`/`http_get`/`http_post_json` over `cap exec` + `curl`), `@fuzz` (3-oracle VM-vs-Native/fix/mutation fuzzer), `@gate` (6-step release gate), `@lens` (multi-language symbol outline/slice/refs/replace), `@bench` (9-workload native/VM benchmark suite with baseline comparison & geomean speedup).
 
 ## 6. CLI, IDE & Diagnostic Codes
-- `dado check|fix|run|test|build|ast|run-ast|bootstrap|doc` (`build --native [--emit-c f.c] [--cc cc]`; `test --fn f --args/--in/--expect/--cases` | `--cell c --in --mock-cap`).
+- `dado check|fix|run|test|build|ast|run-ast|bootstrap|doc` (`build --native [--emit-c f.c] [--cc cc]` with automatic Clang PCH cache, on-demand `DADO_ENABLE_EXTERN`, bounded Fiber pool, Record `_ic`/O(1) spread/zero-rehash clone/slab buckets, scalar-slot SROA, local `int64_t` reg promotion & 256B stack-inline `DadoBuf`; `test --fn f --args/--in/--expect/--cases` | `--cell c --in --mock-cap`).
 - `dado map|def|refs|inspect|trace`, `dado refactor rename|swap [--apply]`, `dado init|add|remove|list`.
 - Codes: `SYN005` `NAM001` `DUP001` `TYP000/001/002/005` `FLD002` `CAL001` `MUT001` `CTL001` `MAT002` `CAP001` `ISO001..005` `EXT001..004` `EFF001..003` `WIR001` `MOD004` `REF001..004` `IN003` `OUT001` `DIV001` `OVF001` `BYTES001..005` `VM002..005` `BLD001..005`.
 

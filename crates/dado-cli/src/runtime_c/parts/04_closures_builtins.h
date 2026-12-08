@@ -691,6 +691,13 @@ static DadoVal dado_bi_values(DadoVal rec) {
     return out;
 }
 
+static DadoStr dado_str_kw_key = {
+    UINT32_MAX, 3u, 0u, 0x6815C86Cu, 1u, "key"
+};
+static DadoStr dado_str_kw_value = {
+    UINT32_MAX, 5u, 0u, 0x425ED3CAu, 1u, "value"
+};
+
 static DadoVal dado_bi_entries(DadoVal rec) {
     if (dado_is_err(rec)) return rec;
     if (!dado_is_rec(rec)) { dado_release(rec); return dado_hard_err("TYP005", "entries expects record"); }
@@ -706,8 +713,8 @@ static DadoVal dado_bi_entries(DadoVal rec) {
         for (uint32_t i = 0; i < r->len; i++) {
             DadoVal row = dado_val_rec_cap(2u);
             DadoRec* rr = dado_as_rec(row);
-            dado_rec_push_new(rr, dado_str_new("key"), dado_val_from_str(dado_str_retain(sorted[i]->key)));
-            dado_rec_push_new(rr, dado_str_new("value"), dado_retain(sorted[i]->val));
+            dado_rec_push_new(rr, &dado_str_kw_key, dado_val_from_str(dado_str_retain(sorted[i]->key)));
+            dado_rec_push_new(rr, &dado_str_kw_value, dado_retain(sorted[i]->val));
             ol->items[i] = row;
         }
         if (sorted != stack_ptrs) dado_free(sorted);

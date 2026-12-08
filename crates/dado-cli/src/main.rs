@@ -1841,28 +1841,74 @@ fn create_exclusive_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     Err("cannot create unique temp build directory after 64 attempts".to_string())
 }
 
-#[cfg(windows)]
-fn compiler_is_msvc_target(compiler: &str) -> bool {
-    let out = match std::process::Command::new(compiler).arg("--version").output() {
-        Ok(o) => o,
-        Err(_) => return false,
-    };
-    let mut text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-    text.push_str(&String::from_utf8_lossy(&out.stderr).to_lowercase());
-    text.contains("msvc") && !text.contains("gnu") && !text.contains("mingw")
+const NATIVE_CC_BASE_FLAGS: &[&str] = &[
+    "-std=c99",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Wno-unused-function",
+    "-Wno-unused-parameter",
+];
+
+#[derive(Debug, Clone)]
+struct CCompilerInfo {
+    path: String,
+    is_clang: bool,
+    is_msvc_target: bool,
+    version_banner: String,
 }
 
-fn detect_c_compiler(override_cc: Option<&str>) -> Result<String, String> {
+fn strip_win_verbatim_path(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = p.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                if !rest.starts_with(r"UNC\") {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
+fn probe_c_compiler(cc: &str) -> Option<CCompilerInfo> {
+    let out = std::process::Command::new(cc).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut version_banner = stdout.trim().to_string();
+    let stderr_trim = stderr.trim();
+    if !stderr_trim.is_empty() {
+        if !version_banner.is_empty() {
+            version_banner.push('\n');
+        }
+        version_banner.push_str(stderr_trim);
+    }
+    let lower = version_banner.to_lowercase();
+    let stem_lower = Path::new(cc)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let is_clang_cl = stem_lower == "clang-cl" || stem_lower.starts_with("clang-cl-");
+    let is_clang = !is_clang_cl && lower.contains("clang");
+    let is_msvc_target =
+        lower.contains("msvc") && !lower.contains("gnu") && !lower.contains("mingw");
+    Some(CCompilerInfo {
+        path: cc.to_string(),
+        is_clang,
+        is_msvc_target,
+        version_banner,
+    })
+}
+
+fn detect_c_compiler(override_cc: Option<&str>) -> Result<CCompilerInfo, String> {
     if let Some(cc) = override_cc {
-        let ok = std::process::Command::new(cc)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            return Ok(cc.to_string());
+        if let Some(info) = probe_c_compiler(cc) {
+            return Ok(info);
         }
         return Err(format!(
             "specified C compiler '{}' is not available or failed '--version'",
@@ -1870,21 +1916,206 @@ fn detect_c_compiler(override_cc: Option<&str>) -> Result<String, String> {
         ));
     }
     for cand in ["clang", "gcc", "cc"] {
-        let ok = std::process::Command::new(cand)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            return Ok(cand.to_string());
+        if let Some(info) = probe_c_compiler(cand) {
+            return Ok(info);
         }
     }
     Err(
         "no C99 compiler found (tried clang, gcc, cc); install clang or gcc, or pass --cc <compiler>"
             .to_string(),
     )
+}
+
+fn compute_pch_cache_key(compiler: &CCompilerInfo, pch_flags: &[String]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"dado-pch-v1\0");
+    hasher.update(compiler.path.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(compiler.version_banner.as_bytes());
+    hasher.update(b"\0");
+    for flag in pch_flags {
+        hasher.update(flag.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(b"\0");
+    for env_name in [
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "INCLUDE",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+    ] {
+        if let Ok(val) = std::env::var(env_name) {
+            hasher.update(env_name.as_bytes());
+            hasher.update(b"=");
+            hasher.update(val.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+    hasher.update(b"\0");
+    hasher.update(&(EMBEDDED_DADO_RT_H.len() as u64).to_le_bytes());
+    hasher.update(EMBEDDED_DADO_RT_H.as_bytes());
+    let hex = hasher.finalize().to_hex();
+    hex.as_str()[..32].to_string()
+}
+
+/// Atomically publish `tmp_path` to `final_path` without ever overwriting an existing `final_path`
+/// (preserving mtime and preventing races with concurrent readers/compilers).
+fn atomic_publish_no_replace(tmp_path: &Path, final_path: &Path) -> bool {
+    match std::fs::hard_link(tmp_path, final_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp_path);
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(tmp_path);
+            true
+        }
+        Err(_) => {
+            if final_path.is_file() {
+                let _ = std::fs::remove_file(tmp_path);
+                return true;
+            }
+            match std::fs::rename(tmp_path, final_path) {
+                Ok(()) => true,
+                Err(_) => {
+                    let _ = std::fs::remove_file(tmp_path);
+                    final_path.is_file()
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn resolve_pch_cache_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    let uid = unsafe { geteuid() };
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|v| PathBuf::from(v).join("dado").join("pch"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|v| PathBuf::from(v).join(".cache").join("dado").join("pch"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("dado_pch_cache_{}", uid)));
+
+    if let Some(parent) = base.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(&base) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let meta = std::fs::symlink_metadata(&base).ok()?;
+    if !meta.file_type().is_dir() || meta.uid() != uid {
+        return None;
+    }
+    if (meta.mode() & 0o077) != 0 {
+        let perms = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&base, perms).ok()?;
+    }
+    Some(base)
+}
+
+#[cfg(not(unix))]
+fn resolve_pch_cache_dir() -> Option<PathBuf> {
+    let dir = strip_win_verbatim_path(&std::env::temp_dir().join("dado_pch_cache"));
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn ensure_clang_pch(compiler: &CCompilerInfo, pch_flags: &[String]) -> Option<PathBuf> {
+    static PCH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !compiler.is_clang {
+        return None;
+    }
+    let key = compute_pch_cache_key(compiler, pch_flags);
+    let cache_dir = resolve_pch_cache_dir()?;
+
+    let hdr_path = cache_dir.join(format!("rt_{}.h", key));
+    let pch_path = cache_dir.join(format!("rt_{}.pch", key));
+    if pch_path.is_file() && hdr_path.is_file() {
+        return Some(pch_path);
+    }
+    if !hdr_path.is_file() && pch_path.is_file() {
+        let _ = std::fs::remove_file(&pch_path);
+    }
+
+    let pid = std::process::id();
+    let seq = PCH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let uniq = format!("{}_{}_{}", pid, seq, nanos);
+
+    if !hdr_path.is_file() {
+        let hdr_tmp = cache_dir.join(format!("rt_{}_{}.h.tmp", key, uniq));
+        if std::fs::write(&hdr_tmp, EMBEDDED_DADO_RT_H.as_bytes()).is_err() {
+            let _ = std::fs::remove_file(&hdr_tmp);
+            return None;
+        }
+        if !atomic_publish_no_replace(&hdr_tmp, &hdr_path) {
+            return None;
+        }
+    }
+
+    let pch_tmp = cache_dir.join(format!("rt_{}_{}.pch.tmp", key, uniq));
+    let out = std::process::Command::new(&compiler.path)
+        .args(pch_flags)
+        .args(["-x", "c-header"])
+        .arg(&hdr_path)
+        .arg("-o")
+        .arg(&pch_tmp)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&pch_tmp);
+        return None;
+    }
+    if atomic_publish_no_replace(&pch_tmp, &pch_path) && pch_path.is_file() {
+        Some(pch_path)
+    } else {
+        None
+    }
+}
+
+fn append_native_linker_args(
+    cmd: &mut std::process::Command,
+    compiler: &CCompilerInfo,
+    extern_build: &project::ResolvedExternBuild,
+) {
+    #[cfg(windows)]
+    {
+        if compiler.is_msvc_target {
+            cmd.arg("-Wl,/STACK:16777216");
+        } else {
+            cmd.arg("-Wl,--stack,16777216");
+        }
+        for lib in &extern_build.link_libs {
+            if compiler.is_msvc_target && lib.ends_with(".lib") {
+                cmd.arg(format!("-Wl,{}", lib));
+            } else {
+                cmd.arg(format!("-l{}", lib));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = compiler;
+        cmd.arg("-lm");
+        for lib in &extern_build.link_libs {
+            if lib != "m" {
+                cmd.arg(format!("-l{}", lib));
+            }
+        }
+    }
 }
 
 fn cmd_build(rest: &[String]) -> ExitCode {
@@ -2043,12 +2274,33 @@ fn cmd_build(rest: &[String]) -> ExitCode {
             println!("{}", serde_json::json!({"ok": false, "code": "BLD003", "msg": "selfhost C99 backend did not produce C source"}));
             return ExitCode::from(1);
         };
-        let mut full_c = String::with_capacity(EMBEDDED_DADO_RT_H.len() + c_body.len() + 2);
-        full_c.push_str(EMBEDDED_DADO_RT_H);
-        full_c.push('\n');
-        full_c.push_str(&c_body);
+        let loaded_files: Vec<PathBuf> = prog.modules.keys().cloned().collect();
+        let extern_build = match ctx.collect_extern_build_inputs(&loaded_files) {
+            Ok(eb) => eb,
+            Err(e) => {
+                println!("{}", serde_json::json!({"ok": false, "code": "BLD003", "msg": e}));
+                return ExitCode::from(1);
+            }
+        };
+        let has_extern_units = !extern_fns.is_empty() || !extern_build.c_sources.is_empty();
+        let build_full_c = |enable_extern: bool| -> String {
+            let prefix = if enable_extern {
+                "#ifndef DADO_ENABLE_EXTERN\n#define DADO_ENABLE_EXTERN 1\n#endif\n"
+            } else {
+                ""
+            };
+            let mut s = String::with_capacity(
+                prefix.len() + EMBEDDED_DADO_RT_H.len() + c_body.len() + 2,
+            );
+            s.push_str(prefix);
+            s.push_str(EMBEDDED_DADO_RT_H);
+            s.push('\n');
+            s.push_str(&c_body);
+            s
+        };
 
         if let Some(ref c_out) = emit_c_path {
+            let full_c = build_full_c(has_extern_units);
             if let Err(e) = atomic_write_file(c_out, full_c.as_bytes(), "emitc", false) {
                 println!("{}", serde_json::json!({"ok": false, "code": "BLD_IO", "msg": e}));
                 return ExitCode::from(1);
@@ -2075,15 +2327,6 @@ fn cmd_build(rest: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
         }
-
-        let loaded_files: Vec<PathBuf> = prog.modules.keys().cloned().collect();
-        let extern_build = match ctx.collect_extern_build_inputs(&loaded_files) {
-            Ok(eb) => eb,
-            Err(e) => {
-                println!("{}", serde_json::json!({"ok": false, "code": "BLD003", "msg": e}));
-                return ExitCode::from(1);
-            }
-        };
 
         let compiler = match detect_c_compiler(cc_override.as_deref()) {
             Ok(c) => c,
@@ -2114,12 +2357,6 @@ fn cmd_build(rest: &[String]) -> ExitCode {
             }
         };
         let _guard = TempDirGuard(tmp_dir.clone());
-        let tmp_c = tmp_dir.join("prog.c");
-        if let Err(e) = std::fs::write(&tmp_c, full_c.as_bytes()) {
-            println!("{}", serde_json::json!({"ok": false, "code": "BLD_IO", "msg": format!("cannot write temp C source: {}", e)}));
-            return ExitCode::from(1);
-        }
-        let has_extern_units = !extern_build.c_sources.is_empty() || !extern_fns.is_empty();
         if has_extern_units {
             let tmp_extern_h = tmp_dir.join("dado_extern.h");
             if let Err(e) = std::fs::write(&tmp_extern_h, EMBEDDED_DADO_EXTERN_H.as_bytes()) {
@@ -2130,69 +2367,115 @@ fn cmd_build(rest: &[String]) -> ExitCode {
         let tmp_bin = tmp_dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
 
         let cc_t0 = std::time::Instant::now();
-        let mut cmd = std::process::Command::new(&compiler);
-        cmd.args([
-            "-std=c99",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Wno-unused-function",
-            "-Wno-unused-parameter",
-        ]);
-        let strip_win_verbatim = |p: &std::path::Path| -> std::path::PathBuf {
-            #[cfg(windows)]
-            {
-                if let Some(s) = p.to_str() {
-                    if let Some(rest) = s.strip_prefix(r"\\?\") {
-                        if !rest.starts_with(r"UNC\") {
-                            return std::path::PathBuf::from(rest);
+        let mut common_cc_flags: Vec<String> = NATIVE_CC_BASE_FLAGS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        if has_extern_units {
+            common_cc_flags.push("-DDADO_ENABLE_EXTERN=1".to_string());
+        }
+
+        let mut pch_used_path: Option<PathBuf> = None;
+        let mut cc_out_opt: Option<std::process::Output> = None;
+
+        if let Some(pch_path) = ensure_clang_pch(&compiler, &common_cc_flags) {
+            let tmp_body_c = tmp_dir.join("prog_body.c");
+            if std::fs::write(&tmp_body_c, c_body.as_bytes()).is_ok() {
+                let pch_attempt: Option<std::process::Output> =
+                    if extern_build.c_sources.is_empty() {
+                        let mut cmd = std::process::Command::new(&compiler.path);
+                        cmd.args(&common_cc_flags);
+                        cmd.arg("-include-pch").arg(&pch_path);
+                        if has_extern_units {
+                            cmd.arg("-I").arg(strip_win_verbatim_path(&tmp_dir));
                         }
+                        for inc_dir in &extern_build.include_dirs {
+                            cmd.arg("-I").arg(strip_win_verbatim_path(inc_dir));
+                        }
+                        cmd.arg("-o").arg(strip_win_verbatim_path(&tmp_bin));
+                        cmd.arg(strip_win_verbatim_path(&tmp_body_c));
+                        append_native_linker_args(&mut cmd, &compiler, &extern_build);
+                        cmd.output().ok()
+                    } else {
+                        let tmp_obj =
+                            tmp_dir.join(if compiler.is_msvc_target { "prog.obj" } else { "prog.o" });
+                        let mut obj_cmd = std::process::Command::new(&compiler.path);
+                        obj_cmd.args(&common_cc_flags);
+                        obj_cmd.arg("-include-pch").arg(&pch_path);
+                        obj_cmd.arg("-c");
+                        obj_cmd.arg("-o").arg(strip_win_verbatim_path(&tmp_obj));
+                        obj_cmd.arg(strip_win_verbatim_path(&tmp_body_c));
+                        match obj_cmd.output() {
+                            Ok(o) if o.status.success() => {
+                                let mut link_cmd = std::process::Command::new(&compiler.path);
+                                link_cmd.args(NATIVE_CC_BASE_FLAGS);
+                                if has_extern_units {
+                                    link_cmd.arg("-I").arg(strip_win_verbatim_path(&tmp_dir));
+                                }
+                                for inc_dir in &extern_build.include_dirs {
+                                    link_cmd.arg("-I").arg(strip_win_verbatim_path(inc_dir));
+                                }
+                                link_cmd.arg("-o").arg(strip_win_verbatim_path(&tmp_bin));
+                                link_cmd.arg(strip_win_verbatim_path(&tmp_obj));
+                                for c_src in &extern_build.c_sources {
+                                    link_cmd.arg(strip_win_verbatim_path(c_src));
+                                }
+                                append_native_linker_args(&mut link_cmd, &compiler, &extern_build);
+                                link_cmd.output().ok()
+                            }
+                            Ok(o) => Some(o),
+                            Err(_) => None,
+                        }
+                    };
+
+                if let Some(o) = pch_attempt {
+                    if o.status.success() {
+                        cc_out_opt = Some(o);
+                    } else {
+                        pch_used_path = Some(pch_path);
+                    }
+                } else {
+                    pch_used_path = Some(pch_path);
+                }
+            }
+        }
+
+        let cc_out = match cc_out_opt {
+            Some(o) => o,
+            None => {
+                let full_c_fallback = build_full_c(has_extern_units);
+                let tmp_c = tmp_dir.join("prog.c");
+                if let Err(e) = std::fs::write(&tmp_c, full_c_fallback.as_bytes()) {
+                    println!("{}", serde_json::json!({"ok": false, "code": "BLD_IO", "msg": format!("cannot write temp C source: {}", e)}));
+                    return ExitCode::from(1);
+                }
+                let mut cmd = std::process::Command::new(&compiler.path);
+                cmd.args(&common_cc_flags);
+                if has_extern_units {
+                    cmd.arg("-I").arg(strip_win_verbatim_path(&tmp_dir));
+                }
+                for inc_dir in &extern_build.include_dirs {
+                    cmd.arg("-I").arg(strip_win_verbatim_path(inc_dir));
+                }
+                cmd.arg("-o").arg(strip_win_verbatim_path(&tmp_bin));
+                cmd.arg(strip_win_verbatim_path(&tmp_c));
+                for c_src in &extern_build.c_sources {
+                    cmd.arg(strip_win_verbatim_path(c_src));
+                }
+                append_native_linker_args(&mut cmd, &compiler, &extern_build);
+                let out = match cmd.output() {
+                    Ok(o) => o,
+                    Err(e) => {
+                        println!("{}", serde_json::json!({"ok": false, "code": "BLD003", "msg": format!("failed to invoke C compiler '{}': {}", compiler.path, e)}));
+                        return ExitCode::from(1);
+                    }
+                };
+                if out.status.success() {
+                    if let Some(stale_pch) = pch_used_path {
+                        let _ = std::fs::remove_file(stale_pch);
                     }
                 }
-            }
-            p.to_path_buf()
-        };
-        if has_extern_units {
-            cmd.arg("-I").arg(strip_win_verbatim(&tmp_dir));
-        }
-        for inc_dir in &extern_build.include_dirs {
-            cmd.arg("-I").arg(strip_win_verbatim(inc_dir));
-        }
-        cmd.arg("-o").arg(strip_win_verbatim(&tmp_bin));
-        cmd.arg(strip_win_verbatim(&tmp_c));
-        for c_src in &extern_build.c_sources {
-            cmd.arg(strip_win_verbatim(c_src));
-        }
-        #[cfg(windows)]
-        {
-            let is_msvc = compiler_is_msvc_target(&compiler);
-            if is_msvc {
-                cmd.arg("-Wl,/STACK:16777216");
-            } else {
-                cmd.arg("-Wl,--stack,16777216");
-            }
-            for lib in &extern_build.link_libs {
-                if is_msvc && lib.ends_with(".lib") {
-                    cmd.arg(format!("-Wl,{}", lib));
-                } else {
-                    cmd.arg(format!("-l{}", lib));
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            cmd.arg("-lm");
-            for lib in &extern_build.link_libs {
-                if lib != "m" {
-                    cmd.arg(format!("-l{}", lib));
-                }
-            }
-        }
-        let cc_out = match cmd.output() {
-            Ok(o) => o,
-            Err(e) => {
-                println!("{}", serde_json::json!({"ok": false, "code": "BLD003", "msg": format!("failed to invoke C compiler '{}': {}", compiler, e)}));
-                return ExitCode::from(1);
+                out
             }
         };
         let cc_ms = cc_t0.elapsed().as_millis();
@@ -2204,7 +2487,7 @@ fn cmd_build(rest: &[String]) -> ExitCode {
                 serde_json::json!({
                     "ok": false,
                     "code": "BLD004",
-                    "compiler": compiler,
+                    "compiler": compiler.path,
                     "msg": "C compiler failed to build native binary",
                     "stderr": stderr_s,
                     "stdout": stdout_s
@@ -2231,7 +2514,7 @@ fn cmd_build(rest: &[String]) -> ExitCode {
             "op": "build",
             "mode": "native",
             "frontend": "selfhost",
-            "compiler": compiler,
+            "compiler": compiler.path,
             "tool": sig.name,
             "kind": sig.kind,
             "output": target_path.display().to_string(),
@@ -4381,5 +4664,48 @@ mod tests {
             .invoke_extern("c", "dado_win_open", "ui.window", &[])
             .unwrap_err();
         assert_eq!(r_ext.0, "CAP001");
+    }
+
+    #[test]
+    fn test_pch_cache_key_and_atomic_publish() {
+        let cc_a = CCompilerInfo {
+            path: "clang".to_string(),
+            is_clang: true,
+            is_msvc_target: false,
+            version_banner: "clang version 23.1.4\nTarget: x86_64-w64-windows-gnu".to_string(),
+        };
+        let cc_b = CCompilerInfo {
+            version_banner: "clang version 22.0.0\nTarget: x86_64-w64-windows-gnu".to_string(),
+            ..cc_a.clone()
+        };
+        let base_flags: Vec<String> = NATIVE_CC_BASE_FLAGS.iter().map(|s| (*s).to_string()).collect();
+        let mut ext_flags = base_flags.clone();
+        ext_flags.push("-DDADO_ENABLE_EXTERN=1".to_string());
+
+        let k1 = compute_pch_cache_key(&cc_a, &base_flags);
+        let k2 = compute_pch_cache_key(&cc_a, &base_flags);
+        let k_ext = compute_pch_cache_key(&cc_a, &ext_flags);
+        let k_ver = compute_pch_cache_key(&cc_b, &base_flags);
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 32);
+        assert_ne!(k1, k_ext, "DADO_ENABLE_EXTERN must produce distinct PCH key");
+        assert_ne!(k1, k_ver, "compiler version change must produce distinct PCH key");
+
+        let dir = create_exclusive_temp_dir("dado_pch_ut").unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let final_p = dir.join("rt.pch");
+        let tmp1 = dir.join("rt_1.pch.tmp");
+        let tmp2 = dir.join("rt_2.pch.tmp");
+        std::fs::write(&tmp1, b"first-payload").unwrap();
+        std::fs::write(&tmp2, b"second-payload").unwrap();
+
+        assert!(atomic_publish_no_replace(&tmp1, &final_p));
+        assert!(!tmp1.exists());
+        assert_eq!(std::fs::read(&final_p).unwrap(), b"first-payload");
+
+        // Second concurrent publisher must NOT overwrite existing target and must clean up tmp2
+        assert!(atomic_publish_no_replace(&tmp2, &final_p));
+        assert!(!tmp2.exists());
+        assert_eq!(std::fs::read(&final_p).unwrap(), b"first-payload");
     }
 }

@@ -5,12 +5,21 @@
 static const char* dado_memmem(const char* hay, size_t hlen, const char* needle, size_t nlen) {
     if (nlen == 0) return hay;
     if (nlen > hlen) return NULL;
-    char first = needle[0];
-    size_t limit = hlen - nlen + 1;
-    for (size_t i = 0; i < limit; i++) {
-        if (hay[i] == first && memcmp(hay + i, needle, nlen) == 0) {
-            return hay + i;
+    unsigned char first = (unsigned char)needle[0];
+    if (nlen == 1) {
+        return (const char*)memchr(hay, (int)first, hlen);
+    }
+    const char* p = hay;
+    size_t rem = hlen - nlen + 1;
+    while (rem > 0) {
+        const char* hit = (const char*)memchr(p, (int)first, rem);
+        if (!hit) return NULL;
+        if (memcmp(hit + 1, needle + 1, nlen - 1) == 0) {
+            return hit;
         }
+        size_t adv = (size_t)(hit - p) + 1;
+        p += adv;
+        rem -= adv;
     }
     return NULL;
 }
@@ -140,8 +149,23 @@ static DadoVal dado_txt_join(DadoVal items, DadoVal sep) {
     }
     const DadoList* l = dado_as_list(items);
     const DadoStr* ss = dado_as_str(sep);
+    if (l->len == 0u) {
+        dado_release(items); dado_release(sep);
+        return dado_val_str_static(dado_str_empty());
+    }
+    size_t total = 0;
+    if (l->len > 1u && ss->len > 0u) {
+        total = dado_checked_mul_sz((size_t)(l->len - 1u), (size_t)ss->len);
+    }
+    for (uint32_t i = 0; i < l->len; i++) {
+        const DadoVal* el = &l->items[i];
+        if (dado_val_is_strlike(el)) {
+            total = dado_checked_add_sz(total, (size_t)dado_as_str(*el)->len);
+        }
+    }
     DadoBuf b;
     dado_buf_init(&b);
+    if (total > 0u) dado_buf_reserve(&b, total);
     for (uint32_t i = 0; i < l->len; i++) {
         if (i > 0 && ss->len > 0) dado_buf_push_mem(&b, ss->data, ss->len);
         const DadoVal* el = &l->items[i];

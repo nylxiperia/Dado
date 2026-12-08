@@ -1,0 +1,3 @@
+[project]
+name = "bench"
+entry = "mod.dado"

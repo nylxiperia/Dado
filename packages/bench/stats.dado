@@ -1,0 +1,413 @@
+type TimingStats = { min_ms: int, median_ms: float, mean_ms: float, max_ms: int, jitter_pct: float }
+type CompareStatus = enum("faster"|"slower"|"same")
+type CompareMetrics = { baseline_ms: float, speedup_x: float, delta_pct: float, status: CompareStatus }
+
+type BenchResult = {
+  name: str,
+  category: str,
+  ok: bool,
+  skipped: bool,
+  error: str,
+  checksum: int,
+  compile_ms: int,
+  bin_bytes: int,
+  samples_ms: list<int>,
+  min_ms: int,
+  median_ms: float,
+  mean_ms: float,
+  max_ms: int,
+  jitter_pct: float,
+  vm_ok: bool,
+  vm_skipped: bool,
+  vm_error: str,
+  vm_checksum: int,
+  vm_samples_ms: list<int>,
+  vm_median_ms: float,
+  vm_speedup_x: float,
+  baseline_ms: float?,
+  speedup_x: float?,
+  delta_pct: float?,
+  status: CompareStatus?
+}
+
+fn round2(x: float) -> float {
+  let scaled = if x >= 0.0 {
+    (x * 100.0) + 0.5
+  } else {
+    (x * 100.0) - 0.5
+  }
+  let iv = int(scaled) !? 0
+  (float(iv) !? 0.0) / 100.0
+}
+
+fn abs_float(x: float) -> float {
+  if x < 0.0 {
+    0.0 - x
+  } else {
+    x
+  }
+}
+
+fn ln_pos(r: float) -> float {
+  let ln2 = 0.6931471805599453
+  let mut m = r
+  let mut k = 0
+  while m > 1.4142135623730951 {
+    m = m * 0.5
+    k = k + 1
+  }
+  while m < 0.7071067811865476 {
+    m = m * 2.0
+    k = k - 1
+  }
+  let u = (m - 1.0) / (m + 1.0)
+  let u2 = u * u
+  let mut term = u
+  let mut sum = u
+  let mut i = 1
+  while i < 12 {
+    term = term * u2
+    let denom = float((2 * i) + 1) !? 1.0
+    sum = sum + (term / denom)
+    i = i + 1
+  }
+  (2.0 * sum) + ((float(k) !? 0.0) * ln2)
+}
+
+fn exp_real(y: float) -> float {
+  let ln2 = 0.6931471805599453
+  let scaled = y / ln2
+  let mut q = if scaled >= 0.0 {
+    int(scaled + 0.5) !? 0
+  } else {
+    int(scaled - 0.5) !? 0
+  }
+  if q > 1020 {
+    q = 1020
+  }
+  if q < -1020 {
+    q = -1020
+  }
+  let f = y - ((float(q) !? 0.0) * ln2)
+  let mut term = 1.0
+  let mut sum = 1.0
+  let mut i = 1
+  while i <= 16 {
+    term = (term * f) / (float(i) !? 1.0)
+    sum = sum + term
+    i = i + 1
+  }
+  let mut res = sum
+  if q > 0 {
+    let mut p = 0
+    while p < q {
+      res = res * 2.0
+      p = p + 1
+    }
+  } else {
+    let mut p = 0
+    let neg_q = 0 - q
+    while p < neg_q {
+      res = res * 0.5
+      p = p + 1
+    }
+  }
+  res
+}
+
+fn geomean_speedup(ratios: list<float>) -> float? {
+  if ratios.len == 0 {
+    ret none
+  }
+  let mut log_sum = 0.0
+  let mut count = 0
+  for r in ratios {
+    if r > 0.0 {
+      log_sum = log_sum + ln_pos(r)
+      count = count + 1
+    }
+  }
+  if count == 0 {
+    ret none
+  }
+  let mean_log = log_sum / (float(count) !? 1.0)
+  round2(exp_real(mean_log))
+}
+
+fn compute_stats(samples: list<int>) -> TimingStats {
+  let n = samples.len
+  if n == 0 {
+    ret { min_ms: 0, median_ms: 0.0, mean_ms: 0.0, max_ms: 0, jitter_pct: 0.0 }
+  }
+  let sorted = samples |> sort_by(by: x => x)
+  let min_v = sorted[0]
+  let max_v = sorted[n - 1]
+  let mut total = 0
+  for s in sorted {
+    total = total + s
+  }
+  let mean_v = round2((float(total) !? 0.0) / (float(n) !? 1.0))
+  let med_raw = if (n % 2) == 1 {
+    float(sorted[n / 2]) !? 0.0
+  } else {
+    let a = float(sorted[(n / 2) - 1]) !? 0.0
+    let b = float(sorted[n / 2]) !? 0.0
+    (a + b) / 2.0
+  }
+  let med_v = round2(med_raw)
+  let jitter_v = if med_v > 0.0 {
+    round2(((float(max_v - min_v) !? 0.0) / med_v) * 100.0)
+  } else {
+    0.0
+  }
+  { min_ms: min_v, median_ms: med_v, mean_ms: mean_v, max_ms: max_v, jitter_pct: jitter_v }
+}
+
+fn compare_timing(current_ms: float, baseline_ms: float) -> CompareMetrics {
+  let sp = if (current_ms > 0.0) && (baseline_ms > 0.0) {
+    round2(baseline_ms / current_ms)
+  } else {
+    1.0
+  }
+  let delta = if baseline_ms > 0.0 {
+    round2(((current_ms - baseline_ms) / baseline_ms) * 100.0)
+  } else {
+    0.0
+  }
+  let st: CompareStatus = if abs_float(delta) < 3.0 {
+    "same"
+  } else {
+    if delta < 0.0 {
+      "faster"
+    } else {
+      "slower"
+    }
+  }
+  { baseline_ms: round2(baseline_ms), speedup_x: sp, delta_pct: delta, status: st }
+}
+
+fn parse_baseline_medians(json_text: str) -> map<str, float>! {
+  let trimmed = txt.trim(json_text)
+  if trimmed.len == 0 {
+    ret err("EMPTY_BASELINE", "baseline JSON file is empty")
+  }
+  let parsed = data.from_json<map<str, any>>(text: trimmed)?
+  let direct_list = parsed["benchmarks"]
+  let raw_list = match direct_list {
+    some(v) => v,
+    none => {
+      let out_obj = parsed["out"]
+      match out_obj {
+        some(o) => o["benchmarks"],
+        none => none
+      }
+    }
+  }
+  let mut out: map<str, float> = {}
+  match raw_list {
+    none => {
+      ret err("BAD_BASELINE", "baseline JSON missing 'benchmarks' array")
+    },
+    some(items) => {
+      for item in items {
+        let bname = str(item["name"] ?? "")
+        if bname.len == 0 {
+          continue
+        }
+        let ok_flag = item["ok"] == true
+        let skip_flag = item["skipped"] == true
+        if ok_flag && !skip_flag {
+          let med_val = float(item["median_ms"] ?? 0.0) !? 0.0
+          if med_val > 0.0 {
+            out[bname] = med_val
+          }
+        }
+      }
+    }
+  }
+  ok(out)
+}
+
+fn pad_right(s: str, width: int) -> str {
+  let mut res = s
+  while res.len < width {
+    res = res + " "
+  }
+  res
+}
+
+fn pad_left(s: str, width: int) -> str {
+  let mut res = s
+  while res.len < width {
+    res = " " + res
+  }
+  res
+}
+
+fn fmt_fixed2(x: float) -> str {
+  let neg = x < 0.0
+  let ax = abs_float(x)
+  let scaled = int((ax * 100.0) + 0.5) !? 0
+  let whole = scaled / 100
+  let frac = scaled % 100
+  let frac_s = if frac < 10 {
+    f"0{frac}"
+  } else {
+    str(frac)
+  }
+  if neg && (scaled > 0) {
+    f"-{whole}.{frac_s}"
+  } else {
+    f"{whole}.{frac_s}"
+  }
+}
+
+fn fmt_signed_pct(x: float) -> str {
+  let body = fmt_fixed2(x)
+  if x > 0.0 {
+    f"+{body}%"
+  } else {
+    f"{body}%"
+  }
+}
+
+fn fmt_kb(byte_len: int) -> str {
+  if byte_len <= 0 {
+    ret "-"
+  }
+  let kb = (float(byte_len) !? 0.0) / 1024.0
+  fmt_fixed2(kb)
+}
+
+fn format_summary_table(results: list<BenchResult>, engine: str, has_compare: bool, geomean_x: float?, total_cur_ms: float, total_cur_matched_ms: float, total_base_ms: float?) -> str {
+  let mut lines: list<str> = []
+  let show_vm = (engine == "vm") || (engine == "both")
+  let mut hdr = pad_right(s: "Benchmark", width: 22) + " " + pad_left(s: "Med(ms)", width: 9) + " " + pad_left(s: "Min", width: 6) + " " + pad_left(s: "Max", width: 6) + " " + pad_left(s: "Jitter", width: 8) + " " + pad_left(s: "Build", width: 8) + " " + pad_left(s: "Bin(KB)", width: 9)
+  if show_vm {
+    hdr = hdr + " " + pad_left(s: "VM(ms)", width: 9) + " " + pad_left(s: "Nat/VM", width: 8)
+  }
+  if has_compare {
+    hdr = hdr + " " + pad_left(s: "Base(ms)", width: 9) + " " + pad_left(s: "Speedup", width: 8) + " " + pad_left(s: "Delta", width: 9) + " " + pad_right(s: "Verdict", width: 8)
+  }
+  hdr = hdr + " " + pad_left(s: "Checksum", width: 11) + " " + "State"
+  lines.push(hdr)
+  let mut sep = ""
+  let mut si = 0
+  while si < hdr.len {
+    sep = sep + "-"
+    si = si + 1
+  }
+  lines.push(sep)
+  for r in results {
+    let med_s = if r.skipped || !r.ok {
+      "-"
+    } else {
+      fmt_fixed2(r.median_ms)
+    }
+    let min_s = if r.skipped || !r.ok {
+      "-"
+    } else {
+      str(r.min_ms)
+    }
+    let max_s = if r.skipped || !r.ok {
+      "-"
+    } else {
+      str(r.max_ms)
+    }
+    let jit_s = if r.skipped || !r.ok {
+      "-"
+    } else {
+      f"{fmt_fixed2(r.jitter_pct)}%"
+    }
+    let bld_s = if r.compile_ms > 0 {
+      f"{r.compile_ms}ms"
+    } else {
+      "-"
+    }
+    let bin_s = fmt_kb(r.bin_bytes)
+    let mut row = pad_right(s: r.name, width: 22) + " " + pad_left(s: med_s, width: 9) + " " + pad_left(s: min_s, width: 6) + " " + pad_left(s: max_s, width: 6) + " " + pad_left(s: jit_s, width: 8) + " " + pad_left(s: bld_s, width: 8) + " " + pad_left(s: bin_s, width: 9)
+    if show_vm {
+      let vm_s = if r.vm_skipped {
+        "skip"
+      } else {
+        if r.vm_ok {
+          fmt_fixed2(r.vm_median_ms)
+        } else {
+          "ERR"
+        }
+      }
+      let sp_s = if r.vm_ok && r.ok && !r.skipped && (r.vm_speedup_x > 0.0) {
+        f"{fmt_fixed2(r.vm_speedup_x)}x"
+      } else {
+        "-"
+      }
+      row = row + " " + pad_left(s: vm_s, width: 9) + " " + pad_left(s: sp_s, width: 8)
+    }
+    if has_compare {
+      let base_s = match r.baseline_ms {
+        some(b) => fmt_fixed2(b),
+        none => "-"
+      }
+      let spx_s = match r.speedup_x {
+        some(sx) => f"{fmt_fixed2(sx)}x",
+        none => "-"
+      }
+      let dlt_s = match r.delta_pct {
+        some(dp) => fmt_signed_pct(dp),
+        none => "-"
+      }
+      let verd_s = match r.status {
+        some(st) => str(st),
+        none => "-"
+      }
+      row = row + " " + pad_left(s: base_s, width: 9) + " " + pad_left(s: spx_s, width: 8) + " " + pad_left(s: dlt_s, width: 9) + " " + pad_right(s: verd_s, width: 8)
+    }
+    let chk_s = if r.ok && !r.skipped {
+      str(r.checksum)
+    } else {
+      if r.vm_ok && !r.vm_skipped {
+        str(r.vm_checksum)
+      } else {
+        "-"
+      }
+    }
+    let state_s = if !r.ok && !r.skipped {
+      f"FAIL({r.error})"
+    } else {
+      if show_vm && !r.vm_ok && !r.vm_skipped {
+        f"VM_FAIL({r.vm_error})"
+      } else {
+        if r.skipped && r.vm_skipped {
+          "SKIP"
+        } else {
+          "OK"
+        }
+      }
+    }
+    row = row + " " + pad_left(s: chk_s, width: 11) + " " + state_s
+    lines.push(row)
+  }
+  lines.push(sep)
+  let mut footer = f"Total median: {fmt_fixed2(total_cur_ms)} ms"
+  if has_compare {
+    match total_base_ms {
+      some(tb) => {
+        if (total_cur_matched_ms > 0.0) && (tb > 0.0) {
+          let tot_x = round2(tb / total_cur_matched_ms)
+          footer = footer + f" | Baseline total: {fmt_fixed2(tb)} ms ({fmt_fixed2(tot_x)}x)"
+        } else {
+          footer = footer + f" | Baseline total: {fmt_fixed2(tb)} ms"
+        }
+      },
+      none => {}
+    }
+    match geomean_x {
+      some(gx) => {
+        footer = footer + f" | Geomean speedup: {fmt_fixed2(gx)}x"
+      },
+      none => {}
+    }
+  }
+  lines.push(footer)
+  txt.join(items: lines, sep: "\n")
+}

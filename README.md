@@ -16,9 +16,12 @@
 
 **Dado** (`.dado`, CLI `dado`) is designed for reliable AI-Agent and human-in-the-loop software construction: hard capability isolation (`cell` / `wire` / `cap`), **colorless algebraic effects (`effect` / `fn ... with ...` / `handle { ... } with { ... }`) with one-shot delimited continuations**, **controlled host FFI (`@extern`) & linear opaque resource handles (`handle<Tag>`)**, **lightweight parametric generics (`type / fn <T>`) with hybrid C99 codegen**, static type & ADT exhaustiveness checking, copy-on-write local mutability, **zero-copy `bytes` views with Perceus (`rc == 1`) in-place mutation**, **64-bit bitwise operators (`& | ^ << >> ~`) & `0x`/`0b` integer literals**, an **8-pack / 64-op** minimal runtime, a built-in headless Agent IDE (`map` / `def` / `refs` / `inspect` / `trace` / `refactor`), precompiled-AST single-file bundling, a self-hosted C99 AOT native compiler (`dado build --native`), and an embedded native C99 self-hosted frontend (`v0.14.0`).
 
-See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLMS.md) for the single-page ultra-dense LLM/Agent cheat sheet, and the official zero-core-bloat pure-Dado packages under `packages/`: [packages/http](packages/http/mod.dado) (`@http` + [examples/http_fetch](examples/http_fetch/main.dado)), [packages/fuzz](packages/fuzz/mod.dado) (`@fuzz`), [packages/gate](packages/gate/mod.dado) (`@gate`), and [packages/lens](packages/lens/mod.dado) (`@lens`).
+See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLMS.md) for the single-page ultra-dense LLM/Agent cheat sheet, and the 5 official zero-core-bloat pure-Dado packages under `packages/`: [packages/http](packages/http/mod.dado) (`@http` + [examples/http_fetch](examples/http_fetch/main.dado)), [packages/fuzz](packages/fuzz/mod.dado) (`@fuzz`), [packages/gate](packages/gate/mod.dado) (`@gate`), [packages/lens](packages/lens/mod.dado) (`@lens`), and [packages/bench](packages/bench/mod.dado) (`@bench`).
 
-## Highlights (`v0.14.0` — 4-Step General-Purpose Frontier Complete)
+## Highlights (`v0.15.0-perf-bench` — Native AOT Performance & Official `@bench` Suite)
+
+- **Native C99 AOT & Runtime Performance (`2.62×` Geomean Speedup across 9 Workloads)**: Bounded Fiber pool for algebraic effects (`8.33×` on `effects_fiber`), monomorphic Record inline caches (`_ic` get/set/mut) + O(1) empty-target spread + zero-rehash clone + slab-pooled hash buckets (`2.22×` on `record_field`, `3.50×` on `list_map_cow`), independent scalar-slot SROA & local non-escaping `int64_t` register promotion (`22.67×` on `bytes_bitwise`), 256-byte stack-inline `DadoBuf` (`1.40×` on `string_scan`), and automatic Clang PCH (`-include-pch`) caching + on-demand `DADO_ENABLE_EXTERN` (`1.13×` on `macro_selfhost_build` with warm-PCH compile times ~550–850 ms).
+- **Official Pure-Dado `@bench` Package (`packages/bench/mod.dado`)**: Self-contained 8-micro + 1-macro benchmark harness (`arith_fib`, `bytes_bitwise`, `generics_poly`, `record_field`, `list_map_cow`, `string_scan`, `extern_handle`, `effects_fiber`, `macro_selfhost_build`) with deterministic checksum validation, VM-vs-Native comparison, JSON baseline diffing, and log-space geometric mean speedup reporting.
 
 - **Colorless Algebraic Effects (`effect` / `with` / `handle`)**: Completes the 4-step general-purpose frontier (`bytes` + 64-bit bitwise -> lightweight generics -> `@extern`/`handle<Tag>` -> algebraic effects) with zero new hard keywords (`effect`, `handle`, `with` are contextual). Declare effects via `effect Log { emit(msg: str) -> any }`, annotate effectful functions with `fn f(...) -> R with Log`, invoke ops with ordinary call/pipe syntax (no `async`/`await` coloring), and intercept via `handle { ... } with { Log.emit(msg, resume) => ... }`. Supports full one-shot delimited continuations (tail, around, abort, nested multi-effect forwarding, and direct clause mutation of outer same-frame `let mut`), deterministic RAII cleanup on early abort (Win32 Fibers + POSIX `<ucontext.h>` in native C99 AOT; stack-slice capture/relocation in the Rust VM), strict `EFF001`/`EFF002`/`EFF003` hard-fault guards (no double resume, no expired/suspended-owner resume, no escaping `cell`/`wire`/HOF/JSON boundaries), and complete `dado fix` / `map` / `def` / `refs` / `inspect` / `refactor rename` IDE support.
 - **Controlled Host Bridge (`@extern`) & Opaque Linear Resource Handles (`handle<Tag>`)**: Zero new hard keywords — bind native C99 host libraries via `@extern(abi: "c", symbol: "...", cap: "...") fn name(...) -> R` with `[extern]` (`c_sources`, `include_dirs`, `link_libs`) in `dado.toml` and the embedded `"dado_extern.h"` ABI. Enforces strict capability isolation (`CAP001`/`ISO002`/`ISO003`), reserved-symbol & arity validation (`EXT003`), runtime return-type & `handle<Tag>` contract verification (`EXT004`), deterministic Perceus RC destructors + idempotent close with use-after-close protection (`EXT002`), arbitrary-depth boundary/serialization confinement (`ISO005`, incl. closure captures & `err(...)` payloads), and zero-compile offline testing via `dado test --mock-cap`.
@@ -68,6 +71,7 @@ Zero-core-bloat packages built purely in Dado (directly runnable or compilable t
 | `@fuzz` | [packages/fuzz/mod.dado](packages/fuzz/mod.dado) | Automated 3-oracle compiler fuzzer (VM-vs-Native + `-DDADO_RT_DEBUG_ALLOC` diff, `dado fix` idempotency roundtrip, malformed-input `check`/`map` no-hang mutation) + reusable `xorshift64` / `Gen<T>` property generator ([rng.dado](packages/fuzz/rng.dado)) |
 | `@gate` | [packages/gate/mod.dado](packages/gate/mod.dado) | One-click 6-step release verification pipeline (`cargo_deps_clean`, `cargo_check_strict`, 2-round `bootstrap_zero_drift`, `cargo_test_workspace`, `spec_mirror_sync`, and `privacy_scan` incl. decompressed `.gz` snapshots) |
 | `@lens` | [packages/lens/mod.dado](packages/lens/mod.dado) | Agent-first multi-language (`.dado`/`.rs`/`.c`/`.h`) symbol outline, exact symbol slice, word-boundary `refs`, and brace-balanced atomic `replace` (dry-run by default) + reusable zero-cap scanner ([scanner.dado](packages/lens/scanner.dado)) |
+| `@bench` | [packages/bench/mod.dado](packages/bench/mod.dado) | 9-workload native/VM benchmark suite (`8` micro + `1` selfhost macro build) with deterministic checksum checks, baseline comparison, and log-space geometric mean speedup |
 
 ## Quick Start
 
@@ -93,7 +97,22 @@ DADO_FRONTEND=vm ./target/release/dado check examples/digest/main.dado
 ./target/release/dado bootstrap
 ```
 
-## Verified Benchmarks & Quality Gates (`v0.14.0`, Windows x64, `clang -O2`)
+## Verified Benchmarks & Quality Gates (`v0.15.0-perf-bench`, Windows x64, `clang -O2`)
+
+### Native AOT Performance (`@bench` vs `v0.14.2` Baseline, `warmup=1`, `runs=5`)
+
+| Benchmark | `v0.14.2` Med | `v0.15.0` Med | Speedup | Delta | Key Optimization |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `bytes_bitwise` | 136.00 ms | **6.00 ms** | **22.67×** | -95.59% | Local non-escaping `int64_t` reg promotion & scalar-slot SROA |
+| `effects_fiber` | 100.00 ms | **12.00 ms** | **8.33×** | -88.00% | Bounded Fiber pool for algebraic effects |
+| `list_map_cow` | 91.00 ms | **26.00 ms** | **3.50×** | -71.43% | Slab hash buckets, zero-rehash clone & Perceus fast paths |
+| `record_field` | 109.00 ms | **49.00 ms** | **2.22×** | -55.05% | Monomorphic Record `_ic` & O(1) empty-target spread |
+| `generics_poly` | 111.00 ms | **64.00 ms** | **1.73×** | -42.34% | Scalar-slot SROA & hybrid unboxed numeric specialization |
+| `extern_handle` | 99.00 ms | **70.00 ms** | **1.41×** | -29.29% | On-demand `DADO_ENABLE_EXTERN` & runtime fast paths |
+| `string_scan` | 109.00 ms | **78.00 ms** | **1.40×** | -28.44% | 256B stack-inline `DadoBuf` |
+| `macro_selfhost_build` | 2,797.00 ms | **2,485.00 ms** | **1.13×** | -11.15% | Clang PCH (`-include-pch`) cache & embedded selfhost speedups |
+| `arith_fib` | 55.00 ms | **54.00 ms** | **1.02×** | -1.82% | Unboxed scalar baseline preserved |
+| **Summary (9/9 OK)** | **3,607.00 ms** | **2,844.00 ms** | **2.62× geomean** (`1.27×` total) | — | 100% checksum parity across all workloads |
 
 ### End-to-End CLI Speedup (Embedded Native Selfhost vs `DADO_FRONTEND=vm`)
 
