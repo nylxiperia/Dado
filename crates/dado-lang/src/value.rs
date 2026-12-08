@@ -1,9 +1,10 @@
-use crate::ast::{TypeDecl, TypeExpr};
+use crate::ast::{EnumVariant, TypeDecl, TypeExpr};
 use crate::diag::truncate_chars;
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value as JsonValue};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 #[derive(Debug, Clone)]
@@ -1075,20 +1076,128 @@ impl Serialize for Value {
     }
 }
 
+pub const MAX_TYPE_EXPAND_DEPTH: usize = 32;
+
+/// Substitute type variables (`TypeExpr::Named(n)`) with concrete type arguments according to `subst`.
+pub fn substitute_type_expr(ty: &TypeExpr, subst: &HashMap<String, TypeExpr>) -> TypeExpr {
+    if subst.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        TypeExpr::Named(n) => subst
+            .get(n)
+            .cloned()
+            .unwrap_or_else(|| TypeExpr::Named(n.clone())),
+        TypeExpr::App(name, args) => {
+            let new_args = args.iter().map(|a| substitute_type_expr(a, subst)).collect();
+            let new_name = match subst.get(name) {
+                Some(TypeExpr::Named(target)) => target.clone(),
+                _ => name.clone(),
+            };
+            TypeExpr::App(new_name, new_args)
+        }
+        TypeExpr::List(inner) => TypeExpr::List(Box::new(substitute_type_expr(inner, subst))),
+        TypeExpr::Map(k, v) => TypeExpr::Map(
+            Box::new(substitute_type_expr(k, subst)),
+            Box::new(substitute_type_expr(v, subst)),
+        ),
+        TypeExpr::Record(fs) => TypeExpr::Record(
+            fs.iter()
+                .map(|(k, v)| (k.clone(), substitute_type_expr(v, subst)))
+                .collect(),
+        ),
+        TypeExpr::Optional(inner) => {
+            TypeExpr::Optional(Box::new(substitute_type_expr(inner, subst)))
+        }
+        TypeExpr::Fallible(inner) => {
+            TypeExpr::Fallible(Box::new(substitute_type_expr(inner, subst)))
+        }
+        TypeExpr::TaggedEnum(vs) => TypeExpr::TaggedEnum(
+            vs.iter()
+                .map(|v| EnumVariant {
+                    name: v.name.clone(),
+                    payload: v.payload.as_ref().map(|p| substitute_type_expr(p, subst)),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Instantiate a generic type application `Name<arg1, arg2, ...>` using `types`.
+pub fn instantiate_type_app(
+    name: &str,
+    args: &[TypeExpr],
+    types: &BTreeMap<String, TypeDecl>,
+) -> Result<TypeExpr, String> {
+    let Some(td) = types.get(name) else {
+        return Err(format!(
+            "unknown type '{}'",
+            crate::loader::Program::short_sym_name(name)
+        ));
+    };
+    if td.type_params.len() != args.len() {
+        return Err(format!(
+            "type '{}' expects {} type argument(s), got {}",
+            crate::loader::Program::short_sym_name(name),
+            td.type_params.len(),
+            args.len()
+        ));
+    }
+    let mut subst = HashMap::with_capacity(td.type_params.len());
+    for (p, a) in td.type_params.iter().zip(args.iter()) {
+        subst.insert(p.clone(), a.clone());
+    }
+    Ok(substitute_type_expr(&td.ty, &subst))
+}
+
 pub fn resolve_type_alias<'a>(
     mut ty: &'a TypeExpr,
     types: &'a BTreeMap<String, TypeDecl>,
 ) -> &'a TypeExpr {
-    for _ in 0..32 {
+    for _ in 0..MAX_TYPE_EXPAND_DEPTH {
         if let TypeExpr::Named(n) = ty {
             if let Some(decl) = types.get(n) {
-                ty = &decl.ty;
-                continue;
+                if decl.type_params.is_empty() {
+                    ty = &decl.ty;
+                    continue;
+                }
             }
         }
         break;
     }
     ty
+}
+
+/// Resolve both plain aliases (`Named`) and generic instantiations (`App`) up to `MAX_TYPE_EXPAND_DEPTH`.
+/// Zero-allocation (`Cow::Borrowed`) when no generic `App` is expanded.
+pub fn resolve_type_cow<'a>(
+    ty: &'a TypeExpr,
+    types: &'a BTreeMap<String, TypeDecl>,
+) -> Cow<'a, TypeExpr> {
+    let mut cur: Cow<'a, TypeExpr> = Cow::Borrowed(ty);
+    for _ in 0..MAX_TYPE_EXPAND_DEPTH {
+        match cur.as_ref() {
+            TypeExpr::Named(n) => {
+                if let Some(decl) = types.get(n) {
+                    if decl.type_params.is_empty() {
+                        cur = Cow::Borrowed(&decl.ty);
+                        continue;
+                    }
+                }
+                break;
+            }
+            TypeExpr::App(name, args) => {
+                if let Ok(inst) = instantiate_type_app(name, args, types) {
+                    cur = Cow::Owned(inst);
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    cur
 }
 
 #[derive(Copy, Clone)]
@@ -1151,7 +1260,7 @@ pub fn validate_value(
     field_path: &str,
 ) -> Result<(), String> {
     let root = PathSegRef::Root(field_path);
-    validate_impl::<false>(val, ty, types, &root, None).map(|_| ())
+    validate_impl::<false>(val, ty, types, &root, None, 0).map(|_| ())
 }
 
 pub fn validate_and_coerce_value(
@@ -1161,49 +1270,77 @@ pub fn validate_and_coerce_value(
     field_path: &str,
 ) -> Result<Value, String> {
     let root = PathSegRef::Root(field_path);
-    match validate_impl::<true>(&val, ty, types, &root, None)? {
+    match validate_impl::<true>(&val, ty, types, &root, None, 0)? {
         Some(coerced) => Ok(coerced),
         None => Ok(val),
     }
 }
 
-fn validate_impl<'a, const COERCE: bool>(
+fn validate_impl<const COERCE: bool>(
     val: &Value,
-    ty: &'a TypeExpr,
-    types: &'a BTreeMap<String, TypeDecl>,
+    ty: &TypeExpr,
+    types: &BTreeMap<String, TypeDecl>,
     path: &PathSegRef<'_>,
-    visiting: Option<&TypeVisit<'a>>,
+    visiting: Option<&TypeVisit<'_>>,
+    expand_depth: usize,
 ) -> Result<Option<Value>, String> {
     match ty {
         TypeExpr::Any => Ok(None),
         TypeExpr::Named(n) => {
+            if expand_depth >= MAX_TYPE_EXPAND_DEPTH {
+                return Err(format!(
+                    "{}: type expansion depth exceeded for '{}' (possible infinite type expansion)",
+                    path.format_path(),
+                    crate::loader::Program::short_sym_name(n)
+                ));
+            }
             if visiting.is_some_and(|v| v.contains(n.as_str())) {
                 return Err(format!("{}: cyclic type definition '{}'", path.format_path(), n));
             }
             if let Some(decl) = types.get(n) {
+                if !decl.type_params.is_empty() {
+                    return Err(format!(
+                        "{}: generic type '{}' requires {} type argument(s)",
+                        path.format_path(),
+                        crate::loader::Program::short_sym_name(n),
+                        decl.type_params.len()
+                    ));
+                }
                 let next_vis = TypeVisit {
                     name: n.as_str(),
                     prev: visiting,
                 };
-                validate_impl::<COERCE>(val, &decl.ty, types, path, Some(&next_vis))
+                validate_impl::<COERCE>(val, &decl.ty, types, path, Some(&next_vis), expand_depth + 1)
             } else {
                 Err(format!("{}: unknown type '{}'", path.format_path(), n))
             }
+        }
+        TypeExpr::App(name, args) => {
+            if expand_depth >= MAX_TYPE_EXPAND_DEPTH {
+                return Err(format!(
+                    "{}: type expansion depth exceeded for '{}' (possible infinite type expansion)",
+                    path.format_path(),
+                    crate::loader::Program::short_sym_name(name)
+                ));
+            }
+            let instantiated = instantiate_type_app(name, args, types)
+                .map_err(|e| format!("{}: {}", path.format_path(), e))?;
+            validate_impl::<COERCE>(val, &instantiated, types, path, None, expand_depth + 1)
         }
         TypeExpr::Optional(inner) => {
             if matches!(val, Value::None) {
                 Ok(None)
             } else {
-                validate_impl::<COERCE>(val, inner, types, path, visiting)
+                validate_impl::<COERCE>(val, inner, types, path, visiting, expand_depth)
             }
         }
         TypeExpr::Fallible(inner) => match val {
-            Value::Ok(v) => match validate_impl::<COERCE>(v, inner, types, path, None)? {
+            Value::Ok(v) => match validate_impl::<COERCE>(v, inner, types, path, None, 0)? {
                 Some(new_v) if COERCE => Ok(Some(Value::Ok(Box::new(new_v)))),
                 _ => Ok(None),
             },
             Value::Err(_) => Ok(None),
-            other => validate_impl::<COERCE>(other, inner, types, path, visiting),
+            other => validate_impl::<COERCE>(other, inner, types, path, visiting, expand_depth),
         },
         TypeExpr::Int(range) => match val {
             Value::Int(v) => {
@@ -1296,7 +1433,7 @@ fn validate_impl<'a, const COERCE: bool>(
                     match (&vspec.payload, &vd.payload) {
                         (Some(pty), Some(pval)) => {
                             let seg = PathSegRef::Field(path, vspec.name.as_str());
-                            match validate_impl::<COERCE>(pval, pty, types, &seg, None)? {
+                            match validate_impl::<COERCE>(pval, pty, types, &seg, None, 0)? {
                                 Some(new_p) if COERCE => {
                                     Ok(Some(Value::variant(vd.tag.clone(), Some(new_p))))
                                 }
@@ -1355,7 +1492,7 @@ fn validate_impl<'a, const COERCE: bool>(
                 if let Some(vspec) = variants.iter().find(|v| v.name == k.as_ref()) {
                     if let Some(pty) = &vspec.payload {
                         let seg = PathSegRef::Field(path, vspec.name.as_str());
-                        let coerced = validate_impl::<COERCE>(pval, pty, types, &seg, None)?;
+                        let coerced = validate_impl::<COERCE>(pval, pty, types, &seg, None, 0)?;
                         if COERCE {
                             let new_p = coerced.unwrap_or_else(|| pval.clone());
                             Ok(Some(Value::variant(k.clone(), Some(new_p))))
@@ -1390,29 +1527,73 @@ fn validate_impl<'a, const COERCE: bool>(
                 if xs.is_empty() || matches!(inner.as_ref(), TypeExpr::Any) {
                     return Ok(None);
                 }
-                // Hoist type-alias resolution once per list instead of re-looking up BTreeMap per element.
-                let mut cur_ty = inner.as_ref();
-                let mut seen_names: Vec<&str> = Vec::new();
-                while let TypeExpr::Named(n) = cur_ty {
-                    if seen_names.contains(&n.as_str()) {
-                        let seg0 = PathSegRef::Index(path, 0);
-                        return Err(format!("{}: cyclic type definition '{}'", seg0.format_path(), n));
-                    }
-                    seen_names.push(n.as_str());
-                    if let Some(decl) = types.get(n) {
-                        cur_ty = &decl.ty;
-                    } else {
-                        let seg0 = PathSegRef::Index(path, 0);
-                        return Err(format!("{}: unknown type '{}'", seg0.format_path(), n));
+                // Hoist type-alias / generic instantiation once per list instead of per element.
+                let mut cur_ty: Cow<'_, TypeExpr> = Cow::Borrowed(inner.as_ref());
+                let mut seen_names: Vec<String> = Vec::new();
+                let mut list_expand_depth = 0usize;
+                loop {
+                    match cur_ty.as_ref() {
+                        TypeExpr::Named(n) => {
+                            if list_expand_depth >= MAX_TYPE_EXPAND_DEPTH {
+                                let seg0 = PathSegRef::Index(path, 0);
+                                return Err(format!(
+                                    "{}: type expansion depth exceeded for '{}' (possible infinite type expansion)",
+                                    seg0.format_path(),
+                                    crate::loader::Program::short_sym_name(n)
+                                ));
+                            }
+                            if seen_names.iter().any(|s| s == n) {
+                                let seg0 = PathSegRef::Index(path, 0);
+                                return Err(format!(
+                                    "{}: cyclic type definition '{}'",
+                                    seg0.format_path(),
+                                    n
+                                ));
+                            }
+                            seen_names.push(n.clone());
+                            if let Some(decl) = types.get(n) {
+                                if !decl.type_params.is_empty() {
+                                    let seg0 = PathSegRef::Index(path, 0);
+                                    return Err(format!(
+                                        "{}: generic type '{}' requires {} type argument(s)",
+                                        seg0.format_path(),
+                                        crate::loader::Program::short_sym_name(n),
+                                        decl.type_params.len()
+                                    ));
+                                }
+                                cur_ty = Cow::Borrowed(&decl.ty);
+                                list_expand_depth += 1;
+                            } else {
+                                let seg0 = PathSegRef::Index(path, 0);
+                                return Err(format!("{}: unknown type '{}'", seg0.format_path(), n));
+                            }
+                        }
+                        TypeExpr::App(name, args) => {
+                            if list_expand_depth >= MAX_TYPE_EXPAND_DEPTH {
+                                let seg0 = PathSegRef::Index(path, 0);
+                                return Err(format!(
+                                    "{}: type expansion depth exceeded for '{}' (possible infinite type expansion)",
+                                    seg0.format_path(),
+                                    crate::loader::Program::short_sym_name(name)
+                                ));
+                            }
+                            let inst = instantiate_type_app(name, args, types).map_err(|e| {
+                                let seg0 = PathSegRef::Index(path, 0);
+                                format!("{}: {}", seg0.format_path(), e)
+                            })?;
+                            cur_ty = Cow::Owned(inst);
+                            list_expand_depth += 1;
+                        }
+                        _ => break,
                     }
                 }
-                if matches!(cur_ty, TypeExpr::Any) {
+                if matches!(cur_ty.as_ref(), TypeExpr::Any) {
                     return Ok(None);
                 }
 
                 // Fast path for homogeneous lists of shaped/inline records (e.g., 78k lexer Tokens):
                 // cache field-name -> slot index mapping keyed by shared `Rc<[Rc<str>]>` shape identity.
-                if let TypeExpr::Record(fields) = cur_ty {
+                if let TypeExpr::Record(fields) = cur_ty.as_ref() {
                     let mut cached_keys: Option<Rc<[Rc<str>]>> = None;
                     let mut cached_plan: Vec<Option<usize>> = Vec::new();
                     let mut out: Option<Vec<Value>> = None;
@@ -1470,7 +1651,7 @@ fn validate_impl<'a, const COERCE: bool>(
                                     )?
                                 }
                                 RecordMap::Map(_) => {
-                                    validate_impl::<COERCE>(x, cur_ty, types, &seg, None)?
+                                    validate_impl::<COERCE>(x, cur_ty.as_ref(), types, &seg, None, 0)?
                                 }
                             },
                             _ => {
@@ -1500,7 +1681,7 @@ fn validate_impl<'a, const COERCE: bool>(
                 let mut out: Option<Vec<Value>> = None;
                 for (i, x) in xs.iter().enumerate() {
                     let seg = PathSegRef::Index(path, i);
-                    let coerced = validate_impl::<COERCE>(x, cur_ty, types, &seg, None)?;
+                    let coerced = validate_impl::<COERCE>(x, cur_ty.as_ref(), types, &seg, None, 0)?;
                     if COERCE {
                         if let Some(new_x) = coerced {
                             let vec = out.get_or_insert_with(|| xs[..i].to_vec());
@@ -1530,7 +1711,7 @@ fn validate_impl<'a, const COERCE: bool>(
                 let mut out: Option<BTreeMap<Rc<str>, Value>> = None;
                 for (idx, (k, v)) in m.iter().enumerate() {
                     let seg = PathSegRef::Field(path, k.as_ref());
-                    let coerced = validate_impl::<COERCE>(v, v_ty, types, &seg, None)?;
+                    let coerced = validate_impl::<COERCE>(v, v_ty, types, &seg, None, 0)?;
                     if COERCE {
                         if let Some(new_v) = coerced {
                             let map = out.get_or_insert_with(|| {
@@ -1564,7 +1745,7 @@ fn validate_impl<'a, const COERCE: bool>(
                     match m.get(fname) {
                         Some(v) => {
                             let seg = PathSegRef::Field(path, fname.as_str());
-                            let coerced = validate_impl::<COERCE>(v, fty, types, &seg, None)?;
+                            let coerced = validate_impl::<COERCE>(v, fty, types, &seg, None, 0)?;
                             if COERCE {
                                 if let Some(new_v) = coerced {
                                     updates.push((fname.as_str(), new_v));
@@ -1572,7 +1753,7 @@ fn validate_impl<'a, const COERCE: bool>(
                             }
                         }
                         None => {
-                            if !matches!(resolve_type_alias(fty, types), TypeExpr::Optional(_)) {
+                            if !matches!(resolve_type_cow(fty, types).as_ref(), TypeExpr::Optional(_)) {
                                 return Err(format!(
                                     "{}: missing required field '{}'",
                                     path.format_path(),
@@ -1642,7 +1823,7 @@ fn validate_record_vals<const COERCE: bool>(
                     continue;
                 }
                 let seg = PathSegRef::Field(path, fname.as_str());
-                let coerced = validate_impl::<COERCE>(v, fty, types, &seg, None)?;
+                let coerced = validate_impl::<COERCE>(v, fty, types, &seg, None, 0)?;
                 if COERCE {
                     if let Some(new_v) = coerced {
                         updates.get_or_insert_with(Vec::new).push((fname.as_str(), new_v));
@@ -1650,7 +1831,7 @@ fn validate_record_vals<const COERCE: bool>(
                 }
             }
             None => {
-                if !matches!(resolve_type_alias(fty, types), TypeExpr::Optional(_)) {
+                if !matches!(resolve_type_cow(fty, types).as_ref(), TypeExpr::Optional(_)) {
                     return Err(format!(
                         "{}: missing required field '{}'",
                         path.format_path(),
@@ -1883,6 +2064,7 @@ mod tests {
             types: vec![],
             fns: vec![FnDecl {
                 name: "f".into(),
+                type_params: vec![],
                 params: vec![("b".into(), TypeExpr::Bytes)],
                 ret_ty: Some(TypeExpr::Int(None)),
                 body: Block { stmts: vec![], tail: Some(Box::new(expr)), span: sp },
@@ -1897,5 +2079,459 @@ mod tests {
         let (entry, decoded) = decode_bootstrap_bin(&blob).unwrap();
         assert_eq!(entry, "test.dado");
         assert_eq!(decoded["test.dado"].fns[0].params[0].1, TypeExpr::Bytes);
+    }
+
+    #[test]
+    fn test_ast_generics_serde_and_dadoast3_roundtrip() {
+        use crate::ast::{
+            CallArg, TypeDecl, effective_type_args, first_type_arg,
+        };
+        let sp = Span::default();
+
+        // TypeExpr::App JSON format and display_compact()
+        let app_ty = TypeExpr::App(
+            "M1::Pair".into(),
+            vec![
+                TypeExpr::Str(false),
+                TypeExpr::App("M2::Box".into(), vec![TypeExpr::Int(None)]),
+            ],
+        );
+        assert_eq!(app_ty.display_compact(), "Pair<str,Box<int>>");
+        let app_json = serde_json::to_string(&app_ty).unwrap();
+        assert_eq!(
+            app_json,
+            r#"{"App":["M1::Pair",[{"Str":false},{"App":["M2::Box",[{"Int":null}]]}]]}"#
+        );
+        let parsed_app: TypeExpr = serde_json::from_str(&app_json).unwrap();
+        assert_eq!(parsed_app, app_ty);
+
+        // Legacy JSON without `type_params` or `type_args` still deserializes cleanly
+        let legacy_td: TypeDecl = serde_json::from_str(r#"{"name":"Num","ty":{"Int":null}}"#).unwrap();
+        assert!(legacy_td.type_params.is_empty());
+        let legacy_call: ExprKind = serde_json::from_str(
+            r#"{"Call":{"callee":{"kind":{"Ident":"f"}},"type_arg":{"Int":null},"args":[]}}"#,
+        )
+        .unwrap();
+        match &legacy_call {
+            ExprKind::Call { type_arg, type_args, .. } => {
+                assert!(type_args.is_empty());
+                assert_eq!(effective_type_args(type_arg, type_args), vec![&TypeExpr::Int(None)]);
+                assert_eq!(first_type_arg(type_arg, type_args), Some(&TypeExpr::Int(None)));
+            }
+            _ => panic!("expected Call"),
+        }
+
+        // `type_args` takes precedence over legacy `type_arg`
+        let multi_args = vec![TypeExpr::Str(false), TypeExpr::Bytes];
+        assert_eq!(
+            effective_type_args(&Some(TypeExpr::Int(None)), &multi_args),
+            vec![&TypeExpr::Str(false), &TypeExpr::Bytes]
+        );
+        assert_eq!(
+            first_type_arg(&Some(TypeExpr::Int(None)), &multi_args),
+            Some(&TypeExpr::Str(false))
+        );
+
+        // Full DADOAST3 binary codec round-trip
+        let call_expr = Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr { kind: ExprKind::Ident("swap".into()), span: sp }),
+                type_arg: Some(TypeExpr::App("Box".into(), vec![TypeExpr::Int(None)])),
+                type_args: vec![TypeExpr::Int(None), TypeExpr::Str(false)],
+                args: vec![CallArg {
+                    name: Some("p".into()),
+                    value: Expr { kind: ExprKind::Ident("p".into()), span: sp },
+                    span: sp,
+                }],
+            },
+            span: sp,
+        };
+        let m = Module {
+            file: "gen.dado".into(),
+            uses: vec![],
+            types: vec![TypeDecl {
+                name: "Pair".into(),
+                type_params: vec!["A".into(), "B".into()],
+                ty: TypeExpr::Record(vec![
+                    ("first".into(), TypeExpr::Named("A".into())),
+                    ("second".into(), TypeExpr::Named("B".into())),
+                ]),
+                span: sp,
+            }],
+            fns: vec![FnDecl {
+                name: "swap".into(),
+                type_params: vec!["A".into(), "B".into()],
+                params: vec![(
+                    "p".into(),
+                    TypeExpr::App(
+                        "Pair".into(),
+                        vec![TypeExpr::Named("A".into()), TypeExpr::Named("B".into())],
+                    ),
+                )],
+                ret_ty: Some(TypeExpr::App(
+                    "Pair".into(),
+                    vec![TypeExpr::Named("B".into()), TypeExpr::Named("A".into())],
+                )),
+                body: Block { stmts: vec![], tail: Some(Box::new(call_expr)), span: sp },
+                span: sp,
+            }],
+            cells: vec![],
+            wires: vec![],
+        };
+        let mut mods = BTreeMap::new();
+        mods.insert("gen.dado".into(), m);
+        let blob = encode_bootstrap_bin("gen.dado", &mods);
+        assert_eq!(&blob[..8], b"DADOAST3");
+        let (entry, decoded) = decode_bootstrap_bin(&blob).unwrap();
+        assert_eq!(entry, "gen.dado");
+        let dm = &decoded["gen.dado"];
+        assert_eq!(dm.types[0].type_params, vec!["A", "B"]);
+        assert_eq!(dm.fns[0].type_params, vec!["A", "B"]);
+        assert_eq!(
+            dm.fns[0].params[0].1,
+            TypeExpr::App(
+                "Pair".into(),
+                vec![TypeExpr::Named("A".into()), TypeExpr::Named("B".into())],
+            )
+        );
+        match &dm.fns[0].body.tail.as_ref().unwrap().kind {
+            ExprKind::Call { type_arg, type_args, .. } => {
+                assert_eq!(
+                    type_arg,
+                    &Some(TypeExpr::App("Box".into(), vec![TypeExpr::Int(None)]))
+                );
+                assert_eq!(type_args, &vec![TypeExpr::Int(None), TypeExpr::Str(false)]);
+            }
+            other => panic!("expected Call, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_loader_generics_qualification_and_shadowing() {
+        use crate::ast::{CellDecl, FieldSpec, Stmt, TypeDecl, UseDecl};
+        use crate::loader::Program;
+        use std::path::PathBuf;
+
+        let sp = Span::default();
+        let lib_path = PathBuf::from("lib.dado");
+        let main_path = PathBuf::from("main.dado");
+
+        // `lib.dado` defines `type T = int` (same name as type param `T`!),
+        // `type Item = { id: str }`, `type Box<T> = { value: T, item: Item }`,
+        // and `fn wrap<T>(x: T, b: Box<T>, it: Item) -> Box<T>` with body containing
+        // `let tmp: Box<T> = ...` and a call with `type_arg` + `type_args`.
+        let lib_mod = Module {
+            file: "lib.dado".into(),
+            uses: vec![],
+            types: vec![
+                TypeDecl {
+                    name: "T".into(),
+                    type_params: vec![],
+                    ty: TypeExpr::Int(None),
+                    span: sp,
+                },
+                TypeDecl {
+                    name: "Item".into(),
+                    type_params: vec![],
+                    ty: TypeExpr::Record(vec![("id".into(), TypeExpr::Str(false))]),
+                    span: sp,
+                },
+                TypeDecl {
+                    name: "Box".into(),
+                    type_params: vec!["T".into()],
+                    ty: TypeExpr::Record(vec![
+                        ("value".into(), TypeExpr::Named("T".into())),
+                        ("item".into(), TypeExpr::Named("Item".into())),
+                    ]),
+                    span: sp,
+                },
+            ],
+            fns: vec![FnDecl {
+                name: "wrap".into(),
+                type_params: vec!["T".into()],
+                params: vec![
+                    ("x".into(), TypeExpr::Named("T".into())),
+                    ("b".into(), TypeExpr::App("Box".into(), vec![TypeExpr::Named("T".into())])),
+                    ("it".into(), TypeExpr::Named("Item".into())),
+                ],
+                ret_ty: Some(TypeExpr::App("Box".into(), vec![TypeExpr::Named("T".into())])),
+                body: Block {
+                    stmts: vec![Stmt::Let {
+                        name: "tmp".into(),
+                        mutable: false,
+                        ty: Some(TypeExpr::App("Box".into(), vec![TypeExpr::Named("T".into())])),
+                        value: Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Ident("helper".into()),
+                                    span: sp,
+                                }),
+                                type_arg: Some(TypeExpr::App(
+                                    "Box".into(),
+                                    vec![TypeExpr::Named("T".into())],
+                                )),
+                                type_args: vec![
+                                    TypeExpr::Named("T".into()),
+                                    TypeExpr::Named("Item".into()),
+                                ],
+                                args: vec![],
+                            },
+                            span: sp,
+                        },
+                        span: sp,
+                    }],
+                    tail: Some(Box::new(Expr { kind: ExprKind::Ident("tmp".into()), span: sp })),
+                    span: sp,
+                },
+                span: sp,
+            }],
+            cells: vec![],
+            wires: vec![],
+        };
+
+        let main_mod = Module {
+            file: "main.dado".into(),
+            uses: vec![UseDecl {
+                path: "./lib.dado".into(),
+                names: vec!["Box".into(), "Item".into(), "wrap".into()],
+                span: sp,
+            }],
+            types: vec![TypeDecl {
+                name: "ItemBox".into(),
+                type_params: vec![],
+                ty: TypeExpr::App("Box".into(), vec![TypeExpr::Named("Item".into())]),
+                span: sp,
+            }],
+            fns: vec![],
+            cells: vec![CellDecl {
+                name: "entry".into(),
+                caps: vec![],
+                inputs: vec![FieldSpec {
+                    name: "b".into(),
+                    ty: TypeExpr::App("Box".into(), vec![TypeExpr::Named("Item".into())]),
+                    default: None,
+                    span: sp,
+                }],
+                outputs: vec![],
+                run: Block { stmts: vec![], tail: None, span: sp },
+                span: sp,
+            }],
+            wires: vec![],
+        };
+
+        let mut mods = BTreeMap::new();
+        mods.insert(lib_path.clone(), lib_mod);
+        mods.insert(main_path.clone(), main_mod);
+
+        let prog = Program::from_modules(main_path.clone(), mods);
+        assert!(prog.diags.is_empty(), "unexpected diags: {:?}", prog.diags);
+
+        let lib_box_ck = Program::canon_key(&lib_path, "Box");
+        let lib_item_ck = Program::canon_key(&lib_path, "Item");
+        let lib_wrap_ck = Program::canon_key(&lib_path, "wrap");
+        let main_itembox_ck = Program::canon_key(&main_path, "ItemBox");
+        let main_entry_ck = Program::canon_key(&main_path, "entry");
+
+        // `Box<T>`: `T` MUST stay `Named("T")` (not `lib.dado::T`), while `Item` qualifies.
+        assert_eq!(
+            prog.canon_types[&lib_box_ck].ty,
+            TypeExpr::Record(vec![
+                ("value".into(), TypeExpr::Named("T".into())),
+                ("item".into(), TypeExpr::Named(lib_item_ck.clone())),
+            ])
+        );
+
+        // `wrap<T>`: params, ret_ty, Let.ty, Call.type_arg & Call.type_args preserve `T` and qualify `Box`/`Item`.
+        let wrap_fn = &prog.canon_fns[&lib_wrap_ck].1;
+        assert_eq!(wrap_fn.params[0].1, TypeExpr::Named("T".into()));
+        assert_eq!(
+            wrap_fn.params[1].1,
+            TypeExpr::App(lib_box_ck.clone(), vec![TypeExpr::Named("T".into())])
+        );
+        assert_eq!(wrap_fn.params[2].1, TypeExpr::Named(lib_item_ck.clone()));
+        assert_eq!(
+            wrap_fn.ret_ty,
+            Some(TypeExpr::App(lib_box_ck.clone(), vec![TypeExpr::Named("T".into())]))
+        );
+        match &wrap_fn.body.stmts[0] {
+            Stmt::Let { ty, value, .. } => {
+                assert_eq!(
+                    ty,
+                    &Some(TypeExpr::App(lib_box_ck.clone(), vec![TypeExpr::Named("T".into())]))
+                );
+                match &value.kind {
+                    ExprKind::Call { type_arg, type_args, .. } => {
+                        assert_eq!(
+                            type_arg,
+                            &Some(TypeExpr::App(
+                                lib_box_ck.clone(),
+                                vec![TypeExpr::Named("T".into())]
+                            ))
+                        );
+                        assert_eq!(
+                            type_args,
+                            &vec![
+                                TypeExpr::Named("T".into()),
+                                TypeExpr::Named(lib_item_ck.clone()),
+                            ]
+                        );
+                    }
+                    other => panic!("expected Call, got {:?}", other),
+                }
+            }
+            other => panic!("expected Let, got {:?}", other),
+        }
+
+        // `main.dado`: `ItemBox` and `entry` input qualify both `Box` and `Item` to `lib.dado`.
+        let expected_app = TypeExpr::App(lib_box_ck, vec![TypeExpr::Named(lib_item_ck)]);
+        assert_eq!(prog.canon_types[&main_itembox_ck].ty, expected_app);
+        assert_eq!(prog.canon_cells[&main_entry_ck].1.inputs[0].ty, expected_app);
+    }
+
+    #[test]
+    fn test_generic_type_instantiation_validation_coercion_and_depth_guard() {
+        use crate::ast::{EnumVariant, TypeDecl};
+        let sp = Span::default();
+
+        let mut types = BTreeMap::new();
+        // type Box<T> = { value: T }
+        types.insert(
+            "Box".into(),
+            TypeDecl {
+                name: "Box".into(),
+                type_params: vec!["T".into()],
+                ty: TypeExpr::Record(vec![("value".into(), TypeExpr::Named("T".into()))]),
+                span: sp,
+            },
+        );
+        // type Pair<A, B> = { first: A, second: B }
+        types.insert(
+            "Pair".into(),
+            TypeDecl {
+                name: "Pair".into(),
+                type_params: vec!["A".into(), "B".into()],
+                ty: TypeExpr::Record(vec![
+                    ("first".into(), TypeExpr::Named("A".into())),
+                    ("second".into(), TypeExpr::Named("B".into())),
+                ]),
+                span: sp,
+            },
+        );
+        // type Tree<T> = enum(Leaf(T) | Node({ left: Tree<T>, right: Tree<T> }) | Empty)
+        types.insert(
+            "Tree".into(),
+            TypeDecl {
+                name: "Tree".into(),
+                type_params: vec!["T".into()],
+                ty: TypeExpr::TaggedEnum(vec![
+                    EnumVariant { name: "Leaf".into(), payload: Some(TypeExpr::Named("T".into())) },
+                    EnumVariant {
+                        name: "Node".into(),
+                        payload: Some(TypeExpr::Record(vec![
+                            (
+                                "left".into(),
+                                TypeExpr::App("Tree".into(), vec![TypeExpr::Named("T".into())]),
+                            ),
+                            (
+                                "right".into(),
+                                TypeExpr::App("Tree".into(), vec![TypeExpr::Named("T".into())]),
+                            ),
+                        ])),
+                    },
+                    EnumVariant { name: "Empty".into(), payload: None },
+                ]),
+                span: sp,
+            },
+        );
+        // type Loop<T> = Loop<list<T>> (infinite non-consuming expansion)
+        types.insert(
+            "Loop".into(),
+            TypeDecl {
+                name: "Loop".into(),
+                type_params: vec!["T".into()],
+                ty: TypeExpr::App(
+                    "Loop".into(),
+                    vec![TypeExpr::List(Box::new(TypeExpr::Named("T".into())))],
+                ),
+                span: sp,
+            },
+        );
+
+        // 1. Box<int>
+        let box_int = TypeExpr::App("Box".into(), vec![TypeExpr::Int(None)]);
+        let ok_box = Value::record(BTreeMap::from([("value".into(), Value::Int(42))]));
+        assert!(validate_value(&ok_box, &box_int, &types, "b").is_ok());
+        let bad_box = Value::record(BTreeMap::from([("value".into(), Value::str("nope"))]));
+        assert!(validate_value(&bad_box, &box_int, &types, "b").is_err());
+
+        // 2. Pair<str, bytes> with Base64 coercion
+        let pair_sb = TypeExpr::App("Pair".into(), vec![TypeExpr::Str(false), TypeExpr::Bytes]);
+        let raw_pair = Value::record(BTreeMap::from([
+            ("first".into(), Value::str("hi")),
+            ("second".into(), Value::str("SGVsbG8=")),
+        ]));
+        assert!(validate_value(&raw_pair, &pair_sb, &types, "p").is_err());
+        let coerced_pair = validate_and_coerce_value(raw_pair, &pair_sb, &types, "p").unwrap();
+        let Value::Record(pm) = coerced_pair else { panic!("expected record") };
+        assert_eq!(pm.get("first").unwrap(), &Value::str("hi"));
+        assert_eq!(pm.get("second").unwrap().as_bytes().unwrap().as_slice(), b"Hello");
+
+        // 3. Nested Box<Pair<int, list<str>>>
+        let nested_ty = TypeExpr::App(
+            "Box".into(),
+            vec![TypeExpr::App(
+                "Pair".into(),
+                vec![TypeExpr::Int(None), TypeExpr::List(Box::new(TypeExpr::Str(false)))],
+            )],
+        );
+        let nested_val = Value::record(BTreeMap::from([(
+            "value".into(),
+            Value::record(BTreeMap::from([
+                ("first".into(), Value::Int(7)),
+                ("second".into(), Value::list(vec![Value::str("a"), Value::str("b")])),
+            ])),
+        )]));
+        assert!(validate_value(&nested_val, &nested_ty, &types, "n").is_ok());
+
+        // 4. Recursive Tree<int> JSON -> TaggedEnum Variant coercion
+        let tree_int = TypeExpr::App("Tree".into(), vec![TypeExpr::Int(None)]);
+        let raw_tree_json: JsonValue = serde_json::json!({
+            "Node": {
+                "left": { "Leaf": 1 },
+                "right": { "Node": { "left": { "Leaf": 2 }, "right": "Empty" } }
+            }
+        });
+        let raw_tree = Value::from_json(&raw_tree_json);
+        let coerced_tree =
+            validate_and_coerce_value(raw_tree, &tree_int, &types, "tree").unwrap();
+        assert_eq!(coerced_tree.to_json(), raw_tree_json);
+        assert!(validate_value(&coerced_tree, &tree_int, &types, "tree").is_ok());
+        // Wrong payload type inside recursive Tree<int> fails cleanly
+        let bad_tree_json: JsonValue = serde_json::json!({
+            "Node": { "left": { "Leaf": "not_int" }, "right": "Empty" }
+        });
+        assert!(
+            validate_and_coerce_value(Value::from_json(&bad_tree_json), &tree_int, &types, "tree")
+                .is_err()
+        );
+
+        // 5. Arity mismatch and unapplied generic type fail cleanly
+        let bad_arity = TypeExpr::App("Pair".into(), vec![TypeExpr::Int(None)]);
+        assert!(validate_value(&ok_box, &bad_arity, &types, "x").is_err());
+        assert!(validate_value(&ok_box, &TypeExpr::Named("Box".into()), &types, "x").is_err());
+
+        // 6. Infinite non-consuming generic expansion `type Loop<T> = Loop<list<T>>` hits depth guard
+        let loop_ty = TypeExpr::App("Loop".into(), vec![TypeExpr::Int(None)]);
+        let err = validate_value(&Value::Int(1), &loop_ty, &types, "loop").unwrap_err();
+        assert!(err.contains("depth exceeded"), "unexpected error: {}", err);
+        let list_loop_ty = TypeExpr::List(Box::new(loop_ty));
+        let list_err = validate_value(
+            &Value::list(vec![Value::Int(1)]),
+            &list_loop_ty,
+            &types,
+            "loops",
+        )
+        .unwrap_err();
+        assert!(list_err.contains("depth exceeded"), "unexpected error: {}", list_err);
     }
 }

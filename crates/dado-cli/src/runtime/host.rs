@@ -2125,4 +2125,164 @@ mod tests {
         .unwrap();
         assert_eq!(parsed["payload"].as_bytes().unwrap().as_slice(), b"Hello");
     }
+
+    #[test]
+    fn test_cli_synth_generics_schema_and_coercion() {
+        use dado_lang::ast::{EnumVariant, TypeDecl};
+        let sp = Span::default();
+        let mut types = BTreeMap::new();
+        types.insert(
+            "m.dado::Id".into(),
+            TypeDecl {
+                name: "Id".into(),
+                type_params: vec!["T".into()],
+                ty: TypeExpr::Named("T".into()),
+                span: sp,
+            },
+        );
+        types.insert(
+            "m.dado::Box".into(),
+            TypeDecl {
+                name: "Box".into(),
+                type_params: vec!["T".into()],
+                ty: TypeExpr::Record(vec![("value".into(), TypeExpr::Named("T".into()))]),
+                span: sp,
+            },
+        );
+        types.insert(
+            "m.dado::Tree".into(),
+            TypeDecl {
+                name: "Tree".into(),
+                type_params: vec!["T".into()],
+                ty: TypeExpr::TaggedEnum(vec![
+                    EnumVariant { name: "Leaf".into(), payload: Some(TypeExpr::Named("T".into())) },
+                    EnumVariant {
+                        name: "Node".into(),
+                        payload: Some(TypeExpr::Record(vec![
+                            (
+                                "left".into(),
+                                TypeExpr::App(
+                                    "m.dado::Tree".into(),
+                                    vec![TypeExpr::Named("T".into())],
+                                ),
+                            ),
+                            (
+                                "right".into(),
+                                TypeExpr::App(
+                                    "m.dado::Tree".into(),
+                                    vec![TypeExpr::Named("T".into())],
+                                ),
+                            ),
+                        ])),
+                    },
+                    EnumVariant { name: "Empty".into(), payload: None },
+                ]),
+                span: sp,
+            },
+        );
+        types.insert(
+            "m.dado::Loop".into(),
+            TypeDecl {
+                name: "Loop".into(),
+                type_params: vec!["T".into()],
+                ty: TypeExpr::App(
+                    "m.dado::Loop".into(),
+                    vec![TypeExpr::List(Box::new(TypeExpr::Named("T".into())))],
+                ),
+                span: sp,
+            },
+        );
+
+        let sig = EntrySignature {
+            name: "gen_tool".into(),
+            kind: "cell".into(),
+            inputs: vec![
+                FieldSpec {
+                    name: "n".into(),
+                    ty: TypeExpr::App("m.dado::Id".into(), vec![TypeExpr::Int(None)]),
+                    default: None,
+                    span: sp,
+                },
+                FieldSpec {
+                    name: "b".into(),
+                    ty: TypeExpr::App("m.dado::Box".into(), vec![TypeExpr::Bytes]),
+                    default: None,
+                    span: sp,
+                },
+                FieldSpec {
+                    name: "tree".into(),
+                    ty: TypeExpr::App("m.dado::Tree".into(), vec![TypeExpr::Int(None)]),
+                    default: None,
+                    span: sp,
+                },
+            ],
+            outputs: vec![FieldSpec {
+                name: "bad".into(),
+                ty: TypeExpr::App("m.dado::Loop".into(), vec![TypeExpr::Int(None)]),
+                default: None,
+                span: sp,
+            }],
+        };
+
+        let schema = synthesize_schema(&sig, &types);
+        assert_eq!(schema["input"]["properties"]["n"], serde_json::json!({"type": "integer"}));
+        assert_eq!(
+            schema["input"]["properties"]["b"],
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "value": { "type": "string", "contentEncoding": "base64" }
+                }
+            })
+        );
+        // Recursive generic ADT `Tree<int>` expands one level and emits `$ref: "Tree<int>"` for cycles
+        assert_eq!(
+            schema["input"]["properties"]["tree"],
+            serde_json::json!({
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": { "Leaf": { "type": "integer" } },
+                        "required": ["Leaf"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "Node": {
+                                "type": "object",
+                                "properties": {
+                                    "left": { "$ref": "Tree<int>" },
+                                    "right": { "$ref": "Tree<int>" }
+                                }
+                            }
+                        },
+                        "required": ["Node"],
+                        "additionalProperties": false
+                    },
+                    { "type": "string", "const": "Empty" }
+                ]
+            })
+        );
+        // Non-regular infinite `Loop<list<T>>` terminates safely via depth guard with `$ref`
+        assert!(schema["output"]["properties"]["bad"]["$ref"].as_str().is_some());
+
+        // CLI argument coercion for generic aliases (`Id<int>`, `Box<bytes>`, `Tree<int>`)
+        let parsed = parse_tool_args(
+            &[
+                "--n".into(),
+                "42".into(),
+                "--b".into(),
+                r#"{"value":"SGVsbG8="}"#.into(),
+                "--tree".into(),
+                "Empty".into(),
+            ],
+            &sig.inputs,
+            &types,
+        )
+        .unwrap();
+        assert_eq!(parsed["n"], Value::Int(42));
+        assert_eq!(parsed["b"].to_json(), serde_json::json!({"value": "SGVsbG8="}));
+        assert_eq!(parsed["tree"], Value::str("Empty"));
+    }
 }

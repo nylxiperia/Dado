@@ -1,6 +1,6 @@
 use dado_lang::ast::{FieldSpec, TypeDecl, TypeExpr};
 use dado_lang::loader::Program;
-use dado_lang::value::Value;
+use dado_lang::value::{MAX_TYPE_EXPAND_DEPTH, Value, instantiate_type_app, resolve_type_cow};
 use serde_json::{Map, Value as JsonValue};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -53,7 +53,9 @@ pub fn synthesize_schema(sig: &EntrySignature, types: &BTreeMap<String, TypeDecl
     for f in &sig.inputs {
         let mut seen = HashSet::new();
         in_props.insert(f.name.clone(), type_to_json_schema(&f.ty, types, &mut seen));
-        if f.default.is_none() && !matches!(resolve_alias(&f.ty, types), TypeExpr::Optional(_)) {
+        if f.default.is_none()
+            && !matches!(resolve_type_cow(&f.ty, types).as_ref(), TypeExpr::Optional(_))
+        {
             required.push(JsonValue::from(f.name.clone()));
         }
     }
@@ -70,28 +72,19 @@ pub fn synthesize_schema(sig: &EntrySignature, types: &BTreeMap<String, TypeDecl
     })
 }
 
-fn resolve_alias<'a>(ty: &'a TypeExpr, types: &'a BTreeMap<String, TypeDecl>) -> &'a TypeExpr {
-    let mut cur = ty;
-    let mut depth = 0;
-    while let TypeExpr::Named(n) = cur {
-        if depth > 16 {
-            break;
-        }
-        match types.get(n) {
-            Some(decl) => {
-                cur = &decl.ty;
-                depth += 1;
-            }
-            None => break,
-        }
-    }
-    cur
-}
-
 fn type_to_json_schema(
     ty: &TypeExpr,
     types: &BTreeMap<String, TypeDecl>,
     seen: &mut HashSet<String>,
+) -> JsonValue {
+    type_to_json_schema_inner(ty, types, seen, 0)
+}
+
+fn type_to_json_schema_inner(
+    ty: &TypeExpr,
+    types: &BTreeMap<String, TypeDecl>,
+    seen: &mut HashSet<String>,
+    expand_depth: usize,
 ) -> JsonValue {
     match ty {
         TypeExpr::Int(Some((lo, hi))) => serde_json::json!({"type":"integer","minimum":lo,"maximum":hi}),
@@ -109,7 +102,10 @@ fn type_to_json_schema(
                 .map(|v| match &v.payload {
                     Some(p) => {
                         let mut props = Map::new();
-                        props.insert(v.name.clone(), type_to_json_schema(p, types, seen));
+                        props.insert(
+                            v.name.clone(),
+                            type_to_json_schema_inner(p, types, seen, expand_depth),
+                        );
                         serde_json::json!({
                             "type": "object",
                             "properties": props,
@@ -122,25 +118,65 @@ fn type_to_json_schema(
                 .collect();
             serde_json::json!({"oneOf": one_of})
         }
-        TypeExpr::List(t) => serde_json::json!({"type":"array","items":type_to_json_schema(t, types, seen)}),
-        TypeExpr::Map(_, v) => serde_json::json!({"type":"object","additionalProperties":type_to_json_schema(v, types, seen)}),
+        TypeExpr::List(t) => serde_json::json!({
+            "type": "array",
+            "items": type_to_json_schema_inner(t, types, seen, expand_depth)
+        }),
+        TypeExpr::Map(_, v) => serde_json::json!({
+            "type": "object",
+            "additionalProperties": type_to_json_schema_inner(v, types, seen, expand_depth)
+        }),
         TypeExpr::Record(fs) => {
             let mut props = Map::new();
-            for (k, v) in fs { props.insert(k.clone(), type_to_json_schema(v, types, seen)); }
+            for (k, v) in fs {
+                props.insert(k.clone(), type_to_json_schema_inner(v, types, seen, expand_depth));
+            }
             serde_json::json!({"type":"object","properties":props})
         }
         TypeExpr::Named(n) => {
-            if seen.insert(n.clone()) {
+            if expand_depth < MAX_TYPE_EXPAND_DEPTH && seen.insert(n.clone()) {
                 if let Some(decl) = types.get(n) {
-                    let s = type_to_json_schema(&decl.ty, types, seen);
-                    seen.remove(n);
-                    return s;
+                    if decl.type_params.is_empty() {
+                        let s =
+                            type_to_json_schema_inner(&decl.ty, types, seen, expand_depth + 1);
+                        seen.remove(n);
+                        return s;
+                    }
                 }
                 seen.remove(n);
             }
             serde_json::json!({"$ref": Program::short_sym_name(n)})
         }
-        TypeExpr::Optional(t) | TypeExpr::Fallible(t) => type_to_json_schema(t, types, seen),
+        TypeExpr::App(name, args) => {
+            let args_canon = args
+                .iter()
+                .map(|a| a.display_canon())
+                .collect::<Vec<_>>()
+                .join(",");
+            let args_compact = args
+                .iter()
+                .map(|a| a.display_compact())
+                .collect::<Vec<_>>()
+                .join(",");
+            let canon_key = format!("{}<{}>", name, args_canon);
+            let short_ref = format!("{}<{}>", Program::short_sym_name(name), args_compact);
+            if expand_depth < MAX_TYPE_EXPAND_DEPTH
+                && ty.depth() <= 16
+                && canon_key.len() <= 512
+                && seen.insert(canon_key.clone())
+            {
+                if let Ok(inst) = instantiate_type_app(name, args, types) {
+                    let s = type_to_json_schema_inner(&inst, types, seen, expand_depth + 1);
+                    seen.remove(&canon_key);
+                    return s;
+                }
+                seen.remove(&canon_key);
+            }
+            serde_json::json!({"$ref": short_ref})
+        }
+        TypeExpr::Optional(t) | TypeExpr::Fallible(t) => {
+            type_to_json_schema_inner(t, types, seen, expand_depth)
+        }
     }
 }
 
@@ -163,7 +199,7 @@ pub fn parse_tool_args(
         } else {
             let k = body.to_string();
             if let Some(sp) = spec_by_name.get(k.as_str()) {
-                if matches!(resolve_alias(&sp.ty, types), TypeExpr::Bool)
+                if matches!(resolve_type_cow(&sp.ty, types).as_ref(), TypeExpr::Bool)
                     && (i + 1 >= raw_args.len() || raw_args[i + 1].starts_with("--"))
                 {
                     map.insert(k, Value::Bool(true));
@@ -183,14 +219,13 @@ pub fn parse_tool_args(
             return Err(format!("unknown input flag '--{}'; expected one of {:?}", key, known));
         };
 
-        let is_path_ty = matches!(
-            resolve_alias(&sp.ty, types),
-            TypeExpr::Path
-        ) || matches!(
-            resolve_alias(&sp.ty, types),
-            TypeExpr::Optional(inner) | TypeExpr::Fallible(inner)
-                if matches!(resolve_alias(inner, types), TypeExpr::Path)
-        );
+        let resolved_sp = resolve_type_cow(&sp.ty, types);
+        let is_path_ty = matches!(resolved_sp.as_ref(), TypeExpr::Path)
+            || matches!(
+                resolved_sp.as_ref(),
+                TypeExpr::Optional(inner) | TypeExpr::Fallible(inner)
+                    if matches!(resolve_type_cow(inner, types).as_ref(), TypeExpr::Path)
+            );
         let resolved_str = if is_path_ty {
             val_str
         } else if val_str == "@-" {
@@ -218,8 +253,8 @@ fn coerce_cli_str(
     ty: &TypeExpr,
     types: &BTreeMap<String, TypeDecl>,
 ) -> Result<Value, String> {
-    let resolved = resolve_alias(ty, types);
-    match resolved {
+    let resolved = resolve_type_cow(ty, types);
+    match resolved.as_ref() {
         TypeExpr::Optional(inner) | TypeExpr::Fallible(inner) => {
             if s == "none" || s == "null" { Ok(Value::None) } else { coerce_cli_str(s, inner, types) }
         }
@@ -242,10 +277,15 @@ fn coerce_cli_str(
             Err(_) if vs.iter().any(|v| v.name == s && v.payload.is_none()) => Ok(Value::str(s)),
             Err(e) => Err(format!("expected JSON or unit variant name for tagged enum: {}", e)),
         },
-        TypeExpr::List(_) | TypeExpr::Record(_) | TypeExpr::Map(_, _) | TypeExpr::Named(_) | TypeExpr::Any => {
+        TypeExpr::List(_)
+        | TypeExpr::Record(_)
+        | TypeExpr::Map(_, _)
+        | TypeExpr::Named(_)
+        | TypeExpr::App(_, _)
+        | TypeExpr::Any => {
             match serde_json::from_str::<JsonValue>(s) {
                 Ok(j) => Ok(Value::from_json(&j)),
-                Err(_) if matches!(resolved, TypeExpr::Any) => Ok(Value::str(s)),
+                Err(_) if matches!(resolved.as_ref(), TypeExpr::Any) => Ok(Value::str(s)),
                 Err(e) => Err(format!("expected JSON for structured input: {}", e)),
             }
         }

@@ -6,6 +6,7 @@ use "./index.dado" {
   RenameOut,
   RefactorOutcome,
   expr_tag,
+  make_tparam_set,
   display_compact_ty,
   scope_lookup_callable,
   resolves_to_tagged_enum,
@@ -85,7 +86,7 @@ fn is_optional_ty(ty: any) -> bool {
   ks.len > 0 && ks[0] == "Optional"
 }
 
-fn rename_in_type(ty: any, old: str, new: str) -> RenameOut {
+fn rename_in_type(ty: any, old: str, new: str, bound_tparams: map<str, bool>) -> RenameOut {
   if ty == none || ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" || ty == "Any" {
     ret { node: ty, count: 0 }
   }
@@ -94,33 +95,49 @@ fn rename_in_type(ty: any, old: str, new: str) -> RenameOut {
   let tag = ks[0]
   let v = ty[tag]
   if tag == "Named" {
-    if str(v) == old {
+    let nm = str(v)
+    if !(bound_tparams[nm] ?? false) && nm == old {
       ret { node: { Named: new }, count: 1 }
     }
     ret { node: ty, count: 0 }
   }
+  if tag == "App" {
+    let mut nm = str(v[0])
+    let mut total = 0
+    if !(bound_tparams[nm] ?? false) && nm == old {
+      nm = new
+      total = total + 1
+    }
+    let mut args_out: list<any> = []
+    for a in v[1] {
+      let ra = rename_in_type(a, old, new, bound_tparams)
+      args_out.push(ra.node)
+      total = total + ra.count
+    }
+    ret { node: { App: [nm, args_out] }, count: total }
+  }
   if tag == "List" {
-    let r = rename_in_type(v, old, new)
+    let r = rename_in_type(v, old, new, bound_tparams)
     ret { node: { List: r.node }, count: r.count }
   }
   if tag == "Optional" {
-    let r = rename_in_type(v, old, new)
+    let r = rename_in_type(v, old, new, bound_tparams)
     ret { node: { Optional: r.node }, count: r.count }
   }
   if tag == "Fallible" {
-    let r = rename_in_type(v, old, new)
+    let r = rename_in_type(v, old, new, bound_tparams)
     ret { node: { Fallible: r.node }, count: r.count }
   }
   if tag == "Map" {
-    let rk = rename_in_type(v[0], old, new)
-    let rv = rename_in_type(v[1], old, new)
+    let rk = rename_in_type(v[0], old, new, bound_tparams)
+    let rv = rename_in_type(v[1], old, new, bound_tparams)
     ret { node: { Map: [rk.node, rv.node] }, count: rk.count + rv.count }
   }
   if tag == "Record" {
     let mut fs: list<any> = []
     let mut total = 0
     for pair in v {
-      let rt = rename_in_type(pair[1], old, new)
+      let rt = rename_in_type(pair[1], old, new, bound_tparams)
       fs.push([pair[0], rt.node])
       total = total + rt.count
     }
@@ -131,7 +148,7 @@ fn rename_in_type(ty: any, old: str, new: str) -> RenameOut {
     let mut total = 0
     for vr in v {
       if vr.payload != none {
-        let rp = rename_in_type(vr.payload, old, new)
+        let rp = rename_in_type(vr.payload, old, new, bound_tparams)
         vs.push({ ...vr, payload: rp.node })
         total = total + rp.count
       } else {
@@ -143,13 +160,13 @@ fn rename_in_type(ty: any, old: str, new: str) -> RenameOut {
   { node: ty, count: 0 }
 }
 
-fn rename_in_path(segs: any, old: str, new: str, flags: RenameFlags, shadowed: map<str, bool>) -> RenameOut {
+fn rename_in_path(segs: any, old: str, new: str, flags: RenameFlags, shadowed: map<str, bool>, bound_tparams: map<str, bool>) -> RenameOut {
   if segs == none { ret { node: [], count: 0 } }
   let mut out_segs: list<any> = []
   let mut total = 0
   for seg in segs {
     if keys(seg)[0] == "Index" {
-      let r = rename_in_expr(seg["Index"], old, new, flags, shadowed)
+      let r = rename_in_expr(seg["Index"], old, new, flags, shadowed, bound_tparams)
       out_segs.push({ Index: r.node })
       total = total + r.count
     } else {
@@ -159,7 +176,7 @@ fn rename_in_path(segs: any, old: str, new: str, flags: RenameFlags, shadowed: m
   { node: out_segs, count: total }
 }
 
-fn rename_in_block(b: any, old: str, new: str, flags: RenameFlags, outer_shadowed: map<str, bool>) -> RenameOut {
+fn rename_in_block(b: any, old: str, new: str, flags: RenameFlags, outer_shadowed: map<str, bool>, bound_tparams: map<str, bool>) -> RenameOut {
   let mut shadowed = outer_shadowed
   let mut total = 0
   let mut out_stmts: list<any> = []
@@ -169,11 +186,11 @@ fn rename_in_block(b: any, old: str, new: str, flags: RenameFlags, outer_shadowe
     if tag == "Let" {
       let mut ty_out = v.ty
       if flags.types && v.ty != none {
-        let rt = rename_in_type(v.ty, old, new)
+        let rt = rename_in_type(v.ty, old, new, bound_tparams)
         ty_out = rt.node
         total = total + rt.count
       }
-      let rv = rename_in_expr(v.value, old, new, flags, shadowed)
+      let rv = rename_in_expr(v.value, old, new, flags, shadowed, bound_tparams)
       total = total + rv.count
       shadowed[str(v.name)] = true
       out_stmts.push({ Let: { ...v, ty: ty_out, value: rv.node } })
@@ -183,9 +200,9 @@ fn rename_in_block(b: any, old: str, new: str, flags: RenameFlags, outer_shadowe
         nm = new
         total = total + 1
       }
-      let rp = rename_in_path(v["path"], old, new, flags, shadowed)
+      let rp = rename_in_path(v["path"], old, new, flags, shadowed, bound_tparams)
       total = total + rp.count
-      let rv = rename_in_expr(v.value, old, new, flags, shadowed)
+      let rv = rename_in_expr(v.value, old, new, flags, shadowed, bound_tparams)
       total = total + rv.count
       out_stmts.push({ Assign: { ...v, name: nm, "path": rp.node, value: rv.node } })
     } else if tag == "Push" {
@@ -194,13 +211,13 @@ fn rename_in_block(b: any, old: str, new: str, flags: RenameFlags, outer_shadowe
         tg = new
         total = total + 1
       }
-      let rp = rename_in_path(v["path"], old, new, flags, shadowed)
+      let rp = rename_in_path(v["path"], old, new, flags, shadowed, bound_tparams)
       total = total + rp.count
-      let rv = rename_in_expr(v.value, old, new, flags, shadowed)
+      let rv = rename_in_expr(v.value, old, new, flags, shadowed, bound_tparams)
       total = total + rv.count
       out_stmts.push({ Push: { ...v, target: tg, "path": rp.node, value: rv.node } })
     } else if tag == "Ret" {
-      let rv = rename_in_expr(v.value, old, new, flags, shadowed)
+      let rv = rename_in_expr(v.value, old, new, flags, shadowed, bound_tparams)
       total = total + rv.count
       out_stmts.push({ Ret: { ...v, value: rv.node } })
     } else if tag == "IndexAssign" {
@@ -209,27 +226,27 @@ fn rename_in_block(b: any, old: str, new: str, flags: RenameFlags, outer_shadowe
         tg = new
         total = total + 1
       }
-      let ri = rename_in_expr(v.index, old, new, flags, shadowed)
+      let ri = rename_in_expr(v.index, old, new, flags, shadowed, bound_tparams)
       total = total + ri.count
-      let rv = rename_in_expr(v.value, old, new, flags, shadowed)
+      let rv = rename_in_expr(v.value, old, new, flags, shadowed, bound_tparams)
       total = total + rv.count
       out_stmts.push({ IndexAssign: { ...v, target: tg, index: ri.node, value: rv.node } })
     } else if tag == "For" {
-      let ri = rename_in_expr(v.iter, old, new, flags, shadowed)
+      let ri = rename_in_expr(v.iter, old, new, flags, shadowed, bound_tparams)
       total = total + ri.count
       let mut inner = shadowed
       inner[str(v.var)] = true
-      let rb = rename_in_block(v.body, old, new, flags, inner)
+      let rb = rename_in_block(v.body, old, new, flags, inner, bound_tparams)
       total = total + rb.count
       out_stmts.push({ For: { ...v, iter: ri.node, body: rb.node } })
     } else if tag == "While" {
-      let rc = rename_in_expr(v.cond, old, new, flags, shadowed)
+      let rc = rename_in_expr(v.cond, old, new, flags, shadowed, bound_tparams)
       total = total + rc.count
-      let rb = rename_in_block(v.body, old, new, flags, shadowed)
+      let rb = rename_in_block(v.body, old, new, flags, shadowed, bound_tparams)
       total = total + rb.count
       out_stmts.push({ While: { ...v, cond: rc.node, body: rb.node } })
     } else if tag == "Expr" {
-      let re = rename_in_expr(v, old, new, flags, shadowed)
+      let re = rename_in_expr(v, old, new, flags, shadowed, bound_tparams)
       total = total + re.count
       out_stmts.push({ Expr: re.node })
     } else {
@@ -238,14 +255,14 @@ fn rename_in_block(b: any, old: str, new: str, flags: RenameFlags, outer_shadowe
   }
   let mut tail_out = b.tail
   if b.tail != none {
-    let rt = rename_in_expr(b.tail, old, new, flags, shadowed)
+    let rt = rename_in_expr(b.tail, old, new, flags, shadowed, bound_tparams)
     tail_out = rt.node
     total = total + rt.count
   }
   { node: { ...b, stmts: out_stmts, tail: tail_out }, count: total }
 }
 
-fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<str, bool>) -> RenameOut {
+fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<str, bool>, bound_tparams: map<str, bool>) -> RenameOut {
   if e == none { ret { node: e, count: 0 } }
   let tag = expr_tag(e)
   if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Ident" {
@@ -255,10 +272,23 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
   if tag == "Call" {
     let mut total = 0
     let mut ta_out = v.type_arg
-    if flags.types && v.type_arg != none {
-      let rt = rename_in_type(v.type_arg, old, new)
-      ta_out = rt.node
-      total = total + rt.count
+    let mut tas_out: list<any> = v["type_args"] ?? []
+    if flags.types {
+      if tas_out.len > 0 {
+        let mut new_tas: list<any> = []
+        for ta in tas_out {
+          let rt = rename_in_type(ta, old, new, bound_tparams)
+          new_tas.push(rt.node)
+          total = total + rt.count
+        }
+        tas_out = new_tas
+        ta_out = if new_tas.len == 1 { new_tas[0] } else { none }
+      } else if v.type_arg != none {
+        let rt = rename_in_type(v.type_arg, old, new, bound_tparams)
+        ta_out = rt.node
+        tas_out = [rt.node]
+        total = total + rt.count
+      }
     }
     let mut callee_out = v.callee
     if expr_tag(v.callee) == "Ident" {
@@ -268,24 +298,24 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
         total = total + 1
       }
     } else {
-      let rc = rename_in_expr(v.callee, old, new, flags, shadowed)
+      let rc = rename_in_expr(v.callee, old, new, flags, shadowed, bound_tparams)
       callee_out = rc.node
       total = total + rc.count
     }
     let mut args_out: list<any> = []
     for a in v.args {
-      let ra = rename_in_expr(a.value, old, new, flags, shadowed)
+      let ra = rename_in_expr(a.value, old, new, flags, shadowed, bound_tparams)
       total = total + ra.count
       args_out.push({ ...a, value: ra.node })
     }
-    ret { node: { ...e, kind: { Call: { callee: callee_out, type_arg: ta_out, args: args_out } } }, count: total }
+    ret { node: { ...e, kind: { Call: { callee: callee_out, type_arg: ta_out, type_args: tas_out, args: args_out } } }, count: total }
   }
   if tag == "FStr" {
     let mut parts_out: list<any> = []
     let mut total = 0
     for p in v {
       if keys(p)[0] == "Expr" {
-        let rp = rename_in_expr(p["Expr"], old, new, flags, shadowed)
+        let rp = rename_in_expr(p["Expr"], old, new, flags, shadowed, bound_tparams)
         parts_out.push({ Expr: rp.node })
         total = total + rp.count
       } else {
@@ -298,7 +328,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
     let mut xs_out: list<any> = []
     let mut total = 0
     for x in v {
-      let rx = rename_in_expr(x, old, new, flags, shadowed)
+      let rx = rename_in_expr(x, old, new, flags, shadowed, bound_tparams)
       xs_out.push(rx.node)
       total = total + rx.count
     }
@@ -311,11 +341,11 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
       let etag = keys(entry)[0]
       if etag == "Field" {
         let pair = entry["Field"]
-        let rv = rename_in_expr(pair[1], old, new, flags, shadowed)
+        let rv = rename_in_expr(pair[1], old, new, flags, shadowed, bound_tparams)
         fs_out.push({ Field: [pair[0], rv.node] })
         total = total + rv.count
       } else if etag == "Spread" {
-        let rv = rename_in_expr(entry["Spread"], old, new, flags, shadowed)
+        let rv = rename_in_expr(entry["Spread"], old, new, flags, shadowed, bound_tparams)
         fs_out.push({ Spread: rv.node })
         total = total + rv.count
       } else {
@@ -325,46 +355,46 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
     ret { node: { ...e, kind: { Record: fs_out } }, count: total }
   }
   if tag == "Unary" {
-    let rx = rename_in_expr(v.expr, old, new, flags, shadowed)
+    let rx = rename_in_expr(v.expr, old, new, flags, shadowed, bound_tparams)
     ret { node: { ...e, kind: { Unary: { ...v, expr: rx.node } } }, count: rx.count }
   }
   if tag == "Try" {
-    let rx = rename_in_expr(v, old, new, flags, shadowed)
+    let rx = rename_in_expr(v, old, new, flags, shadowed, bound_tparams)
     ret { node: { ...e, kind: { Try: rx.node } }, count: rx.count }
   }
   if tag == "Binary" {
-    let rl = rename_in_expr(v.left, old, new, flags, shadowed)
-    let rr = rename_in_expr(v.right, old, new, flags, shadowed)
+    let rl = rename_in_expr(v.left, old, new, flags, shadowed, bound_tparams)
+    let rr = rename_in_expr(v.right, old, new, flags, shadowed, bound_tparams)
     ret { node: { ...e, kind: { Binary: { ...v, left: rl.node, right: rr.node } } }, count: rl.count + rr.count }
   }
   if tag == "Field" {
     if expr_tag(v.target) == "Ident" {
       let n = str(v.target.kind["Ident"])
-      if flags.tagged_enum && n == old && !(shadowed[n] ?? false) {
+      if flags.tagged_enum && n == old && !(shadowed[n] ?? false) && !(bound_tparams[n] ?? false) {
         let nt = { ...v.target, kind: { Ident: new } }
         ret { node: { ...e, kind: { Field: { ...v, target: nt } } }, count: 1 }
       }
     }
-    let rt = rename_in_expr(v.target, old, new, flags, shadowed)
+    let rt = rename_in_expr(v.target, old, new, flags, shadowed, bound_tparams)
     ret { node: { ...e, kind: { Field: { ...v, target: rt.node } } }, count: rt.count }
   }
   if tag == "Index" {
-    let rt = rename_in_expr(v.target, old, new, flags, shadowed)
-    let ri = rename_in_expr(v.index, old, new, flags, shadowed)
+    let rt = rename_in_expr(v.target, old, new, flags, shadowed, bound_tparams)
+    let ri = rename_in_expr(v.index, old, new, flags, shadowed, bound_tparams)
     ret { node: { ...e, kind: { Index: { target: rt.node, index: ri.node } } }, count: rt.count + ri.count }
   }
   if tag == "Slice" {
-    let rt = rename_in_expr(v.target, old, new, flags, shadowed)
+    let rt = rename_in_expr(v.target, old, new, flags, shadowed, bound_tparams)
     let mut total = rt.count
     let mut st_out = v.start
     if v.start != none {
-      let rs = rename_in_expr(v.start, old, new, flags, shadowed)
+      let rs = rename_in_expr(v.start, old, new, flags, shadowed, bound_tparams)
       st_out = rs.node
       total = total + rs.count
     }
     let mut en_out = v.end
     if v.end != none {
-      let re = rename_in_expr(v.end, old, new, flags, shadowed)
+      let re = rename_in_expr(v.end, old, new, flags, shadowed, bound_tparams)
       en_out = re.node
       total = total + re.count
     }
@@ -377,9 +407,9 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
       tg = new
       total = total + 1
     }
-    let rp = rename_in_path(v["path"], old, new, flags, shadowed)
+    let rp = rename_in_path(v["path"], old, new, flags, shadowed, bound_tparams)
     total = total + rp.count
-    let rk = rename_in_expr(v.key, old, new, flags, shadowed)
+    let rk = rename_in_expr(v.key, old, new, flags, shadowed, bound_tparams)
     total = total + rk.count
     ret { node: { ...e, kind: { Remove: { target: tg, "path": rp.node, key: rk.node } } }, count: total }
   }
@@ -390,16 +420,16 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
       tg = new
       total = total + 1
     }
-    let rp = rename_in_path(v["path"], old, new, flags, shadowed)
+    let rp = rename_in_path(v["path"], old, new, flags, shadowed, bound_tparams)
     total = total + rp.count
     ret { node: { ...e, kind: { Pop: { target: tg, "path": rp.node } } }, count: total }
   }
   if tag == "ErrVal" {
-    let rc = rename_in_expr(v.code, old, new, flags, shadowed)
+    let rc = rename_in_expr(v.code, old, new, flags, shadowed, bound_tparams)
     let mut total = rc.count
     let mut det_out = v.detail
     if v.detail != none {
-      let rd = rename_in_expr(v.detail, old, new, flags, shadowed)
+      let rd = rename_in_expr(v.detail, old, new, flags, shadowed, bound_tparams)
       det_out = rd.node
       total = total + rd.count
     }
@@ -408,23 +438,23 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
   if tag == "Lambda" {
     let mut inner = shadowed
     for p in v.params { inner[str(p)] = true }
-    let rb = rename_in_expr(v.body, old, new, flags, inner)
+    let rb = rename_in_expr(v.body, old, new, flags, inner, bound_tparams)
     ret { node: { ...e, kind: { Lambda: { ...v, body: rb.node } } }, count: rb.count }
   }
   if tag == "If" {
-    let rc = rename_in_expr(v.cond, old, new, flags, shadowed)
-    let rt = rename_in_block(v.then_block, old, new, flags, shadowed)
+    let rc = rename_in_expr(v.cond, old, new, flags, shadowed, bound_tparams)
+    let rt = rename_in_block(v.then_block, old, new, flags, shadowed, bound_tparams)
     let mut total = rc.count + rt.count
     let mut eb_out = v.else_block
     if v.else_block != none {
-      let re = rename_in_block(v.else_block, old, new, flags, shadowed)
+      let re = rename_in_block(v.else_block, old, new, flags, shadowed, bound_tparams)
       eb_out = re.node
       total = total + re.count
     }
     ret { node: { ...e, kind: { If: { cond: rc.node, then_block: rt.node, else_block: eb_out } } }, count: total }
   }
   if tag == "Match" {
-    let rs = rename_in_expr(v.subject, old, new, flags, shadowed)
+    let rs = rename_in_expr(v.subject, old, new, flags, shadowed, bound_tparams)
     let mut total = rs.count
     let mut arms_out: list<any> = []
     for a in v.arms {
@@ -438,7 +468,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
           if ptag == "Ok" || ptag == "Err" || ptag == "Some" {
             inner[str(pv)] = true
           } else if ptag == "Variant" {
-            if flags.types && str(pv.enum_name) == old {
+            if flags.types && str(pv.enum_name) == old && !(bound_tparams[str(pv.enum_name)] ?? false) {
               pat_out = { Variant: { ...pv, enum_name: new } }
               total = total + 1
             }
@@ -448,14 +478,14 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
           }
         }
       }
-      let rb = rename_in_expr(a.body, old, new, flags, inner)
+      let rb = rename_in_expr(a.body, old, new, flags, inner, bound_tparams)
       total = total + rb.count
       arms_out.push({ ...a, pat: pat_out, body: rb.node })
     }
     ret { node: { ...e, kind: { Match: { subject: rs.node, arms: arms_out } } }, count: total }
   }
   if tag == "Block" {
-    let rb = rename_in_block(v, old, new, flags, shadowed)
+    let rb = rename_in_block(v, old, new, flags, shadowed, bound_tparams)
     ret { node: { ...e, kind: { Block: rb.node } }, count: rb.count }
   }
   { node: e, count: 0 }
@@ -660,6 +690,56 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
   }
 
   let is_tagged_enum = target_type_key != none && resolves_to_tagged_enum(str(target_type_key), idx.canon_types)
+
+  // Check for generic type-parameter variable capture when renaming a type.
+  for mk in keys(affected) {
+    let aff = affected[mk]
+    if !aff.sees_type { continue }
+    let m = idx.modules[mk]
+    for t in m.types {
+      let t_tp = make_tparam_set(t["type_params"])
+      if t_tp[new] ?? false {
+        let rt = rename_in_type(t.ty, old, new, t_tp)
+        if rt.count > 0 {
+          ret {
+            result: {
+              ok: false,
+              code: "REF003",
+              msg: f"cannot rename type '{old}' to '{new}': captured by generic type parameter '{new}' in type '{t.name}' of '{mk}'"
+            },
+            updated_modules: none
+          }
+        }
+      }
+    }
+    let cap_flags: RenameFlags = { types: true, tagged_enum: is_tagged_enum, callables: false }
+    for f in m.fns {
+      let f_tp = make_tparam_set(f["type_params"])
+      if f_tp[new] ?? false {
+        let mut ref_cnt = 0
+        let mut f_shadowed: map<str, bool> = {}
+        for pair in f.params {
+          f_shadowed[str(pair[0])] = true
+          ref_cnt = ref_cnt + rename_in_type(pair[1], old, new, f_tp).count
+        }
+        if f.ret_ty != none {
+          ref_cnt = ref_cnt + rename_in_type(f.ret_ty, old, new, f_tp).count
+        }
+        ref_cnt = ref_cnt + rename_in_block(f.body, old, new, cap_flags, f_shadowed, f_tp).count
+        if ref_cnt > 0 {
+          ret {
+            result: {
+              ok: false,
+              code: "REF003",
+              msg: f"cannot rename type '{old}' to '{new}': captured by generic type parameter '{new}' in fn '{f.name}' of '{mk}'"
+            },
+            updated_modules: none
+          }
+        }
+      }
+    }
+  }
+
   let mut files_out: list<any> = []
   let mut updated_mods: map<str, any> = {}
 
@@ -698,8 +778,10 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
       u_idx = u_idx + 1
     }
 
+    let empty_tp: map<str, bool> = {}
     let mut out_types: list<any> = []
     for t in m.types {
+      let t_tp = make_tparam_set(t["type_params"])
       let mut tname = str(t.name)
       if flags.types && is_type_decl_mod && tname == old {
         tname = new
@@ -707,7 +789,7 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
       }
       let mut tty = t.ty
       if flags.types {
-        let rt = rename_in_type(t.ty, old, new)
+        let rt = rename_in_type(t.ty, old, new, t_tp)
         tty = rt.node
         count = count + rt.count
       }
@@ -716,6 +798,7 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
 
     let mut out_fns: list<any> = []
     for f in m.fns {
+      let f_tp = make_tparam_set(f["type_params"])
       let mut fname = str(f.name)
       if flags.callables && is_callable_decl_mod && fname == old {
         fname = new
@@ -727,7 +810,7 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
         let pname = str(pair[0])
         shadowed[pname] = true
         if flags.types {
-          let rp = rename_in_type(pair[1], old, new)
+          let rp = rename_in_type(pair[1], old, new, f_tp)
           count = count + rp.count
           out_params.push([pname, rp.node])
         } else {
@@ -736,11 +819,11 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
       }
       let mut ret_out = f.ret_ty
       if flags.types && f.ret_ty != none {
-        let rr = rename_in_type(f.ret_ty, old, new)
+        let rr = rename_in_type(f.ret_ty, old, new, f_tp)
         ret_out = rr.node
         count = count + rr.count
       }
-      let rb = rename_in_block(f.body, old, new, flags, shadowed)
+      let rb = rename_in_block(f.body, old, new, flags, shadowed, f_tp)
       count = count + rb.count
       out_fns.push({ ...f, name: fname, params: out_params, ret_ty: ret_out, body: rb.node })
     }
@@ -757,13 +840,13 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
       for inp in c.inputs {
         let mut ity = inp.ty
         if flags.types {
-          let rt = rename_in_type(inp.ty, old, new)
+          let rt = rename_in_type(inp.ty, old, new, empty_tp)
           ity = rt.node
           count = count + rt.count
         }
         let mut idef = inp.default
         if inp.default != none {
-          let rd = rename_in_expr(inp.default, old, new, flags, shadowed)
+          let rd = rename_in_expr(inp.default, old, new, flags, shadowed, empty_tp)
           idef = rd.node
           count = count + rd.count
         }
@@ -773,14 +856,14 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
       let mut out_outs: list<any> = []
       for o in c.outputs {
         if flags.types {
-          let rt = rename_in_type(o.ty, old, new)
+          let rt = rename_in_type(o.ty, old, new, empty_tp)
           count = count + rt.count
           out_outs.push({ ...o, ty: rt.node })
         } else {
           out_outs.push(o)
         }
       }
-      let rr = rename_in_block(c.run, old, new, flags, shadowed)
+      let rr = rename_in_block(c.run, old, new, flags, shadowed, empty_tp)
       count = count + rr.count
       out_cells.push({ ...c, name: cname, inputs: out_ins, outputs: out_outs, run: rr.node })
     }
@@ -797,13 +880,13 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
       for inp in w.inputs {
         let mut ity = inp.ty
         if flags.types {
-          let rt = rename_in_type(inp.ty, old, new)
+          let rt = rename_in_type(inp.ty, old, new, empty_tp)
           ity = rt.node
           count = count + rt.count
         }
         let mut idef = inp.default
         if inp.default != none {
-          let rd = rename_in_expr(inp.default, old, new, flags, shadowed)
+          let rd = rename_in_expr(inp.default, old, new, flags, shadowed, empty_tp)
           idef = rd.node
           count = count + rd.count
         }
@@ -813,14 +896,14 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
       let mut out_outs: list<any> = []
       for o in w.outputs {
         if flags.types {
-          let rt = rename_in_type(o.ty, old, new)
+          let rt = rename_in_type(o.ty, old, new, empty_tp)
           count = count + rt.count
           out_outs.push({ ...o, ty: rt.node })
         } else {
           out_outs.push(o)
         }
       }
-      let rb = rename_in_block(w.body, old, new, flags, shadowed)
+      let rb = rename_in_block(w.body, old, new, flags, shadowed, empty_tp)
       count = count + rb.count
       out_wires.push({ ...w, name: wname, inputs: out_ins, outputs: out_outs, body: rb.node })
     }
@@ -1073,7 +1156,7 @@ fn ide_swap_cell(
       if w.name == wire_name {
         let mut shadowed: map<str, bool> = {}
         for inp in w.inputs { shadowed[str(inp.name)] = true }
-        let rb = rename_in_block(w.body, old_cell, new_cell, swap_flags, shadowed)
+        let rb = rename_in_block(w.body, old_cell, new_cell, swap_flags, shadowed, {})
         call_edits = call_edits + rb.count
         out_wires.push({ ...w, body: rb.node })
       } else {

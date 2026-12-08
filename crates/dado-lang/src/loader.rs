@@ -1,4 +1,7 @@
-use crate::ast::{CellDecl, EnumVariant, FnDecl, Module, TypeDecl, TypeExpr, WireDecl};
+use crate::ast::{
+    Block, CellDecl, EnumVariant, Expr, ExprKind, FStrPart, FieldSpec, FnDecl, Module, PathSeg,
+    RecordEntry, Stmt, TypeDecl, TypeExpr, WireDecl,
+};
 use crate::diag::{Diagnostic, RepairReceipt};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -141,36 +144,257 @@ impl Program {
     }
 
     pub fn qualify_type_expr(ty: &TypeExpr, scope: &ModuleScope) -> TypeExpr {
+        Self::qualify_type_expr_bound(ty, scope, &[])
+    }
+
+    pub fn qualify_type_expr_bound(
+        ty: &TypeExpr,
+        scope: &ModuleScope,
+        bound_params: &[String],
+    ) -> TypeExpr {
         match ty {
             TypeExpr::Named(n) => {
-                let resolved = scope.types.get(n).cloned().unwrap_or_else(|| n.clone());
-                TypeExpr::Named(resolved)
+                if bound_params.iter().any(|p| p == n) {
+                    TypeExpr::Named(n.clone())
+                } else {
+                    let resolved = scope.types.get(n).cloned().unwrap_or_else(|| n.clone());
+                    TypeExpr::Named(resolved)
+                }
             }
-            TypeExpr::List(inner) => TypeExpr::List(Box::new(Self::qualify_type_expr(inner, scope))),
-            TypeExpr::Optional(inner) => {
-                TypeExpr::Optional(Box::new(Self::qualify_type_expr(inner, scope)))
+            TypeExpr::App(name, args) => {
+                let resolved_name = if bound_params.iter().any(|p| p == name) {
+                    name.clone()
+                } else {
+                    scope.types.get(name).cloned().unwrap_or_else(|| name.clone())
+                };
+                let resolved_args = args
+                    .iter()
+                    .map(|a| Self::qualify_type_expr_bound(a, scope, bound_params))
+                    .collect();
+                TypeExpr::App(resolved_name, resolved_args)
             }
-            TypeExpr::Fallible(inner) => {
-                TypeExpr::Fallible(Box::new(Self::qualify_type_expr(inner, scope)))
+            TypeExpr::List(inner) => {
+                TypeExpr::List(Box::new(Self::qualify_type_expr_bound(inner, scope, bound_params)))
             }
+            TypeExpr::Optional(inner) => TypeExpr::Optional(Box::new(
+                Self::qualify_type_expr_bound(inner, scope, bound_params),
+            )),
+            TypeExpr::Fallible(inner) => TypeExpr::Fallible(Box::new(
+                Self::qualify_type_expr_bound(inner, scope, bound_params),
+            )),
             TypeExpr::Map(k, v) => TypeExpr::Map(
-                Box::new(Self::qualify_type_expr(k, scope)),
-                Box::new(Self::qualify_type_expr(v, scope)),
+                Box::new(Self::qualify_type_expr_bound(k, scope, bound_params)),
+                Box::new(Self::qualify_type_expr_bound(v, scope, bound_params)),
             ),
             TypeExpr::Record(fs) => TypeExpr::Record(
                 fs.iter()
-                    .map(|(k, v)| (k.clone(), Self::qualify_type_expr(v, scope)))
+                    .map(|(k, v)| (k.clone(), Self::qualify_type_expr_bound(v, scope, bound_params)))
                     .collect(),
             ),
             TypeExpr::TaggedEnum(vs) => TypeExpr::TaggedEnum(
                 vs.iter()
                     .map(|v| EnumVariant {
                         name: v.name.clone(),
-                        payload: v.payload.as_ref().map(|p| Self::qualify_type_expr(p, scope)),
+                        payload: v
+                            .payload
+                            .as_ref()
+                            .map(|p| Self::qualify_type_expr_bound(p, scope, bound_params)),
                     })
                     .collect(),
             ),
             other => other.clone(),
+        }
+    }
+
+    fn qualify_field_spec_types(f: &mut FieldSpec, scope: &ModuleScope, bound_params: &[String]) {
+        f.ty = Self::qualify_type_expr_bound(&f.ty, scope, bound_params);
+        if let Some(d) = &mut f.default {
+            Self::qualify_expr_types(d, scope, bound_params);
+        }
+    }
+
+    fn qualify_path_types(path: &mut [PathSeg], scope: &ModuleScope, bound_params: &[String]) {
+        for seg in path {
+            if let PathSeg::Index(idx) = seg {
+                Self::qualify_expr_types(idx, scope, bound_params);
+            }
+        }
+    }
+
+    fn qualify_block_types(b: &mut Block, scope: &ModuleScope, bound_params: &[String]) {
+        for s in &mut b.stmts {
+            Self::qualify_stmt_types(s, scope, bound_params);
+        }
+        if let Some(tail) = &mut b.tail {
+            Self::qualify_expr_types(tail, scope, bound_params);
+        }
+    }
+
+    fn qualify_stmt_types(s: &mut Stmt, scope: &ModuleScope, bound_params: &[String]) {
+        match s {
+            Stmt::Let { ty, value, .. } => {
+                if let Some(t) = ty {
+                    *t = Self::qualify_type_expr_bound(t, scope, bound_params);
+                }
+                Self::qualify_expr_types(value, scope, bound_params);
+            }
+            Stmt::Assign { path, value, .. } | Stmt::Push { path, value, .. } => {
+                Self::qualify_path_types(path, scope, bound_params);
+                Self::qualify_expr_types(value, scope, bound_params);
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                Self::qualify_expr_types(index, scope, bound_params);
+                Self::qualify_expr_types(value, scope, bound_params);
+            }
+            Stmt::Ret { value, .. } | Stmt::Expr(value) => {
+                Self::qualify_expr_types(value, scope, bound_params);
+            }
+            Stmt::For { iter, body, .. } => {
+                Self::qualify_expr_types(iter, scope, bound_params);
+                Self::qualify_block_types(body, scope, bound_params);
+            }
+            Stmt::While { cond, body, .. } => {
+                Self::qualify_expr_types(cond, scope, bound_params);
+                Self::qualify_block_types(body, scope, bound_params);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+
+    fn qualify_expr_types(e: &mut Expr, scope: &ModuleScope, bound_params: &[String]) {
+        match &mut e.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::None
+            | ExprKind::Ident(_) => {}
+            ExprKind::FStr(parts) => {
+                for p in parts {
+                    if let FStrPart::Expr(sub) = p {
+                        Self::qualify_expr_types(sub, scope, bound_params);
+                    }
+                }
+            }
+            ExprKind::List(xs) => {
+                for x in xs {
+                    Self::qualify_expr_types(x, scope, bound_params);
+                }
+            }
+            ExprKind::Record(entries) => {
+                for en in entries {
+                    match en {
+                        RecordEntry::Field(_, v) | RecordEntry::Spread(v) => {
+                            Self::qualify_expr_types(v, scope, bound_params);
+                        }
+                    }
+                }
+            }
+            ExprKind::Unary { expr, .. }
+            | ExprKind::Field { target: expr, .. }
+            | ExprKind::Try(expr) => {
+                Self::qualify_expr_types(expr, scope, bound_params);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                Self::qualify_expr_types(left, scope, bound_params);
+                Self::qualify_expr_types(right, scope, bound_params);
+            }
+            ExprKind::Index { target, index } => {
+                Self::qualify_expr_types(target, scope, bound_params);
+                Self::qualify_expr_types(index, scope, bound_params);
+            }
+            ExprKind::Slice { target, start, end } => {
+                Self::qualify_expr_types(target, scope, bound_params);
+                if let Some(s) = start {
+                    Self::qualify_expr_types(s, scope, bound_params);
+                }
+                if let Some(en) = end {
+                    Self::qualify_expr_types(en, scope, bound_params);
+                }
+            }
+            ExprKind::Pop { path, .. } => {
+                Self::qualify_path_types(path, scope, bound_params);
+            }
+            ExprKind::Remove { path, key, .. } => {
+                Self::qualify_path_types(path, scope, bound_params);
+                Self::qualify_expr_types(key, scope, bound_params);
+            }
+            ExprKind::Call { callee, type_arg, type_args, args } => {
+                Self::qualify_expr_types(callee, scope, bound_params);
+                if let Some(t) = type_arg {
+                    *t = Self::qualify_type_expr_bound(t, scope, bound_params);
+                }
+                for t in type_args {
+                    *t = Self::qualify_type_expr_bound(t, scope, bound_params);
+                }
+                for a in args {
+                    Self::qualify_expr_types(&mut a.value, scope, bound_params);
+                }
+            }
+            ExprKind::ErrVal { code, detail } => {
+                Self::qualify_expr_types(code, scope, bound_params);
+                if let Some(d) = detail {
+                    Self::qualify_expr_types(d, scope, bound_params);
+                }
+            }
+            ExprKind::Lambda { body, .. } => {
+                Self::qualify_expr_types(body, scope, bound_params);
+            }
+            ExprKind::If { cond, then_block, else_block } => {
+                Self::qualify_expr_types(cond, scope, bound_params);
+                Self::qualify_block_types(then_block, scope, bound_params);
+                if let Some(eb) = else_block {
+                    Self::qualify_block_types(eb, scope, bound_params);
+                }
+            }
+            ExprKind::Match { subject, arms } => {
+                Self::qualify_expr_types(subject, scope, bound_params);
+                for arm in arms {
+                    Self::qualify_expr_types(&mut arm.body, scope, bound_params);
+                }
+            }
+            ExprKind::Block(b) => {
+                Self::qualify_block_types(b, scope, bound_params);
+            }
+        }
+    }
+
+    fn qualify_canon_decls(&mut self) {
+        for (mpath, f) in self.canon_fns.values_mut() {
+            let Some(scope) = self.scopes.get(mpath) else {
+                continue;
+            };
+            for (_, pty) in &mut f.params {
+                *pty = Self::qualify_type_expr_bound(pty, scope, &f.type_params);
+            }
+            if let Some(rt) = &mut f.ret_ty {
+                *rt = Self::qualify_type_expr_bound(rt, scope, &f.type_params);
+            }
+            Self::qualify_block_types(&mut f.body, scope, &f.type_params);
+        }
+        for (mpath, c) in self.canon_cells.values_mut() {
+            let Some(scope) = self.scopes.get(mpath) else {
+                continue;
+            };
+            for inp in &mut c.inputs {
+                Self::qualify_field_spec_types(inp, scope, &[]);
+            }
+            for outp in &mut c.outputs {
+                Self::qualify_field_spec_types(outp, scope, &[]);
+            }
+            Self::qualify_block_types(&mut c.run, scope, &[]);
+        }
+        for (mpath, w) in self.canon_wires.values_mut() {
+            let Some(scope) = self.scopes.get(mpath) else {
+                continue;
+            };
+            for inp in &mut w.inputs {
+                Self::qualify_field_spec_types(inp, scope, &[]);
+            }
+            for outp in &mut w.outputs {
+                Self::qualify_field_spec_types(outp, scope, &[]);
+            }
+            Self::qualify_block_types(&mut w.body, scope, &[]);
         }
     }
 
@@ -529,7 +753,7 @@ impl Program {
             self.scopes.insert(path.clone(), scope);
         }
 
-        // Pass 3: Populate canon_types with nested TypeExpr::Named qualified in each declaring module's scope.
+        // Pass 3: Populate canon_types and qualify nested TypeExprs in each declaring module's scope.
         for (path, module) in &self.modules {
             let Some(scope) = self.scopes.get(path) else {
                 continue;
@@ -538,11 +762,12 @@ impl Program {
                 let ck = Self::canon_key(path, &t.name);
                 if !self.canon_types.contains_key(&ck) {
                     let mut qt = t.clone();
-                    qt.ty = Self::qualify_type_expr(&t.ty, scope);
+                    qt.ty = Self::qualify_type_expr_bound(&t.ty, scope, &t.type_params);
                     self.canon_types.insert(ck, qt);
                 }
             }
         }
+        self.qualify_canon_decls();
 
         self.rebuild_flat_compat();
     }
@@ -771,7 +996,7 @@ impl Program {
             self.scopes.insert(path, scope);
         }
 
-        // Pass 3: Populate canon_types by moving TypeDecls.
+        // Pass 3: Populate canon_types by moving TypeDecls and qualify nested TypeExprs.
         for (path, types) in mod_types {
             let Some(scope) = self.scopes.get(&path) else {
                 continue;
@@ -779,10 +1004,11 @@ impl Program {
             for mut t in types {
                 let ck = Self::canon_key(&path, &t.name);
                 if !self.canon_types.contains_key(&ck) {
-                    t.ty = Self::qualify_type_expr(&t.ty, scope);
+                    t.ty = Self::qualify_type_expr_bound(&t.ty, scope, &t.type_params);
                     self.canon_types.insert(ck, t);
                 }
             }
         }
+        self.qualify_canon_decls();
     }
 }

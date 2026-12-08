@@ -290,6 +290,7 @@ pub struct CompiledFieldSpec {
 #[derive(Debug, Clone)]
 pub struct FnMeta {
     pub name: String,
+    pub type_params: Vec<String>,
     pub chunk_id: u32,
     pub param_names: Vec<String>,
     pub param_types: Vec<TypeExpr>,
@@ -533,6 +534,7 @@ impl CompileFrame {
 struct Compiler<'a> {
     prog: &'a Program,
     cur_mod: &'a Path,
+    cur_type_params: &'a [String],
     registry: &'a dyn CapabilityRegistry,
     trace_active: bool,
     chunks: Vec<Chunk>,
@@ -572,7 +574,7 @@ fn collect_tagged_enum_names(types: &std::collections::BTreeMap<String, TypeDecl
                     out.insert(name.clone());
                     break;
                 }
-                TypeExpr::Named(next) => cur = next.as_str(),
+                TypeExpr::Named(next) | TypeExpr::App(next, _) => cur = next.as_str(),
                 _ => break,
             }
         }
@@ -614,6 +616,7 @@ impl<'a> Compiler<'a> {
         Self {
             prog,
             cur_mod: prog.entry_file.as_path(),
+            cur_type_params: &[],
             registry,
             trace_active,
             chunks: Vec::new(),
@@ -672,7 +675,7 @@ impl<'a> Compiler<'a> {
 
     fn qualify_type(&self, ty: &TypeExpr) -> TypeExpr {
         if let Some(sc) = self.cur_scope() {
-            Program::qualify_type_expr(ty, sc)
+            Program::qualify_type_expr_bound(ty, sc, self.cur_type_params)
         } else {
             ty.clone()
         }
@@ -1641,8 +1644,8 @@ impl<'a> Compiler<'a> {
             ExprKind::Block(b) => {
                 self.compile_block(b);
             }
-            ExprKind::Call { callee, type_arg, args } => {
-                self.compile_call(callee, type_arg.as_ref(), args, false, line);
+            ExprKind::Call { callee, type_arg, type_args, args } => {
+                self.compile_call(callee, first_type_arg(type_arg, type_args), args, false, line);
             }
         }
     }
@@ -1880,12 +1883,24 @@ impl<'a> Compiler<'a> {
     fn compile_pipe(&mut self, left: &Expr, right: &Expr) {
         self.compile_expr(left);
         match &right.kind {
-            ExprKind::Call { callee, type_arg, args } => {
-                self.compile_call(callee, type_arg.as_ref(), args, true, right.span.line);
+            ExprKind::Call { callee, type_arg, type_args, args } => {
+                self.compile_call(
+                    callee,
+                    first_type_arg(type_arg, type_args),
+                    args,
+                    true,
+                    right.span.line,
+                );
             }
             ExprKind::Try(inner) => match &inner.kind {
-                ExprKind::Call { callee, type_arg, args } => {
-                    self.compile_call(callee, type_arg.as_ref(), args, true, right.span.line);
+                ExprKind::Call { callee, type_arg, type_args, args } => {
+                    self.compile_call(
+                        callee,
+                        first_type_arg(type_arg, type_args),
+                        args,
+                        true,
+                        right.span.line,
+                    );
                     self.emit(Op::Try, right.span.line);
                 }
                 _ => {
@@ -2271,6 +2286,7 @@ impl CompiledProgram {
         let mut fns = Vec::with_capacity(prog.canon_fns.len());
         for (fid, (_ckey, (mpath, fdecl))) in prog.canon_fns.iter().enumerate() {
             c.cur_mod = mpath.as_path();
+            c.cur_type_params = &fdecl.type_params;
             let mut frame = CompileFrame::new(
                 format!("fn:{}", fdecl.name),
                 fdecl.params.len() as u16,
@@ -2290,6 +2306,7 @@ impl CompiledProgram {
             c.chunks.push(chunk);
             fns.push(FnMeta {
                 name: fdecl.name.clone(),
+                type_params: fdecl.type_params.clone(),
                 chunk_id,
                 param_names: fdecl.params.iter().map(|(p, _)| p.clone()).collect(),
                 param_types: fdecl
@@ -2300,6 +2317,7 @@ impl CompiledProgram {
                 ret_ty: fdecl.ret_ty.as_ref().map(|t| c.qualify_type(t)),
             });
         }
+        c.cur_type_params = &[];
 
         // Compile all cells in their declaring module scope
         let mut cells = Vec::with_capacity(prog.canon_cells.len());

@@ -101,6 +101,11 @@ fn fmt_type(ty: any) -> str {
     ret "{ " + joined + " }"
   }
   if tag == "Named" { ret str(v) }
+  if tag == "App" {
+    let args = v[1] |> map(a => fmt_type(a))
+    let joined = txt.join(items: args, sep: ", ")
+    ret f"{v[0]}<{joined}>"
+  }
   if tag == "Optional" { ret f"{fmt_type(v)}?" }
   if tag == "Fallible" { ret f"{fmt_type(v)}!" }
   "any"
@@ -317,7 +322,15 @@ fn fmt_expr(e: any, indent: int) -> str {
   if tag == "Call" {
     let raw_cs = fmt_expr(v.callee, indent)
     let cs = if needs_paren_in_postfix(v.callee) { f"({raw_cs})" } else { raw_cs }
-    let ta = if v.type_arg != none { f"<{fmt_type(v.type_arg)}>" } else { "" }
+    let targs = v["type_args"] ?? []
+    let ta = if targs.len > 0 {
+      let tparts = targs |> map(t => fmt_type(t))
+      "<" + txt.join(items: tparts, sep: ", ") + ">"
+    } else if v.type_arg != none {
+      f"<{fmt_type(v.type_arg)}>"
+    } else {
+      ""
+    }
     let mut arg_strs = []
     for a in v.args {
       let vs = fmt_expr(a.value, indent)
@@ -475,18 +488,22 @@ cell format_module {
     if module_ast.types.len > 0 {
       let mut t_lines = []
       for t in module_ast.types {
-        t_lines.push(f"type {t.name} = {fmt_type(t.ty)}")
+        let tps = t["type_params"] ?? []
+        let tp_s = if tps.len > 0 { "<" + txt.join(items: tps, sep: ", ") + ">" } else { "" }
+        t_lines.push(f"type {t.name}{tp_s} = {fmt_type(t.ty)}")
       }
       blocks.push(txt.join(items: t_lines, sep: "\n"))
     }
 
     for f in module_ast.fns {
+      let tps = f["type_params"] ?? []
+      let tp_s = if tps.len > 0 { "<" + txt.join(items: tps, sep: ", ") + ">" } else { "" }
       let ps = f.params |> map(pair => f"{pair[0]}: {fmt_type(pair[1])}")
       let p_str = txt.join(items: ps, sep: ", ")
       let ret_s = if f.ret_ty != none { f" -> {fmt_type(f.ret_ty)}" } else { "" }
       let b_lines = fmt_block_lines(f.body, 1)
       let b_str = txt.join(items: b_lines, sep: "\n")
-      blocks.push("fn " + f.name + "(" + p_str + ")" + ret_s + " {\n" + b_str + "\n}")
+      blocks.push("fn " + f.name + tp_s + "(" + p_str + ")" + ret_s + " {\n" + b_str + "\n}")
     }
 
     for c in module_ast.cells {

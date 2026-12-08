@@ -247,6 +247,387 @@ fn std_pack_op_info(pack: str, op: str) -> any {
 // SECTION 2: Multi-Module Scope Index & Type Descriptor / JSON Schema Builders
 // ============================================================================
 
+fn short_sym_name(k: str) -> str {
+  if txt.index_of(text: k, sub: "::") < 0 { ret k }
+  let parts = txt.split(text: k, sep: "::")
+  parts[parts.len - 1]
+}
+
+fn make_tparam_set(tps: any) -> map<str, bool> {
+  let mut res: map<str, bool> = {}
+  for tp in (tps ?? []) { res[str(tp)] = true }
+  res
+}
+
+fn qualify_ty_in_mod(ty: any, cur_mod: str, scopes: map<str, any>, bound_tparams: map<str, bool>) -> any {
+  if ty == none || ty == "Any" || ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" { ret ty }
+  let tag = ty_tag(ty)
+  let v = ty[tag]
+  if tag == "TypeVar" { ret ty }
+  if tag == "Named" {
+    let nm = str(v)
+    if bound_tparams[nm] ?? false { ret { TypeVar: nm } }
+    if txt.contains(text: nm, sub: "::") { ret { Named: nm } }
+    let sc = scopes[cur_mod]
+    if sc != none && sc.types[nm] != none {
+      let td = sc.types[nm]
+      ret { Named: f"{td.mod}::{td.name}" }
+    }
+    ret { Named: nm }
+  }
+  if tag == "App" {
+    let nm = str(v[0])
+    if bound_tparams[nm] ?? false { ret "Any" }
+    let mut ck = nm
+    if !txt.contains(text: nm, sub: "::") {
+      let sc = scopes[cur_mod]
+      if sc != none && sc.types[nm] != none {
+        let td = sc.types[nm]
+        ck = f"{td.mod}::{td.name}"
+      }
+    }
+    let mut q_args: list<any> = []
+    for a in v[1] {
+      q_args.push(qualify_ty_in_mod(a, cur_mod, scopes, bound_tparams))
+    }
+    ret { App: [ck, q_args] }
+  }
+  if tag == "List" { ret { List: qualify_ty_in_mod(v, cur_mod, scopes, bound_tparams) } }
+  if tag == "Optional" { ret { Optional: qualify_ty_in_mod(v, cur_mod, scopes, bound_tparams) } }
+  if tag == "Fallible" { ret { Fallible: qualify_ty_in_mod(v, cur_mod, scopes, bound_tparams) } }
+  if tag == "Map" {
+    ret { Map: [qualify_ty_in_mod(v[0], cur_mod, scopes, bound_tparams), qualify_ty_in_mod(v[1], cur_mod, scopes, bound_tparams)] }
+  }
+  if tag == "Record" {
+    let mut fs: list<any> = []
+    for pair in v { fs.push([pair[0], qualify_ty_in_mod(pair[1], cur_mod, scopes, bound_tparams)]) }
+    ret { Record: fs }
+  }
+  if tag == "TaggedEnum" {
+    let mut vs: list<any> = []
+    for vr in v {
+      let qp = if vr.payload != none { qualify_ty_in_mod(vr.payload, cur_mod, scopes, bound_tparams) } else { none }
+      vs.push({ name: vr.name, payload: qp })
+    }
+    ret { TaggedEnum: vs }
+  }
+  ty
+}
+
+fn q_ty_has_typevar(qt: any) -> bool {
+  if qt == none || qt == "Any" || qt == "Float" || qt == "Bool" || qt == "Bytes" || qt == "Path" { ret false }
+  let tag = ty_tag(qt)
+  let v = qt[tag]
+  if tag == "TypeVar" { ret true }
+  if tag == "List" || tag == "Optional" || tag == "Fallible" { ret q_ty_has_typevar(v) }
+  if tag == "Map" { ret q_ty_has_typevar(v[0]) || q_ty_has_typevar(v[1]) }
+  if tag == "Record" {
+    for pair in v { if q_ty_has_typevar(pair[1]) { ret true } }
+    ret false
+  }
+  if tag == "TaggedEnum" {
+    for vr in v { if vr.payload != none && q_ty_has_typevar(vr.payload) { ret true } }
+    ret false
+  }
+  if tag == "App" {
+    for a in v[1] { if q_ty_has_typevar(a) { ret true } }
+    ret false
+  }
+  false
+}
+
+fn q_ty_compact(qt: any, strip_mod: bool) -> str {
+  if qt == none || qt == "Any" { ret "any" }
+  if qt == "Float" { ret "float" }
+  if qt == "Bool" { ret "bool" }
+  if qt == "Bytes" { ret "bytes" }
+  if qt == "Path" { ret "path" }
+  let tag = ty_tag(qt)
+  let v = qt[tag]
+  if tag == "TypeVar" { ret str(v) }
+  if tag == "Int" {
+    if v == none { ret "int" }
+    ret f"int({v[0]}..{v[1]})"
+  }
+  if tag == "Str" {
+    if v == true { ret "str(non_empty)" }
+    ret "str"
+  }
+  if tag == "Enum" {
+    let mut parts: list<str> = []
+    for s in v { parts.push("\"" + str(s) + "\"") }
+    ret "enum(" + txt.join(items: parts, sep: "|") + ")"
+  }
+  if tag == "TaggedEnum" {
+    let mut parts: list<str> = []
+    for vr in v {
+      if vr.payload != none {
+        parts.push(f"{vr.name}({q_ty_compact(vr.payload, strip_mod)})")
+      } else {
+        parts.push(str(vr.name))
+      }
+    }
+    ret "enum(" + txt.join(items: parts, sep: "|") + ")"
+  }
+  if tag == "List" { ret f"list<{q_ty_compact(v, strip_mod)}>" }
+  if tag == "Map" { ret f"map<{q_ty_compact(v[0], strip_mod)},{q_ty_compact(v[1], strip_mod)}>" }
+  if tag == "Record" {
+    let mut parts: list<str> = []
+    for pair in v { parts.push(f"{pair[0]}:{q_ty_compact(pair[1], strip_mod)}") }
+    ret "{" + txt.join(items: parts, sep: ",") + "}"
+  }
+  if tag == "Optional" { ret f"{q_ty_compact(v, strip_mod)}?" }
+  if tag == "Fallible" { ret f"{q_ty_compact(v, strip_mod)}!" }
+  if tag == "Named" {
+    let nm = str(v)
+    ret if strip_mod { short_sym_name(nm) } else { nm }
+  }
+  if tag == "App" {
+    let nm = str(v[0])
+    let head = if strip_mod { short_sym_name(nm) } else { nm }
+    let mut parts: list<str> = []
+    for a in v[1] { parts.push(q_ty_compact(a, strip_mod)) }
+    ret f"{head}<{txt.join(items: parts, sep: ",")}>"
+  }
+  "any"
+}
+
+fn q_subst_ty(qt: any, subst: map<str, any>, depth: int) -> any {
+  if depth > 32 || qt == none { ret "Any" }
+  if qt == "Any" || qt == "Float" || qt == "Bool" || qt == "Bytes" || qt == "Path" { ret qt }
+  let tag = ty_tag(qt)
+  let v = qt[tag]
+  if tag == "TypeVar" {
+    let nm = str(v)
+    if subst[nm] != none { ret subst[nm] }
+    ret qt
+  }
+  if tag == "List" { ret { List: q_subst_ty(v, subst, depth + 1) } }
+  if tag == "Optional" { ret { Optional: q_subst_ty(v, subst, depth + 1) } }
+  if tag == "Fallible" { ret { Fallible: q_subst_ty(v, subst, depth + 1) } }
+  if tag == "Map" { ret { Map: [q_subst_ty(v[0], subst, depth + 1), q_subst_ty(v[1], subst, depth + 1)] } }
+  if tag == "Record" {
+    let mut fs: list<any> = []
+    for pair in v { fs.push([pair[0], q_subst_ty(pair[1], subst, depth + 1)]) }
+    ret { Record: fs }
+  }
+  if tag == "TaggedEnum" {
+    let mut vs: list<any> = []
+    for vr in v {
+      let np = if vr.payload != none { q_subst_ty(vr.payload, subst, depth + 1) } else { none }
+      vs.push({ name: vr.name, payload: np })
+    }
+    ret { TaggedEnum: vs }
+  }
+  if tag == "App" {
+    let mut nargs: list<any> = []
+    for a in v[1] { nargs.push(q_subst_ty(a, subst, depth + 1)) }
+    ret { App: [v[0], nargs] }
+  }
+  qt
+}
+
+fn q_instantiate_app(ck: str, q_args: list<any>, canon_types: map<str, any>) -> any {
+  let td = canon_types[ck]
+  if td == none { ret none }
+  let tps = td.type_params ?? []
+  if tps.len == 0 || q_args.len != tps.len { ret none }
+  let mut subst: map<str, any> = {}
+  let mut i = 0
+  while i < tps.len {
+    subst[str(tps[i])] = q_args[i]
+    i = i + 1
+  }
+  q_subst_ty(td.q_ty, subst, 0)
+}
+
+fn q_ty_depth(qt: any) -> int {
+  if qt == none || qt == "Any" || qt == "Float" || qt == "Bool" || qt == "Bytes" || qt == "Path" { ret 1 }
+  let tag = ty_tag(qt)
+  let v = qt[tag]
+  if tag == "List" || tag == "Optional" || tag == "Fallible" {
+    ret 1 + q_ty_depth(v)
+  }
+  if tag == "Map" {
+    let dk = q_ty_depth(v[0])
+    let dv = q_ty_depth(v[1])
+    ret 1 + (if dk > dv { dk } else { dv })
+  }
+  if tag == "Record" {
+    let mut best = 0
+    for pair in v {
+      let d = q_ty_depth(pair[1])
+      if d > best { best = d }
+    }
+    ret 1 + best
+  }
+  if tag == "TaggedEnum" {
+    let mut best = 0
+    for vr in v {
+      if vr.payload != none {
+        let d = q_ty_depth(vr.payload)
+        if d > best { best = d }
+      }
+    }
+    ret 1 + best
+  }
+  if tag == "App" {
+    let mut best = 0
+    for a in v[1] {
+      let d = q_ty_depth(a)
+      if d > best { best = d }
+    }
+    ret 1 + best
+  }
+  1
+}
+
+fn collect_call_targs_expr(e: any, cur_mod: str, scopes: map<str, any>, bound_tparams: map<str, bool>, out0: list<any>) -> list<any> {
+  if e == none { ret out0 }
+  let mut out = out0
+  let tag = expr_tag(e)
+  if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Ident" { ret out }
+  let v = e.kind[tag]
+  if tag == "Call" {
+    let targs = v["type_args"] ?? []
+    if targs.len > 0 {
+      for ta in targs {
+        let qt = qualify_ty_in_mod(ta, cur_mod, scopes, bound_tparams)
+        if !q_ty_has_typevar(qt) { out.push(qt) }
+      }
+    } else if v.type_arg != none {
+      let qt = qualify_ty_in_mod(v.type_arg, cur_mod, scopes, bound_tparams)
+      if !q_ty_has_typevar(qt) { out.push(qt) }
+    }
+    out = collect_call_targs_expr(v.callee, cur_mod, scopes, bound_tparams, out)
+    for a in v.args { out = collect_call_targs_expr(a.value, cur_mod, scopes, bound_tparams, out) }
+    ret out
+  }
+  if tag == "Unary" { ret collect_call_targs_expr(v.expr, cur_mod, scopes, bound_tparams, out) }
+  if tag == "Try" { ret collect_call_targs_expr(v, cur_mod, scopes, bound_tparams, out) }
+  if tag == "Field" { ret collect_call_targs_expr(v.target, cur_mod, scopes, bound_tparams, out) }
+  if tag == "Binary" {
+    out = collect_call_targs_expr(v.left, cur_mod, scopes, bound_tparams, out)
+    ret collect_call_targs_expr(v.right, cur_mod, scopes, bound_tparams, out)
+  }
+  if tag == "Index" {
+    out = collect_call_targs_expr(v.target, cur_mod, scopes, bound_tparams, out)
+    ret collect_call_targs_expr(v.index, cur_mod, scopes, bound_tparams, out)
+  }
+  if tag == "Slice" {
+    out = collect_call_targs_expr(v.target, cur_mod, scopes, bound_tparams, out)
+    if v.start != none { out = collect_call_targs_expr(v.start, cur_mod, scopes, bound_tparams, out) }
+    if v.end != none { out = collect_call_targs_expr(v.end, cur_mod, scopes, bound_tparams, out) }
+    ret out
+  }
+  if tag == "List" {
+    for x in v { out = collect_call_targs_expr(x, cur_mod, scopes, bound_tparams, out) }
+    ret out
+  }
+  if tag == "FStr" {
+    for p in v {
+      if keys(p)[0] == "Expr" { out = collect_call_targs_expr(p["Expr"], cur_mod, scopes, bound_tparams, out) }
+    }
+    ret out
+  }
+  if tag == "Record" {
+    for en in v {
+      let ek = keys(en)[0]
+      if ek == "Field" { out = collect_call_targs_expr(en["Field"][1], cur_mod, scopes, bound_tparams, out) }
+      else if ek == "Spread" { out = collect_call_targs_expr(en["Spread"], cur_mod, scopes, bound_tparams, out) }
+    }
+    ret out
+  }
+  if tag == "ErrVal" {
+    out = collect_call_targs_expr(v.code, cur_mod, scopes, bound_tparams, out)
+    if v.detail != none { out = collect_call_targs_expr(v.detail, cur_mod, scopes, bound_tparams, out) }
+    ret out
+  }
+  if tag == "Pop" {
+    for seg in v.path { if keys(seg)[0] == "Index" { out = collect_call_targs_expr(seg["Index"], cur_mod, scopes, bound_tparams, out) } }
+    ret out
+  }
+  if tag == "Remove" {
+    for seg in v.path { if keys(seg)[0] == "Index" { out = collect_call_targs_expr(seg["Index"], cur_mod, scopes, bound_tparams, out) } }
+    ret collect_call_targs_expr(v.key, cur_mod, scopes, bound_tparams, out)
+  }
+  if tag == "Lambda" { ret collect_call_targs_expr(v.body, cur_mod, scopes, bound_tparams, out) }
+  if tag == "If" {
+    out = collect_call_targs_expr(v.cond, cur_mod, scopes, bound_tparams, out)
+    out = collect_call_targs_block(v.then_block, cur_mod, scopes, bound_tparams, out)
+    if v.else_block != none { out = collect_call_targs_block(v.else_block, cur_mod, scopes, bound_tparams, out) }
+    ret out
+  }
+  if tag == "Match" {
+    out = collect_call_targs_expr(v.subject, cur_mod, scopes, bound_tparams, out)
+    for a in v.arms { out = collect_call_targs_expr(a.body, cur_mod, scopes, bound_tparams, out) }
+    ret out
+  }
+  if tag == "Block" { ret collect_call_targs_block(v, cur_mod, scopes, bound_tparams, out) }
+  out
+}
+
+fn collect_call_targs_block(blk: any, cur_mod: str, scopes: map<str, any>, bound_tparams: map<str, bool>, out0: list<any>) -> list<any> {
+  if blk == none { ret out0 }
+  let mut out = out0
+  for s in blk.stmts {
+    let sk = stmt_tag(s)
+    if sk == "Let" { out = collect_call_targs_expr(s["Let"].value, cur_mod, scopes, bound_tparams, out) }
+    else if sk == "Assign" {
+      let av = s["Assign"]
+      for seg in av.path { if keys(seg)[0] == "Index" { out = collect_call_targs_expr(seg["Index"], cur_mod, scopes, bound_tparams, out) } }
+      out = collect_call_targs_expr(av.value, cur_mod, scopes, bound_tparams, out)
+    } else if sk == "IndexAssign" {
+      let ia = s["IndexAssign"]
+      out = collect_call_targs_expr(ia.index, cur_mod, scopes, bound_tparams, out)
+      out = collect_call_targs_expr(ia.value, cur_mod, scopes, bound_tparams, out)
+    } else if sk == "Push" {
+      let pv = s["Push"]
+      for seg in pv.path { if keys(seg)[0] == "Index" { out = collect_call_targs_expr(seg["Index"], cur_mod, scopes, bound_tparams, out) } }
+      out = collect_call_targs_expr(pv.value, cur_mod, scopes, bound_tparams, out)
+    } else if sk == "Ret" { out = collect_call_targs_expr(s["Ret"].value, cur_mod, scopes, bound_tparams, out) }
+    else if sk == "For" {
+      let fv = s["For"]
+      out = collect_call_targs_expr(fv.iter, cur_mod, scopes, bound_tparams, out)
+      out = collect_call_targs_block(fv.body, cur_mod, scopes, bound_tparams, out)
+    } else if sk == "While" {
+      let wv = s["While"]
+      out = collect_call_targs_expr(wv.cond, cur_mod, scopes, bound_tparams, out)
+      out = collect_call_targs_block(wv.body, cur_mod, scopes, bound_tparams, out)
+    } else if sk == "Expr" { out = collect_call_targs_expr(s["Expr"], cur_mod, scopes, bound_tparams, out) }
+  }
+  if blk.tail != none { out = collect_call_targs_expr(blk.tail, cur_mod, scopes, bound_tparams, out) }
+  out
+}
+
+fn collect_apps_in_q_ty(qt: any, out0: list<any>) -> list<any> {
+  if qt == none || qt == "Any" || qt == "Float" || qt == "Bool" || qt == "Bytes" || qt == "Path" { ret out0 }
+  let mut out = out0
+  let tag = ty_tag(qt)
+  let v = qt[tag]
+  if tag == "App" {
+    if !q_ty_has_typevar(qt) { out.push(qt) }
+    for a in v[1] { out = collect_apps_in_q_ty(a, out) }
+    ret out
+  }
+  if tag == "List" || tag == "Optional" || tag == "Fallible" { ret collect_apps_in_q_ty(v, out) }
+  if tag == "Map" {
+    out = collect_apps_in_q_ty(v[0], out)
+    ret collect_apps_in_q_ty(v[1], out)
+  }
+  if tag == "Record" {
+    for pair in v { out = collect_apps_in_q_ty(pair[1], out) }
+    ret out
+  }
+  if tag == "TaggedEnum" {
+    for vr in v {
+      if vr.payload != none { out = collect_apps_in_q_ty(vr.payload, out) }
+    }
+    ret out
+  }
+  out
+}
+
 fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
   let mod_keys = keys(modules) |> sort_by(by: k => k)
   let mut mod_ids: map<str, int> = {}
@@ -261,6 +642,7 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
   let mut local_fns: map<str, any> = {}
   let mut local_cells: map<str, any> = {}
   let mut local_wires: map<str, any> = {}
+  let mut canon_types: map<str, any> = {}
   let mut type_ids: map<str, int> = {}
   let mut type_list: list<any> = []
 
@@ -270,11 +652,18 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
     let mut ts: map<str, any> = {}
     for t in m.types {
       let tnm = str(t.name)
+      let tps = t["type_params"] ?? []
       let tkey = f"{mk}::{tnm}"
-      let tid = type_list.len
-      type_ids[tkey] = tid
-      let tentry = { mod: mk, name: tnm, ty: t.ty, id: tid }
-      type_list.push(tentry)
+      let mut tid = -1
+      if tps.len == 0 {
+        tid = type_list.len
+        type_ids[tkey] = tid
+      }
+      let tentry = { mod: mk, name: tnm, type_params: tps, ty: t.ty, q_ty: none, id: tid }
+      if tps.len == 0 {
+        type_list.push(tentry)
+      }
+      canon_types[tkey] = tentry
       ts[tnm] = tentry
     }
     local_types[mk] = ts
@@ -286,7 +675,7 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
       for p in f.params { pnames.push(str(p[0])) }
       let cname = f"d_m{id}_fn_{c_safe(nm)}"
       let funame = f"d_m{id}_fnu_{c_safe(nm)}"
-      fs[nm] = { mod: mk, name: nm, c_name: cname, fnu_name: funame, params: pnames, decl: f }
+      fs[nm] = { mod: mk, mod_id: id, name: nm, c_name: cname, fnu_name: funame, params: pnames, type_params: f["type_params"] ?? [], decl: f }
     }
     local_fns[mk] = fs
 
@@ -335,7 +724,22 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
     scopes[mk] = { mod_id: mod_ids[mk], types: ts, fns: fs, cells: cs, wires: ws, tagged_enums: {} }
   }
 
-  // Third pass: identify tagged enum names visible in each module (resolving alias chains)
+  // Populate canonically qualified type bodies (preserving bound TypeVars!)
+  for ck in keys(canon_types) {
+    let td = canon_types[ck]
+    let tp_set = make_tparam_set(td.type_params)
+    let qt = qualify_ty_in_mod(td.ty, str(td.mod), scopes, tp_set)
+    canon_types[ck] = { ...td, q_ty: qt }
+  }
+  let mut ti = 0
+  while ti < type_list.len {
+    let t = type_list[ti]
+    let ck = f"{t.mod}::{t.name}"
+    type_list[ti] = { ...t, q_ty: canon_types[ck].q_ty }
+    ti = ti + 1
+  }
+
+  // Third pass: identify tagged enum names visible in each module (resolving Named & App alias chains)
   for mk in mod_keys {
     let sc = scopes[mk]
     let mut te: map<str, bool> = {}
@@ -343,14 +747,14 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
       let mut cur_mod = str(sc.types[tname].mod)
       let mut cur_ty = sc.types[tname].ty
       let mut steps = 0
-      while steps < 24 {
+      while steps < 32 {
         let tag = ty_tag(cur_ty)
         if tag == "TaggedEnum" {
           te[tname] = true
           break
         }
-        if tag == "Named" {
-          let next_name = str(cur_ty["Named"])
+        if tag == "Named" || tag == "App" {
+          let next_name = if tag == "Named" { str(cur_ty["Named"]) } else { str(cur_ty["App"][0]) }
           let next_sc = scopes[cur_mod]
           if next_sc != none && next_sc.types[next_name] != none {
             let entry_t = next_sc.types[next_name]
@@ -366,34 +770,122 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
     scopes[mk] = { ...sc, tagged_enums: te }
   }
 
-  { entry:, mod_keys:, mod_ids:, scopes:, type_ids:, type_list: }
+  // Fourth pass: worklist to register concrete generic type applications as $T_<id>
+  let mut work: list<any> = []
+  for t in type_list {
+    work = collect_apps_in_q_ty(t.q_ty, work)
+  }
+  for mk in mod_keys {
+    let m = modules[mk]
+    let empty_tp: map<str, bool> = {}
+    for f in m.fns {
+      let ftp_set = make_tparam_set(f["type_params"])
+      let mut call_ts: list<any> = []
+      call_ts = collect_call_targs_block(f.body, mk, scopes, ftp_set, call_ts)
+      for ct in call_ts { work = collect_apps_in_q_ty(ct, work) }
+    }
+    for c in m.cells {
+      for inp in c.inputs {
+        let qt = qualify_ty_in_mod(inp.ty, mk, scopes, empty_tp)
+        work = collect_apps_in_q_ty(qt, work)
+        if inp.default != none {
+          let mut call_ts: list<any> = []
+          call_ts = collect_call_targs_expr(inp.default, mk, scopes, empty_tp, call_ts)
+          for ct in call_ts { work = collect_apps_in_q_ty(ct, work) }
+        }
+      }
+      for o in c.outputs {
+        let qt = qualify_ty_in_mod(o.ty, mk, scopes, empty_tp)
+        work = collect_apps_in_q_ty(qt, work)
+      }
+      let mut call_ts: list<any> = []
+      call_ts = collect_call_targs_block(c.run, mk, scopes, empty_tp, call_ts)
+      for ct in call_ts { work = collect_apps_in_q_ty(ct, work) }
+    }
+    for w in m.wires {
+      for inp in w.inputs {
+        let qt = qualify_ty_in_mod(inp.ty, mk, scopes, empty_tp)
+        work = collect_apps_in_q_ty(qt, work)
+        if inp.default != none {
+          let mut call_ts: list<any> = []
+          call_ts = collect_call_targs_expr(inp.default, mk, scopes, empty_tp, call_ts)
+          for ct in call_ts { work = collect_apps_in_q_ty(ct, work) }
+        }
+      }
+      for o in w.outputs {
+        let qt = qualify_ty_in_mod(o.ty, mk, scopes, empty_tp)
+        work = collect_apps_in_q_ty(qt, work)
+      }
+      let mut call_ts: list<any> = []
+      call_ts = collect_call_targs_block(w.body, mk, scopes, empty_tp, call_ts)
+      for ct in call_ts { work = collect_apps_in_q_ty(ct, work) }
+    }
+  }
+
+  let mut wi = 0
+  while wi < work.len && type_list.len < 4096 {
+    let app_qt = work[wi]
+    wi = wi + 1
+    if ty_tag(app_qt) != "App" || q_ty_has_typevar(app_qt) { continue }
+    if q_ty_depth(app_qt) > 16 { continue }
+    let app_key = q_ty_compact(app_qt, false)
+    if app_key.len > 512 { continue }
+    if type_ids[app_key] != none { continue }
+    let ck = str(app_qt["App"][0])
+    let inst_qt = q_instantiate_app(ck, app_qt["App"][1], canon_types)
+    if inst_qt == none { continue }
+    let tid = type_list.len
+    type_ids[app_key] = tid
+    let td = canon_types[ck]
+    type_list.push({ mod: str(td.mod), name: app_key, type_params: [], ty: inst_qt, q_ty: inst_qt, id: tid })
+    work = collect_apps_in_q_ty(inst_qt, work)
+  }
+
+  { entry:, mod_keys:, mod_ids:, scopes:, canon_types:, type_ids:, type_list: }
+}
+
+fn q_resolve_ty(qt: any, idx: any) -> any {
+  let mut cur = qt
+  let mut steps = 0
+  while steps < 32 {
+    let tag = ty_tag(cur)
+    if tag == "Named" {
+      let ck = str(cur["Named"])
+      let td = idx.canon_types[ck]
+      if td == none || (td.type_params ?? []).len > 0 { break }
+      cur = td.q_ty
+      steps = steps + 1
+      continue
+    }
+    if tag == "App" {
+      let ck = str(cur["App"][0])
+      let inst = q_instantiate_app(ck, cur["App"][1], idx.canon_types)
+      if inst == none { break }
+      cur = inst
+      steps = steps + 1
+      continue
+    }
+    break
+  }
+  if steps >= 32 { ret "Any" }
+  cur
 }
 
 fn resolve_type_info(ty: any, cur_mod: str, idx: any) -> any {
-  let mut m = cur_mod
-  let mut t = ty
-  let mut steps = 0
-  while steps < 24 {
-    if ty_tag(t) != "Named" { break }
-    let nm = str(t["Named"])
-    let sc = idx.scopes[m]
-    if sc == none || sc.types[nm] == none { break }
-    let td = sc.types[nm]
-    m = str(td.mod)
-    t = td.ty
-    steps = steps + 1
-  }
-  { mod: m, ty: t }
+  let qt = qualify_ty_in_mod(ty, cur_mod, idx.scopes, {})
+  let resolved = q_resolve_ty(qt, idx)
+  { mod: cur_mod, ty: resolved }
 }
 
-fn type_to_desc(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) -> str {
-  let tag = ty_tag(ty)
-  if tag == "Any" { ret "any" }
+fn q_type_to_desc(qt: any, idx: any, seen: map<str, bool>, depth: int) -> str {
+  if depth > 32 { ret "any" }
+  let tag = ty_tag(qt)
+  if tag == "Any" || tag == "TypeVar" { ret "any" }
   if tag == "Float" { ret "float" }
   if tag == "Bool" { ret "bool" }
   if tag == "Bytes" { ret "bytes" }
   if tag == "Path" { ret "path" }
-  let v = ty[tag]
+  let v = qt[tag]
   if tag == "Int" {
     if v == none { ret "int" }
     ret f"int({v[0]}..{v[1]})"
@@ -415,7 +907,7 @@ fn type_to_desc(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) -> str {
     let mut parts: list<str> = []
     for vr in v {
       if vr.payload != none {
-        let pd = type_to_desc(vr.payload, cur_mod, idx, seen)
+        let pd = q_type_to_desc(vr.payload, idx, seen, depth + 1)
         parts.push(f"{vr.name}({pd})")
       } else {
         parts.push(str(vr.name))
@@ -424,90 +916,71 @@ fn type_to_desc(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) -> str {
     ret "tagged(" + txt.join(items: parts, sep: "|") + ")"
   }
   if tag == "List" {
-    ret "list<" + type_to_desc(v, cur_mod, idx, seen) + ">"
+    ret "list<" + q_type_to_desc(v, idx, seen, depth + 1) + ">"
   }
   if tag == "Map" {
-    let kd = type_to_desc(v[0], cur_mod, idx, seen)
-    let vd = type_to_desc(v[1], cur_mod, idx, seen)
+    let kd = q_type_to_desc(v[0], idx, seen, depth + 1)
+    let vd = q_type_to_desc(v[1], idx, seen, depth + 1)
     ret f"map<{kd},{vd}>"
   }
   if tag == "Record" {
     let mut parts: list<str> = []
     for pair in v {
-      let fd = type_to_desc(pair[1], cur_mod, idx, seen)
+      let fd = q_type_to_desc(pair[1], idx, seen, depth + 1)
       parts.push(f"{pair[0]}:{fd}")
     }
     ret "{" + txt.join(items: parts, sep: ",") + "}"
   }
   if tag == "Optional" {
-    ret "opt<" + type_to_desc(v, cur_mod, idx, seen) + ">"
+    ret "opt<" + q_type_to_desc(v, idx, seen, depth + 1) + ">"
   }
   if tag == "Fallible" {
-    ret type_to_desc(v, cur_mod, idx, seen) + "!"
+    ret q_type_to_desc(v, idx, seen, depth + 1) + "!"
   }
   if tag == "Named" {
-    let nm = str(v)
-    let sc = idx.scopes[cur_mod]
-    if sc != none && sc.types[nm] != none {
-      let td = sc.types[nm]
-      let key = f"{td.mod}::{td.name}"
-      let tid = idx.type_ids[key]
-      if tid != none {
-        ret f"$T_{tid}"
-      }
-      if seen[key] ?? false { ret "any" }
+    let ck = str(v)
+    let tid = idx.type_ids[ck]
+    if tid != none { ret f"$T_{tid}" }
+    let td = idx.canon_types[ck]
+    if td != none && (td.type_params ?? []).len == 0 {
+      if seen[ck] ?? false { ret "any" }
       let mut next_seen = seen
-      next_seen[key] = true
-      ret type_to_desc(td.ty, str(td.mod), idx, next_seen)
+      next_seen[ck] = true
+      ret q_type_to_desc(td.q_ty, idx, next_seen, depth + 1)
+    }
+    ret "any"
+  }
+  if tag == "App" {
+    if q_ty_depth(qt) > 16 { ret "any" }
+    let app_key = q_ty_compact(qt, false)
+    if app_key.len > 512 { ret "any" }
+    let tid = idx.type_ids[app_key]
+    if tid != none { ret f"$T_{tid}" }
+    if seen[app_key] ?? false { ret "any" }
+    let inst = q_instantiate_app(str(v[0]), v[1], idx.canon_types)
+    if inst != none {
+      let mut next_seen = seen
+      next_seen[app_key] = true
+      ret q_type_to_desc(inst, idx, next_seen, depth + 1)
     }
     ret "any"
   }
   "any"
 }
 
-fn type_needs_coerce(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) -> bool {
-  let tag = ty_tag(ty)
-  if tag == "Any" || tag == "Float" || tag == "Bool" { ret false }
-  if tag == "Path" || tag == "Bytes" { ret true }
-  let v = ty[tag]
-  if tag == "Int" { ret v != none }
-  if tag == "Str" { ret v == true }
-  if tag == "Enum" || tag == "TaggedEnum" { ret true }
-  if tag == "List" || tag == "Optional" || tag == "Fallible" {
-    ret type_needs_coerce(v, cur_mod, idx, seen)
-  }
-  if tag == "Map" {
-    ret type_needs_coerce(v[1], cur_mod, idx, seen)
-  }
-  if tag == "Record" {
-    for pair in v {
-      if type_needs_coerce(pair[1], cur_mod, idx, seen) { ret true }
-    }
-    ret false
-  }
-  if tag == "Named" {
-    let nm = str(v)
-    let sc = idx.scopes[cur_mod]
-    if sc != none && sc.types[nm] != none {
-      let td = sc.types[nm]
-      let key = f"{td.mod}::{td.name}"
-      if seen[key] ?? false { ret false }
-      let mut next_seen = seen
-      next_seen[key] = true
-      ret type_needs_coerce(td.ty, str(td.mod), idx, next_seen)
-    }
-  }
-  false
+fn type_to_desc(ty: any, cur_mod: str, idx: any, seen: map<str, bool>, bound_tparams: map<str, bool>) -> str {
+  let qt = qualify_ty_in_mod(ty, cur_mod, idx.scopes, bound_tparams)
+  q_type_to_desc(qt, idx, seen, 0)
 }
 
-fn type_to_json_schema(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) -> any {
-  let tag = ty_tag(ty)
-  if tag == "Any" { ret {} }
+fn q_type_to_json_schema(qt: any, idx: any, seen: map<str, bool>, depth: int) -> any {
+  let tag = ty_tag(qt)
+  if tag == "Any" || tag == "TypeVar" { ret {} }
   if tag == "Float" { ret { type: "number" } }
   if tag == "Bool" { ret { type: "boolean" } }
   if tag == "Bytes" { ret { type: "string", contentEncoding: "base64" } }
   if tag == "Path" { ret { type: "string" } }
-  let v = ty[tag]
+  let v = qt[tag]
   if tag == "Int" {
     if v != none { ret { type: "integer", minimum: v[0], maximum: v[1] } }
     ret { type: "integer" }
@@ -524,7 +997,7 @@ fn type_to_json_schema(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) ->
     for vr in v {
       if vr.payload != none {
         let mut props: map<str, any> = {}
-        props[str(vr.name)] = type_to_json_schema(vr.payload, cur_mod, idx, seen)
+        props[str(vr.name)] = q_type_to_json_schema(vr.payload, idx, seen, depth)
         one_of.push({ type: "object", properties: props, required: [str(vr.name)], additionalProperties: false })
       } else {
         one_of.push({ type: "string", const: str(vr.name) })
@@ -533,46 +1006,93 @@ fn type_to_json_schema(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) ->
     ret { oneOf: one_of }
   }
   if tag == "List" {
-    ret { type: "array", items: type_to_json_schema(v, cur_mod, idx, seen) }
+    ret { type: "array", items: q_type_to_json_schema(v, idx, seen, depth) }
   }
   if tag == "Map" {
-    ret { type: "object", additionalProperties: type_to_json_schema(v[1], cur_mod, idx, seen) }
+    ret { type: "object", additionalProperties: q_type_to_json_schema(v[1], idx, seen, depth) }
   }
   if tag == "Record" {
     let mut props: map<str, any> = {}
     for pair in v {
-      props[str(pair[0])] = type_to_json_schema(pair[1], cur_mod, idx, seen)
+      props[str(pair[0])] = q_type_to_json_schema(pair[1], idx, seen, depth)
     }
     ret { type: "object", properties: props }
   }
   if tag == "Optional" || tag == "Fallible" {
-    ret type_to_json_schema(v, cur_mod, idx, seen)
+    ret q_type_to_json_schema(v, idx, seen, depth)
   }
   if tag == "Named" {
-    let nm = str(v)
-    let sc = idx.scopes[cur_mod]
-    if sc != none && sc.types[nm] != none {
-      let td = sc.types[nm]
-      let key = f"{td.mod}::{td.name}"
-      if !(seen[key] ?? false) {
+    let ck = str(v)
+    if depth < 32 && !(seen[ck] ?? false) {
+      let td = idx.canon_types[ck]
+      if td != none && (td.type_params ?? []).len == 0 {
         let mut next_seen = seen
-        next_seen[key] = true
-        ret type_to_json_schema(td.ty, str(td.mod), idx, next_seen)
+        next_seen[ck] = true
+        ret q_type_to_json_schema(td.q_ty, idx, next_seen, depth + 1)
       }
     }
-    ret { "$ref": nm }
+    ret { "$ref": short_sym_name(ck) }
+  }
+  if tag == "App" {
+    let canon_key = q_ty_compact(qt, false)
+    let short_ref = q_ty_compact(qt, true)
+    if depth < 32 && q_ty_depth(qt) <= 16 && canon_key.len <= 512 && !(seen[canon_key] ?? false) {
+      let inst = q_instantiate_app(str(v[0]), v[1], idx.canon_types)
+      if inst != none {
+        let mut next_seen = seen
+        next_seen[canon_key] = true
+        ret q_type_to_json_schema(inst, idx, next_seen, depth + 1)
+      }
+    }
+    ret { "$ref": short_ref }
   }
   {}
 }
 
+fn type_to_json_schema(ty: any, cur_mod: str, idx: any, seen: map<str, bool>) -> any {
+  let qt = qualify_ty_in_mod(ty, cur_mod, idx.scopes, {})
+  q_type_to_json_schema(qt, idx, seen, 0)
+}
+
 // ============================================================================
-// SECTION 3: Static-Type Unboxed Fast-Path Analyzer & Emitter for Pure `fn`s
+// SECTION 3: Static-Type Unboxed Fast-Path & Generic Scalar Specialization
 // ============================================================================
 
-fn prim_ty_of(ty: any, cur_mod: str, idx: any) -> str? {
+fn prim_ty_of_bound(ty: any, cur_mod: str, idx: any, bound_tparams: map<str, bool>) -> str? {
   if ty == none { ret none }
-  let res = resolve_type_info(ty, cur_mod, idx)
-  let tag = ty_tag(res.ty)
+  let qt = qualify_ty_in_mod(ty, cur_mod, idx.scopes, bound_tparams)
+  let res = q_resolve_ty(qt, idx)
+  let tag = ty_tag(res)
+  if tag == "Int" { ret "int" }
+  if tag == "Float" { ret "float" }
+  if tag == "Bool" { ret "bool" }
+  none
+}
+
+fn prim_ty_of(ty: any, cur_mod: str, idx: any) -> str? {
+  prim_ty_of_bound(ty, cur_mod, idx, {})
+}
+
+fn prim_to_q_ast(pt: str) -> any {
+  if pt == "int" { ret { Int: none } }
+  if pt == "float" { ret "Float" }
+  "Bool"
+}
+
+fn prim_ty_of_subst(ty: any, cur_mod: str, idx: any, tsubst: map<str, str>, bound_tparams: map<str, bool>) -> str? {
+  if ty == none { ret none }
+  let tp_keys = keys(tsubst)
+  if tp_keys.len == 0 { ret prim_ty_of_bound(ty, cur_mod, idx, bound_tparams) }
+  let mut tp_set: map<str, bool> = { ...bound_tparams }
+  let mut ast_sub: map<str, any> = {}
+  for k in tp_keys {
+    tp_set[k] = true
+    ast_sub[k] = prim_to_q_ast(tsubst[k])
+  }
+  let qt = qualify_ty_in_mod(ty, cur_mod, idx.scopes, tp_set)
+  let sq = q_subst_ty(qt, ast_sub, 0)
+  let res = q_resolve_ty(sq, idx)
+  let tag = ty_tag(res)
   if tag == "Int" { ret "int" }
   if tag == "Float" { ret "float" }
   if tag == "Bool" { ret "bool" }
@@ -591,7 +1111,155 @@ fn c_prim_zero(pt: str) -> str {
   "false"
 }
 
-fn check_unboxed_expr(e: any, cur_mod: str, idx: any, pvars: map<str, str>, ufns: map<str, any>) -> str? {
+fn bind_call_arg_indices(params: list<str>, args: list<any>, has_pipe: bool) -> list<int>? {
+  let mut named: map<str, int> = {}
+  let mut pos: list<int> = []
+  let mut ai = 0
+  for a in args {
+    if a.name != none {
+      let an = str(a.name)
+      if named[an] != none { ret none }
+      named[an] = ai
+    } else {
+      pos.push(ai)
+    }
+    ai = ai + 1
+  }
+  let mut order: list<int> = []
+  let mut used: map<str, bool> = {}
+  let mut pi = 0
+  let mut pos_i = 0
+  for pnm in params {
+    let ps = str(pnm)
+    if named[ps] != none {
+      let idx_a = named[ps]
+      order.push(idx_a)
+      used[str(idx_a)] = true
+    } else if pi == 0 && has_pipe {
+      order.push(-1)
+    } else if pos_i < pos.len {
+      let idx_a = pos[pos_i]
+      pos_i = pos_i + 1
+      order.push(idx_a)
+      used[str(idx_a)] = true
+    } else {
+      ret none
+    }
+    pi = pi + 1
+  }
+  if used.len != args.len { ret none }
+  order
+}
+
+fn infer_generic_call_spec(
+  finfo: any,
+  type_arg: any,
+  type_args: list<any>,
+  args: list<any>,
+  pipe_ty: str?,
+  cur_mod: str,
+  idx: any,
+  pvars: map<str, str>,
+  ufns: map<str, any>,
+  gen_specs: map<str, any>,
+  cur_tsubst: map<str, str>,
+  cur_bound_tparams: map<str, bool>,
+  require_existing: bool
+) -> any {
+  let ftps = finfo.type_params ?? []
+  if ftps.len == 0 { ret none }
+  let order = bind_call_arg_indices(finfo.params, args, pipe_ty != none)
+  if order == none { ret none }
+  let ord: list<int> = order ?? []
+
+  let mut arg_ptys: list<str> = []
+  for aidx in ord {
+    let at = if aidx == -1 {
+      pipe_ty
+    } else {
+      check_unboxed_expr(args[aidx].value, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
+    }
+    if at == none { ret none }
+    arg_ptys.push(str(at))
+  }
+
+  let eff_targs = if type_args.len > 0 {
+    type_args
+  } else if type_arg != none {
+    [type_arg]
+  } else {
+    []
+  }
+
+  let mut tsubst: map<str, str> = {}
+  let ftp_set = make_tparam_set(ftps)
+  if eff_targs.len > 0 {
+    if eff_targs.len != ftps.len { ret none }
+    let mut ti = 0
+    while ti < ftps.len {
+      let pt = prim_ty_of_subst(eff_targs[ti], cur_mod, idx, cur_tsubst, cur_bound_tparams)
+      if pt == none { ret none }
+      tsubst[str(ftps[ti])] = str(pt)
+      ti = ti + 1
+    }
+  } else {
+    let mut pi = 0
+    for p in finfo.decl.params {
+      let qp = qualify_ty_in_mod(p[1], str(finfo.mod), idx.scopes, ftp_set)
+      if ty_tag(qp) == "TypeVar" {
+        let tv = str(qp["TypeVar"])
+        let at = arg_ptys[pi]
+        if tsubst[tv] == none {
+          tsubst[tv] = at
+        } else if tsubst[tv] != at {
+          ret none
+        }
+      }
+      pi = pi + 1
+    }
+    for tp in ftps {
+      if tsubst[str(tp)] == none { ret none }
+    }
+  }
+
+  let rpt = prim_ty_of_subst(finfo.decl.ret_ty, str(finfo.mod), idx, tsubst, {})
+  if rpt == none { ret none }
+  let mut param_tys: list<str> = []
+  let mut pi = 0
+  for p in finfo.decl.params {
+    let qp = qualify_ty_in_mod(p[1], str(finfo.mod), idx.scopes, ftp_set)
+    let is_tvar_param = q_ty_has_typevar(qp)
+    let pt = prim_ty_of_subst(p[1], str(finfo.mod), idx, tsubst, {})
+    if pt == none { ret none }
+    let pts = str(pt)
+    let at = arg_ptys[pi]
+    if at != pts {
+      if is_tvar_param || !(pts == "float" && at == "int") { ret none }
+    }
+    param_tys.push(pts)
+    pi = pi + 1
+  }
+
+  let mut sig_parts: list<str> = []
+  for tp in ftps { sig_parts.push(tsubst[str(tp)]) }
+  let sig_suffix = txt.join(items: sig_parts, sep: "_")
+  let spec_key = f"{finfo.mod}::{finfo.name}__u_{sig_suffix}"
+  if require_existing && gen_specs[spec_key] == none { ret none }
+  let c_name = f"d_m{finfo.mod_id}_fng_{c_safe(finfo.name)}__{sig_suffix}"
+  {
+    mod: str(finfo.mod),
+    name: str(finfo.name),
+    spec_key:,
+    c_name:,
+    tsubst:,
+    param_tys:,
+    ret_ty: str(rpt),
+    decl: finfo.decl,
+    arg_order: ord
+  }
+}
+
+fn check_unboxed_expr(e: any, cur_mod: str, idx: any, pvars: map<str, str>, ufns: map<str, any>, gen_specs: map<str, any>, cur_tsubst: map<str, str>) -> str? {
   let tag = expr_tag(e)
   if tag == "Int" { ret "int" }
   if tag == "Float" { ret "float" }
@@ -602,7 +1270,7 @@ fn check_unboxed_expr(e: any, cur_mod: str, idx: any, pvars: map<str, str>, ufns
   }
   if tag == "Unary" {
     let u = e.kind["Unary"]
-    let it = check_unboxed_expr(u.expr, cur_mod, idx, pvars, ufns)
+    let it = check_unboxed_expr(u.expr, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
     if it == none { ret none }
     if u.op == "Not" && it == "bool" { ret "bool" }
     if u.op == "BitNot" && it == "int" { ret "int" }
@@ -613,8 +1281,8 @@ fn check_unboxed_expr(e: any, cur_mod: str, idx: any, pvars: map<str, str>, ufns
     let b = e.kind["Binary"]
     let op = str(b.op)
     if op == "Pipe" || op == "Coalesce" || op == "ErrFallback" { ret none }
-    let lt = check_unboxed_expr(b.left, cur_mod, idx, pvars, ufns)
-    let rt = check_unboxed_expr(b.right, cur_mod, idx, pvars, ufns)
+    let lt = check_unboxed_expr(b.left, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
+    let rt = check_unboxed_expr(b.right, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
     if lt == none || rt == none { ret none }
     if op == "And" || op == "Or" {
       if lt == "bool" && rt == "bool" { ret "bool" }
@@ -641,35 +1309,42 @@ fn check_unboxed_expr(e: any, cur_mod: str, idx: any, pvars: map<str, str>, ufns
   }
   if tag == "If" {
     let iv = e.kind["If"]
-    let ct = check_unboxed_expr(iv.cond, cur_mod, idx, pvars, ufns)
+    let ct = check_unboxed_expr(iv.cond, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
     if ct != "bool" { ret none }
-    let tt = check_unboxed_block(iv.then_block, cur_mod, idx, pvars, ufns, true)
+    let tt = check_unboxed_block(iv.then_block, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, true)
     if tt == none { ret none }
     if iv.else_block == none { ret none }
-    let et = check_unboxed_block(iv.else_block, cur_mod, idx, pvars, ufns, true)
+    let et = check_unboxed_block(iv.else_block, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, true)
     if et == none || tt != et { ret none }
     ret tt
   }
   if tag == "Block" {
-    ret check_unboxed_block(e.kind["Block"], cur_mod, idx, pvars, ufns, true)
+    ret check_unboxed_block(e.kind["Block"], cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, true)
   }
   if tag == "Call" {
     let cv = e.kind["Call"]
-    if cv.type_arg != none { ret none }
     if expr_tag(cv.callee) != "Ident" { ret none }
     let cname = str(cv.callee.kind["Ident"])
     if pvars[cname] != none { ret none }
     let sc = idx.scopes[cur_mod]
     if sc == none || sc.fns[cname] == none { ret none }
     let finfo = sc.fns[cname]
+    let ftps = finfo.type_params ?? []
+    if ftps.len > 0 {
+      let gspec = infer_generic_call_spec(finfo, cv.type_arg, cv["type_args"] ?? [], cv.args, none, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, {}, true)
+      if gspec == none { ret none }
+      ret str(gspec.ret_ty)
+    }
+    if cv.type_arg != none || (cv["type_args"] ?? []).len > 0 { ret none }
     let ukey = f"{finfo.mod}::{finfo.name}"
     let uf = ufns[ukey]
     if uf == none { ret none }
-    if cv.args.len != uf.param_tys.len { ret none }
+    let order = bind_call_arg_indices(finfo.params, cv.args, false)
+    if order == none { ret none }
+    let ord: list<int> = order ?? []
     let mut ai = 0
-    for a in cv.args {
-      if a.name != none { ret none }
-      let at = check_unboxed_expr(a.value, cur_mod, idx, pvars, ufns)
+    for aidx in ord {
+      let at = check_unboxed_expr(cv.args[aidx].value, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
       if at == none { ret none }
       let exp = uf.param_tys[ai]
       if at != exp && !(exp == "float" && at == "int") { ret none }
@@ -680,17 +1355,17 @@ fn check_unboxed_expr(e: any, cur_mod: str, idx: any, pvars: map<str, str>, ufns
   none
 }
 
-fn check_unboxed_block(blk: any, cur_mod: str, idx: any, pvars0: map<str, str>, ufns: map<str, any>, need_val: bool) -> str? {
+fn check_unboxed_block(blk: any, cur_mod: str, idx: any, pvars0: map<str, str>, ufns: map<str, any>, gen_specs: map<str, any>, cur_tsubst: map<str, str>, need_val: bool) -> str? {
   let mut pvars = pvars0
   for s in blk.stmts {
     let sk = stmt_tag(s)
     if sk == "Let" {
       let lv = s["Let"]
-      let vt = check_unboxed_expr(lv.value, cur_mod, idx, pvars, ufns)
+      let vt = check_unboxed_expr(lv.value, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
       if vt == none { ret none }
       let mut final_t = str(vt)
       if lv.ty != none {
-        let ann = prim_ty_of(lv.ty, cur_mod, idx)
+        let ann = prim_ty_of_subst(lv.ty, cur_mod, idx, cur_tsubst, {})
         if ann == none { ret none }
         if ann != final_t && !(ann == "float" && final_t == "int") { ret none }
         final_t = str(ann)
@@ -701,18 +1376,18 @@ fn check_unboxed_block(blk: any, cur_mod: str, idx: any, pvars0: map<str, str>, 
       if av.path.len > 0 { ret none }
       let cur_t = pvars[str(av.name)]
       if cur_t == none { ret none }
-      let vt = check_unboxed_expr(av.value, cur_mod, idx, pvars, ufns)
+      let vt = check_unboxed_expr(av.value, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
       if vt == none { ret none }
       if vt != cur_t && !(cur_t == "float" && vt == "int") { ret none }
     } else if sk == "Ret" {
       let rv = s["Ret"]
-      let vt = check_unboxed_expr(rv.value, cur_mod, idx, pvars, ufns)
+      let vt = check_unboxed_expr(rv.value, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
       if vt == none { ret none }
     } else if sk == "While" {
       let wv = s["While"]
-      let ct = check_unboxed_expr(wv.cond, cur_mod, idx, pvars, ufns)
+      let ct = check_unboxed_expr(wv.cond, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
       if ct != "bool" { ret none }
-      let bt = check_unboxed_block(wv.body, cur_mod, idx, pvars, ufns, false)
+      let bt = check_unboxed_block(wv.body, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, false)
       if bt == none { ret none }
     } else if sk == "Break" || sk == "Continue" {
       // ok
@@ -720,31 +1395,208 @@ fn check_unboxed_block(blk: any, cur_mod: str, idx: any, pvars0: map<str, str>, 
       let ev = s["Expr"]
       if expr_tag(ev) == "If" {
         let iv = ev.kind["If"]
-        let ct = check_unboxed_expr(iv.cond, cur_mod, idx, pvars, ufns)
+        let ct = check_unboxed_expr(iv.cond, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
         if ct != "bool" { ret none }
-        if check_unboxed_block(iv.then_block, cur_mod, idx, pvars, ufns, false) == none { ret none }
+        if check_unboxed_block(iv.then_block, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, false) == none { ret none }
         if iv.else_block != none {
-          if check_unboxed_block(iv.else_block, cur_mod, idx, pvars, ufns, false) == none { ret none }
+          if check_unboxed_block(iv.else_block, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, false) == none { ret none }
         }
       } else {
-        if check_unboxed_expr(ev, cur_mod, idx, pvars, ufns) == none { ret none }
+        if check_unboxed_expr(ev, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst) == none { ret none }
       }
     } else {
       ret none
     }
   }
   if blk.tail != none {
-    ret check_unboxed_expr(blk.tail, cur_mod, idx, pvars, ufns)
+    ret check_unboxed_expr(blk.tail, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst)
   }
   if need_val { ret none }
   "void"
 }
 
-fn analyze_unboxed_fns(modules: any, idx: any) -> map<str, any> {
+fn scan_generic_cands_expr(e: any, cur_mod: str, idx: any, svars: map<str, str>, ufns: map<str, any>, gen_cands0: map<str, any>, cur_tsubst: map<str, str>) -> map<str, any> {
+  if e == none { ret gen_cands0 }
+  let mut gen_cands = gen_cands0
+  let tag = expr_tag(e)
+  if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Ident" { ret gen_cands }
+  let v = e.kind[tag]
+  if tag == "Binary" {
+    if str(v.op) == "Pipe" {
+      gen_cands = scan_generic_cands_expr(v.left, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+      let pty = check_unboxed_expr(v.left, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+      if expr_tag(v.right) == "Call" {
+        let cv = v.right.kind["Call"]
+        if expr_tag(cv.callee) == "Ident" {
+          let cname = str(cv.callee.kind["Ident"])
+          let sc = idx.scopes[cur_mod]
+          if svars[cname] == none && sc != none && sc.fns[cname] != none {
+            let finfo = sc.fns[cname]
+            let gspec = infer_generic_call_spec(finfo, cv.type_arg, cv["type_args"] ?? [], cv.args, pty, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst, {}, false)
+            if gspec != none && gen_cands[gspec.spec_key] == none {
+              gen_cands[gspec.spec_key] = gspec
+            }
+          }
+        }
+        for a in cv.args {
+          gen_cands = scan_generic_cands_expr(a.value, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+        }
+        ret gen_cands
+      }
+      ret scan_generic_cands_expr(v.right, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    }
+    gen_cands = scan_generic_cands_expr(v.left, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    ret scan_generic_cands_expr(v.right, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+  }
+  if tag == "Call" {
+    for a in v.args {
+      gen_cands = scan_generic_cands_expr(a.value, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    }
+    if expr_tag(v.callee) == "Ident" {
+      let cname = str(v.callee.kind["Ident"])
+      let sc = idx.scopes[cur_mod]
+      if svars[cname] == none && sc != none && sc.fns[cname] != none {
+        let finfo = sc.fns[cname]
+        let gspec = infer_generic_call_spec(finfo, v.type_arg, v["type_args"] ?? [], v.args, none, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst, {}, false)
+        if gspec != none && gen_cands[gspec.spec_key] == none {
+          gen_cands[gspec.spec_key] = gspec
+        }
+      }
+    } else {
+      gen_cands = scan_generic_cands_expr(v.callee, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    }
+    ret gen_cands
+  }
+  if tag == "Unary" { ret scan_generic_cands_expr(v.expr, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+  if tag == "Try" { ret scan_generic_cands_expr(v, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+  if tag == "Field" { ret scan_generic_cands_expr(v.target, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+  if tag == "Index" {
+    gen_cands = scan_generic_cands_expr(v.target, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    ret scan_generic_cands_expr(v.index, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+  }
+  if tag == "Slice" {
+    gen_cands = scan_generic_cands_expr(v.target, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    if v.start != none { gen_cands = scan_generic_cands_expr(v.start, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+    if v.end != none { gen_cands = scan_generic_cands_expr(v.end, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+    ret gen_cands
+  }
+  if tag == "List" {
+    for x in v { gen_cands = scan_generic_cands_expr(x, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+    ret gen_cands
+  }
+  if tag == "FStr" {
+    for p in v {
+      if keys(p)[0] == "Expr" { gen_cands = scan_generic_cands_expr(p["Expr"], cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+    }
+    ret gen_cands
+  }
+  if tag == "Record" {
+    for en in v {
+      let ek = keys(en)[0]
+      if ek == "Field" { gen_cands = scan_generic_cands_expr(en["Field"][1], cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+      else if ek == "Spread" { gen_cands = scan_generic_cands_expr(en["Spread"], cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+    }
+    ret gen_cands
+  }
+  if tag == "ErrVal" {
+    gen_cands = scan_generic_cands_expr(v.code, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    if v.detail != none { gen_cands = scan_generic_cands_expr(v.detail, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+    ret gen_cands
+  }
+  if tag == "Lambda" {
+    let mut lsv = svars
+    for p in v.params { lsv.remove(str(p)) }
+    ret scan_generic_cands_expr(v.body, cur_mod, idx, lsv, ufns, gen_cands, cur_tsubst)
+  }
+  if tag == "If" {
+    gen_cands = scan_generic_cands_expr(v.cond, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    gen_cands = scan_generic_cands_block(v.then_block, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    if v.else_block != none { gen_cands = scan_generic_cands_block(v.else_block, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+    ret gen_cands
+  }
+  if tag == "Match" {
+    gen_cands = scan_generic_cands_expr(v.subject, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    for a in v.arms {
+      let mut asv = svars
+      if a.pat != "None" && a.pat != "Wild" {
+        let pk = keys(a.pat)[0]
+        if pk == "Ok" || pk == "Err" || pk == "Some" { asv.remove(str(a.pat[pk])) }
+        else if pk == "Variant" && a.pat["Variant"].bind != none { asv.remove(str(a.pat["Variant"].bind)) }
+      }
+      gen_cands = scan_generic_cands_expr(a.body, cur_mod, idx, asv, ufns, gen_cands, cur_tsubst)
+    }
+    ret gen_cands
+  }
+  if tag == "Block" { ret scan_generic_cands_block(v, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+  gen_cands
+}
+
+fn scan_generic_cands_block(blk: any, cur_mod: str, idx: any, svars0: map<str, str>, ufns: map<str, any>, gen_cands0: map<str, any>, cur_tsubst: map<str, str>) -> map<str, any> {
+  if blk == none { ret gen_cands0 }
+  let mut svars = svars0
+  let mut gen_cands = gen_cands0
+  for s in blk.stmts {
+    let sk = stmt_tag(s)
+    if sk == "Let" {
+      let lv = s["Let"]
+      gen_cands = scan_generic_cands_expr(lv.value, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+      let pt = if lv.ty != none {
+        prim_ty_of_subst(lv.ty, cur_mod, idx, cur_tsubst, {})
+      } else {
+        check_unboxed_expr(lv.value, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+      }
+      let lnm = str(lv.name)
+      if pt != none { svars[lnm] = str(pt) } else { svars.remove(lnm) }
+    } else if sk == "Assign" {
+      let av = s["Assign"]
+      for seg in av.path {
+        if keys(seg)[0] == "Index" { gen_cands = scan_generic_cands_expr(seg["Index"], cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+      }
+      gen_cands = scan_generic_cands_expr(av.value, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+      if av.path.len == 0 {
+        let pt = check_unboxed_expr(av.value, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+        let anm = str(av.name)
+        if pt != none { svars[anm] = str(pt) } else { svars.remove(anm) }
+      }
+    } else if sk == "IndexAssign" {
+      let ia = s["IndexAssign"]
+      gen_cands = scan_generic_cands_expr(ia.index, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+      gen_cands = scan_generic_cands_expr(ia.value, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    } else if sk == "Push" {
+      let pv = s["Push"]
+      for seg in pv.path {
+        if keys(seg)[0] == "Index" { gen_cands = scan_generic_cands_expr(seg["Index"], cur_mod, idx, svars, ufns, gen_cands, cur_tsubst) }
+      }
+      gen_cands = scan_generic_cands_expr(pv.value, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    } else if sk == "Ret" {
+      gen_cands = scan_generic_cands_expr(s["Ret"].value, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    } else if sk == "For" {
+      let fv = s["For"]
+      gen_cands = scan_generic_cands_expr(fv.iter, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+      let mut fsv = svars
+      fsv.remove(str(fv.var))
+      gen_cands = scan_generic_cands_block(fv.body, cur_mod, idx, fsv, ufns, gen_cands, cur_tsubst)
+    } else if sk == "While" {
+      let wv = s["While"]
+      gen_cands = scan_generic_cands_expr(wv.cond, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+      gen_cands = scan_generic_cands_block(wv.body, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    } else if sk == "Expr" {
+      gen_cands = scan_generic_cands_expr(s["Expr"], cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+    }
+  }
+  if blk.tail != none {
+    gen_cands = scan_generic_cands_expr(blk.tail, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
+  }
+  gen_cands
+}
+
+fn analyze_unboxed_fns(modules: any, idx: any) -> any {
   let mut cands: map<str, any> = {}
+  let empty_sub: map<str, str> = {}
   for mk in idx.mod_keys {
     let m = modules[mk]
     for f in m.fns {
+      if (f["type_params"] ?? []).len > 0 { continue }
       let rpt = prim_ty_of(f.ret_ty, mk, idx)
       if rpt == none { continue }
       let mut ptys: list<str> = []
@@ -764,8 +1616,61 @@ fn analyze_unboxed_fns(modules: any, idx: any) -> map<str, any> {
     }
   }
 
-  // Fixpoint pruning until convergence (bounded by |cands| + 1)
-  let max_passes = keys(cands).len + 1
+  // Discover generic pure fn scalar specializations from all call sites across all modules
+  let mut gen_cands: map<str, any> = {}
+  let mut dpass = 0
+  while dpass < 4 {
+    let prev_n = keys(gen_cands).len
+    for mk in idx.mod_keys {
+      let m = modules[mk]
+      for f in m.fns {
+        if (f["type_params"] ?? []).len > 0 { continue }
+        let mut svars: map<str, str> = {}
+        for p in f.params {
+          let pt = prim_ty_of(p[1], mk, idx)
+          if pt != none { svars[str(p[0])] = str(pt) }
+        }
+        gen_cands = scan_generic_cands_block(f.body, mk, idx, svars, cands, gen_cands, empty_sub)
+      }
+      for c in m.cells {
+        let mut svars: map<str, str> = {}
+        for inp in c.inputs {
+          if inp.default != none {
+            gen_cands = scan_generic_cands_expr(inp.default, mk, idx, svars, cands, gen_cands, empty_sub)
+          }
+          let pt = prim_ty_of(inp.ty, mk, idx)
+          if pt != none { svars[str(inp.name)] = str(pt) }
+        }
+        gen_cands = scan_generic_cands_block(c.run, mk, idx, svars, cands, gen_cands, empty_sub)
+      }
+      for w in m.wires {
+        let mut svars: map<str, str> = {}
+        for inp in w.inputs {
+          if inp.default != none {
+            gen_cands = scan_generic_cands_expr(inp.default, mk, idx, svars, cands, gen_cands, empty_sub)
+          }
+          let pt = prim_ty_of(inp.ty, mk, idx)
+          if pt != none { svars[str(inp.name)] = str(pt) }
+        }
+        gen_cands = scan_generic_cands_block(w.body, mk, idx, svars, cands, gen_cands, empty_sub)
+      }
+    }
+    for gk in keys(gen_cands) {
+      let ginfo = gen_cands[gk]
+      let mut svars: map<str, str> = {}
+      let mut pi = 0
+      for p in ginfo.decl.params {
+        svars[str(p[0])] = ginfo.param_tys[pi]
+        pi = pi + 1
+      }
+      gen_cands = scan_generic_cands_block(ginfo.decl.body, str(ginfo.mod), idx, svars, cands, gen_cands, ginfo.tsubst)
+    }
+    if keys(gen_cands).len == prev_n { break }
+    dpass = dpass + 1
+  }
+
+  // Joint fixpoint pruning until convergence
+  let max_passes = keys(cands).len + keys(gen_cands).len + 2
   let mut pass = 0
   while pass < max_passes {
     let mut changed = false
@@ -778,9 +1683,8 @@ fn analyze_unboxed_fns(modules: any, idx: any) -> map<str, any> {
         pvars[str(p[0])] = info.param_tys[pi]
         pi = pi + 1
       }
-      let bt = check_unboxed_block(info.decl.body, str(info.mod), idx, pvars, cands, false)
+      let bt = check_unboxed_block(info.decl.body, str(info.mod), idx, pvars, cands, gen_cands, empty_sub, false)
       if bt != none {
-        // Check tail compatibility if present
         let ok_ret = if info.decl.body.tail != none {
           bt == info.ret_ty || (info.ret_ty == "float" && bt == "int")
         } else {
@@ -795,14 +1699,40 @@ fn analyze_unboxed_fns(modules: any, idx: any) -> map<str, any> {
         changed = true
       }
     }
+    let mut next_gen: map<str, any> = {}
+    for gkey in keys(gen_cands) {
+      let ginfo = gen_cands[gkey]
+      let mut pvars: map<str, str> = {}
+      let mut pi = 0
+      for p in ginfo.decl.params {
+        pvars[str(p[0])] = ginfo.param_tys[pi]
+        pi = pi + 1
+      }
+      let bt = check_unboxed_block(ginfo.decl.body, str(ginfo.mod), idx, pvars, next_cands, gen_cands, ginfo.tsubst, false)
+      if bt != none {
+        let ok_ret = if ginfo.decl.body.tail != none {
+          bt == ginfo.ret_ty || (ginfo.ret_ty == "float" && bt == "int")
+        } else {
+          true
+        }
+        if ok_ret {
+          next_gen[gkey] = ginfo
+        } else {
+          changed = true
+        }
+      } else {
+        changed = true
+      }
+    }
     cands = next_cands
+    gen_cands = next_gen
     if !changed { break }
     pass = pass + 1
   }
-  cands
+  { ufns: cands, gen_specs: gen_cands }
 }
 
-fn emit_u_expr(e: any, cur_mod: str, idx: any, pvars: map<str, any>, ufns: map<str, any>, ret_ty: str, ust: any) -> any {
+fn emit_u_expr(e: any, cur_mod: str, idx: any, pvars: map<str, any>, ufns: map<str, any>, gen_specs: map<str, any>, cur_tsubst: map<str, str>, ret_ty: str, ust: any) -> any {
   let tag = expr_tag(e)
   let zret = c_prim_zero(ret_ty)
   if tag == "Int" {
@@ -822,7 +1752,7 @@ fn emit_u_expr(e: any, cur_mod: str, idx: any, pvars: map<str, any>, ufns: map<s
   }
   if tag == "Unary" {
     let u = e.kind["Unary"]
-    let ir = emit_u_expr(u.expr, cur_mod, idx, pvars, ufns, ret_ty, ust)
+    let ir = emit_u_expr(u.expr, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
     let mut s = ir.ust
     if u.op == "Not" {
       ret { code: ir.code, expr: f"(!({ir.expr}))", ty: "bool", is_const: ir.is_const, ust: s }
@@ -843,12 +1773,12 @@ fn emit_u_expr(e: any, cur_mod: str, idx: any, pvars: map<str, any>, ufns: map<s
     let b = e.kind["Binary"]
     let op = str(b.op)
     if op == "And" || op == "Or" {
-      let lr = emit_u_expr(b.left, cur_mod, idx, pvars, ufns, ret_ty, ust)
+      let lr = emit_u_expr(b.left, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
       let mut s = lr.ust
       let tid = s.next_tmp
       s = { ...s, next_tmp: tid + 1 }
       let tname = f"ut_{tid}"
-      let rr = emit_u_expr(b.right, cur_mod, idx, pvars, ufns, ret_ty, s)
+      let rr = emit_u_expr(b.right, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, s)
       let c = if op == "And" {
         f"{lr.code}  bool {tname} = false;\n  if ({lr.expr}) {{\n{rr.code}    {tname} = ({rr.expr});\n  }}\n"
       } else {
@@ -856,8 +1786,8 @@ fn emit_u_expr(e: any, cur_mod: str, idx: any, pvars: map<str, any>, ufns: map<s
       }
       ret { code: c, expr: tname, ty: "bool", is_const: true, ust: rr.ust }
     }
-    let lr = emit_u_expr(b.left, cur_mod, idx, pvars, ufns, ret_ty, ust)
-    let rr = emit_u_expr(b.right, cur_mod, idx, pvars, ufns, ret_ty, lr.ust)
+    let lr = emit_u_expr(b.left, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
+    let rr = emit_u_expr(b.right, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, lr.ust)
     let mut s = rr.ust
     let mut l_code = str(lr.code)
     let mut l_expr = str(lr.expr)
@@ -939,31 +1869,48 @@ fn emit_u_expr(e: any, cur_mod: str, idx: any, pvars: map<str, any>, ufns: map<s
   }
   if tag == "If" {
     let iv = e.kind["If"]
-    let cr = emit_u_expr(iv.cond, cur_mod, idx, pvars, ufns, ret_ty, ust)
+    let cr = emit_u_expr(iv.cond, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
     let mut s = cr.ust
     let tid = s.next_tmp
     s = { ...s, next_tmp: tid + 1 }
     let tname = f"ut_{tid}"
-    let tr = emit_u_block(iv.then_block, cur_mod, idx, pvars, ufns, ret_ty, true, s)
-    let er = emit_u_block(iv.else_block, cur_mod, idx, pvars, ufns, ret_ty, true, tr.ust)
+    let tr = emit_u_block(iv.then_block, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, true, s)
+    let er = emit_u_block(iv.else_block, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, true, tr.ust)
     let cty = c_prim_type(tr.ty)
     let z = c_prim_zero(tr.ty)
     let c = f"{cr.code}  {cty} {tname} = {z};\n  if ({cr.expr}) {{\n{tr.code}    {tname} = {tr.expr};\n  }} else {{\n{er.code}    {tname} = {er.expr};\n  }}\n"
     ret { code: c, expr: tname, ty: tr.ty, is_const: true, ust: er.ust }
   }
   if tag == "Block" {
-    let br = emit_u_block(e.kind["Block"], cur_mod, idx, pvars, ufns, ret_ty, true, ust)
+    let br = emit_u_block(e.kind["Block"], cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, true, ust)
     ret { code: br.code, expr: br.expr, ty: br.ty, is_const: br.is_const ?? false, ust: br.ust }
   }
   if tag == "Call" {
     let cv = e.kind["Call"]
     let cname = str(cv.callee.kind["Ident"])
     let finfo = idx.scopes[cur_mod].fns[cname]
-    let uf = ufns[f"{finfo.mod}::{finfo.name}"]
+    let mut pvar_tys: map<str, str> = {}
+    for pk in keys(pvars) { pvar_tys[pk] = str(pvars[pk].ty) }
+    let mut target_cfn = str(finfo.fnu_name)
+    let mut param_tys: list<str> = []
+    let mut out_ret_ty = "int"
+    let mut ord: list<int> = []
+    if (finfo.type_params ?? []).len > 0 {
+      let gs = infer_generic_call_spec(finfo, cv.type_arg, cv["type_args"] ?? [], cv.args, none, cur_mod, idx, pvar_tys, ufns, gen_specs, cur_tsubst, {}, true)
+      target_cfn = str(gs.c_name)
+      param_tys = gs.param_tys
+      out_ret_ty = str(gs.ret_ty)
+      ord = gs.arg_order
+    } else {
+      let uf = ufns[f"{finfo.mod}::{finfo.name}"]
+      param_tys = uf.param_tys
+      out_ret_ty = str(uf.ret_ty)
+      ord = bind_call_arg_indices(finfo.params, cv.args, false) ?? []
+    }
     let mut s = ust
     let mut ars: list<any> = []
     for a in cv.args {
-      let ar = emit_u_expr(a.value, cur_mod, idx, pvars, ufns, ret_ty, s)
+      let ar = emit_u_expr(a.value, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, s)
       s = ar.ust
       ars.push(ar)
     }
@@ -974,19 +1921,27 @@ fn emit_u_expr(e: any, cur_mod: str, idx: any, pvars: map<str, any>, ufns: map<s
       ci = ci + 1
     }
     let mut pre: list<str> = []
-    let mut arg_exprs: list<str> = []
-    let mut ai = 0
+    let mut saved_exprs: list<str> = []
+    let mut si = 0
     for ar in ars {
       pre.push(ar.code)
       let mut ae = str(ar.expr)
-      if ai < last_se && !(ar.is_const ?? false) {
+      if si < last_se && !(ar.is_const ?? false) {
         let atid = s.next_tmp
         s = { ...s, next_tmp: atid + 1 }
         let at = f"ut_{atid}"
         pre.push(f"  {c_prim_type(str(ar.ty))} {at} = {ae};\n")
         ae = at
       }
-      let exp = uf.param_tys[ai]
+      saved_exprs.push(ae)
+      si = si + 1
+    }
+    let mut arg_exprs: list<str> = []
+    let mut ai = 0
+    for aidx in ord {
+      let ae = saved_exprs[aidx]
+      let ar = ars[aidx]
+      let exp = param_tys[ai]
       if exp == "float" && ar.ty == "int" {
         arg_exprs.push(f"(double)({ae})")
       } else {
@@ -998,15 +1953,15 @@ fn emit_u_expr(e: any, cur_mod: str, idx: any, pvars: map<str, any>, ufns: map<s
     let tid = s.next_tmp
     s = { ...s, next_tmp: tid + 1 }
     let tname = f"ut_{tid}"
-    let rcty = c_prim_type(str(uf.ret_ty))
+    let rcty = c_prim_type(out_ret_ty)
     let call_args = txt.join(items: arg_exprs, sep: ", ")
-    let c = txt.join(items: pre, sep: "") + f"  {rcty} {tname} = {finfo.fnu_name}({call_args});\n  if (dado_is_err(*d_err)) {{ dado_leave_frame(); return {zret}; }}\n"
-    ret { code: c, expr: tname, ty: str(uf.ret_ty), is_const: true, ust: s }
+    let c = txt.join(items: pre, sep: "") + f"  {rcty} {tname} = {target_cfn}({call_args});\n  if (dado_is_err(*d_err)) {{ dado_leave_frame(); return {zret}; }}\n"
+    ret { code: c, expr: tname, ty: out_ret_ty, is_const: true, ust: s }
   }
   { code: "", expr: "0", ty: "int", is_const: true, ust: }
 }
 
-fn emit_u_block(blk: any, cur_mod: str, idx: any, pvars0: map<str, any>, ufns: map<str, any>, ret_ty: str, need_val: bool, ust0: any) -> any {
+fn emit_u_block(blk: any, cur_mod: str, idx: any, pvars0: map<str, any>, ufns: map<str, any>, gen_specs: map<str, any>, cur_tsubst: map<str, str>, ret_ty: str, need_val: bool, ust0: any) -> any {
   let mut pvars = pvars0
   let mut ust = ust0
   let mut parts: list<str> = []
@@ -1015,11 +1970,11 @@ fn emit_u_block(blk: any, cur_mod: str, idx: any, pvars0: map<str, any>, ufns: m
     let sk = stmt_tag(s)
     if sk == "Let" {
       let lv = s["Let"]
-      let vr = emit_u_expr(lv.value, cur_mod, idx, pvars, ufns, ret_ty, ust)
+      let vr = emit_u_expr(lv.value, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
       ust = vr.ust
       let mut lt = str(vr.ty)
       if lv.ty != none {
-        let ann = prim_ty_of(lv.ty, cur_mod, idx)
+        let ann = prim_ty_of_subst(lv.ty, cur_mod, idx, cur_tsubst, {})
         if ann != none { lt = str(ann) }
       }
       let lid = ust.next_loc
@@ -1030,21 +1985,21 @@ fn emit_u_block(blk: any, cur_mod: str, idx: any, pvars0: map<str, any>, ufns: m
       pvars[str(lv.name)] = { cname: cn, ty: lt }
     } else if sk == "Assign" {
       let av = s["Assign"]
-      let vr = emit_u_expr(av.value, cur_mod, idx, pvars, ufns, ret_ty, ust)
+      let vr = emit_u_expr(av.value, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
       ust = vr.ust
       let info = pvars[str(av.name)]
       let rhs = if info.ty == "float" && vr.ty == "int" { f"(double)({vr.expr})" } else { str(vr.expr) }
       parts.push(f"{vr.code}  {info.cname} = {rhs};\n")
     } else if sk == "Ret" {
       let rv = s["Ret"]
-      let vr = emit_u_expr(rv.value, cur_mod, idx, pvars, ufns, ret_ty, ust)
+      let vr = emit_u_expr(rv.value, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
       ust = vr.ust
       let rhs = if ret_ty == "float" && vr.ty == "int" { f"(double)({vr.expr})" } else { str(vr.expr) }
       parts.push(f"{vr.code}  {{ {c_prim_type(ret_ty)} u_rv = {rhs}; dado_leave_frame(); return u_rv; }}\n")
     } else if sk == "While" {
       let wv = s["While"]
-      let cr = emit_u_expr(wv.cond, cur_mod, idx, pvars, ufns, ret_ty, ust)
-      let br = emit_u_block(wv.body, cur_mod, idx, pvars, ufns, ret_ty, false, cr.ust)
+      let cr = emit_u_expr(wv.cond, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
+      let br = emit_u_block(wv.body, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, false, cr.ust)
       ust = br.ust
       parts.push(f"  for (;;) {{\n    if (!dado_step()) {{ *d_err = dado_step_fault(); dado_leave_frame(); return {zret}; }}\n{cr.code}    if (!({cr.expr})) break;\n{br.code}  }}\n")
     } else if sk == "Break" {
@@ -1055,37 +2010,65 @@ fn emit_u_block(blk: any, cur_mod: str, idx: any, pvars0: map<str, any>, ufns: m
       let ev = s["Expr"]
       if expr_tag(ev) == "If" {
         let iv = ev.kind["If"]
-        let cr = emit_u_expr(iv.cond, cur_mod, idx, pvars, ufns, ret_ty, ust)
-        let tr = emit_u_block(iv.then_block, cur_mod, idx, pvars, ufns, ret_ty, false, cr.ust)
+        let cr = emit_u_expr(iv.cond, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
+        let tr = emit_u_block(iv.then_block, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, false, cr.ust)
         ust = tr.ust
         if iv.else_block != none {
-          let er = emit_u_block(iv.else_block, cur_mod, idx, pvars, ufns, ret_ty, false, ust)
+          let er = emit_u_block(iv.else_block, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, false, ust)
           ust = er.ust
           parts.push(f"{cr.code}  if ({cr.expr}) {{\n{tr.code}  }} else {{\n{er.code}  }}\n")
         } else {
           parts.push(f"{cr.code}  if ({cr.expr}) {{\n{tr.code}  }}\n")
         }
       } else {
-        let vr = emit_u_expr(ev, cur_mod, idx, pvars, ufns, ret_ty, ust)
+        let vr = emit_u_expr(ev, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
         ust = vr.ust
         parts.push(f"{vr.code}  (void)({vr.expr});\n")
       }
     }
   }
   if blk.tail != none {
-    let tr = emit_u_expr(blk.tail, cur_mod, idx, pvars, ufns, ret_ty, ust)
+    let tr = emit_u_expr(blk.tail, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
     parts.push(tr.code)
     ret { code: txt.join(items: parts, sep: ""), expr: tr.expr, ty: tr.ty, is_const: tr.is_const ?? false, ust: tr.ust }
   }
   { code: txt.join(items: parts, sep: ""), expr: c_prim_zero(ret_ty), ty: ret_ty, is_const: true, ust: }
 }
 
-fn emit_unboxed_fn_pair(finfo: any, uf: any, idx: any, ufns: map<str, any>) -> any {
+fn emit_unboxed_gen_spec(gs: any, idx: any, ufns: map<str, any>, gen_specs: map<str, any>) -> any {
+  let f = gs.decl
+  let cur_mod = str(gs.mod)
+  let ret_ty = str(gs.ret_ty)
+  let rcty = c_prim_type(ret_ty)
+  let zret = c_prim_zero(ret_ty)
+
+  let mut u_params: list<str> = []
+  let mut pvars: map<str, any> = {}
+  let mut pi = 0
+  for p in f.params {
+    let pn = str(p[0])
+    let pt = gs.param_tys[pi]
+    let upn = f"up_{pi}_{c_safe(pn)}"
+    u_params.push(f"{c_prim_type(pt)} {upn}")
+    pvars[pn] = { cname: upn, ty: pt }
+    pi = pi + 1
+  }
+  u_params.push("DadoVal* d_err")
+  let u_sig = f"static inline {rcty} {gs.c_name}(" + txt.join(items: u_params, sep: ", ") + ")"
+  let ust0 = { next_tmp: 0, next_loc: 0 }
+  let br = emit_u_block(f.body, cur_mod, idx, pvars, ufns, gen_specs, gs.tsubst, ret_ty, true, ust0)
+  let tail_rhs = if ret_ty == "float" && br.ty == "int" { f"(double)({br.expr})" } else { str(br.expr) }
+  let u_def = f"{u_sig} {{\n  if (!dado_step()) {{ *d_err = dado_step_fault(); return {zret}; }}\n  if (!dado_enter_frame()) {{ *d_err = dado_depth_fault(); return {zret}; }}\n{br.code}  {{ {rcty} u_rv = {tail_rhs}; dado_leave_frame(); return u_rv; }}\n}}\n"
+  { fwd: f"{u_sig};\n", def: u_def }
+}
+
+fn emit_unboxed_fn_pair(finfo: any, uf: any, idx: any, ufns: map<str, any>, gen_specs: map<str, any>) -> any {
   let f = finfo.decl
   let cur_mod = str(finfo.mod)
   let ret_ty = str(uf.ret_ty)
   let rcty = c_prim_type(ret_ty)
   let zret = c_prim_zero(ret_ty)
+  let empty_sub: map<str, str> = {}
 
   let mut u_params: list<str> = []
   let mut b_params: list<str> = []
@@ -1110,7 +2093,7 @@ fn emit_unboxed_fn_pair(finfo: any, uf: any, idx: any, ufns: map<str, any>) -> a
   }
 
   let ust0 = { next_tmp: 0, next_loc: 0 }
-  let br = emit_u_block(f.body, cur_mod, idx, pvars, ufns, ret_ty, true, ust0)
+  let br = emit_u_block(f.body, cur_mod, idx, pvars, ufns, gen_specs, empty_sub, ret_ty, true, ust0)
   let tail_rhs = if ret_ty == "float" && br.ty == "int" { f"(double)({br.expr})" } else { str(br.expr) }
   let u_def = f"{u_sig} {{\n  if (!dado_step()) {{ *d_err = dado_step_fault(); return {zret}; }}\n  if (!dado_enter_frame()) {{ *d_err = dado_depth_fault(); return {zret}; }}\n{br.code}  {{ {rcty} u_rv = {tail_rhs}; dado_leave_frame(); return u_rv; }}\n}}\n"
 
@@ -1774,7 +2757,7 @@ fn emit_slot_releases(st: any, extra_slots: list<str>) -> str {
   txt.join(items: parts, sep: "")
 }
 
-fn emit_call_impl(callee: any, type_arg: any, args: list<any>, pipe_tmp: any, ctx: any, st0: any) -> any {
+fn emit_call_impl(callee: any, type_arg: any, type_args: list<any>, args: list<any>, pipe_tmp: any, pipe_ty: str?, ctx: any, st0: any) -> any {
   let mut st = st0
   let mut parts: list<str> = []
   let has_pipe = pipe_tmp != none
@@ -1866,8 +2849,9 @@ fn emit_call_impl(callee: any, type_arg: any, args: list<any>, pipe_tmp: any, ct
           let rt = alloc_tmp(st)
           st = rt.st
           let ca = txt.join(items: call_exprs, sep: ", ")
-          if pack == "data" && field == "from_json" && type_arg != none {
-            let td = type_to_desc(type_arg, ctx.cur_mod, ctx.idx, {})
+          let eff_targ = if type_args.len > 0 { type_args[0] } else { type_arg }
+          if pack == "data" && field == "from_json" && eff_targ != none {
+            let td = type_to_desc(eff_targ, ctx.cur_mod, ctx.idx, {}, ctx.bound_tparams ?? {})
             parts.push(f"  {rt.name} = dado_data_from_json_typed({ca}, {c_str_lit(td)});\n")
           } else {
             parts.push(f"  {rt.name} = {pinfo.cfn}({ca});\n")
@@ -1878,7 +2862,7 @@ fn emit_call_impl(callee: any, type_arg: any, args: list<any>, pipe_tmp: any, ct
 
         // TaggedEnum.Variant(payload)
         let cur_sc = ctx.idx.scopes[ctx.cur_mod]
-        if cur_sc != none && (cur_sc.tagged_enums[pack] ?? false) {
+        if cur_sc != none && !((ctx.bound_tparams ?? {})[pack] ?? false) && (cur_sc.tagged_enums[pack] ?? false) {
           let payload_src = if arg_tmps.len > 0 { arg_tmps[0] } else if has_pipe { pipe_tmp } else { none }
           let vs = intern_str(st, field)
           st = vs.st
@@ -2177,20 +3161,74 @@ fn emit_call_impl(callee: any, type_arg: any, args: list<any>, pipe_tmp: any, ct
         }
         p_idx = p_idx + 1
       }
+      let mut unused_rels: list<str> = []
       if has_pipe && !(used_ids[str(pipe_tmp.tid)] ?? false) {
-        parts.push(f"  dado_release({pipe_tmp.tname}); {pipe_tmp.tname} = dado_none();\n")
+        unused_rels.push(f"    dado_release({pipe_tmp.tname}); {pipe_tmp.tname} = dado_none();\n")
       }
       for at in arg_tmps {
         if !(used_ids[str(at.tid)] ?? false) {
-          parts.push(f"  dado_release({at.tname}); {at.tname} = dado_none();\n")
+          unused_rels.push(f"    dado_release({at.tname}); {at.tname} = dado_none();\n")
         }
       }
+      let ca = txt.join(items: call_exprs, sep: ", ")
+
+      let mut gs = none
+      if (finfo.type_params ?? []).len > 0 && ctx.gen_specs != none {
+        let empty_sub: map<str, str> = {}
+        gs = infer_generic_call_spec(finfo, type_arg, type_args, args, pipe_ty, ctx.cur_mod, ctx.idx, ctx.scalar_vars ?? {}, ctx.ufns ?? {}, ctx.gen_specs, empty_sub, ctx.bound_tparams ?? {}, true)
+      }
+
       for at in arg_tmps { st = free_tmp(st, at.tid) }
       if has_pipe { st = free_tmp(st, pipe_tmp.tid) }
 
       let rt = alloc_tmp(st)
       st = rt.st
-      let ca = txt.join(items: call_exprs, sep: ", ")
+
+      if gs != none {
+        let mut cond_parts: list<str> = []
+        let mut unbox_lines: list<str> = []
+        let mut u_args: list<str> = []
+        let mut pi = 0
+        for aidx in gs.arg_order {
+          let src = if aidx == -1 { pipe_tmp } else { arg_tmps[aidx] }
+          let sn = str(src.tname)
+          let pt = str(gs.param_tys[pi])
+          if pt == "int" {
+            cond_parts.push(f"dado_is_int({sn})")
+            unbox_lines.push(f"    int64_t ua_{pi} = dado_as_int({sn});\n")
+          } else if pt == "float" {
+            cond_parts.push(f"dado_is_float({sn})")
+            unbox_lines.push(f"    double ua_{pi} = dado_as_float({sn});\n")
+          } else {
+            cond_parts.push(f"dado_is_bool({sn})")
+            unbox_lines.push(f"    bool ua_{pi} = dado_as_bool({sn});\n")
+          }
+          u_args.push(f"ua_{pi}")
+          pi = pi + 1
+        }
+        for at in arg_tmps {
+          unbox_lines.push(f"    dado_release({at.tname}); {at.tname} = dado_none();\n")
+        }
+        if has_pipe {
+          unbox_lines.push(f"    dado_release({pipe_tmp.tname}); {pipe_tmp.tname} = dado_none();\n")
+        }
+        u_args.push("&d_err")
+        let uca = txt.join(items: u_args, sep: ", ")
+        let rcty = c_prim_type(str(gs.ret_ty))
+        let box_res = if gs.ret_ty == "int" {
+          "dado_int(u_res)"
+        } else if gs.ret_ty == "float" {
+          "dado_float(u_res)"
+        } else {
+          "dado_bool(u_res)"
+        }
+        let fast_cond = if cond_parts.len > 0 { txt.join(items: cond_parts, sep: " && ") } else { "true" }
+        let fb_unused = txt.join(items: unused_rels, sep: "")
+        parts.push(f"  if ({fast_cond}) {{\n" + txt.join(items: unbox_lines, sep: "") + f"    dado_assign(&d_err, dado_none());\n    {rcty} u_res = {gs.c_name}({uca});\n    if (dado_is_err(d_err)) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    {rt.name} = {box_res};\n  }} else {{\n{fb_unused}    {rt.name} = {finfo.c_name}({ca});\n    if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n  }}\n")
+        ret { code: txt.join(items: parts, sep: ""), tmp_id: rt.id, tmp_name: rt.name, st: }
+      }
+
+      for ur in unused_rels { parts.push(ur) }
       parts.push(f"  {rt.name} = {finfo.c_name}({ca});\n")
       parts.push(f"  if (dado_is_hard_err({rt.name})) {{ d_ret = dado_move(&{rt.name}); goto cleanup; }}\n")
       ret { code: txt.join(items: parts, sep: ""), tmp_id: rt.id, tmp_name: rt.name, st: }
@@ -2446,16 +3484,18 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
       let lr = emit_expr(b.left, ctx, st)
       st = lr.st
       let mut parts: list<str> = [lr.code]
+      let empty_sub: map<str, str> = {}
+      let pipe_ty = check_unboxed_expr(b.left, ctx.cur_mod, ctx.idx, ctx.scalar_vars ?? {}, ctx.ufns ?? {}, ctx.gen_specs ?? {}, empty_sub)
       let rtag = expr_tag(b.right)
       if rtag == "Call" {
         let cv = b.right.kind["Call"]
-        let cr = emit_call_impl(cv.callee, cv.type_arg, cv.args, { tid: lr.tmp_id, tname: lr.tmp_name }, ctx, st)
+        let cr = emit_call_impl(cv.callee, cv.type_arg, cv["type_args"] ?? [], cv.args, { tid: lr.tmp_id, tname: lr.tmp_name }, pipe_ty, ctx, st)
         parts.push(cr.code)
         ret { code: txt.join(items: parts, sep: ""), tmp_id: cr.tmp_id, tmp_name: cr.tmp_name, st: cr.st }
       }
       if rtag == "Try" && expr_tag(b.right.kind["Try"]) == "Call" {
         let cv = b.right.kind["Try"].kind["Call"]
-        let cr = emit_call_impl(cv.callee, cv.type_arg, cv.args, { tid: lr.tmp_id, tname: lr.tmp_name }, ctx, st)
+        let cr = emit_call_impl(cv.callee, cv.type_arg, cv["type_args"] ?? [], cv.args, { tid: lr.tmp_id, tname: lr.tmp_name }, pipe_ty, ctx, st)
         st = cr.st
         parts.push(cr.code)
         if ctx.err_label != "" {
@@ -2628,7 +3668,7 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
     if expr_tag(fv.target) == "Ident" {
       let tname = str(fv.target.kind["Ident"])
       let cur_sc = ctx.idx.scopes[ctx.cur_mod]
-      if ctx.vars[tname] == none && cur_sc != none && (cur_sc.tagged_enums[tname] ?? false) {
+      if ctx.vars[tname] == none && cur_sc != none && !((ctx.bound_tparams ?? {})[tname] ?? false) && (cur_sc.tagged_enums[tname] ?? false) {
         let vs = intern_str(st, field)
         st = vs.st
         let rt = alloc_tmp(st)
@@ -2786,7 +3826,7 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
 
   if tag == "Call" {
     let cv = e.kind["Call"]
-    ret emit_call_impl(cv.callee, cv.type_arg, cv.args, none, ctx, st)
+    ret emit_call_impl(cv.callee, cv.type_arg, cv["type_args"] ?? [], cv.args, none, none, ctx, st)
   }
 
   if tag == "Try" {
@@ -2855,7 +3895,7 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
       cl_init.push(f"  dado_assign(&{la.name}, ({pi} < d_argc) ? dado_retain(d_argv[{pi}]) : dado_none());\n")
       pi = pi + 1
     }
-    let cctx = { cur_mod: ctx.cur_mod, idx: ctx.idx, vars: cvars, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: true }
+    let cctx = { cur_mod: ctx.cur_mod, idx: ctx.idx, vars: cvars, scalar_vars: {}, bound_tparams: ctx.bound_tparams ?? {}, ufns: ctx.ufns, gen_specs: ctx.gen_specs, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: true }
     let br = emit_expr(lv.body, cctx, cst)
     cst = br.st
     let cl_sig = f"static DadoVal {cl_fn_name}(const DadoVal* d_env, int d_argc, const DadoVal* d_argv)"
@@ -3013,7 +4053,9 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
           st = la.st
           let mut nvars = ctx.vars
           nvars[bn] = la.name
-          arm_ctx = { ...ctx, vars: nvars }
+          let mut nsvars: map<str, str> = ctx.scalar_vars ?? {}
+          nsvars.remove(bn)
+          arm_ctx = { ...ctx, vars: nvars, scalar_vars: nsvars }
           if pk == "Ok" {
             bind_code = f"    dado_assign(&{la.name}, dado_unwrap_ok(dado_move(&{sr.tmp_name})));\n"
           } else {
@@ -3049,7 +4091,9 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
           st = la.st
           let mut nvars = ctx.vars
           nvars[bn] = la.name
-          arm_ctx = { ...ctx, vars: nvars }
+          let mut nsvars: map<str, str> = ctx.scalar_vars ?? {}
+          nsvars.remove(bn)
+          arm_ctx = { ...ctx, vars: nvars, scalar_vars: nsvars }
           bind_code = f"    dado_assign(&{la.name}, dado_move(&{vp.name}));\n"
           rel_bind = f"    dado_assign(&{la.name}, dado_none());\n"
         } else {
@@ -3084,25 +4128,34 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
 
   if sk == "Let" {
     let lv = s["Let"]
+    let lnm = str(lv.name)
+    let empty_sub: map<str, str> = {}
+    let mut nsvars: map<str, str> = ctx.scalar_vars ?? {}
+    let spt = if lv.ty != none {
+      prim_ty_of_bound(lv.ty, ctx.cur_mod, ctx.idx, ctx.bound_tparams ?? {})
+    } else {
+      check_unboxed_expr(lv.value, ctx.cur_mod, ctx.idx, nsvars, ctx.ufns ?? {}, ctx.gen_specs ?? {}, empty_sub)
+    }
+    if spt != none { nsvars[lnm] = str(spt) } else { nsvars.remove(lnm) }
     let vb = try_borrow_expr(lv.value, ctx, st)
     if vb.ok {
       st = vb.st
-      let la = alloc_loc(st, str(lv.name))
+      let la = alloc_loc(st, lnm)
       st = la.st
       let mut nvars = ctx.vars
-      nvars[str(lv.name)] = la.name
+      nvars[lnm] = la.name
       let c = f"  dado_assign(&{la.name}, dado_retain({vb.expr}));\n"
-      ret { code: c, ctx: { ...ctx, vars: nvars }, st: }
+      ret { code: c, ctx: { ...ctx, vars: nvars, scalar_vars: nsvars }, st: }
     }
     let vr = emit_expr(lv.value, ctx, st)
     st = vr.st
-    let la = alloc_loc(st, str(lv.name))
+    let la = alloc_loc(st, lnm)
     st = la.st
     let mut nvars = ctx.vars
-    nvars[str(lv.name)] = la.name
+    nvars[lnm] = la.name
     let c = f"{vr.code}  dado_assign(&{la.name}, dado_move(&{vr.tmp_name}));\n"
     st = free_tmp(st, vr.tmp_id)
-    ret { code: c, ctx: { ...ctx, vars: nvars }, st: }
+    ret { code: c, ctx: { ...ctx, vars: nvars, scalar_vars: nsvars }, st: }
   }
 
   if sk == "Assign" {
@@ -3113,6 +4166,11 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
     }
     if av.path.len == 0 {
       let aname = str(av.name)
+      let mut nsvars = ctx.scalar_vars ?? {}
+      let empty_sub: map<str, str> = {}
+      let new_pt = check_unboxed_expr(av.value, ctx.cur_mod, ctx.idx, nsvars, ctx.ufns ?? {}, ctx.gen_specs ?? {}, empty_sub)
+      if new_pt != none { nsvars[aname] = str(new_pt) } else { nsvars.remove(aname) }
+      let nctx = { ...ctx, scalar_vars: nsvars }
       // In-place `x = x + rhs` / `x = x - rhs` move optimization (unlocks rc == 1 string/list append & inline 48-bit int add!)
       if expr_tag(av.value) == "Binary" {
         let bv = av.value.kind["Binary"]
@@ -3123,25 +4181,25 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
           if rb.ok && !(rb.is_ident && rb.ident_name == aname) {
             st = rb.st
             let c = f"  {root} = {rfn}_owned_borrow(dado_move(&{root}), {rb.expr});\n  if (dado_is_hard_err({root})) {{ d_ret = dado_move(&{root}); goto cleanup; }}\n"
-            ret { code: c, ctx:, st: }
+            ret { code: c, ctx: nctx, st: }
           }
           let rr = emit_expr(bv.right, ctx, st)
           st = rr.st
           let c = f"{rr.code}  {root} = {rfn}(dado_move(&{root}), dado_move(&{rr.tmp_name}));\n  if (dado_is_hard_err({root})) {{ d_ret = dado_move(&{root}); goto cleanup; }}\n"
           st = free_tmp(st, rr.tmp_id)
-          ret { code: c, ctx:, st: }
+          ret { code: c, ctx: nctx, st: }
         }
       }
       let vb = try_borrow_expr(av.value, ctx, st)
       if vb.ok && !(vb.is_ident && vb.ident_name == aname) {
         st = vb.st
-        ret { code: f"  dado_assign(&{root}, dado_retain({vb.expr}));\n", ctx:, st: }
+        ret { code: f"  dado_assign(&{root}, dado_retain({vb.expr}));\n", ctx: nctx, st: }
       }
       let vr = emit_expr(av.value, ctx, st)
       st = vr.st
       let c = f"{vr.code}  dado_assign(&{root}, dado_move(&{vr.tmp_name}));\n"
       st = free_tmp(st, vr.tmp_id)
-      ret { code: c, ctx:, st: }
+      ret { code: c, ctx: nctx, st: }
     }
     let last_idx = av.path.len - 1
     let last_seg = av.path[last_idx]
@@ -3252,7 +4310,9 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
     let loop_base = snapshot_live_tmps(st)
     let mut fvars = ctx.vars
     fvars[str(fv.var)] = var_loc.name
-    let br = emit_block(fv.body, { ...ctx, vars: fvars, loop_base_tmps: loop_base }, st, false)
+    let mut fsvars: map<str, str> = ctx.scalar_vars ?? {}
+    fsvars.remove(str(fv.var))
+    let br = emit_block(fv.body, { ...ctx, vars: fvars, scalar_vars: fsvars, loop_base_tmps: loop_base }, st, false)
     st = br.st
     let c = f"{ir.code}  if (!dado_is_iterable({ir.tmp_name})) {{ dado_release({ir.tmp_name}); {ir.tmp_name} = dado_none(); d_ret = dado_hard_err(\"TYP001\", \"for loop expects list or bytes\"); goto cleanup; }}\n  dado_assign(&{it_loc.name}, dado_move(&{ir.tmp_name}));\n  for (size_t fi_{lb.id} = 0; fi_{lb.id} < dado_iter_len({it_loc.name}); fi_{lb.id}++) {{\n    if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup; }}\n    dado_assign(&{var_loc.name}, dado_iter_get({it_loc.name}, fi_{lb.id}));\n{br.code}  }}\n  dado_assign(&{var_loc.name}, dado_none());\n  dado_assign(&{it_loc.name}, dado_none());\n"
     ret { code: c, ctx:, st: }
@@ -3429,10 +4489,13 @@ fn emit_scalar_input_check(slot: str, ty: any, cur_mod: str, idx: any) -> str? {
   none
 }
 
-fn emit_boxed_fn(finfo: any, idx: any, next_cl: int, pool_map: map<str, int>, pool_list: list<str>) -> any {
+fn emit_boxed_fn(finfo: any, idx: any, ufns: map<str, any>, gen_specs: map<str, any>, next_cl: int, pool_map: map<str, int>, pool_list: list<str>) -> any {
   let f = finfo.decl
   let mut st = mk_fn_state(next_cl, pool_map, pool_list)
   let mut vars: map<str, str> = {}
+  let mut scalar_vars: map<str, str> = {}
+  let is_gen = (f["type_params"] ?? []).len > 0
+  let ftp_set = make_tparam_set(f["type_params"])
   let mut p_decls: list<str> = []
   let mut p_slots: list<str> = []
   let mut pi = 0
@@ -3442,9 +4505,13 @@ fn emit_boxed_fn(finfo: any, idx: any, next_cl: int, pool_map: map<str, int>, po
     p_decls.push(f"DadoVal {ps}")
     p_slots.push(ps)
     vars[pn] = ps
+    if !is_gen {
+      let pt = prim_ty_of(p[1], str(finfo.mod), idx)
+      if pt != none { scalar_vars[pn] = str(pt) }
+    }
     pi = pi + 1
   }
-  let ctx = { cur_mod: str(finfo.mod), idx:, vars:, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false }
+  let ctx = { cur_mod: str(finfo.mod), idx:, vars:, scalar_vars:, bound_tparams: ftp_set, ufns:, gen_specs:, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false }
   let br = emit_block(f.body, ctx, st, true)
   st = br.st
   let can_inline = st.closures.len == 0 && block_inline_cost(f.body) <= 14 && !block_calls_name(f.body, str(f.name))
@@ -3461,10 +4528,11 @@ fn emit_boxed_fn(finfo: any, idx: any, next_cl: int, pool_map: map<str, int>, po
   { fwd: f"{sig};\n", def:, cl_fwds: st.cl_fwds, closures: st.closures, next_cl: st.next_cl, str_pool_map: st.str_pool_map, str_pool_list: st.str_pool_list }
 }
 
-fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, next_cl: int, pool_map: map<str, int>, pool_list: list<str>) -> any {
+fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, ufns: map<str, any>, gen_specs: map<str, any>, next_cl: int, pool_map: map<str, int>, pool_list: list<str>) -> any {
   let cur_mod = str(uinfo.mod)
   let mut st = mk_fn_state(next_cl, pool_map, pool_list)
   let mut vars: map<str, str> = {}
+  let mut scalar_vars: map<str, str> = {}
   let mut bind_parts: list<str> = []
 
   // Hard isolation ISO004: reject closures entering cell/wire boundary
@@ -3484,7 +4552,7 @@ fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, next_cl: int, pool_map: map
     bind_parts.push(f"  const DadoVal* in_{lb.id} = dado_is_rec(p_in) ? dado_rec_get_str(dado_as_rec(p_in), {ks.expr}) : NULL;\n")
     bind_parts.push(f"  if (in_{lb.id} != NULL) {{\n    dado_assign(&{la.name}, dado_retain(*in_{lb.id}));\n  }} else {{\n")
     if spec.default != none {
-      let dr = emit_expr(spec.default, { cur_mod:, idx:, vars:, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false }, st)
+      let dr = emit_expr(spec.default, { cur_mod:, idx:, vars:, scalar_vars:, bound_tparams: {}, ufns:, gen_specs:, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false }, st)
       st = dr.st
       bind_parts.push(f"{dr.code}    if (dado_is_hard_err({dr.tmp_name})) {{ d_ret = dado_move(&{dr.tmp_name}); goto cleanup; }}\n    dado_assign(&{la.name}, dado_move(&{dr.tmp_name}));\n")
       st = free_tmp(st, dr.tmp_id)
@@ -3498,22 +4566,24 @@ fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, next_cl: int, pool_map: map
     if inline_chk != none {
       if inline_chk != "" { bind_parts.push(str(inline_chk)) }
     } else {
-      let td = type_to_desc(spec.ty, cur_mod, idx, {})
+      let td = type_to_desc(spec.ty, cur_mod, idx, {}, {})
       bind_parts.push(f"  bool in_fail_{lb.id} = false;\n")
       bind_parts.push(f"  dado_assign(&{la.name}, dado_coerce_input(dado_move(&{la.name}), {c_str_lit(td)}, &in_fail_{lb.id}));\n")
       bind_parts.push(f"  if (in_fail_{lb.id} || dado_is_hard_err({la.name})) {{ d_ret = dado_move(&{la.name}); goto cleanup; }}\n")
     }
     vars[nm] = la.name
+    let pt = prim_ty_of(spec.ty, cur_mod, idx)
+    if pt != none { scalar_vars[nm] = str(pt) }
   }
 
-  let ctx = { cur_mod:, idx:, vars:, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false }
+  let ctx = { cur_mod:, idx:, vars:, scalar_vars:, bound_tparams: {}, ufns:, gen_specs:, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false }
   let br = emit_block(body_blk, ctx, st, true)
   st = br.st
   let mut out_check_c = ""
   if uinfo.outputs.len > 0 {
     let mut out_fields: list<str> = []
     for o in uinfo.outputs {
-      let od = type_to_desc(o.ty, cur_mod, idx, {})
+      let od = type_to_desc(o.ty, cur_mod, idx, {}, {})
       out_fields.push(f"{o.name}:{od}")
     }
     let out_desc = "{" + txt.join(items: out_fields, sep: ",") + "}"
@@ -3579,7 +4649,7 @@ fn emit_entry_main(entry: str, modules: any, idx: any, str_pool_count: int) -> a
     }
     let is_bool = ty_tag(inner_t.ty) == "Bool"
     let is_path = ty_tag(inner_t.ty) == "Path"
-    let td = type_to_desc(f.ty, entry, idx, {})
+    let td = type_to_desc(f.ty, entry, idx, {}, {})
     let req_s = if is_req { "true" } else { "false" }
     let bool_s = if is_bool { "true" } else { "false" }
     let path_s = if is_path { "true" } else { "false" }
@@ -3653,7 +4723,9 @@ cell emit_c_program {
   }
   run {
     let idx = build_program_index(entry, modules, module_deps)
-    let ufns = analyze_unboxed_fns(modules, idx)
+    let u_an = analyze_unboxed_fns(modules, idx)
+    let ufns: map<str, any> = u_an.ufns
+    let gen_specs: map<str, any> = u_an.gen_specs
 
     let mut fwds: list<str> = []
     let mut cl_fwds: list<str> = []
@@ -3664,6 +4736,14 @@ cell emit_c_program {
     let mut pool_map: map<str, int> = {}
     let mut pool_list: list<str> = []
 
+    // Emit unboxed scalar specializations of generic pure fns (deterministic sorted order)
+    let gen_keys = keys(gen_specs) |> sort_by(by: k => k)
+    for gk in gen_keys {
+      let gr = emit_unboxed_gen_spec(gen_specs[gk], idx, ufns, gen_specs)
+      fwds.push(gr.fwd)
+      fn_defs.push(gr.def)
+    }
+
     for mk in idx.mod_keys {
       let m = modules[mk]
       let sc = idx.scopes[mk]
@@ -3673,11 +4753,11 @@ cell emit_c_program {
         let ukey = f"{mk}::{f.name}"
         let uf = ufns[ukey]
         if uf != none {
-          let r = emit_unboxed_fn_pair(finfo, uf, idx, ufns)
+          let r = emit_unboxed_fn_pair(finfo, uf, idx, ufns, gen_specs)
           fwds.push(r.fwd)
           fn_defs.push(r.def)
         } else {
-          let r = emit_boxed_fn(finfo, idx, next_cl, pool_map, pool_list)
+          let r = emit_boxed_fn(finfo, idx, ufns, gen_specs, next_cl, pool_map, pool_list)
           next_cl = r.next_cl
           pool_map = r.str_pool_map
           pool_list = r.str_pool_list
@@ -3690,7 +4770,7 @@ cell emit_c_program {
 
       for c in m.cells {
         let cinfo = sc.cells[str(c.name)]
-        let r = emit_unit_fn(cinfo, c.run, idx, next_cl, pool_map, pool_list)
+        let r = emit_unit_fn(cinfo, c.run, idx, ufns, gen_specs, next_cl, pool_map, pool_list)
         next_cl = r.next_cl
         pool_map = r.str_pool_map
         pool_list = r.str_pool_list
@@ -3702,7 +4782,7 @@ cell emit_c_program {
 
       for w in m.wires {
         let winfo = sc.wires[str(w.name)]
-        let r = emit_unit_fn(winfo, w.body, idx, next_cl, pool_map, pool_list)
+        let r = emit_unit_fn(winfo, w.body, idx, ufns, gen_specs, next_cl, pool_map, pool_list)
         next_cl = r.next_cl
         pool_map = r.str_pool_map
         pool_list = r.str_pool_list
@@ -3734,7 +4814,7 @@ cell emit_c_program {
       out_parts.push("/* Named Type Descriptor Table ($T_<id>) */\nstatic const DadoTypeDef d_types[] = {\n")
       let mut td_rows: list<str> = []
       for t in idx.type_list {
-        let td_str = type_to_desc(t.ty, str(t.mod), idx, {})
+        let td_str = q_type_to_desc(t.q_ty, idx, {}, 0)
         td_rows.push(f"  {{ {c_str_lit(td_str)} }}")
       }
       out_parts.push(txt.join(items: td_rows, sep: ",\n"))

@@ -6,10 +6,10 @@ use crate::loader::Program;
 use crate::profile::{VmProfileReport, VmProfiler};
 use crate::value::{
     ClosureData, RecordMap, Value, base64_encode, bytes_concat, bytes_pop_in_place,
-    bytes_push_in_place, bytes_set_in_place, intern_str, resolve_type_alias,
+    bytes_push_in_place, bytes_set_in_place, intern_str, resolve_type_cow, substitute_type_expr,
     validate_and_coerce_value, validate_value,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -328,17 +328,29 @@ fn run_fn_by_id_pos(
             None,
         ));
     }
+    let erased_subst: HashMap<String, TypeExpr> = meta
+        .type_params
+        .iter()
+        .map(|tp| (tp.clone(), TypeExpr::Any))
+        .collect();
     let mut bound = Vec::with_capacity(meta.param_names.len());
     for (i, pname) in meta.param_names.iter().enumerate() {
-        let pty = &meta.param_types[i];
-        let resolved_pty = resolve_type_alias(pty, &st.prog.canon_types);
+        let raw_pty = &meta.param_types[i];
+        let erased_owned;
+        let pty = if erased_subst.is_empty() {
+            raw_pty
+        } else {
+            erased_owned = substitute_type_expr(raw_pty, &erased_subst);
+            &erased_owned
+        };
+        let resolved_pty = resolve_type_cow(pty, &st.prog.canon_types);
         let val = if let Some(v) = args.get(i).cloned() {
-            if matches!(resolved_pty, TypeExpr::Path) {
+            if matches!(resolved_pty.as_ref(), TypeExpr::Path) {
                 if let Value::Str(s) = v { Value::Path(s) } else { v }
             } else {
                 v
             }
-        } else if matches!(resolved_pty, TypeExpr::Optional(_)) {
+        } else if matches!(resolved_pty.as_ref(), TypeExpr::Optional(_)) {
             Value::None
         } else {
             return Err(*fault_named(
@@ -377,17 +389,29 @@ fn run_fn_by_id_named(
     mut named_args: BTreeMap<String, Value>,
 ) -> Result<Value, FaultSnapshot> {
     let meta = &compiled.fns[fn_id as usize];
+    let erased_subst: HashMap<String, TypeExpr> = meta
+        .type_params
+        .iter()
+        .map(|tp| (tp.clone(), TypeExpr::Any))
+        .collect();
     let mut bound = Vec::with_capacity(meta.param_names.len());
     for (i, pname) in meta.param_names.iter().enumerate() {
-        let pty = &meta.param_types[i];
-        let resolved_pty = resolve_type_alias(pty, &st.prog.canon_types);
+        let raw_pty = &meta.param_types[i];
+        let erased_owned;
+        let pty = if erased_subst.is_empty() {
+            raw_pty
+        } else {
+            erased_owned = substitute_type_expr(raw_pty, &erased_subst);
+            &erased_owned
+        };
+        let resolved_pty = resolve_type_cow(pty, &st.prog.canon_types);
         let val = if let Some(v) = named_args.remove(pname) {
-            if matches!(resolved_pty, TypeExpr::Path) {
+            if matches!(resolved_pty.as_ref(), TypeExpr::Path) {
                 if let Value::Str(s) = v { Value::Path(s) } else { v }
             } else {
                 v
             }
-        } else if matches!(resolved_pty, TypeExpr::Optional(_)) {
+        } else if matches!(resolved_pty.as_ref(), TypeExpr::Optional(_)) {
             Value::None
         } else {
             return Err(*fault_named(
@@ -580,9 +604,9 @@ fn bind_inputs(
         m
     };
     for spec in specs {
-        let resolved_ty = resolve_type_alias(&spec.ty, &st.prog.canon_types);
+        let resolved_ty = resolve_type_cow(&spec.ty, &st.prog.canon_types);
         let val = if let Some(v) = raw.remove(&spec.name) {
-            if matches!(resolved_ty, TypeExpr::Path) {
+            if matches!(resolved_ty.as_ref(), TypeExpr::Path) {
                 if let Value::Str(s) = v { Value::Path(s) } else { v }
             } else {
                 v
@@ -592,7 +616,7 @@ fn bind_inputs(
             push_frame(compiled, st, def_chunk, &vals, scope, false);
             match exec_until(compiled, st, min_depth) {
                 ExecOutcome::Val(v) => {
-                    if matches!(resolved_ty, TypeExpr::Path) {
+                    if matches!(resolved_ty.as_ref(), TypeExpr::Path) {
                         if let Value::Str(s) = v { Value::Path(s) } else { v }
                     } else {
                         v
@@ -612,7 +636,7 @@ fn bind_inputs(
                     ));
                 }
             }
-        } else if matches!(resolved_ty, TypeExpr::Optional(_)) {
+        } else if matches!(resolved_ty.as_ref(), TypeExpr::Optional(_)) {
             Value::None
         } else {
             let env = build_partial_env(specs, &vals);
@@ -4091,6 +4115,7 @@ mod tests {
                     ex(ExprKind::Call {
                         callee: Box::new(ex(ExprKind::Ident("str".into()))),
                         type_arg: None,
+                        type_args: vec![],
                         args: vec![CallArg {
                             name: None,
                             value: ex(ExprKind::Ident("snap".into())),
@@ -4172,5 +4197,300 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(bad_push.code, "VM002");
+    }
+
+    #[test]
+    fn test_vm_generics_from_json_and_generic_fn_execution() {
+        use crate::abi::EffectTag;
+
+        struct MiniJsonRegistry {
+            packs: Vec<String>,
+            ops: Vec<OpSpec>,
+        }
+        impl CapabilityRegistry for MiniJsonRegistry {
+            fn packs(&self) -> &[String] {
+                &self.packs
+            }
+            fn ops(&self) -> &[OpSpec] {
+                &self.ops
+            }
+        }
+        struct MiniJsonHost(MiniJsonRegistry);
+        impl CapabilityHost for MiniJsonHost {
+            fn registry(&self) -> &dyn CapabilityRegistry {
+                &self.0
+            }
+            fn committed_ops(&self) -> usize {
+                0
+            }
+            fn invoke(
+                &mut self,
+                pack: &str,
+                op: &str,
+                args: &BTreeMap<String, Value>,
+            ) -> Result<Value, (String, String)> {
+                if pack == "data" && op == "from_json" {
+                    let s = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    match serde_json::from_str::<serde_json::Value>(s) {
+                        Ok(j) => Ok(Value::Ok(Box::new(Value::from_json(&j)))),
+                        Err(e) => Ok(Value::err_msg("json_err", e.to_string())),
+                    }
+                } else {
+                    Err(("VM001".into(), format!("unknown op {}.{}", pack, op)))
+                }
+            }
+        }
+
+        let sp = Span::default();
+        let ex = |kind| Expr { kind, span: sp };
+
+        // Types: Box<T>, Tree<T>
+        // Generic fns: id<T>(x: T) -> T, swap<A, B>(p: Pair<A, B>) -> Pair<B, A>
+        // Cell: parses data.from_json<Box<int>> and data.from_json<Tree<str>> and invokes id<int>(42)
+        let module = Module {
+            file: "gen_vm.dado".into(),
+            uses: vec![],
+            types: vec![
+                TypeDecl {
+                    name: "Box".into(),
+                    type_params: vec!["T".into()],
+                    ty: TypeExpr::Record(vec![("value".into(), TypeExpr::Named("T".into()))]),
+                    span: sp,
+                },
+                TypeDecl {
+                    name: "Pair".into(),
+                    type_params: vec!["A".into(), "B".into()],
+                    ty: TypeExpr::Record(vec![
+                        ("first".into(), TypeExpr::Named("A".into())),
+                        ("second".into(), TypeExpr::Named("B".into())),
+                    ]),
+                    span: sp,
+                },
+                TypeDecl {
+                    name: "Tree".into(),
+                    type_params: vec!["T".into()],
+                    ty: TypeExpr::TaggedEnum(vec![
+                        EnumVariant {
+                            name: "Leaf".into(),
+                            payload: Some(TypeExpr::Named("T".into())),
+                        },
+                        EnumVariant {
+                            name: "Node".into(),
+                            payload: Some(TypeExpr::Record(vec![
+                                (
+                                    "left".into(),
+                                    TypeExpr::App("Tree".into(), vec![TypeExpr::Named("T".into())]),
+                                ),
+                                (
+                                    "right".into(),
+                                    TypeExpr::App("Tree".into(), vec![TypeExpr::Named("T".into())]),
+                                ),
+                            ])),
+                        },
+                    ]),
+                    span: sp,
+                },
+            ],
+            fns: vec![
+                FnDecl {
+                    name: "id".into(),
+                    type_params: vec!["T".into()],
+                    params: vec![("x".into(), TypeExpr::Named("T".into()))],
+                    ret_ty: Some(TypeExpr::Named("T".into())),
+                    body: Block {
+                        stmts: vec![],
+                        tail: Some(Box::new(ex(ExprKind::Ident("x".into())))),
+                        span: sp,
+                    },
+                    span: sp,
+                },
+                FnDecl {
+                    name: "swap".into(),
+                    type_params: vec!["A".into(), "B".into()],
+                    params: vec![(
+                        "p".into(),
+                        TypeExpr::App(
+                            "Pair".into(),
+                            vec![TypeExpr::Named("A".into()), TypeExpr::Named("B".into())],
+                        ),
+                    )],
+                    ret_ty: Some(TypeExpr::App(
+                        "Pair".into(),
+                        vec![TypeExpr::Named("B".into()), TypeExpr::Named("A".into())],
+                    )),
+                    body: Block {
+                        stmts: vec![],
+                        tail: Some(Box::new(ex(ExprKind::Record(vec![
+                            RecordEntry::Field(
+                                "first".into(),
+                                ex(ExprKind::Field {
+                                    target: Box::new(ex(ExprKind::Ident("p".into()))),
+                                    field: "second".into(),
+                                }),
+                            ),
+                            RecordEntry::Field(
+                                "second".into(),
+                                ex(ExprKind::Field {
+                                    target: Box::new(ex(ExprKind::Ident("p".into()))),
+                                    field: "first".into(),
+                                }),
+                            ),
+                        ])))),
+                        span: sp,
+                    },
+                    span: sp,
+                },
+            ],
+            cells: vec![CellDecl {
+                name: "main".into(),
+                caps: vec![],
+                inputs: vec![],
+                outputs: vec![
+                    FieldSpec {
+                        name: "boxed".into(),
+                        ty: TypeExpr::App("Box".into(), vec![TypeExpr::Int(None)]),
+                        default: None,
+                        span: sp,
+                    },
+                    FieldSpec {
+                        name: "tree".into(),
+                        ty: TypeExpr::App("Tree".into(), vec![TypeExpr::Str(false)]),
+                        default: None,
+                        span: sp,
+                    },
+                    FieldSpec {
+                        name: "id_res".into(),
+                        ty: TypeExpr::Int(None),
+                        default: None,
+                        span: sp,
+                    },
+                ],
+                run: Block {
+                    stmts: vec![
+                        Stmt::Let {
+                            name: "b".into(),
+                            mutable: false,
+                            ty: None,
+                            value: ex(ExprKind::Try(Box::new(ex(ExprKind::Call {
+                                callee: Box::new(ex(ExprKind::Field {
+                                    target: Box::new(ex(ExprKind::Ident("data".into()))),
+                                    field: "from_json".into(),
+                                })),
+                                type_arg: None,
+                                type_args: vec![TypeExpr::App(
+                                    "Box".into(),
+                                    vec![TypeExpr::Int(None)],
+                                )],
+                                args: vec![CallArg {
+                                    name: None,
+                                    value: ex(ExprKind::Str(r#"{"value": 42}"#.into())),
+                                    span: sp,
+                                }],
+                            })))),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "t".into(),
+                            mutable: false,
+                            ty: None,
+                            value: ex(ExprKind::Try(Box::new(ex(ExprKind::Call {
+                                callee: Box::new(ex(ExprKind::Field {
+                                    target: Box::new(ex(ExprKind::Ident("data".into()))),
+                                    field: "from_json".into(),
+                                })),
+                                type_arg: Some(TypeExpr::App(
+                                    "Tree".into(),
+                                    vec![TypeExpr::Str(false)],
+                                )),
+                                type_args: vec![],
+                                args: vec![CallArg {
+                                    name: None,
+                                    value: ex(ExprKind::Str(
+                                        r#"{"Node":{"left":{"Leaf":"a"},"right":{"Leaf":"b"}}}"#
+                                            .into(),
+                                    )),
+                                    span: sp,
+                                }],
+                            })))),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "r".into(),
+                            mutable: false,
+                            ty: None,
+                            value: ex(ExprKind::Call {
+                                callee: Box::new(ex(ExprKind::Ident("id".into()))),
+                                type_arg: None,
+                                type_args: vec![TypeExpr::Int(None)],
+                                args: vec![CallArg {
+                                    name: None,
+                                    value: ex(ExprKind::Int(99)),
+                                    span: sp,
+                                }],
+                            }),
+                            span: sp,
+                        },
+                    ],
+                    tail: Some(Box::new(ex(ExprKind::Record(vec![
+                        RecordEntry::Field("boxed".into(), ex(ExprKind::Ident("b".into()))),
+                        RecordEntry::Field("tree".into(), ex(ExprKind::Ident("t".into()))),
+                        RecordEntry::Field("id_res".into(), ex(ExprKind::Ident("r".into()))),
+                    ])))),
+                    span: sp,
+                },
+                span: sp,
+            }],
+            wires: vec![],
+        };
+
+        let entry = PathBuf::from("gen_vm.dado");
+        let mut mods = BTreeMap::new();
+        mods.insert(entry.clone(), module);
+        let prog = Program::from_modules(entry, mods);
+        let mut host = MiniJsonHost(MiniJsonRegistry {
+            packs: vec!["data".into()],
+            ops: vec![OpSpec::new(
+                "data",
+                "from_json",
+                None,
+                EffectTag::Pure,
+                &["text"],
+                &[],
+                Some("text"),
+                true,
+                "from_json<T>(text: str) -> T!",
+            )],
+        });
+        let mut trace = NoopTraceHook;
+        let mut vm = Vm::new(&prog, &mut host, &mut trace);
+
+        let out = vm.run_entry(BTreeMap::new()).unwrap();
+        assert_eq!(
+            out.to_json(),
+            serde_json::json!({
+                "boxed": { "value": 42 },
+                "tree": { "Node": { "left": { "Leaf": "a" }, "right": { "Leaf": "b" } } },
+                "id_res": 99
+            })
+        );
+
+        // Direct generic fn calls via run_fn / run_fn_named (used by `dado test --fn`)
+        assert_eq!(vm.run_fn("id", vec![Value::str("hello")]).unwrap(), Value::str("hello"));
+        let swapped = vm
+            .run_fn_named(
+                "swap",
+                BTreeMap::from([(
+                    "p".into(),
+                    Value::record(BTreeMap::from([
+                        ("first".into(), Value::Int(1)),
+                        ("second".into(), Value::str("two")),
+                    ])),
+                )]),
+            )
+            .unwrap();
+        assert_eq!(
+            swapped.to_json(),
+            serde_json::json!({ "first": "two", "second": 1 })
+        );
     }
 }

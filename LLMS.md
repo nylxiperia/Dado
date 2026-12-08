@@ -1,9 +1,9 @@
-# Dado v0.11 — LLM & Agent Cheat Sheet
+# Dado v0.12 — LLM & Agent Cheat Sheet
 
 Agent-first, canonical, Lego-modular language (`.dado`, CLI `dado`). Every `cell`/`wire` auto-synthesizes CLI flags (`--arg`, `@-` stdin, `@path`), validation, `--schema`, `--max-chars`, and compact JSON output. Full spec: [SPEC.md](SPEC.md).
 
 ## 1. Structure, Modules & Hard Isolation
-- **4 Units**: `type` (alias/ADT), `fn` (pure), `cell` (leaf capability unit with `run`), `wire` (orchestrator calling cells/wires). Entry = first `wire`, else first `cell`.
+- **4 Units**: `type` (alias/ADT, supports `<T, U>`), `fn` (pure, supports `<T, U>`), `cell` (leaf capability unit with `run`, monomorphic), `wire` (orchestrator calling cells/wires, monomorphic). Entry = first `wire`, else first `cell`.
 - **Imports**: `use "./rel.dado" { A, B }`, `use "@pkg" { A }`, `use "@pkg/sub.dado" { B }` (`dado.toml` `[packages]`/`[capabilities]`, upward discovery). Module-isolated lexical scope (`DUP001` on clash).
 - **Isolation**: `cell` cannot call `cell`/`wire` (`ISO001`); `wire` cannot call caps (`ISO002`, no cycles `WIR001`); `fn` & `in` defaults cannot call caps/cells/wires (`ISO003`); no closures across cell/wire boundaries (`ISO004`).
 
@@ -25,7 +25,8 @@ cell rank {
 - Primitives: `int`, `int(lo..hi)`, `float`, `bool`, `str`, `str(non_empty)`, `bytes`, `path`, `enum("a"|"b")`, `any`.
 - **`bytes`**: O(1) zero-copy sliceable views over ref-counted buffers with Perceus (`rc == 1`) in-place mutation (`b[i] = v`, `b.push(v)`, `b.pop()`, `b + b2`); unsigned bytewise comparisons; strict RFC 4648 Base64 on JSON/CLI (`IN003` on invalid input; JSON Schema `contentEncoding: "base64"`), `str(b)` / `f"{b}"` emit unquoted Base64.
 - Containers: `list<T>`, `map<K,V>`, `{ k: T }`, `T?`, `T!`. Reserved `in` fields: `help`, `schema`, `format`, `max_chars`, `write_fix`, `profile`, `frontend`.
-- **Tagged Enum ADTs**: `type E = enum(| Int(int) | Add({ l: E, r: E }) | Nil)` -> `E.Int(1)` / `E.Nil` (serde externally-tagged JSON). Guarded recursion ok; alias cycles `TYP000`; exhaustive `match` `MAT002`.
+- **Tagged Enum ADTs**: `type E = enum(| Int(int) | Add({ l: E, r: E }) | Nil)` -> `E.Int(1)` / `E.Nil` (serde externally-tagged JSON). Guarded recursion ok; alias & identity-forwarding cycles `TYP000`; exhaustive `match` `MAT002`.
+- **Lightweight Parametric Generics (`type` / `fn` only)**: `type Box<T> = { value: T }`, `type Tree<T> = enum(Leaf(T) | Node({ l: Tree<T>, r: Tree<T> }))`, `fn id<T>(x: T) -> T { x }`, `fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A>`. Call-site inference (`id(42)`, `Tree.Leaf(1)`) or explicit `swap<int, str>(p)`. Rules: parametric polymorphism only (type params are opaque in `fn` bodies; no operator/field access on `T`); no generic `cell`/`wire` (`SYN005`); no empty `<>` or built-in type names as type params (`SYN005`); `data.from_json<T>` requires a concrete type (no `TypeVar`, `TYP002`); `match` on generic ADTs & generic ADT aliases (`type Opt<T> = Maybe<T>`) preserves inferred payload types (`MAT002` exhaustiveness). Native C99 compiles 1 shared 8B NaN-Boxed polymorphic `fn` + automatic unboxed specializations for hot `int`/`float`/`bool` sites.
 
 ## 3. Expressions, Pipe, Bitwise, Local COW Mutability & Errors
 - **Args**: >1 required arg MUST be named (`from:"a", to:"b"`); 1 required arg may be positional even with optional named args. Shorthand `k:` = `k: k`. Spread `{ ...base, k: v }`; string keys `{ "X-Key": "v" }`.
@@ -55,7 +56,7 @@ Declare caps in `cell` via `cap fs.read, fs.write, exec` (or broad `cap fs`, `ca
 ## 6. CLI, IDE & Diagnostic Codes
 - `dado check|fix|run|test|build|ast|run-ast|bootstrap|doc` (`build --native [--emit-c f.c] [--cc cc]`; `test --fn f --args/--in/--expect/--cases` | `--cell c --in --mock-cap`).
 - `dado map|def|refs|inspect|trace`, `dado refactor rename|swap [--apply]`, `dado init|add|remove|list`.
-- Codes: `NAM001` `DUP001` `TYP000/001/002/005` `FLD002` `CAL001` `MUT001` `CTL001` `MAT002` `CAP001` `ISO001..004` `WIR001` `MOD004` `IN003` `OUT001` `DIV001` `OVF001` `BYTES001..005` `VM002..005` `BLD001..004`.
+- Codes: `SYN005` `NAM001` `DUP001` `TYP000/001/002/005` `FLD002` `CAL001` `MUT001` `CTL001` `MAT002` `CAP001` `ISO001..004` `WIR001` `MOD004` `REF001..004` `IN003` `OUT001` `DIV001` `OVF001` `BYTES001..005` `VM002..005` `BLD001..004`.
 
 ## 7. Top 5 Agent Pitfalls
 1. **`fn` is pure & forbids default params**: defaults belong only in `cell`/`wire` `in { ... }` (`ISO003` on caps/cells/wires).

@@ -164,7 +164,7 @@ fn shift_expr_spans(e: any, delta_line: int, ecol: int, eoff: int) -> any {
     for a in c.args {
       args.push({ name: a.name, value: shift_expr_spans(a.value, delta_line, ecol, eoff), span: shift_span(a.span, delta_line, ecol, eoff) })
     }
-    ret { kind: { Call: { callee: shift_expr_spans(c.callee, delta_line, ecol, eoff), type_arg: c.type_arg, args: } }, span: sp }
+    ret { kind: { Call: { callee: shift_expr_spans(c.callee, delta_line, ecol, eoff), type_arg: c.type_arg, type_args: c["type_args"] ?? [], args: } }, span: sp }
   }
   if tag == "ErrVal" {
     let ev = e.kind["ErrVal"]
@@ -325,46 +325,53 @@ fn expect_tok(tokens: list<any>, pos: int, want: str, diags0: list<Diag>, file: 
   { pos:, diags:, ok: false }
 }
 
-fn looks_like_generic_call(tokens: list<any>, pos: int) -> bool {
-  if tok_at(tokens, pos).kind != "Lt" { ret false }
-  let mut angle_depth = 0
-  let mut paren_depth = 0
-  let mut bracket_depth = 0
-  let mut brace_depth = 0
-  let mut k = 0
-  while pos + k < tokens.len && k <= 40 {
-    let tk = tok_at(tokens, pos + k).kind
-    let nested = paren_depth > 0 || bracket_depth > 0 || brace_depth > 0
-    if tk == "LParen" {
-      paren_depth = paren_depth + 1
-    } else if tk == "RParen" {
-      if paren_depth == 0 { ret false }
-      paren_depth = paren_depth - 1
-    } else if tk == "LBracket" {
-      bracket_depth = bracket_depth + 1
-    } else if tk == "RBracket" {
-      if bracket_depth == 0 { ret false }
-      bracket_depth = bracket_depth - 1
-    } else if tk == "LBrace" {
-      brace_depth = brace_depth + 1
-    } else if tk == "RBrace" {
-      if brace_depth == 0 { ret false }
-      brace_depth = brace_depth - 1
-    } else if tk == "Lt" && !nested {
-      angle_depth = angle_depth + 1
-    } else if tk == "Gt" && !nested {
-      angle_depth = angle_depth - 1
-      if angle_depth == 0 {
-        ret tok_at(tokens, pos + k + 1).kind == "LParen"
-      }
-    } else if tk == "Bar" && !nested {
-      ret false
-    } else if tk == "AndAnd" || tk == "OrOr" || tk == "EqEq" || tk == "BangEq" || tk == "Le" || tk == "Ge" || tk == "Plus" || tk == "Minus" || tk == "Star" || tk == "Slash" || tk == "Percent" || tk == "Pipe" || tk == "FatArrow" || tk == "QuestionQ" || tk == "BangQ" || tk == "Eq" || tk == "Amp" || tk == "Caret" || tk == "Shl" || tk == "Tilde" || tk == "Eof" {
-      ret false
+fn can_be_generic_callee(lhs: any, scopes: list<any>) -> bool {
+  if lhs == none || lhs.kind == "None" { ret false }
+  let ks = keys(lhs.kind)
+  if ks.len == 0 { ret false }
+  let tag = ks[0]
+  if tag == "Ident" {
+    ret !scope_has(scopes, str(lhs.kind["Ident"]))
+  }
+  if tag == "Field" {
+    let tgt = lhs.kind["Field"].target
+    if tgt == none || tgt.kind == "None" { ret false }
+    let tks = keys(tgt.kind)
+    if tks.len > 0 && tks[0] == "Ident" {
+      ret !scope_has(scopes, str(tgt.kind["Ident"]))
     }
-    k = k + 1
   }
   false
+}
+
+fn looks_like_generic_call(tokens: list<any>, pos: int, file: str) -> bool {
+  if tok_at(tokens, pos).kind != "Lt" { ret false }
+  let mut p = pos + 1
+  if tok_at(tokens, p).kind == "Gt" {
+    let gt_tok = tok_at(tokens, p)
+    let lp_tok = tok_at(tokens, p + 1)
+    ret lp_tok.kind == "LParen" && gt_tok.line == lp_tok.line
+  }
+  let mut try_diags: list<Diag> = []
+  let mut count = 0
+  while tok_at(tokens, p).kind != "Gt" && tok_at(tokens, p).kind != "Eof" {
+    let tr = p_type_expr(tokens, p, try_diags, file)
+    if tr.diags.len > 0 || tr.pos <= p { ret false }
+    p = tr.pos
+    try_diags = tr.diags
+    count = count + 1
+    if tok_at(tokens, p).kind == "Comma" {
+      p = p + 1
+      if tok_at(tokens, p).kind == "Gt" { ret false }
+    } else {
+      break
+    }
+  }
+  if count == 0 { ret false }
+  let gt_tok = tok_at(tokens, p)
+  if gt_tok.kind != "Gt" { ret false }
+  let lp_tok = tok_at(tokens, p + 1)
+  lp_tok.kind == "LParen" && gt_tok.line == lp_tok.line
 }
 
 fn looks_like_record_lit(tokens: list<any>, pos: int) -> bool {
@@ -577,25 +584,61 @@ fn p_type_expr(tokens: list<any>, pos0: int, diags0: list<Diag>, file: str) -> a
         base = { TaggedEnum: variants }
       }
     } else if name == "list" {
-      if tok_at(tokens, pos).kind == "Lt" { pos = pos + 1 }
+      let lt = expect_tok(tokens, pos, "Lt", diags, file, "'<' after list")
+      pos = lt.pos
+      diags = lt.diags
       let tr = p_type_expr(tokens, pos, diags, file)
       pos = tr.pos
       diags = tr.diags
-      if tok_at(tokens, pos).kind == "Gt" { pos = pos + 1 }
+      let gt = expect_tok(tokens, pos, "Gt", diags, file, "'>' closing list type")
+      pos = gt.pos
+      diags = gt.diags
       base = { List: tr.node }
     } else if name == "map" {
-      if tok_at(tokens, pos).kind == "Lt" { pos = pos + 1 }
+      let lt = expect_tok(tokens, pos, "Lt", diags, file, "'<' after map")
+      pos = lt.pos
+      diags = lt.diags
       let kr = p_type_expr(tokens, pos, diags, file)
       pos = kr.pos
       diags = kr.diags
-      if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
+      let cm = expect_tok(tokens, pos, "Comma", diags, file, "',' in map type")
+      pos = cm.pos
+      diags = cm.diags
       let vr = p_type_expr(tokens, pos, diags, file)
       pos = vr.pos
       diags = vr.diags
-      if tok_at(tokens, pos).kind == "Gt" { pos = pos + 1 }
+      let gt = expect_tok(tokens, pos, "Gt", diags, file, "'>' closing map type")
+      pos = gt.pos
+      diags = gt.diags
       base = { Map: [kr.node, vr.node] }
     } else {
-      base = { Named: name }
+      if tok_at(tokens, pos).kind == "Lt" {
+        let lt_tok = tok_at(tokens, pos)
+        pos = pos + 1
+        let mut targs = []
+        if tok_at(tokens, pos).kind == "Gt" {
+          diags.push(mk_diag("SYN005", file, lt_tok, f"empty type argument list for '{name}'"))
+          pos = pos + 1
+        } else {
+          while tok_at(tokens, pos).kind != "Gt" && tok_at(tokens, pos).kind != "Eof" {
+            let ar = p_type_expr(tokens, pos, diags, file)
+            pos = ar.pos
+            diags = ar.diags
+            targs.push(ar.node)
+            if tok_at(tokens, pos).kind == "Comma" {
+              pos = pos + 1
+            } else {
+              break
+            }
+          }
+          let gt = expect_tok(tokens, pos, "Gt", diags, file, "'>' closing type arguments")
+          pos = gt.pos
+          diags = gt.diags
+        }
+        base = { App: [name, targs] }
+      } else {
+        base = { Named: name }
+      }
     }
   } else {
     diags.push(mk_diag("SYN005", file, tok, "expected type expression"))
@@ -833,7 +876,7 @@ fn p_stmt(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>, 
   // Mutable list push `path.push(v)` (Tier 1 synonym: `path.append(v)` on declared non-`fs` var with 1 positional arg)
   if er.node.kind != "None" && keys(er.node.kind)[0] == "Call" {
     let cv = er.node.kind["Call"]
-    if cv.type_arg == none && cv.callee.kind != "None" && keys(cv.callee.kind)[0] == "Field" {
+    if cv.type_arg == none && (cv["type_args"] ?? []).len == 0 && cv.callee.kind != "None" && keys(cv.callee.kind)[0] == "Field" {
       let fv = cv.callee.kind["Field"]
       match extract_path_raw(fv.target) {
         some(mp) => {
@@ -1034,18 +1077,36 @@ fn p_bp(tokens: list<any>, pos0: int, min_bp: int, scopes0: list<any>, diags0: l
       lhs = { kind: { Try: lhs }, span: lhs.span }
       continue
     }
-    if tk == "Lt" && same_line && looks_like_generic_call(tokens, pos) {
+    if tk == "Lt" && same_line && can_be_generic_callee(lhs, scopes) && looks_like_generic_call(tokens, pos, file) {
+      let lt_tok = cur_tok
       pos = pos + 1
-      let tr = p_type_expr(tokens, pos, diags, file)
-      pos = tr.pos
-      diags = tr.diags
-      if tok_at(tokens, pos).kind == "Gt" { pos = pos + 1 }
+      let mut targs = []
+      if tok_at(tokens, pos).kind == "Gt" {
+        diags.push(mk_diag("SYN005", file, lt_tok, "empty type argument list '<>' is not allowed"))
+        pos = pos + 1
+      } else {
+        while tok_at(tokens, pos).kind != "Gt" && tok_at(tokens, pos).kind != "Eof" {
+          let tr = p_type_expr(tokens, pos, diags, file)
+          pos = tr.pos
+          diags = tr.diags
+          targs.push(tr.node)
+          if tok_at(tokens, pos).kind == "Comma" {
+            pos = pos + 1
+          } else {
+            break
+          }
+        }
+        let gt = expect_tok(tokens, pos, "Gt", diags, file, "'>' closing generic call type arguments")
+        pos = gt.pos
+        diags = gt.diags
+      }
       let ar = p_call_args(tokens, pos, scopes, diags, repairs, file, allow_repairs)
       pos = ar.pos
       scopes = ar.scopes
       diags = ar.diags
       repairs = ar.repairs
-      lhs = { kind: { Call: { callee: lhs, type_arg: tr.node, args: ar.args } }, span: lhs.span }
+      let single_ta = if targs.len == 1 { targs[0] } else { none }
+      lhs = { kind: { Call: { callee: lhs, type_arg: single_ta, type_args: targs, args: ar.args } }, span: lhs.span }
       continue
     }
     if tk == "LParen" && same_line {
@@ -1059,7 +1120,7 @@ fn p_bp(tokens: list<any>, pos0: int, min_bp: int, scopes0: list<any>, diags0: l
         lhs = { kind: { Field: { target: ar.args[0].value, field: "len" } }, span: lhs.span }
         continue
       }
-      lhs = { kind: { Call: { callee: lhs, type_arg: none, args: ar.args } }, span: lhs.span }
+      lhs = { kind: { Call: { callee: lhs, type_arg: none, type_args: [], args: ar.args } }, span: lhs.span }
       continue
     }
 
@@ -1506,6 +1567,71 @@ fn p_prefix(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>
   { pos: next_pos, scopes:, diags:, repairs:, node: { kind: "None", span: sp } }
 }
 
+fn is_builtin_type_name(name: str) -> bool {
+  name == "int" || name == "float" || name == "bool" || name == "str" || name == "bytes" || name == "path" || name == "any" || name == "list" || name == "map" || name == "enum"
+}
+
+fn p_type_params(tokens: list<any>, pos0: int, diags0: list<Diag>, file: str) -> any {
+  let mut pos = pos0
+  let mut diags = diags0
+  let mut tparams: list<str> = []
+  let lt_tok = tok_at(tokens, pos)
+  pos = pos + 1
+  if tok_at(tokens, pos).kind == "Gt" {
+    diags.push(mk_diag("SYN005", file, lt_tok, "empty type parameter list '<>' is not allowed"))
+    ret { pos: pos + 1, diags:, type_params: tparams }
+  }
+  let mut seen: map<str, bool> = {}
+  while tok_at(tokens, pos).kind != "Gt" && tok_at(tokens, pos).kind != "Eof" {
+    let pt = tok_at(tokens, pos)
+    if pt.kind != "Ident" {
+      diags.push(mk_diag("SYN002", file, pt, "expected type parameter identifier"))
+      if pt.kind != "Comma" && pt.kind != "Gt" && pt.kind != "Eq" && pt.kind != "LParen" && pt.kind != "LBrace" && pt.kind != "Eof" {
+        pos = pos + 1
+      }
+    } else {
+      let pname = str(pt.val)
+      pos = pos + 1
+      if is_builtin_type_name(pname) {
+        diags.push(mk_diag("SYN005", file, pt, f"built-in type name '{pname}' cannot be used as a type parameter"))
+      } else if seen[pname] ?? false {
+        diags.push(mk_diag("DUP001", file, pt, f"duplicate type parameter '{pname}'"))
+      } else {
+        seen[pname] = true
+        tparams.push(pname)
+      }
+    }
+    if tok_at(tokens, pos).kind == "Comma" {
+      pos = pos + 1
+    } else {
+      break
+    }
+  }
+  let gt = expect_tok(tokens, pos, "Gt", diags, file, "'>' closing type parameters")
+  { pos: gt.pos, diags: gt.diags, type_params: tparams }
+}
+
+fn skip_bad_type_params(tokens: list<any>, pos0: int) -> int {
+  let mut pos = pos0
+  if tok_at(tokens, pos).kind != "Lt" { ret pos }
+  let mut depth = 0
+  while pos < tokens.len {
+    let k = tok_at(tokens, pos).kind
+    if k == "Eof" || k == "LBrace" { break }
+    if k == "Lt" {
+      depth = depth + 1
+      pos = pos + 1
+    } else if k == "Gt" {
+      depth = depth - 1
+      pos = pos + 1
+      if depth <= 0 { break }
+    } else {
+      pos = pos + 1
+    }
+  }
+  pos
+}
+
 cell parse_tokens {
   in  { file: str = "input.dado", tokens: list<Token>, allow_repairs: bool = true }
   out { module_ast: any, diags: list<Diag>, repairs: list<RepairReceipt> }
@@ -1568,11 +1694,18 @@ cell parse_tokens {
         pos = pos + 1
         let nt = tok_at(tokens, pos)
         pos = pos + 1
+        let mut tparams: list<str> = []
+        if tok_at(tokens, pos).kind == "Lt" {
+          let tpr = p_type_params(tokens, pos, diags, file)
+          pos = tpr.pos
+          diags = tpr.diags
+          tparams = tpr.type_params
+        }
         if tok_at(tokens, pos).kind == "Eq" { pos = pos + 1 }
         let tr = p_type_expr(tokens, pos, diags, file)
         pos = tr.pos
         diags = tr.diags
-        types.push({ name: nt.val, ty: tr.node, span: mk_span(tok) })
+        types.push({ name: nt.val, type_params: tparams, ty: tr.node, span: mk_span(tok) })
         continue
       }
 
@@ -1580,6 +1713,13 @@ cell parse_tokens {
         pos = pos + 1
         let nt = tok_at(tokens, pos)
         pos = pos + 1
+        let mut tparams: list<str> = []
+        if tok_at(tokens, pos).kind == "Lt" {
+          let tpr = p_type_params(tokens, pos, diags, file)
+          pos = tpr.pos
+          diags = tpr.diags
+          tparams = tpr.type_params
+        }
         if tok_at(tokens, pos).kind == "LParen" { pos = pos + 1 }
         let mut params = []
         let mut scopes = [{}]
@@ -1618,7 +1758,7 @@ cell parse_tokens {
         pos = br.pos
         diags = br.diags
         repairs = br.repairs
-        fns.push({ name: nt.val, params:, ret_ty:, body: br.node, span: mk_span(tok) })
+        fns.push({ name: nt.val, type_params: tparams, params:, ret_ty:, body: br.node, span: mk_span(tok) })
         continue
       }
 
@@ -1631,6 +1771,10 @@ cell parse_tokens {
         }
         let cname_decl = str(nt.val)
         pos = pos + 1
+        if tok_at(tokens, pos).kind == "Lt" {
+          diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "cells/wires do not support generic type parameters"))
+          pos = skip_bad_type_params(tokens, pos)
+        }
         if tok_at(tokens, pos).kind == "LBrace" { pos = pos + 1 }
         let mut caps = []
         let mut inputs = []
@@ -1718,6 +1862,10 @@ cell parse_tokens {
         }
         let wname_decl = str(nt.val)
         pos = pos + 1
+        if tok_at(tokens, pos).kind == "Lt" {
+          diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "cells/wires do not support generic type parameters"))
+          pos = skip_bad_type_params(tokens, pos)
+        }
         if tok_at(tokens, pos).kind == "LBrace" { pos = pos + 1 }
         let mut inputs = []
         let mut outputs = []

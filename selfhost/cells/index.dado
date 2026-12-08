@@ -50,6 +50,22 @@ fn expr_tag(e: any) -> str {
   ks[0]
 }
 
+fn make_tparam_set(tps: any) -> map<str, bool> {
+  let mut res: map<str, bool> = {}
+  for tp in (tps ?? []) {
+    res[str(tp)] = true
+  }
+  res
+}
+
+fn fmt_tparams(tps: any) -> str {
+  let list_tp = tps ?? []
+  if list_tp.len == 0 { ret "" }
+  let mut parts: list<str> = []
+  for tp in list_tp { parts.push(str(tp)) }
+  "<" + txt.join(items: parts, sep: ", ") + ">"
+}
+
 fn display_compact_ty(ty: any) -> str {
   if ty == none { ret "any" }
   if ty == "Float" { ret "float" }
@@ -97,12 +113,18 @@ fn display_compact_ty(ty: any) -> str {
     ret "{" + txt.join(items: parts, sep: ",") + "}"
   }
   if tag == "Named" { ret strip_canon_prefix(str(v)) }
+  if tag == "App" {
+    let short = strip_canon_prefix(str(v[0]))
+    let mut parts: list<str> = []
+    for a in v[1] { parts.push(display_compact_ty(a)) }
+    ret f"{short}<{txt.join(items: parts, sep: ",")}>"
+  }
   if tag == "Optional" { ret f"{display_compact_ty(v)}?" }
   if tag == "Fallible" { ret f"{display_compact_ty(v)}!" }
   "any"
 }
 
-fn qualify_ast_ty(ty: any, scope_types: map<str, str>) -> any {
+fn qualify_ast_ty(ty: any, scope_types: map<str, str>, bound_tparams: map<str, bool>) -> any {
   if ty == none { ret none }
   if ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" || ty == "Any" { ret ty }
   let ks = keys(ty)
@@ -110,24 +132,33 @@ fn qualify_ast_ty(ty: any, scope_types: map<str, str>) -> any {
   let tag = ks[0]
   let v = ty[tag]
   if tag == "Named" {
-    let resolved = scope_types[str(v)] ?? str(v)
+    let nm = str(v)
+    if bound_tparams[nm] ?? false { ret { Named: nm } }
+    let resolved = scope_types[nm] ?? nm
     ret { Named: resolved }
   }
-  if tag == "List" { ret { List: qualify_ast_ty(v, scope_types) } }
-  if tag == "Optional" { ret { Optional: qualify_ast_ty(v, scope_types) } }
-  if tag == "Fallible" { ret { Fallible: qualify_ast_ty(v, scope_types) } }
-  if tag == "Map" { ret { Map: [qualify_ast_ty(v[0], scope_types), qualify_ast_ty(v[1], scope_types)] } }
+  if tag == "App" {
+    let nm = str(v[0])
+    let res_nm = if bound_tparams[nm] ?? false { nm } else { scope_types[nm] ?? nm }
+    let mut args: list<any> = []
+    for a in v[1] { args.push(qualify_ast_ty(a, scope_types, bound_tparams)) }
+    ret { App: [res_nm, args] }
+  }
+  if tag == "List" { ret { List: qualify_ast_ty(v, scope_types, bound_tparams) } }
+  if tag == "Optional" { ret { Optional: qualify_ast_ty(v, scope_types, bound_tparams) } }
+  if tag == "Fallible" { ret { Fallible: qualify_ast_ty(v, scope_types, bound_tparams) } }
+  if tag == "Map" { ret { Map: [qualify_ast_ty(v[0], scope_types, bound_tparams), qualify_ast_ty(v[1], scope_types, bound_tparams)] } }
   if tag == "Record" {
     let mut fs: list<any> = []
     for pair in v {
-      fs.push([pair[0], qualify_ast_ty(pair[1], scope_types)])
+      fs.push([pair[0], qualify_ast_ty(pair[1], scope_types, bound_tparams)])
     }
     ret { Record: fs }
   }
   if tag == "TaggedEnum" {
     let mut vs: list<any> = []
     for vr in v {
-      let q_payload = if vr.payload != none { qualify_ast_ty(vr.payload, scope_types) } else { none }
+      let q_payload = if vr.payload != none { qualify_ast_ty(vr.payload, scope_types, bound_tparams) } else { none }
       vs.push({ name: vr.name, payload: q_payload })
     }
     ret { TaggedEnum: vs }
@@ -157,6 +188,10 @@ fn resolves_to_tagged_enum(name: str, canon_types: map<str, any>) -> bool {
     if tag == "TaggedEnum" { ret true }
     if tag == "Named" {
       cur = str(ty["Named"])
+      continue
+    }
+    if tag == "App" {
+      cur = str(ty["App"][0])
       continue
     }
     ret false
@@ -257,7 +292,9 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
     for t in m.types {
       let ck = canon_sym_key(mk, t.name)
       if canon_types[ck] == none {
-        canon_types[ck] = { name: t.name, ty: qualify_ast_ty(t.ty, sc.types), span: t.span, file: mk }
+        let tps = t["type_params"] ?? []
+        let tp_set = make_tparam_set(tps)
+        canon_types[ck] = { name: t.name, type_params: tps, ty: qualify_ast_ty(t.ty, sc.types, tp_set), span: t.span, file: mk }
       }
     }
   }

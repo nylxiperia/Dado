@@ -29,6 +29,8 @@ pub struct UseDecl {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TypeDecl {
     pub name: String,
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub ty: TypeExpr,
     #[serde(default)]
     pub span: Span,
@@ -56,6 +58,7 @@ pub enum TypeExpr {
     Map(Box<TypeExpr>, Box<TypeExpr>),
     Record(Vec<(String, TypeExpr)>),
     Named(String),
+    App(String, Vec<TypeExpr>),
     Optional(Box<TypeExpr>),
     Fallible(Box<TypeExpr>),
 }
@@ -97,8 +100,83 @@ impl TypeExpr {
                 format!("{{{}}}", inner)
             }
             TypeExpr::Named(n) => n.rsplit_once("::").map(|(_, s)| s).unwrap_or(n).to_string(),
+            TypeExpr::App(n, args) => {
+                let short = n.rsplit_once("::").map(|(_, s)| s).unwrap_or(n);
+                let inner = args
+                    .iter()
+                    .map(|a| a.display_compact())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{}<{}>", short, inner)
+            }
             TypeExpr::Optional(t) => format!("{}?", t.display_compact()),
             TypeExpr::Fallible(t) => format!("{}!", t.display_compact()),
+        }
+    }
+
+    pub fn display_canon(&self) -> String {
+        match self {
+            TypeExpr::Int(Some((lo, hi))) => format!("int({}..{})", lo, hi),
+            TypeExpr::Int(None) => "int".into(),
+            TypeExpr::Float => "float".into(),
+            TypeExpr::Bool => "bool".into(),
+            TypeExpr::Str(true) => "str(non_empty)".into(),
+            TypeExpr::Str(false) => "str".into(),
+            TypeExpr::Bytes => "bytes".into(),
+            TypeExpr::Path => "path".into(),
+            TypeExpr::Any => "any".into(),
+            TypeExpr::Enum(vs) => format!(
+                "enum({})",
+                vs.iter().map(|s| format!("\"{}\"", s)).collect::<Vec<_>>().join("|")
+            ),
+            TypeExpr::TaggedEnum(vs) => format!(
+                "enum({})",
+                vs.iter()
+                    .map(|v| match &v.payload {
+                        Some(p) => format!("{}({})", v.name, p.display_canon()),
+                        None => v.name.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            ),
+            TypeExpr::List(t) => format!("list<{}>", t.display_canon()),
+            TypeExpr::Map(k, v) => format!("map<{},{}>", k.display_canon(), v.display_canon()),
+            TypeExpr::Record(fs) => {
+                let inner = fs
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", k, v.display_canon()))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{{{}}}", inner)
+            }
+            TypeExpr::Named(n) => n.clone(),
+            TypeExpr::App(n, args) => {
+                let inner = args
+                    .iter()
+                    .map(|a| a.display_canon())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{}<{}>", n, inner)
+            }
+            TypeExpr::Optional(t) => format!("{}?", t.display_canon()),
+            TypeExpr::Fallible(t) => format!("{}!", t.display_canon()),
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        match self {
+            TypeExpr::List(t) | TypeExpr::Optional(t) | TypeExpr::Fallible(t) => 1 + t.depth(),
+            TypeExpr::Map(k, v) => 1 + k.depth().max(v.depth()),
+            TypeExpr::Record(fs) => 1 + fs.iter().map(|(_, v)| v.depth()).max().unwrap_or(0),
+            TypeExpr::TaggedEnum(vs) => {
+                1 + vs
+                    .iter()
+                    .filter_map(|v| v.payload.as_ref().map(|p| p.depth()))
+                    .max()
+                    .unwrap_or(0)
+            }
+            TypeExpr::App(_, args) => 1 + args.iter().map(|a| a.depth()).max().unwrap_or(0),
+            _ => 1,
         }
     }
 }
@@ -116,6 +194,8 @@ pub struct FieldSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FnDecl {
     pub name: String,
+    #[serde(default)]
+    pub type_params: Vec<String>,
     #[serde(default)]
     pub params: Vec<(String, TypeExpr)>,
     #[serde(default)]
@@ -396,6 +476,8 @@ pub enum ExprKind {
         #[serde(default)]
         type_arg: Option<TypeExpr>,
         #[serde(default)]
+        type_args: Vec<TypeExpr>,
+        #[serde(default)]
         args: Vec<CallArg>,
     },
     Try(Box<Expr>), // expr?
@@ -421,13 +503,40 @@ pub enum ExprKind {
     Block(Block),
 }
 
+/// Effective type arguments for `ExprKind::Call`: uses `type_args` when non-empty,
+/// otherwise falls back to legacy single `type_arg`.
+pub fn effective_type_args<'a>(
+    type_arg: &'a Option<TypeExpr>,
+    type_args: &'a [TypeExpr],
+) -> Vec<&'a TypeExpr> {
+    if !type_args.is_empty() {
+        type_args.iter().collect()
+    } else if let Some(t) = type_arg {
+        vec![t]
+    } else {
+        Vec::new()
+    }
+}
+
+/// First effective type argument for single-type-arg calls such as `data.from_json<T>`.
+pub fn first_type_arg<'a>(
+    type_arg: &'a Option<TypeExpr>,
+    type_args: &'a [TypeExpr],
+) -> Option<&'a TypeExpr> {
+    if !type_args.is_empty() {
+        type_args.first()
+    } else {
+        type_arg.as_ref()
+    }
+}
+
 // ============================================================================
 // Compact zero-dependency binary AST codec (string-interned LEB128 format)
 // Used by `dado-cli/build.rs` to pre-encode `selfhost/bootstrap.ast.json.gz`
 // into a fast-loading embedded binary snapshot (`OUT_DIR/bootstrap.ast.bin`).
 // ============================================================================
 
-const BIN_AST_MAGIC: &[u8; 8] = b"DADOAST2";
+const BIN_AST_MAGIC: &[u8; 8] = b"DADOAST3";
 
 struct BinWriter {
     buf: Vec<u8>,
@@ -582,6 +691,14 @@ impl BinWriter {
                 self.write_type_expr(inner);
             }
             TypeExpr::Bytes => self.write_u8(14),
+            TypeExpr::App(name, args) => {
+                self.write_u8(15);
+                self.write_str(name);
+                self.write_usize(args.len());
+                for a in args {
+                    self.write_type_expr(a);
+                }
+            }
         }
     }
 
@@ -838,7 +955,7 @@ impl BinWriter {
                 self.write_path_segs(path);
                 self.write_expr(key);
             }
-            ExprKind::Call { callee, type_arg, args } => {
+            ExprKind::Call { callee, type_arg, type_args, args } => {
                 self.write_u8(16);
                 self.write_expr(callee);
                 match type_arg {
@@ -847,6 +964,10 @@ impl BinWriter {
                         self.write_type_expr(t);
                     }
                     None => self.write_bool(false),
+                }
+                self.write_usize(type_args.len());
+                for t in type_args {
+                    self.write_type_expr(t);
                 }
                 self.write_usize(args.len());
                 for a in args {
@@ -955,12 +1076,20 @@ impl BinWriter {
         self.write_usize(m.types.len());
         for t in &m.types {
             self.write_str(&t.name);
+            self.write_usize(t.type_params.len());
+            for tp in &t.type_params {
+                self.write_str(tp);
+            }
             self.write_type_expr(&t.ty);
             self.write_span(&t.span);
         }
         self.write_usize(m.fns.len());
         for f in &m.fns {
             self.write_str(&f.name);
+            self.write_usize(f.type_params.len());
+            for tp in &f.type_params {
+                self.write_str(tp);
+            }
             self.write_usize(f.params.len());
             for (pn, pt) in &f.params {
                 self.write_str(pn);
@@ -1155,6 +1284,15 @@ impl<'a> BinReader<'a> {
             12 => Ok(TypeExpr::Optional(Box::new(self.read_type_expr()?))),
             13 => Ok(TypeExpr::Fallible(Box::new(self.read_type_expr()?))),
             14 => Ok(TypeExpr::Bytes),
+            15 => {
+                let name = self.read_str()?;
+                let n = self.read_usize()?;
+                let mut args = Vec::with_capacity(n);
+                for _ in 0..n {
+                    args.push(self.read_type_expr()?);
+                }
+                Ok(TypeExpr::App(name, args))
+            }
             t => Err(format!("invalid TypeExpr tag {} in binary AST", t)),
         }
     }
@@ -1380,6 +1518,11 @@ impl<'a> BinReader<'a> {
                 } else {
                     None
                 };
+                let n_ta = self.read_usize()?;
+                let mut type_args = Vec::with_capacity(n_ta);
+                for _ in 0..n_ta {
+                    type_args.push(self.read_type_expr()?);
+                }
                 let n = self.read_usize()?;
                 let mut args = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -1388,7 +1531,7 @@ impl<'a> BinReader<'a> {
                     let span = self.read_span()?;
                     args.push(CallArg { name, value, span });
                 }
-                ExprKind::Call { callee, type_arg, args }
+                ExprKind::Call { callee, type_arg, type_args, args }
             }
             17 => ExprKind::Try(Box::new(self.read_expr()?)),
             18 => {
@@ -1471,14 +1614,24 @@ impl<'a> BinReader<'a> {
         let mut types = Vec::with_capacity(n_types);
         for _ in 0..n_types {
             let name = self.read_str()?;
+            let ntp = self.read_usize()?;
+            let mut type_params = Vec::with_capacity(ntp);
+            for _ in 0..ntp {
+                type_params.push(self.read_str()?);
+            }
             let ty = self.read_type_expr()?;
             let span = self.read_span()?;
-            types.push(TypeDecl { name, ty, span });
+            types.push(TypeDecl { name, type_params, ty, span });
         }
         let n_fns = self.read_usize()?;
         let mut fns = Vec::with_capacity(n_fns);
         for _ in 0..n_fns {
             let name = self.read_str()?;
+            let ntp = self.read_usize()?;
+            let mut type_params = Vec::with_capacity(ntp);
+            for _ in 0..ntp {
+                type_params.push(self.read_str()?);
+            }
             let np = self.read_usize()?;
             let mut params = Vec::with_capacity(np);
             for _ in 0..np {
@@ -1491,7 +1644,7 @@ impl<'a> BinReader<'a> {
             };
             let body = self.read_block()?;
             let span = self.read_span()?;
-            fns.push(FnDecl { name, params, ret_ty, body, span });
+            fns.push(FnDecl { name, type_params, params, ret_ty, body, span });
         }
         let n_cells = self.read_usize()?;
         let mut cells = Vec::with_capacity(n_cells);

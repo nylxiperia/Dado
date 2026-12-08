@@ -9,6 +9,8 @@ use "./index.dado" {
   get_line,
   get_col,
   expr_tag,
+  make_tparam_set,
+  fmt_tparams,
   display_compact_ty,
   scope_lookup_callable,
   resolves_to_tagged_enum,
@@ -212,10 +214,10 @@ fn ide_extract_map(idx: any) -> any {
   for mk in mod_keys {
     let m = modules[mk]
     for t in m.types {
-      types_out.push(f"{t.name}={display_compact_ty(t.ty)}")
+      types_out.push(f"{t.name}{fmt_tparams(t["type_params"])}={display_compact_ty(t.ty)}")
     }
     for f in m.fns {
-      fns_out.push(str(f.name))
+      fns_out.push(f"{f.name}{fmt_tparams(f["type_params"])}")
     }
   }
 
@@ -386,7 +388,7 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
     let f = str(m.file)
     for t in m.types {
       if t.name == symbol {
-        defs.push({ kind: "type", name: str(t.name), file: f, line: get_line(t), col: get_col(t), sig: f"type {t.name} = {display_compact_ty(t.ty)}" })
+        defs.push({ kind: "type", name: str(t.name), file: f, line: get_line(t), col: get_col(t), sig: f"type {t.name}{fmt_tparams(t["type_params"])} = {display_compact_ty(t.ty)}" })
       }
     }
     for fun in m.fns {
@@ -395,7 +397,7 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
         for pair in fun.params {
           ps.push(f"{pair[0]}:{display_compact_ty(pair[1])}")
         }
-        defs.push({ kind: "fn", name: str(fun.name), file: f, line: get_line(fun), col: get_col(fun), sig: f"fn {fun.name}({txt.join(items: ps, sep: ",")})" })
+        defs.push({ kind: "fn", name: str(fun.name), file: f, line: get_line(fun), col: get_col(fun), sig: f"fn {fun.name}{fmt_tparams(fun["type_params"])}({txt.join(items: ps, sep: ",")})" })
       }
     }
     for c in m.cells {
@@ -426,37 +428,49 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
 
 // ---------------- Find-All-References (`dado refs`) ----------------
 
-fn collect_type_refs(ty: any, sym: str, file: str, line: int, ctx: str) -> list<RefHit> {
+fn collect_type_refs(ty: any, sym: str, bound_tparams: map<str, bool>, file: str, line: int, ctx: str) -> list<RefHit> {
   if ty == none || ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" || ty == "Any" { ret [] }
   let ks = keys(ty)
   if ks.len == 0 { ret [] }
   let tag = ks[0]
   let v = ty[tag]
   if tag == "Named" {
-    if str(v) == sym {
+    let nm = str(v)
+    if !(bound_tparams[nm] ?? false) && nm == sym {
       ret [{ file:, line:, context: ctx, kind: "type_ref" }]
     }
     ret []
   }
+  if tag == "App" {
+    let mut res: list<RefHit> = []
+    let nm = str(v[0])
+    if !(bound_tparams[nm] ?? false) && nm == sym {
+      res.push({ file:, line:, context: ctx, kind: "type_ref" })
+    }
+    for a in v[1] {
+      for h in collect_type_refs(a, sym, bound_tparams, file, line, ctx) { res.push(h) }
+    }
+    ret res
+  }
   if tag == "List" || tag == "Optional" || tag == "Fallible" {
-    ret collect_type_refs(v, sym, file, line, ctx)
+    ret collect_type_refs(v, sym, bound_tparams, file, line, ctx)
   }
   let mut res: list<RefHit> = []
   if tag == "Map" {
-    for h in collect_type_refs(v[0], sym, file, line, ctx) { res.push(h) }
-    for h in collect_type_refs(v[1], sym, file, line, ctx) { res.push(h) }
+    for h in collect_type_refs(v[0], sym, bound_tparams, file, line, ctx) { res.push(h) }
+    for h in collect_type_refs(v[1], sym, bound_tparams, file, line, ctx) { res.push(h) }
     ret res
   }
   if tag == "Record" {
     for pair in v {
-      for h in collect_type_refs(pair[1], sym, file, line, ctx) { res.push(h) }
+      for h in collect_type_refs(pair[1], sym, bound_tparams, file, line, ctx) { res.push(h) }
     }
     ret res
   }
   if tag == "TaggedEnum" {
     for vr in v {
       if vr.payload != none {
-        for h in collect_type_refs(vr.payload, sym, file, line, ctx) { res.push(h) }
+        for h in collect_type_refs(vr.payload, sym, bound_tparams, file, line, ctx) { res.push(h) }
       }
     }
     ret res
@@ -464,17 +478,17 @@ fn collect_type_refs(ty: any, sym: str, file: str, line: int, ctx: str) -> list<
   []
 }
 
-fn collect_path_refs(segs: any, sym: str, flags: RefSearchFlags, shadowed: map<str, bool>, file: str, ctx: str) -> list<RefHit> {
+fn collect_path_refs(segs: any, sym: str, flags: RefSearchFlags, shadowed: map<str, bool>, bound_tparams: map<str, bool>, file: str, ctx: str) -> list<RefHit> {
   let mut res: list<RefHit> = []
   for seg in (segs ?? []) {
     if keys(seg)[0] == "Index" {
-      for h in collect_expr_refs(seg["Index"], sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(seg["Index"], sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     }
   }
   res
 }
 
-fn collect_block_refs(b: any, sym: str, flags: RefSearchFlags, outer_shadowed: map<str, bool>, file: str, ctx: str) -> list<RefHit> {
+fn collect_block_refs(b: any, sym: str, flags: RefSearchFlags, outer_shadowed: map<str, bool>, bound_tparams: map<str, bool>, file: str, ctx: str) -> list<RefHit> {
   let mut shadowed = outer_shadowed
   let mut res: list<RefHit> = []
   for s in b.stmts {
@@ -482,52 +496,52 @@ fn collect_block_refs(b: any, sym: str, flags: RefSearchFlags, outer_shadowed: m
     let v = s[tag]
     if tag == "Let" {
       if flags.types && v.ty != none {
-        for h in collect_type_refs(v.ty, sym, file, get_line(v), ctx) { res.push(h) }
+        for h in collect_type_refs(v.ty, sym, bound_tparams, file, get_line(v), ctx) { res.push(h) }
       }
-      for h in collect_expr_refs(v.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.value, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
       shadowed[str(v.name)] = true
     } else if tag == "Assign" {
       let nm = str(v.name)
       if flags.callables && nm == sym && !(shadowed[nm] ?? false) {
         res.push({ file:, line: get_line(v), context: ctx, kind: "ident_ref" })
       }
-      for h in collect_path_refs(v["path"], sym, flags, shadowed, file, ctx) { res.push(h) }
-      for h in collect_expr_refs(v.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_path_refs(v["path"], sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.value, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     } else if tag == "Push" {
       let tg = str(v.target)
       if flags.callables && tg == sym && !(shadowed[tg] ?? false) {
         res.push({ file:, line: get_line(v), context: ctx, kind: "ident_ref" })
       }
-      for h in collect_path_refs(v["path"], sym, flags, shadowed, file, ctx) { res.push(h) }
-      for h in collect_expr_refs(v.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_path_refs(v["path"], sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.value, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     } else if tag == "Ret" {
-      for h in collect_expr_refs(v.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.value, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     } else if tag == "IndexAssign" {
       let tg = str(v.target)
       if flags.callables && tg == sym && !(shadowed[tg] ?? false) {
         res.push({ file:, line: get_line(v), context: ctx, kind: "ident_ref" })
       }
-      for h in collect_expr_refs(v.index, sym, flags, shadowed, file, ctx) { res.push(h) }
-      for h in collect_expr_refs(v.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.index, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.value, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     } else if tag == "For" {
-      for h in collect_expr_refs(v.iter, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.iter, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
       let mut inner = shadowed
       inner[str(v.var)] = true
-      for h in collect_block_refs(v.body, sym, flags, inner, file, ctx) { res.push(h) }
+      for h in collect_block_refs(v.body, sym, flags, inner, bound_tparams, file, ctx) { res.push(h) }
     } else if tag == "While" {
-      for h in collect_expr_refs(v.cond, sym, flags, shadowed, file, ctx) { res.push(h) }
-      for h in collect_block_refs(v.body, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.cond, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+      for h in collect_block_refs(v.body, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     } else if tag == "Expr" {
-      for h in collect_expr_refs(v, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     }
   }
   if b.tail != none {
-    for h in collect_expr_refs(b.tail, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(b.tail, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
   }
   res
 }
 
-fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str, bool>, file: str, ctx: str) -> list<RefHit> {
+fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str, bool>, bound_tparams: map<str, bool>, file: str, ctx: str) -> list<RefHit> {
   if e == none { ret [] }
   let tag = expr_tag(e)
   if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" { ret [] }
@@ -543,8 +557,15 @@ fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str,
     ret res
   }
   if tag == "Call" {
-    if flags.types && v.type_arg != none {
-      for h in collect_type_refs(v.type_arg, sym, file, ln, ctx) { res.push(h) }
+    if flags.types {
+      let targs = v["type_args"] ?? []
+      if targs.len > 0 {
+        for ta in targs {
+          for h in collect_type_refs(ta, sym, bound_tparams, file, ln, ctx) { res.push(h) }
+        }
+      } else if v.type_arg != none {
+        for h in collect_type_refs(v.type_arg, sym, bound_tparams, file, ln, ctx) { res.push(h) }
+      }
     }
     let ctag = expr_tag(v.callee)
     if ctag == "Ident" {
@@ -554,28 +575,28 @@ fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str,
       }
     } else if ctag == "Field" && expr_tag(v.callee.kind["Field"].target) == "Ident" {
       let n = str(v.callee.kind["Field"].target.kind["Ident"])
-      if flags.is_tagged_enum && n == sym && !(shadowed[n] ?? false) {
+      if flags.is_tagged_enum && n == sym && !(shadowed[n] ?? false) && !(bound_tparams[n] ?? false) {
         res.push({ file:, line: ln, context: ctx, kind: "type_ref" })
       }
     } else {
-      for h in collect_expr_refs(v.callee, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.callee, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     }
     for a in v.args {
-      for h in collect_expr_refs(a.value, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(a.value, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     }
     ret res
   }
   if tag == "FStr" {
     for p in v {
       if keys(p)[0] == "Expr" {
-        for h in collect_expr_refs(p["Expr"], sym, flags, shadowed, file, ctx) { res.push(h) }
+        for h in collect_expr_refs(p["Expr"], sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
       }
     }
     ret res
   }
   if tag == "List" {
     for x in v {
-      for h in collect_expr_refs(x, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(x, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     }
     ret res
   }
@@ -583,46 +604,46 @@ fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str,
     for entry in v {
       let etag = keys(entry)[0]
       if etag == "Field" {
-        for h in collect_expr_refs(entry["Field"][1], sym, flags, shadowed, file, ctx) { res.push(h) }
+        for h in collect_expr_refs(entry["Field"][1], sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
       } else if etag == "Spread" {
-        for h in collect_expr_refs(entry["Spread"], sym, flags, shadowed, file, ctx) { res.push(h) }
+        for h in collect_expr_refs(entry["Spread"], sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
       }
     }
     ret res
   }
   if tag == "Unary" {
-    ret collect_expr_refs(v.expr, sym, flags, shadowed, file, ctx)
+    ret collect_expr_refs(v.expr, sym, flags, shadowed, bound_tparams, file, ctx)
   }
   if tag == "Try" {
-    ret collect_expr_refs(v, sym, flags, shadowed, file, ctx)
+    ret collect_expr_refs(v, sym, flags, shadowed, bound_tparams, file, ctx)
   }
   if tag == "Binary" {
-    for h in collect_expr_refs(v.left, sym, flags, shadowed, file, ctx) { res.push(h) }
-    for h in collect_expr_refs(v.right, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.left, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.right, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     ret res
   }
   if tag == "Field" {
     if expr_tag(v.target) == "Ident" {
       let n = str(v.target.kind["Ident"])
-      if flags.is_tagged_enum && n == sym && !(shadowed[n] ?? false) {
+      if flags.is_tagged_enum && n == sym && !(shadowed[n] ?? false) && !(bound_tparams[n] ?? false) {
         res.push({ file:, line: ln, context: ctx, kind: "type_ref" })
         ret res
       }
     }
-    ret collect_expr_refs(v.target, sym, flags, shadowed, file, ctx)
+    ret collect_expr_refs(v.target, sym, flags, shadowed, bound_tparams, file, ctx)
   }
   if tag == "Index" {
-    for h in collect_expr_refs(v.target, sym, flags, shadowed, file, ctx) { res.push(h) }
-    for h in collect_expr_refs(v.index, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.target, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.index, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     ret res
   }
   if tag == "Slice" {
-    for h in collect_expr_refs(v.target, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.target, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     if v.start != none {
-      for h in collect_expr_refs(v.start, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.start, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     }
     if v.end != none {
-      for h in collect_expr_refs(v.end, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.end, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     }
     ret res
   }
@@ -631,7 +652,7 @@ fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str,
     if flags.callables && tg == sym && !(shadowed[tg] ?? false) {
       res.push({ file:, line: ln, context: ctx, kind: "ident_ref" })
     }
-    for h in collect_path_refs(v["path"], sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_path_refs(v["path"], sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     ret res
   }
   if tag == "Remove" {
@@ -639,32 +660,32 @@ fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str,
     if flags.callables && tg == sym && !(shadowed[tg] ?? false) {
       res.push({ file:, line: ln, context: ctx, kind: "ident_ref" })
     }
-    for h in collect_path_refs(v["path"], sym, flags, shadowed, file, ctx) { res.push(h) }
-    for h in collect_expr_refs(v.key, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_path_refs(v["path"], sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.key, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     ret res
   }
   if tag == "ErrVal" {
-    for h in collect_expr_refs(v.code, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.code, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     if v.detail != none {
-      for h in collect_expr_refs(v.detail, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.detail, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     }
     ret res
   }
   if tag == "Lambda" {
     let mut inner = shadowed
     for p in v.params { inner[str(p)] = true }
-    ret collect_expr_refs(v.body, sym, flags, inner, file, ctx)
+    ret collect_expr_refs(v.body, sym, flags, inner, bound_tparams, file, ctx)
   }
   if tag == "If" {
-    for h in collect_expr_refs(v.cond, sym, flags, shadowed, file, ctx) { res.push(h) }
-    for h in collect_block_refs(v.then_block, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.cond, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+    for h in collect_block_refs(v.then_block, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     if v.else_block != none {
-      for h in collect_block_refs(v.else_block, sym, flags, shadowed, file, ctx) { res.push(h) }
+      for h in collect_block_refs(v.else_block, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     }
     ret res
   }
   if tag == "Match" {
-    for h in collect_expr_refs(v.subject, sym, flags, shadowed, file, ctx) { res.push(h) }
+    for h in collect_expr_refs(v.subject, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     for a in v.arms {
       let mut inner = shadowed
       let p = a.pat
@@ -676,7 +697,7 @@ fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str,
           if ptag == "Ok" || ptag == "Err" || ptag == "Some" {
             inner[str(pv)] = true
           } else if ptag == "Variant" {
-            if flags.types && str(pv.enum_name) == sym {
+            if flags.types && str(pv.enum_name) == sym && !(bound_tparams[str(pv.enum_name)] ?? false) {
               res.push({ file:, line: get_line(a), context: ctx, kind: "match_pat" })
             }
             if pv.bind != none && str(pv.bind) != "_" {
@@ -685,12 +706,12 @@ fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str,
           }
         }
       }
-      for h in collect_expr_refs(a.body, sym, flags, inner, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(a.body, sym, flags, inner, bound_tparams, file, ctx) { res.push(h) }
     }
     ret res
   }
   if tag == "Block" {
-    ret collect_block_refs(v, sym, flags, shadowed, file, ctx)
+    ret collect_block_refs(v, sym, flags, shadowed, bound_tparams, file, ctx)
   }
   []
 }
@@ -746,25 +767,28 @@ fn ide_find_refs(idx: any, symbol: str) -> any {
       u_idx = u_idx + 1
     }
 
+    let empty_tp: map<str, bool> = {}
     if flags.types {
       for t in m.types {
-        for h in collect_type_refs(t.ty, symbol, f, get_line(t), f"type:{t.name}") { hits.push(h) }
+        let t_tp = make_tparam_set(t["type_params"])
+        for h in collect_type_refs(t.ty, symbol, t_tp, f, get_line(t), f"type:{t.name}") { hits.push(h) }
       }
     }
 
     for fun in m.fns {
       let ctx = f"fn:{fun.name}"
+      let f_tp = make_tparam_set(fun["type_params"])
       let mut shadowed: map<str, bool> = {}
       for pair in fun.params {
         shadowed[str(pair[0])] = true
         if flags.types {
-          for h in collect_type_refs(pair[1], symbol, f, get_line(fun), ctx) { hits.push(h) }
+          for h in collect_type_refs(pair[1], symbol, f_tp, f, get_line(fun), ctx) { hits.push(h) }
         }
       }
       if flags.types && fun.ret_ty != none {
-        for h in collect_type_refs(fun.ret_ty, symbol, f, get_line(fun), ctx) { hits.push(h) }
+        for h in collect_type_refs(fun.ret_ty, symbol, f_tp, f, get_line(fun), ctx) { hits.push(h) }
       }
-      for h in collect_block_refs(fun.body, symbol, flags, shadowed, f, ctx) { hits.push(h) }
+      for h in collect_block_refs(fun.body, symbol, flags, shadowed, f_tp, f, ctx) { hits.push(h) }
     }
 
     for c in m.cells {
@@ -772,19 +796,19 @@ fn ide_find_refs(idx: any, symbol: str) -> any {
       let mut shadowed: map<str, bool> = {}
       for inp in c.inputs {
         if flags.types {
-          for h in collect_type_refs(inp.ty, symbol, f, get_line(inp), ctx) { hits.push(h) }
+          for h in collect_type_refs(inp.ty, symbol, empty_tp, f, get_line(inp), ctx) { hits.push(h) }
         }
         if inp.default != none {
-          for h in collect_expr_refs(inp.default, symbol, flags, shadowed, f, ctx) { hits.push(h) }
+          for h in collect_expr_refs(inp.default, symbol, flags, shadowed, empty_tp, f, ctx) { hits.push(h) }
         }
         shadowed[str(inp.name)] = true
       }
       if flags.types {
         for o in c.outputs {
-          for h in collect_type_refs(o.ty, symbol, f, get_line(o), ctx) { hits.push(h) }
+          for h in collect_type_refs(o.ty, symbol, empty_tp, f, get_line(o), ctx) { hits.push(h) }
         }
       }
-      for h in collect_block_refs(c.run, symbol, flags, shadowed, f, ctx) { hits.push(h) }
+      for h in collect_block_refs(c.run, symbol, flags, shadowed, empty_tp, f, ctx) { hits.push(h) }
     }
 
     for w in m.wires {
@@ -792,19 +816,19 @@ fn ide_find_refs(idx: any, symbol: str) -> any {
       let mut shadowed: map<str, bool> = {}
       for inp in w.inputs {
         if flags.types {
-          for h in collect_type_refs(inp.ty, symbol, f, get_line(inp), ctx) { hits.push(h) }
+          for h in collect_type_refs(inp.ty, symbol, empty_tp, f, get_line(inp), ctx) { hits.push(h) }
         }
         if inp.default != none {
-          for h in collect_expr_refs(inp.default, symbol, flags, shadowed, f, ctx) { hits.push(h) }
+          for h in collect_expr_refs(inp.default, symbol, flags, shadowed, empty_tp, f, ctx) { hits.push(h) }
         }
         shadowed[str(inp.name)] = true
       }
       if flags.types {
         for o in w.outputs {
-          for h in collect_type_refs(o.ty, symbol, f, get_line(o), ctx) { hits.push(h) }
+          for h in collect_type_refs(o.ty, symbol, empty_tp, f, get_line(o), ctx) { hits.push(h) }
         }
       }
-      for h in collect_block_refs(w.body, symbol, flags, shadowed, f, ctx) { hits.push(h) }
+      for h in collect_block_refs(w.body, symbol, flags, shadowed, empty_tp, f, ctx) { hits.push(h) }
     }
   }
 
@@ -1014,6 +1038,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any) -> any {
       ok: true,
       kind: "type",
       name: str(t.name),
+      type_params: t["type_params"] ?? [],
       file: str(t.file),
       line: get_line(t),
       def: display_compact_ty(t.ty)
@@ -1033,6 +1058,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any) -> any {
       ok: true,
       kind: "fn",
       name: str(f.name),
+      type_params: f["type_params"] ?? [],
       file: str(item.file),
       line: get_line(f),
       params: ps,
