@@ -35,6 +35,7 @@ use "../cells/formatter.dado" { format_module }
 use "../cells/query.dado" { query_code }
 use "../cells/refactor.dado" { refactor_code }
 use "../cells/codegen_c.dado" { emit_c_program }
+use "../cells/codegen_js.dado" { emit_js_program }
 use "../cells/interp_val.dado" {
   IVal, iv_none, iv_bool, iv_int, iv_float, iv_str, iv_path, iv_bytes,
   iv_list, iv_rec, iv_ok, iv_err,
@@ -1343,15 +1344,70 @@ wire dado_cli {
     if sig == none { ret cli_err(1, "BLD002", "no entry cell or wire found to build") }
 
     let ext_fns = find_extern_fns(ld.modules)
-    if !want_c && (ext_fns.len > 0) {
+    if !want_c && !ba.js_mode && (ext_fns.len > 0) {
       let mut syms: list<str> = []
       for ef in ext_fns { syms.push(str(ef.symbol)) }
       ret cli_json(1, {
         ok: false,
         code: "BLD002",
-        msg: "extern declarations require native compilation ('dado build --native')",
+        msg: "extern declarations require native ('dado build --native') or JS ('dado build --target js') compilation",
         extern_symbols: syms
       })
+    }
+
+    if ba.js_mode {
+      for ef in ext_fns {
+        if str(ef.abi) != "js" {
+          ret cli_json(1, {
+            ok: false,
+            code: "BLD005",
+            msg: f"extern fn '{ef.name}' declares unsupported ABI '{ef.abi}' for JS build (expected 'js')",
+            abi: ef.abi,
+            symbol: ef.symbol
+          })
+        }
+      }
+      let ext_in = cell_readonly_io(op: "collect_extern_inputs", payload: {
+        manifest_dir: ld.manifest_dir,
+        manifest: ld.manifest,
+        loaded_files: keys(ld.modules),
+        is_win: is_win,
+        target: "js"
+      })?
+      if !ext_in.ok { ret cli_err(1, "BLD003", ext_in.err) }
+      let js_files: list<any> = ext_in.result.js_files ?? []
+      let cg_js = emit_js_program(
+        entry: ld.entry,
+        modules: ld.modules,
+        module_deps: ld.module_deps,
+        extra_js: js_files,
+        caps: ld.effective_caps
+      )?
+      let t_js1 = cell_build_cmd(op: "now_ms", payload: {})?
+      let js_codegen_ms = (t_js1.result.ms ?? 0) - (t0.result.ms ?? 0)
+      if !cg_js.ok {
+        let jdiags = format_diags(cg_js.diags, ld.clean_file)
+        let first_code = if jdiags.len > 0 { str(jdiags[0].code ?? "BLD003") } else { "BLD003" }
+        ret cli_json(1, { ok: false, code: first_code, diagnostics: jdiags })
+      }
+      let target_out = if ba.out_path != none {
+        str(ba.out_path)
+      } else {
+        f"{sig.name}.mjs"
+      }
+      let br = cell_build_cmd(op: "build_js", payload: {
+        js_source: cg_js.js_source,
+        out_path: target_out,
+        sig_name: sig.name,
+        sig_kind: sig.kind,
+        module_count: keys(ld.modules).len,
+        caps: ld.effective_caps,
+        repairs: compact_repairs(ld.repairs),
+        codegen_ms: js_codegen_ms,
+        started_ms: t0.result.ms ?? 0
+      })?
+      if !br.ok { ret cli_err(1, br.code, br.err) }
+      ret cli_json(0, br.result)
     }
 
     if want_c {
@@ -2438,11 +2494,14 @@ cell cell_readonly_io {
       let manifest = payload.manifest
       let loaded_files: list<str> = payload.loaded_files ?? []
       let is_win: bool = payload.is_win ?? false
+      let target_mode = str(payload["target"] ?? "c")
 
       let mut to_collect: list<any> = []
       let ec = manifest["extern_cfg"]
       if ec != none {
-        if (((ec.c_sources ?? []).len > 0) || ((ec.include_dirs ?? []).len > 0)) || ((ec.link_libs ?? []).len > 0) {
+        let has_c = (((ec.c_sources ?? []).len > 0) || ((ec.include_dirs ?? []).len > 0)) || ((ec.link_libs ?? []).len > 0)
+        let has_js = (ec["js_sources"] ?? []).len > 0
+        if (target_mode == "js" && has_js) || (target_mode != "js" && has_c) {
           to_collect.push({ root: man_dir, cfg: ec })
         }
       }
@@ -2480,10 +2539,50 @@ cell cell_readonly_io {
           let pm = parse_manifest_toml(raw_t, pman_p)
           if !pm.ok { ret { ok: false, code: "BLD003", err: pm.err, result: none } }
           let pec = pm.manifest.extern_cfg
-          if (((pec.c_sources ?? []).len > 0) || ((pec.include_dirs ?? []).len > 0)) || ((pec.link_libs ?? []).len > 0) {
+          let has_c = (((pec.c_sources ?? []).len > 0) || ((pec.include_dirs ?? []).len > 0)) || ((pec.link_libs ?? []).len > 0)
+          let has_js = (pec["js_sources"] ?? []).len > 0
+          if (target_mode == "js" && has_js) || (target_mode != "js" && has_c) {
             to_collect.push({ root: cr, cfg: pec })
           }
         }
+      }
+
+      if target_mode == "js" {
+        let mut out_js: list<any> = []
+        let mut seen_js: map<str, bool> = {}
+        for item in to_collect {
+          let canon_root = match dcli_realpath(str(item.root)) {
+            ok(r) => strip_win_verbatim_prefix(r),
+            err(e) => { ret { ok: false, code: "BLD003", err: f"cannot canonicalize [extern] manifest root '{item.root}': {e.detail}", result: none } }
+          }
+          for raw_js in item.cfg["js_sources"] ?? [] {
+            let rs = str(raw_js)
+            if has_bad_rel_components(rs) {
+              ret { ok: false, code: "BLD003", err: f"[extern] js_sources path '{rs}' must be relative and contained inside manifest root", result: none }
+            }
+            let joined = norm_path(path.join(base: canon_root, child: rs))
+            let js_abs = match dcli_realpath(joined) {
+              ok(r) => strip_win_verbatim_prefix(r),
+              err(e) => { ret { ok: false, code: "BLD003", err: f"[extern] js_sources path '{rs}' not found under '{canon_root}': {e.detail}", result: none } }
+            }
+            if !path_starts_with(js_abs, canon_root, is_win) {
+              ret { ok: false, code: "BLD003", err: f"[extern] js_sources path '{rs}' escapes manifest root '{canon_root}'", result: none }
+            }
+            let st = fs.stat(path: js_abs) !? { exists: false, is_dir: false, size: 0 }
+            if !st.exists || st.is_dir {
+              ret { ok: false, code: "BLD003", err: f"[extern] js_sources path '{rs}' is not a file", result: none }
+            }
+            if !(seen_js[js_abs] ?? false) {
+              seen_js[js_abs] = true
+              let js_src = match fs.read(path: js_abs) {
+                ok(s) => s,
+                err(e) => { ret { ok: false, code: "BLD003", err: f"cannot read [extern] js_sources file '{rs}': {e.detail}", result: none } }
+              }
+              out_js.push({ label: path.name(js_abs), path: js_abs, source: js_src })
+            }
+          }
+        }
+        ret { ok: true, code: "", err: "", result: { c_sources: [], include_dirs: [], link_libs: [], js_files: out_js } }
       }
 
       let mut out_srcs: list<str> = []
@@ -3043,6 +3142,41 @@ cell cell_build_cmd {
         err(e) => { ret { ok: false, code: "BOOT_IO", err: str(e.detail ?? "atomic write failed"), result: none } }
       }
       ret { ok: true, code: "", err: "", result: { c_gz_bytes: gz_c.len } }
+    }
+
+    if op == "build_js" {
+      let out_path = str(payload.out_path)
+      let started_ms: int = payload.started_ms ?? time.unix_ms()
+      let codegen_ms: int = payload.codegen_ms ?? 0
+      let js_bytes = bytes.from_str(str(payload.js_source))
+      let opar = path.dir(out_path)
+      if opar != "" {
+        match fs.mkdir(path: opar) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot create output directory '{opar}': {e.detail}", result: none } }
+        }
+      }
+      match dcli_atomic_write(out_path, js_bytes, false) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BLD_IO", err: str(e.detail ?? "atomic write failed"), result: none } }
+      }
+      let mut resp: map<str, any> = {
+        ok: true,
+        op: "build",
+        mode: "js",
+        target: "js",
+        frontend: "selfhost",
+        tool: payload.sig_name,
+        kind: payload.sig_kind,
+        output: out_path,
+        modules: payload.module_count,
+        size_bytes: js_bytes.len,
+        caps: payload.caps,
+        codegen_ms: codegen_ms,
+        build_ms: time.unix_ms() - started_ms
+      }
+      if (payload.repairs ?? []).len > 0 { resp["repairs"] = payload.repairs }
+      ret { ok: true, code: "", err: "", result: resp }
     }
 
     if op == "build_bundle" {

@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dado 榫卯任务看板 · @dom</title>
+  <style>
+    :root {
+      --paper: #faf6ef;
+      --card: #fffdf9;
+      --ink: #2c221b;
+      --ink-muted: #766659;
+      --line: #e6dac8;
+      --line-strong: #d4c2a8;
+      --accent: #b85d3b;
+      --accent-hover: #9c4b2d;
+      --accent-soft: #f6e7df;
+      --sage: #3f6a52;
+      --sage-soft: #e6f0ea;
+      --danger: #9f3a38;
+      --shadow: 0 12px 32px rgba(44, 34, 27, 0.06);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      padding: 40px 20px 64px;
+      background:
+        radial-gradient(circle at 12% 10%, rgba(184, 93, 59, 0.06), transparent 40%),
+        radial-gradient(circle at 88% 90%, rgba(63, 106, 82, 0.06), transparent 42%),
+        var(--paper);
+      color: var(--ink);
+      font-family: "Iowan Old Style", "Songti SC", "Noto Serif SC", Georgia, serif;
+      line-height: 1.6;
+    }
+
+    .shell {
+      max-width: 720px;
+      margin: 0 auto;
+    }
+
+    .board {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 28px 30px 22px;
+      box-shadow: var(--shadow);
+    }
+
+    .board-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .eyebrow {
+      margin: 0 0 4px;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 11px;
+      letter-spacing: 0.12em;
+      color: var(--accent);
+    }
+
+    .title {
+      margin: 0;
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    .stats-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: #f3ece1;
+      color: var(--ink-muted);
+    }
+
+    .pill-accent {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .pill-done {
+      background: var(--sage-soft);
+      color: var(--sage);
+    }
+
+    .composer {
+      display: flex;
+      gap: 10px;
+      margin: 20px 0 16px;
+      font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    .composer-input {
+      flex: 1;
+      min-width: 0;
+      padding: 11px 14px;
+      border: 1px solid var(--line-strong);
+      border-radius: 10px;
+      background: var(--paper);
+      color: var(--ink);
+      font-size: 15px;
+      outline: none;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .composer-input:focus {
+      border-color: var(--accent);
+      background: #ffffff;
+    }
+
+    .btn-primary {
+      padding: 11px 18px;
+      border: 1px solid var(--accent);
+      border-radius: 10px;
+      background: var(--accent);
+      color: #fffdf9;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 0.15s ease;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .filters {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 14px;
+      font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    .filter-btn {
+      padding: 6px 14px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 13px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .filter-btn:hover {
+      border-color: var(--line-strong);
+      color: var(--ink);
+    }
+
+    .filter-btn.active {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: var(--card);
+    }
+
+    .task-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    .task-item {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 14px;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      background: var(--paper);
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .task-item:hover {
+      border-color: var(--line-strong);
+    }
+
+    .task-item.is-done {
+      background: #f5f2eb;
+    }
+
+    .task-toggle {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: 1px solid var(--line-strong);
+      background: var(--card);
+      color: var(--ink-muted);
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .task-item.is-done .task-toggle {
+      background: var(--sage);
+      border-color: var(--sage);
+      color: #ffffff;
+    }
+
+    .task-title {
+      flex: 1;
+      min-width: 0;
+      font-size: 15px;
+      word-break: break-word;
+    }
+
+    .task-item.is-done .task-title {
+      text-decoration: line-through;
+      color: var(--ink-muted);
+    }
+
+    .task-remove {
+      padding: 5px 10px;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .task-remove:hover {
+      color: var(--danger);
+      border-color: rgba(159, 58, 56, 0.28);
+      background: rgba(159, 58, 56, 0.06);
+    }
+
+    .task-empty {
+      padding: 28px 16px;
+      text-align: center;
+      color: var(--ink-muted);
+      border: 1px dashed var(--line-strong);
+      border-radius: 11px;
+      font-size: 14px;
+    }
+
+    .board-foot {
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .notice {
+      background: var(--card);
+      border: 1px solid var(--line-strong);
+      border-radius: 14px;
+      padding: 26px 28px;
+      box-shadow: var(--shadow);
+      font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    .notice h2 {
+      margin: 0 0 8px;
+      font-family: "Iowan Old Style", "Songti SC", "Noto Serif SC", Georgia, serif;
+      font-size: 22px;
+    }
+
+    .notice p {
+      margin: 0 0 12px;
+      color: var(--ink-muted);
+      font-size: 14px;
+    }
+
+    .notice pre {
+      margin: 0;
+      padding: 12px 14px;
+      border-radius: 9px;
+      background: #2c221b;
+      color: #f7efe4;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 13px;
+      overflow-x: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div id="app"></div>
+  </div>
+
+  <script type="module">
+    const root = document.getElementById("app");
+    try {
+      const mod = await import("./app.mjs");
+      const res = mod.run({ mode: "mount", selector: "#app" });
+      if (!res || !res.ok) {
+        const box = document.createElement("div");
+        box.className = "notice";
+        const h2 = document.createElement("h2");
+        h2.textContent = "挂载失败";
+        const p = document.createElement("p");
+        p.textContent = res && res.msg ? String(res.msg) : "未知错误";
+        box.append(h2, p);
+        root.replaceChildren(box);
+      }
+    } catch (_err) {
+      const box = document.createElement("div");
+      box.className = "notice";
+      const h2 = document.createElement("h2");
+      h2.textContent = "尚未生成 app.mjs";
+      const p1 = document.createElement("p");
+      p1.textContent = "请先在 Dado 仓库根目录运行以下命令编译纯 Dado 前端模块，然后通过本地 HTTP 服务打开本页：";
+      const pre = document.createElement("pre");
+      pre.textContent = "dado build examples/web_app/main.dado --target js -o examples/web_app/app.mjs";
+      box.append(h2, p1, pre);
+      root.replaceChildren(box);
+    }
+  </script>
+</body>
+</html>

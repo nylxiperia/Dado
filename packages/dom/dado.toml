@@ -1,0 +1,6 @@
+[project]
+name = "dom"
+entry = "mod.dado"
+
+[extern]
+js_sources = ["dom_bridge.mjs"]

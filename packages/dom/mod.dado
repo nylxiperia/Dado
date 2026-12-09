@@ -1,0 +1,227 @@
+// Official Declarative Frontend & SSR Package (@dom)
+// Pure Elm/MVU Virtual DOM AST & XSS-safe SSR (0 cap; works across Native / CEK / JS)
+// Plus controlled JS DOM host bridge (`@extern(abi: "js", cap: "dom")`) for browser & Bun headless runs.
+
+type Attr = { key: str, val: str }
+type EvBind = { event: str, action: str }
+type VNode = enum(Text(str) | Elem({ tag: str, attrs: list<Attr>, events: list<EvBind>, children: list<VNode> }))
+type DomStats = { renders: int, patched_nodes: int, events_fired: int, mode: str, mounted: bool }
+
+// ============================================================================
+// 1. Pure Declarative VNode Constructors (0 cap)
+// ============================================================================
+
+fn text(s: str) -> VNode {
+  VNode.Text(s)
+}
+
+fn attr(k: str, v: str) -> Attr {
+  { key: k, val: v }
+}
+
+fn on_click(action: str) -> EvBind {
+  { event: "click", action: action }
+}
+
+fn on_input(action: str) -> EvBind {
+  { event: "input", action: action }
+}
+
+fn on_submit(action: str) -> EvBind {
+  { event: "submit", action: action }
+}
+
+fn el(tag: str, attrs: list<Attr>, children: list<VNode>) -> VNode {
+  VNode.Elem({ tag: tag, attrs: attrs, events: [], children: children })
+}
+
+fn el_ev(tag: str, attrs: list<Attr>, events: list<EvBind>, children: list<VNode>) -> VNode {
+  VNode.Elem({ tag: tag, attrs: attrs, events: events, children: children })
+}
+
+// ============================================================================
+// 2. Pure HTML Escaping, Attribute/Tag Safety & SSR (0 cap)
+// ============================================================================
+
+fn escape_html(s: str) -> str {
+  let s1 = txt.replace(text: s, from: "&", to: "&amp;")
+  let s2 = txt.replace(text: s1, from: "<", to: "&lt;")
+  let s3 = txt.replace(text: s2, from: ">", to: "&gt;")
+  let s4 = txt.replace(text: s3, from: "\"", to: "&quot;")
+  txt.replace(text: s4, from: "'", to: "&#39;")
+}
+
+fn strip_ctrl_and_space(s: str) -> str {
+  let chs = txt.chars(text: s)
+  let mut parts: list<str> = []
+  for ch in chs {
+    if txt.char_code(ch: ch) > 32 {
+      parts.push(ch)
+    }
+  }
+  txt.join(items: parts, sep: "")
+}
+
+fn is_valid_tag_ident(tag: str) -> bool {
+  let chs = txt.chars(text: tag)
+  if chs.len == 0 { ret false }
+  let c0 = txt.char_code(ch: chs[0])
+  if !((c0 >= 97) && (c0 <= 122)) { ret false }
+  let mut i = 1
+  while i < chs.len {
+    let c = txt.char_code(ch: chs[i])
+    let ok = (((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57))) || (c == 45)
+    if !ok { ret false }
+    i = i + 1
+  }
+  true
+}
+
+fn is_safe_tag(tag: str) -> bool {
+  let t = txt.lower(txt.trim(tag))
+  if !is_valid_tag_ident(t) { ret false }
+  match t {
+    "script" => false,
+    "iframe" => false,
+    "object" => false,
+    "embed" => false,
+    "applet" => false,
+    "style" => false,
+    "base" => false,
+    _ => true
+  }
+}
+
+fn is_void_tag(tag: str) -> bool {
+  match tag {
+    "area" => true,
+    "base" => true,
+    "br" => true,
+    "col" => true,
+    "embed" => true,
+    "hr" => true,
+    "img" => true,
+    "input" => true,
+    "link" => true,
+    "meta" => true,
+    "param" => true,
+    "source" => true,
+    "track" => true,
+    "wbr" => true,
+    _ => false
+  }
+}
+
+fn is_valid_attr_key(k: str) -> bool {
+  let chs = txt.chars(text: k)
+  if chs.len == 0 { ret false }
+  let c0 = txt.char_code(ch: chs[0])
+  if !((c0 >= 97) && (c0 <= 122)) { ret false }
+  let mut i = 1
+  while i < chs.len {
+    let c = txt.char_code(ch: chs[i])
+    let ok = ((((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57))) || (c == 45)) || (c == 58)
+    if !ok { ret false }
+    i = i + 1
+  }
+  true
+}
+
+fn is_url_attr(k: str) -> bool {
+  match k {
+    "href" => true,
+    "src" => true,
+    "action" => true,
+    "formaction" => true,
+    "xlink:href" => true,
+    "poster" => true,
+    _ => false
+  }
+}
+
+fn is_safe_attr(k: str, v: str) -> bool {
+  let key = txt.lower(txt.trim(k))
+  if !is_valid_attr_key(key) { ret false }
+  if txt.starts_with(text: key, prefix: "on") || (key == "srcdoc") {
+    ret false
+  }
+  if is_url_attr(key) {
+    let norm = txt.lower(strip_ctrl_and_space(v))
+    if txt.starts_with(text: norm, prefix: "javascript:") { ret false }
+    if txt.starts_with(text: norm, prefix: "vbscript:") { ret false }
+    if txt.starts_with(text: norm, prefix: "data:text/html") { ret false }
+  }
+  true
+}
+
+fn render_html(node: VNode) -> str {
+  match node {
+    VNode.Text(s) => escape_html(s),
+    VNode.Elem(e) => {
+      let tag = txt.lower(txt.trim(e.tag))
+      if !is_safe_tag(tag) { ret "" }
+      let mut parts: list<str> = ["<", tag]
+      for a in e.attrs {
+        if is_safe_attr(a.key, a.val) {
+          let ak = txt.lower(txt.trim(a.key))
+          parts.push(f" {ak}=\"{escape_html(a.val)}\"")
+        }
+      }
+      parts.push(">")
+      if !is_void_tag(tag) {
+        for ch in e.children {
+          parts.push(render_html(ch))
+        }
+        parts.push(f"</{tag}>")
+      }
+      txt.join(items: parts, sep: "")
+    }
+  }
+}
+
+// ============================================================================
+// 3. Controlled JS Host Bridge (`cap: "dom"`, `@extern(abi: "js")`)
+// ============================================================================
+
+@extern(abi: "js", symbol: "dadoDom.mount", cap: "dom")
+fn dom_mount(selector: str, init_state: any, view_fn: any, dispatch_fn: any) -> handle<DomMount>!
+
+@extern(abi: "js", symbol: "dadoDom.patch", cap: "dom")
+fn dom_patch(mount: handle<DomMount>, node: VNode) -> bool!
+
+@extern(abi: "js", symbol: "dadoDom.unmount", cap: "dom")
+fn dom_unmount(mount: handle<DomMount>) -> bool!
+
+@extern(abi: "js", symbol: "dadoDom.readHtml", cap: "dom")
+fn dom_read_html(mount: handle<DomMount>) -> str!
+
+@extern(abi: "js", symbol: "dadoDom.trigger", cap: "dom")
+fn dom_trigger(mount: handle<DomMount>, action: str, payload: str) -> any!
+
+@extern(abi: "js", symbol: "dadoDom.stats", cap: "dom")
+fn dom_stats(mount: handle<DomMount>) -> DomStats!
+
+// ============================================================================
+// 4. Built-in Pure SSR Self-Check Cell (0 cap)
+// ============================================================================
+
+cell dom_ssr_check {
+  in  { title: str = "Dado <script>alert(1)</script> & \"SSR\"", link: str = "javascript:alert(1)" }
+  out { ok: bool, html: str, escaped_xss: bool, blocked_js_url: bool, blocked_onclick: bool }
+  run {
+    let tree = el("section", [attr("class", "card"), attr("onclick", "evil()")], [
+      el("h1", [], [text(title)]),
+      el("a", [attr("href", link), attr("title", "safe")], [text("Docs")]),
+      el("input", [attr("type", "text"), attr("value", "ready")], []),
+      el("br", [], []),
+      el("hr", [], [])
+    ])
+    let html = render_html(tree)
+    let escaped_xss = txt.contains(text: html, sub: "&lt;script&gt;") && !txt.contains(text: html, sub: "<script>")
+    let blocked_js_url = !txt.contains(text: html, sub: "javascript:")
+    let blocked_onclick = !txt.contains(text: html, sub: "onclick=")
+    let void_ok = txt.contains(text: html, sub: "<input type=\"text\" value=\"ready\"><br><hr>") && !txt.contains(text: html, sub: "</input>")
+    let ok = ((escaped_xss && blocked_js_url) && blocked_onclick) && void_ok
+    { ok: ok, html: html, escaped_xss: escaped_xss, blocked_js_url: blocked_js_url, blocked_onclick: blocked_onclick }
+  }
+}

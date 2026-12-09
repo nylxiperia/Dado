@@ -1,3 +1,0 @@
-[project]
-name = "http"
-entry = "mod.dado"

@@ -11,14 +11,19 @@
 <h1 align="center">Dado</h1>
 
 <p align="center">
-  <strong>An Agent-first, canonical, Lego-modular programming language with hard capability isolation, 3-layer structured concurrency &amp; DST, colorless algebraic effects, lightweight parametric generics, controlled C99 FFI, and a Zero-Rust purely self-hosted native compiler.</strong>
+  <strong>An Agent-first, canonical, Lego-modular programming language with hard capability isolation, 3-layer structured concurrency &amp; DST, colorless algebraic effects, lightweight parametric generics, controlled C99 &amp; JS/ESM FFI, and a Zero-Rust purely self-hosted native + JavaScript compiler.</strong>
 </p>
 
-**Dado** (`.dado`, CLI `dado`) is engineered for reliable AI-Agent and human-in-the-loop software construction: hard capability isolation (`cell` / `wire` / `cap`), **3-layer structured concurrency (Lean 4-style 1-bit biased RC `mark_shared` + TLS pools, `par_map` &amp; capability-aware `wire` auto-DAG parallelism, and `@async` algebraic-effect DST simulation)**, **colorless algebraic effects (`effect` / `fn ... with ...` / `handle { ... } with { ... }`) with one-shot delimited continuations**, **controlled host FFI (`@extern`) & linear opaque resource handles (`handle<Tag>`)**, **lightweight parametric generics (`type` / `fn <T>`) with hybrid C99 codegen**, static type & ADT exhaustiveness checking, copy-on-write local mutability, **zero-copy `bytes` views with Perceus (`rc == 1`) in-place mutation**, **64-bit bitwise operators (`& | ^ << >> ~`) & `0x`/`0b` literals**, **24 pure builtins** + an **8-pack / 64-op** minimal runtime, a built-in headless Agent IDE (`map` / `def` / `refs` / `inspect` / `trace` / `refactor`), standalone V2 AST bundling, and a **100% Zero-Rust purely self-hosted compiler, CEK interpreter, C99 AOT backend, and CLI (`v0.17.0-concurrency`)**.
+**Dado** (`.dado`, CLI `dado`) is engineered for reliable AI-Agent and human-in-the-loop software construction: hard capability isolation (`cell` / `wire` / `cap`), **plug-and-play zero-dependency JavaScript / ES Module backend (`dado build --target js`, browser/Bun/Node/Deno dual ESM+CLI, `@dom` declarative UI &amp; SSR)**, **3-layer structured concurrency (Lean 4-style 1-bit biased RC `mark_shared` + TLS pools, `par_map` &amp; capability-aware `wire` auto-DAG parallelism, and `@async` algebraic-effect DST simulation)**, **colorless algebraic effects (`effect` / `fn ... with ...` / `handle { ... } with { ... }`) with one-shot delimited continuations**, **controlled host FFI (`@extern`) &amp; linear opaque resource handles (`handle<Tag>`)**, **lightweight parametric generics (`type` / `fn <T>`) with hybrid C99 codegen**, static type &amp; ADT exhaustiveness checking, copy-on-write local mutability, **zero-copy `bytes` views with Perceus (`rc == 1`) in-place mutation**, **64-bit bitwise operators (`& | ^ << >> ~`) &amp; `0x`/`0b` literals**, **24 pure builtins** + an **8-pack / 64-op** minimal runtime, a built-in headless Agent IDE (`map` / `def` / `refs` / `inspect` / `trace` / `refactor`), standalone V2 AST bundling, and a **100% Zero-Rust purely self-hosted compiler, CEK interpreter, C99 AOT + JS/ESM backends, and CLI (`v0.18.0-js-backend`)**.
 
-See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLMS.md) for the single-page ultra-dense LLM/Agent cheat sheet, [tests/mod.dado](tests/mod.dado) for the pure-Dado official regression suite (9 suites / 40 tests), and the 6 official zero-core-bloat pure-Dado packages under `packages/`: [packages/http](packages/http/mod.dado) (`@http` + [examples/http_fetch](examples/http_fetch/main.dado)), [packages/fuzz](packages/fuzz/mod.dado) (`@fuzz`), [packages/gate](packages/gate/mod.dado) (`@gate`), [packages/lens](packages/lens/mod.dado) (`@lens`), [packages/bench](packages/bench/mod.dado) (`@bench`), and [packages/async](packages/async/mod.dado) (`@async`).
+See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLMS.md) for the single-page ultra-dense LLM/Agent cheat sheet, [tests/mod.dado](tests/mod.dado) for the pure-Dado official regression suite (10 suites / 49 tests), and the 6 official zero-core-bloat pure-Dado packages under `packages/`: [packages/dom](packages/dom/mod.dado) (`@dom` + [examples/web_app](examples/web_app/main.dado)), [packages/fuzz](packages/fuzz/mod.dado) (`@fuzz`), [packages/gate](packages/gate/mod.dado) (`@gate`), [packages/lens](packages/lens/mod.dado) (`@lens`), [packages/bench](packages/bench/mod.dado) (`@bench`), and [packages/async](packages/async/mod.dado) (`@async`).
 
-## Highlights (`v0.17.0-concurrency` — 3-Layer Structured Concurrency & Zero-Rust Self-Hosting)
+## Highlights (`v0.18.0-js-backend` — Plug-and-Play JS/ESM Backend, `@dom` Frontend & Zero-Rust Self-Hosting)
+
+- **Plug-and-Play Pure-Dado JavaScript / ES Module Backend (`dado build --target js` / `--js`)**:
+  - **Self-Contained Zero-Dependency `.mjs` Output (`codegen_js.dado`, `codegen_js_rt.dado`)**: Compiles any Dado program into a single standalone ES Module exporting `{ run, schema, toolMeta, $dado }` for direct browser/Bun/Node/Deno `import` while retaining full Dado CLI flags (`--schema`, `--max-chars`, `--arg`) when executed directly.
+  - **Full Three-Engine Semantic Parity & Hardened Security**: Exact 64-bit `BigInt` checked arithmetic (`OVF001`/`DIV001`), pure-JS BLAKE3, deep COW `$share` isolation across `ok`/`err`/ADT/containers, generator-based algebraic effects with scope-chain/suspended-owner & `cell`/`wire` isolation guards (`EFF001..003`), suspended call-depth accounting (`VM004`), prototype-pollution-free `$dadoToJs` & `JSON.parse` schema, safe nested ESM `run(rawInputs)` import, browser `CAP001` hard faults on `fs.*`/`exec.run`, and hardened `@extern(abi: "js")` validation (`EXT001..004`, `[extern] js_sources` path containment `BLD003`, `BLD005`).
+  - **Official `@dom` Package & Interactive Web App (`packages/dom/mod.dado`, `examples/web_app/`)**: Pure Elm/MVU `VNode` AST and XSS/URL-safe zero-cap SSR (`render_html`) plus controlled `@extern(abi: "js", cap: "dom")` DOM patching verified end-to-end in Bun (`examples/web_app/main.dado --mode demo`).
 
 - **3-Layer Structured Concurrency (`par_map` + `wire` Auto-DAG + `@async` DST)**:
   - **Runtime Foundation (`runtime_c/parts/00..08_*.h`)**: Full `DADO_TLS` thread-local runtime state & inline caches, Lean 4-style 1-bit biased RC (`DADO_RC_SHARED_BIT` + iterative transactional `dado_mark_shared` enforcing `ISO004`/`ISO005`/`EFF003`), and a zero-dependency Win32/POSIX fork-join thread pool controlled by `DADO_THREADS` (spawning zero OS threads when unused or `DADO_THREADS=1`).
@@ -31,28 +36,28 @@ See [SPEC.md](SPEC.md) for the complete canonical language manual, [LLMS.md](LLM
 - **Controlled Host Bridge (`@extern`) & Opaque Linear Resource Handles (`handle<Tag>`)**: Bind native C99 host libraries via `@extern(abi: "c", symbol: "...", cap: "...") fn name(...) -> R` with `[extern]` (`c_sources`, `include_dirs`, `link_libs`) in `dado.toml` and `"dado_extern.h"`. Enforces `CAP001`/`ISO002`/`ISO003`/`EXT003`, runtime contract verification (`EXT004`), deterministic Perceus RC destructors + idempotent close (`EXT002`), deep boundary confinement (`ISO005`), and zero-compile offline testing via `dado test --mock-cap`.
 - **Lightweight Parametric Generics (`type` / `fn <T>`) & Zero-Copy `bytes` / 64-Bit Bitwise**: Generic types, recursive generic ADTs (`Tree<T>`), `data.from_json<Tree<int>>`, hybrid C99 codegen (one shared 8B NaN-Boxed polymorphic body + automatic unboxed numeric specialization), zero-copy sliceable `bytes` with Perceus (`rc == 1`) in-place mutation, strict RFC 4648 Base64, 64-bit bitwise operators (`~ & | ^ << >>`), and 16 pure `bytes.*` ops.
 
-## Architecture (`v0.17.0-concurrency` — Pure Dado + Zero-Dependency C99 Runtime)
+## Architecture (`v0.18.0-js-backend` — Pure Dado + Zero-Dependency C99 & JS/ESM Runtimes)
 
 - **Zero-Dependency C99 Runtime (`runtime_c/`)**:
   - `runtime_c/parts/00..08_*.h`: modular ISO C99 runtime amalgamated into single-header `dado_rt.h` (8B NaN-Boxed `DadoVal`, 1-bit biased Perceus RC + TLS slab freelist pools, Inline8 `DadoRec` + TLS `_ic`, zero-copy `BytesView`, TLS bounded Fiber effect runtime, zero-dependency fork-join thread pool + `dado_mark_shared` + `dado_par_run` + `par_map`, and 8-pack / 64-op stdlib).
   - `runtime_c/dado_extern.h`: stable multi-TU C99 FFI header for `@extern(abi: "c")` and `handle<Tag>`.
   - `runtime_c/cli_host.c`: minimal host OS bridge for the pure-Dado CLI (`dcli_*`: stdio, realpath, temp/PCH cache dir, atomic write/hard-link, embedded runtime headers, Sidecar JSON-RPC, pure-C gzip inflate/deflate).
-- **Pure-Dado Compiler, CEK Interpreter & 19-Command CLI (`selfhost/`)**:
+- **Pure-Dado Compiler, C99/JS Backends, CEK Interpreter & 19-Command CLI (`selfhost/`)**:
   - `selfhost/cli/` (`main.dado`, `manifest.dado`, `builder.dado`, `host_extern.dado`): top-level `wire dado_cli` driving all 19 subcommands (`check`, `fix`, `run`, `ast`, `run-ast`, `build`, `bootstrap`, `test`, `init`, `add`, `remove`, `list`, `map`, `def`, `refs`, `inspect`, `trace`, `refactor`, `doc`) and V2 standalone AST bundles.
-  - `selfhost/cells/`: pure-Dado frontend (`lexer`, `parser`, `checker_types`, `checker_expr`, `checker`, `formatter`, `index`, `query`, `refactor`), C99 AOT backend (`codegen_types`, `codegen_expr`, `codegen_c`), and pure-Dado CEK reference interpreter (`interp_val`, `interp_ops`, `interp_step`).
+  - `selfhost/cells/`: pure-Dado frontend (`lexer`, `parser`, `checker_types`, `checker_expr`, `checker`, `formatter`, `index`, `query`, `refactor`), C99 AOT backend (`codegen_types`, `codegen_expr`, `codegen_c`), plug-and-play JS/ESM backend (`codegen_js`, `codegen_js_rt`), and pure-Dado CEK reference interpreter (`interp_val`, `interp_ops`, `interp_step`).
   - `selfhost/bootstrap.c.gz`: deterministic, host-path-free C99 cold-start bootstrap snapshot verified by Stage 2 fixed-point convergence.
 
 ## Official Pure-Dado Packages (`packages/`) & Regression Suite (`tests/`)
 
 | Component | Entry | Role |
 | --- | --- | --- |
-| `tests` | [tests/mod.dado](tests/mod.dado) | Official Zero-Rust comprehensive regression suite across 9 thematic suites (`core_lang`, `ide_and_pkg`, `bytes_bitwise`, `generics`, `extern_handle`, `effects`, `native_aot`, `manifest_and_cli_units`, `concurrency` — 40 tests) with dual-engine `interp` vs `--native` parity, `DADO_THREADS=1` determinism, and `-Werror -DDADO_RT_DEBUG_ALLOC` 0-leak checks |
-| `@http` | [packages/http/mod.dado](packages/http/mod.dado) | Safe HTTP client (`http_request` / `http_get` / `http_post_json`) with URL & header validation over `cap exec` |
+| `tests` | [tests/mod.dado](tests/mod.dado) | Official Zero-Rust comprehensive regression suite across 10 thematic suites (`core_lang`, `ide_and_pkg`, `bytes_bitwise`, `generics`, `extern_handle`, `effects`, `native_aot`, `manifest_and_cli_units`, `concurrency`, `js_backend` — 49 tests) with three-engine `interp` vs `--native` vs `--target js` (Bun) parity, `DADO_THREADS=1` determinism, and `-Werror -DDADO_RT_DEBUG_ALLOC` 0-leak checks |
+| `@dom` | [packages/dom/mod.dado](packages/dom/mod.dado) | Declarative Elm/MVU `VNode` AST, XSS/URL-safe zero-cap SSR (`render_html`), and controlled `@extern(abi: "js", cap: "dom")` DOM host bridge (+ [examples/web_app](examples/web_app/main.dado) interactive Task Board) |
 | `@fuzz` | [packages/fuzz/mod.dado](packages/fuzz/mod.dado) | Automated 3-oracle compiler fuzzer (Interp-vs-Native + `-DDADO_RT_DEBUG_ALLOC` diff, `dado fix` idempotency roundtrip, malformed-input `check`/`map` no-hang mutation) + reusable `xorshift64` / `Gen<T>` generator ([rng.dado](packages/fuzz/rng.dado)) |
-| `@gate` | [packages/gate/mod.dado](packages/gate/mod.dado) | One-click Zero-Rust 6-step release gate (`zero_rust_clean`, 9-entrypoint `selfhost_check_strict`, 2-round `bootstrap_zero_drift` + seed sync, `dado_test_suite`, `spec_mirror_sync`, and `privacy_scan` incl. decompressed `selfhost/bootstrap.c.gz`) |
+| `@gate` | [packages/gate/mod.dado](packages/gate/mod.dado) | One-click Zero-Rust 6-step release gate (`zero_rust_clean`, 10-entrypoint `selfhost_check_strict`, 2-round `bootstrap_zero_drift` + seed sync, `dado_test_suite`, `spec_mirror_sync`, and `privacy_scan` incl. decompressed `selfhost/bootstrap.c.gz`) |
 | `@lens` | [packages/lens/mod.dado](packages/lens/mod.dado) | Agent-first multi-language (`.dado`/`.c`/`.h`) symbol outline, exact symbol slice, word-boundary `refs`, and brace-balanced atomic `replace` (dry-run by default) |
 | `@bench` | [packages/bench/mod.dado](packages/bench/mod.dado) | 10-workload native/interp benchmark suite (`9` micro incl. `par_multi_core` + `1` selfhost macro build) with deterministic checksum checks, baseline comparison, and log-space geometric mean speedup |
-| `@async` | [packages/async/mod.dado](packages/async/mod.dado) | Colorless algebraic-effect pluggable scheduler (`effect Async`) + Deterministic Simulation Testing (DST) with virtual clock fast-forward, channel deadlock detection, and byte-exact race replay |
+| `@async` | [packages/async/mod.dado](packages/async/mod.dado) | Colorless algebraic-effect pluggable scheduler (`effect Async`) + Deterministic Simulation Testing (DST) with virtual clock fast-forward, channel deadlock detection, and byte-exact race replay (CEK, C99 Native & JS/Bun) |
 
 ## Quick Start (Zero-Dependency Cold Bootstrap)
 
@@ -85,6 +90,10 @@ powershell -ExecutionPolicy Bypass -File scripts/bootstrap.ps1 -FromSource
 # Native C99 AOT compilation (requires clang / gcc / cc)
 ./target/dado build examples/digest/main.dado --native -o digest_native
 ./target/dado build examples/digest/main.dado --emit-c digest.c
+
+# Zero-dependency JavaScript / ES Module compilation (runs in browsers, Bun, Node, Deno)
+./target/dado build examples/web_app/main.dado --target js -o examples/web_app/app.mjs
+bun examples/web_app/app.mjs --mode demo
 
 # Run the official pure-Dado comprehensive regression suite
 ./target/dado build tests/mod.dado --native -o target/dado_tests

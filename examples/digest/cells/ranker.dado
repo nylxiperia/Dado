@@ -1,9 +1,0 @@
-use "../types.dado" { Item }
-
-cell ranker {
-  in  { items: list<Item>, top: int(1..100) = 10 }
-  out { picked: list<Item> }
-  run {
-    { picked: items |> sort_by(by: x => x.score, desc: true) |> take(top) }
-  }
-}

@@ -1,0 +1,2613 @@
+// Self-Contained Zero-Dependency ES Module JavaScript Runtime Source (0 cap)
+// Emitted verbatim into every `.mjs` artifact produced by `dado build --target js`.
+
+fn js_rt_core() -> str {
+  let mut p: list<str> = []
+  p.push(r"// === Dado Self-Hosted JS Runtime (Zero-Dependency ES Module) ===
+const $T = Symbol('dado.t');
+const $S = Symbol('dado.s');
+const $Q = '\x22';
+const $I64_MIN = -(1n << 63n);
+const $I64_MAX = (1n << 63n) - 1n;
+const $TE = new TextEncoder();
+const $TD_FATAL = new TextDecoder('utf-8', { fatal: true });
+
+class $HardErr extends Error {
+  constructor(code, msg, detail = null) {
+    super(String(msg));
+    this.code = String(code);
+    this.msg = String(msg);
+    this.detail = detail;
+  }
+}
+class $PropErr {
+  constructor(val) { this.val = val; }
+}
+
+let $steps = 0;
+let $maxSteps = 20000000;
+let $depth = 0;
+const $MAX_DEPTH = 100;
+let $hofDepth = 0;
+let $isoDepth = 0;
+let $curScope = null;
+let $committedOps = 0;
+const $opsCounts = Object.create(null);
+let $nextHandleId = 1n;
+let $TYPES = [];
+const $typeCache = Object.create(null);
+
+function $initLimits() {
+  $steps = 0; $depth = 0; $hofDepth = 0; $isoDepth = 0; $curScope = null; $committedOps = 0;
+  for (const k of Object.keys($opsCounts)) delete $opsCounts[k];
+  const envMax = (typeof process !== 'undefined' && process && process.env) ? process.env.DADO_MAX_STEPS : undefined;
+  if (envMax && /^[0-9]+$/.test(envMax)) {
+    const n = Number(envMax);
+    if (Number.isFinite(n) && n > 0) $maxSteps = n;
+  } else {
+    $maxSteps = 20000000;
+  }
+}
+function $recordOp(pack) {
+  $committedOps++;
+  $opsCounts[pack] = ($opsCounts[pack] || 0) + 1;
+}
+function $step() {
+  if (++$steps > $maxSteps) throw new $HardErr('VM005', 'step limit exceeded (' + $maxSteps + ' steps)');
+}
+function $enter() {
+  if (++$depth > $MAX_DEPTH) throw new $HardErr('VM004', 'call depth limit exceeded (' + $MAX_DEPTH + ')');
+}
+function $leave() { if ($depth > 0) $depth--; }")
+
+  p.push(r"function $isBytes(v) { return v !== null && typeof v === 'object' && v[$T] === 'bytes'; }
+function $isVar(v) { return v !== null && typeof v === 'object' && v[$T] === 'variant'; }
+function $isOk(v) { return v !== null && typeof v === 'object' && v[$T] === 'ok'; }
+function $isErr(v) { return v !== null && typeof v === 'object' && v[$T] === 'err'; }
+function $isHandle(v) { return v !== null && typeof v === 'object' && v[$T] === 'handle'; }
+function $isCont(v) { return v !== null && typeof v === 'object' && v[$T] === 'cont'; }
+function $isClosure(v) { return v !== null && typeof v === 'object' && v[$T] === 'closure'; }
+function $isRec(v) { return v !== null && typeof v === 'object' && !Array.isArray(v) && !v[$T]; }
+function $isList(v) { return Array.isArray(v); }
+function $isGen(v) { return v !== null && typeof v === 'object' && typeof v.next === 'function' && typeof v[Symbol.iterator] === 'function'; }
+
+function $ok(v) { return { [$T]: 'ok', val: v === undefined ? null : $share(v) }; }
+function $err(code, detail = null) {
+  const c = typeof code === 'string' ? code : $fmtStr(code);
+  const d = detail === undefined ? null : $share(detail);
+  const m = d === null ? c : (typeof d === 'string' ? d : $fmtStr(d));
+  return { [$T]: 'err', code: c, msg: m, detail: d };
+}
+function $unwrapOk(v) {
+  while ($isOk(v)) v = v.val;
+  return v === undefined ? null : v;
+}
+function $variant(tag, hasVal, val = null) {
+  return { [$T]: 'variant', tag: String(tag), hasVal: !!hasVal, val: hasVal ? (val === undefined ? null : $share(val)) : null };
+}
+function $closure(fn, hasTry, caps = []) {
+  return { [$T]: 'closure', fn, hasTry: !!hasTry, caps };
+}
+function $mkHandle(tag, ptr = null, dtor = null, explicitId = null) {
+  const id = explicitId !== null ? BigInt(explicitId) : $nextHandleId++;
+  return { [$T]: 'handle', tag: String(tag), id, ptr, dtor: typeof dtor === 'function' ? dtor : null, closed: false };
+}
+function $closeHandle(h) {
+  if (!$isHandle(h)) throw new $HardErr('TYP002', 'expected handle');
+  if (!h.closed) {
+    h.closed = true;
+    if (h.dtor) { try { h.dtor(h.ptr); } catch (_) {} }
+    h.ptr = null;
+  }
+  return null;
+}
+function $rec(pairs) {
+  const o = Object.create(null);
+  if (pairs) {
+    for (let i = 0; i < pairs.length; i++) {
+      o[pairs[i][0]] = $share(pairs[i][1]);
+    }
+  }
+  o[$S] = false;
+  return o;
+}
+function $list(items) {
+  const a = new Array(items.length);
+  for (let i = 0; i < items.length; i++) a[i] = $share(items[i]);
+  a[$S] = false;
+  return a;
+}
+function $share(v) {
+  if (v === undefined) return null;
+  if (v !== null && typeof v === 'object') {
+    if (Array.isArray(v) || $isRec(v) || $isBytes(v)) v[$S] = true;
+    else if ($isOk(v)) $share(v.val);
+    else if ($isErr(v)) { if (v.detail !== null) $share(v.detail); }
+    else if ($isVar(v)) { if (v.hasVal) $share(v.val); }
+  }
+  return v;
+}
+function $cowList(a) {
+  if (!a[$S]) return a;
+  const n = new Array(a.length);
+  for (let i = 0; i < a.length; i++) n[i] = $share(a[i]);
+  n[$S] = false;
+  return n;
+}
+function $cowRec(o) {
+  if (!o[$S]) return o;
+  const n = Object.create(null);
+  const ks = Object.keys(o);
+  for (let i = 0; i < ks.length; i++) {
+    const k = ks[i];
+    n[k] = $share(o[k]);
+  }
+  n[$S] = false;
+  return n;
+}
+function $cowBytes(b, extra = 0) {
+  if (!b[$S] && b.off === 0 && b.buf.length >= b.len + extra) return b;
+  const need = b.len + extra;
+  let cap = need;
+  if (extra > 0) {
+    cap = Math.max(16, b.buf.length * 2, need);
+  }
+  const nb = new Uint8Array(cap);
+  if (b.len > 0) nb.set(b.buf.subarray(b.off, b.off + b.len), 0);
+  return { [$T]: 'bytes', buf: nb, off: 0, len: b.len, [$S]: false };
+}")
+
+  p.push(r"function $i64(n, msg = 'integer overflow') {
+  if (n < $I64_MIN || n > $I64_MAX) throw new $HardErr('OVF001', msg);
+  return n;
+}
+function $expectBool(v, msg) {
+  if (typeof v !== 'boolean') throw new $HardErr('TYP004', msg);
+  return v;
+}
+function $neg(a) {
+  if (typeof a === 'bigint') return $i64(-a, 'integer negation overflow');
+  if (typeof a === 'number') return -a;
+  throw new $HardErr('TYP002', 'unary minus expects int or float');
+}
+function $not(a) {
+  if (typeof a !== 'boolean') throw new $HardErr('TYP004', 'unary ! expects bool');
+  return !a;
+}
+function $bitNot(a) {
+  if (typeof a !== 'bigint') throw new $HardErr('VM002', 'bitwise ~ expects int');
+  return BigInt.asIntN(64, ~a);
+}
+function $bitAnd(a, b) {
+  if (typeof a !== 'bigint' || typeof b !== 'bigint') throw new $HardErr('VM002', 'bitwise & expects int');
+  return BigInt.asIntN(64, a & b);
+}
+function $bitOr(a, b) {
+  if (typeof a !== 'bigint' || typeof b !== 'bigint') throw new $HardErr('VM002', 'bitwise | expects int');
+  return BigInt.asIntN(64, a | b);
+}
+function $bitXor(a, b) {
+  if (typeof a !== 'bigint' || typeof b !== 'bigint') throw new $HardErr('VM002', 'bitwise ^ expects int');
+  return BigInt.asIntN(64, a ^ b);
+}
+function $shl(a, b) {
+  if (typeof a !== 'bigint' || typeof b !== 'bigint') throw new $HardErr('VM002', 'bitwise << expects int');
+  if (b < 0n || b >= 64n) throw new $HardErr('OVF001', 'shift count out of range (0..63)');
+  return BigInt.asIntN(64, a << b);
+}
+function $shr(a, b) {
+  if (typeof a !== 'bigint' || typeof b !== 'bigint') throw new $HardErr('VM002', 'bitwise >> expects int');
+  if (b < 0n || b >= 64n) throw new $HardErr('OVF001', 'shift count out of range (0..63)');
+  return BigInt.asIntN(64, a >> b);
+}
+function $add(a, b) {
+  if (typeof a === 'bigint' && typeof b === 'bigint') return $i64(a + b, 'integer addition overflow');
+  if ((typeof a === 'number' || typeof a === 'bigint') && (typeof b === 'number' || typeof b === 'bigint')) return Number(a) + Number(b);
+  if (typeof a === 'string' && typeof b === 'string') return a + b;
+  if ($isList(a) && $isList(b)) {
+    const out = new Array(a.length + b.length);
+    for (let i = 0; i < a.length; i++) out[i] = $share(a[i]);
+    for (let i = 0; i < b.length; i++) out[a.length + i] = $share(b[i]);
+    out[$S] = false;
+    return out;
+  }
+  if ($isBytes(a) && $isBytes(b)) {
+    const nb = new Uint8Array(a.len + b.len);
+    if (a.len > 0) nb.set(a.buf.subarray(a.off, a.off + a.len), 0);
+    if (b.len > 0) nb.set(b.buf.subarray(b.off, b.off + b.len), a.len);
+    return { [$T]: 'bytes', buf: nb, off: 0, len: nb.length, [$S]: false };
+  }
+  throw new $HardErr('TYP005', 'invalid + operands');
+}
+function $sub(a, b) {
+  if (typeof a === 'bigint' && typeof b === 'bigint') return $i64(a - b, 'integer subtraction overflow');
+  if ((typeof a === 'number' || typeof a === 'bigint') && (typeof b === 'number' || typeof b === 'bigint')) return Number(a) - Number(b);
+  throw new $HardErr('TYP006', 'invalid - operands');
+}
+function $mul(a, b) {
+  if (typeof a === 'bigint' && typeof b === 'bigint') return $i64(a * b, 'integer multiplication overflow');
+  if ((typeof a === 'number' || typeof a === 'bigint') && (typeof b === 'number' || typeof b === 'bigint')) return Number(a) * Number(b);
+  throw new $HardErr('TYP007', 'invalid * operands');
+}
+function $div(a, b) {
+  if (typeof a === 'bigint' && typeof b === 'bigint') {
+    if (b === 0n) throw new $HardErr('DIV001', 'division by zero');
+    if (a === $I64_MIN && b === -1n) throw new $HardErr('OVF001', 'integer division overflow');
+    return a / b;
+  }
+  if ((typeof a === 'number' || typeof a === 'bigint') && (typeof b === 'number' || typeof b === 'bigint')) {
+    const fb = Number(b);
+    if (fb === 0) throw new $HardErr('DIV001', 'division by zero');
+    return Number(a) / fb;
+  }
+  throw new $HardErr('TYP008', 'invalid / operands');
+}
+function $mod(a, b) {
+  if (typeof a === 'bigint' && typeof b === 'bigint') {
+    if (b === 0n) throw new $HardErr('DIV001', 'modulo by zero');
+    if (a === $I64_MIN && b === -1n) throw new $HardErr('OVF001', 'integer modulo overflow');
+    return a % b;
+  }
+  throw new $HardErr('TYP010', 'invalid % operands');
+}")
+
+  p.push(r"function $bytesCmp(a, b) {
+  const n = Math.min(a.len, b.len);
+  for (let i = 0; i < n; i++) {
+    const d = a.buf[a.off + i] - b.buf[b.off + i];
+    if (d !== 0) return d < 0 ? -1 : 1;
+  }
+  return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
+}
+function $utf8Cmp(a, b) {
+  if (a === b) return 0;
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const ca = a.charCodeAt(i), cb = b.charCodeAt(i);
+    if (ca !== cb) {
+      if (ca < 0x80 && cb < 0x80) return ca < cb ? -1 : 1;
+      const ba = $TE.encode(a), bb = $TE.encode(b);
+      const m = Math.min(ba.length, bb.length);
+      for (let j = 0; j < m; j++) {
+        if (ba[j] !== bb[j]) return ba[j] < bb[j] ? -1 : 1;
+      }
+      return ba.length < bb.length ? -1 : (ba.length > bb.length ? 1 : 0);
+    }
+  }
+  return a.length < b.length ? -1 : 1;
+}
+function $eq(a, b) {
+  if (a === b) {
+    if (typeof a === 'number' && Number.isNaN(a)) return false;
+    return true;
+  }
+  if (a === null || b === null) return false;
+  if (typeof a !== typeof b) {
+    if ((typeof a === 'bigint' && typeof b === 'number') || (typeof a === 'number' && typeof b === 'bigint')) {
+      return Number(a) === Number(b);
+    }
+    return false;
+  }
+  if (typeof a !== 'object') return false;
+  if ($isBytes(a) && $isBytes(b)) return $bytesCmp(a, b) === 0;
+  if ($isHandle(a) && $isHandle(b)) return a.tag === b.tag && a.id === b.id;
+  if ($isVar(a) && $isVar(b)) {
+    return a.tag === b.tag && a.hasVal === b.hasVal && (!a.hasVal || $eq(a.val, b.val));
+  }
+  if ($isOk(a) && $isOk(b)) return $eq(a.val, b.val);
+  if ($isErr(a) && $isErr(b)) return a.code === b.code && $eq(a.detail, b.detail);
+  if ($isList(a) && $isList(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!$eq(a[i], b[i])) return false;
+    return true;
+  }
+  if ($isRec(a) && $isRec(b)) {
+    const ka = Object.keys(a), kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) {
+      const k = ka[i];
+      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      if (!$eq(a[k], b[k])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+function $neq(a, b) { return !$eq(a, b); }
+function $cmp(a, b) {
+  if (typeof a === 'bigint' && typeof b === 'bigint') return a < b ? -1 : (a > b ? 1 : 0);
+  if ((typeof a === 'number' || typeof a === 'bigint') && (typeof b === 'number' || typeof b === 'bigint')) {
+    const fa = Number(a), fb = Number(b);
+    if (Number.isNaN(fa) || Number.isNaN(fb)) return 0;
+    return fa < fb ? -1 : (fa > fb ? 1 : 0);
+  }
+  if (typeof a === 'string' && typeof b === 'string') return $utf8Cmp(a, b);
+  if (typeof a === 'boolean' && typeof b === 'boolean') return (a ? 1 : 0) - (b ? 1 : 0);
+  if ($isBytes(a) && $isBytes(b)) return $bytesCmp(a, b);
+  throw new $HardErr('TYP009', 'cannot compare incompatible types');
+}
+function $hasNaN(a, b) {
+  return (typeof a === 'number' || typeof a === 'bigint') && (typeof b === 'number' || typeof b === 'bigint') && ((typeof a === 'number' && Number.isNaN(a)) || (typeof b === 'number' && Number.isNaN(b)));
+}
+function $lt(a, b) { return $hasNaN(a, b) ? false : $cmp(a, b) < 0; }
+function $le(a, b) { return $hasNaN(a, b) ? false : $cmp(a, b) <= 0; }
+function $gt(a, b) { return $hasNaN(a, b) ? false : $cmp(a, b) > 0; }
+function $ge(a, b) { return $hasNaN(a, b) ? false : $cmp(a, b) >= 0; }")
+
+  p.push(r"function $isAscii(s) {
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) >= 0x80) return false;
+  return true;
+}
+function $cpChars(s) {
+  if ($isAscii(s)) {
+    const out = new Array(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = s[i];
+    return out;
+  }
+  return Array.from(s);
+}
+function $cpLen(s) {
+  if ($isAscii(s)) return s.length;
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+      const c2 = s.charCodeAt(i + 1);
+      if (c2 >= 0xDC00 && c2 <= 0xDFFF) i++;
+    }
+    n++;
+  }
+  return n;
+}
+function $getLen(v) {
+  if (typeof v === 'string') return BigInt($cpLen(v));
+  if ($isList(v)) return BigInt(v.length);
+  if ($isBytes(v)) return BigInt(v.len);
+  if ($isRec(v)) {
+    if (Object.prototype.hasOwnProperty.call(v, 'len')) return v.len;
+    return BigInt(Object.keys(v).length);
+  }
+  throw new $HardErr('FLD003', 'cannot read .len on this value');
+}
+function $getField(v, f) {
+  if (f === 'len' && (typeof v === 'string' || $isList(v) || $isBytes(v))) return $getLen(v);
+  if ($isRec(v)) {
+    if (Object.prototype.hasOwnProperty.call(v, f)) return v[f];
+    if (f === 'len') return BigInt(Object.keys(v).length);
+    throw new $HardErr('FLD002', 'missing field \'' + f + '\'');
+  }
+  if ($isErr(v)) {
+    if (f === 'code') return v.code;
+    if (f === 'detail') return v.detail;
+    if (f === 'msg') return v.msg;
+    throw new $HardErr('FLD002', 'missing error field \'' + f + '\'');
+  }
+  throw new $HardErr('FLD003', 'cannot access field \'' + f + '\' on non-record');
+}
+function $getIndex(v, ix) {
+  if ($isList(v)) {
+    if (typeof ix !== 'bigint') throw new $HardErr('IDX002', 'list index must be int');
+    const i = Number(ix);
+    if (ix < 0n || ix >= BigInt(v.length)) throw new $HardErr('VM003', 'list index out of bounds');
+    return v[i];
+  }
+  if ($isBytes(v)) {
+    if (typeof ix !== 'bigint') throw new $HardErr('IDX002', 'bytes index must be int');
+    if (ix < 0n || ix >= BigInt(v.len)) throw new $HardErr('VM003', 'bytes index out of bounds');
+    return BigInt(v.buf[v.off + Number(ix)]);
+  }
+  if (typeof v === 'string') {
+    if (typeof ix !== 'bigint') throw new $HardErr('IDX002', 'string index must be int');
+    if ($isAscii(v)) {
+      if (ix < 0n || ix >= BigInt(v.length)) throw new $HardErr('VM003', 'string index out of bounds');
+      return v[Number(ix)];
+    }
+    const chs = Array.from(v);
+    if (ix < 0n || ix >= BigInt(chs.length)) throw new $HardErr('VM003', 'string index out of bounds');
+    return chs[Number(ix)];
+  }
+  if ($isRec(v)) {
+    if (typeof ix !== 'string') throw new $HardErr('IDX002', 'record index must be str');
+    return Object.prototype.hasOwnProperty.call(v, ix) ? v[ix] : null;
+  }
+  throw new $HardErr('IDX002', 'value is not indexable');
+}
+function $clampSlice(len, startV, endV) {
+  let s = 0, e = len;
+  if (startV !== null && startV !== undefined) {
+    if (typeof startV !== 'bigint') throw new $HardErr('ARG_ERR', 'slice start must be int');
+    s = startV < 0n ? 0 : (startV > BigInt(len) ? len : Number(startV));
+  }
+  if (endV !== null && endV !== undefined) {
+    if (typeof endV !== 'bigint') throw new $HardErr('ARG_ERR', 'slice end must be int');
+    e = endV < 0n ? 0 : (endV > BigInt(len) ? len : Number(endV));
+  }
+  if (e < s) e = s;
+  return [s, e];
+}
+function $slice(v, startV, endV) {
+  if ($isList(v)) {
+    const [s, e] = $clampSlice(v.length, startV, endV);
+    const out = new Array(e - s);
+    for (let i = s; i < e; i++) out[i - s] = $share(v[i]);
+    out[$S] = false;
+    return out;
+  }
+  if ($isBytes(v)) {
+    const [s, e] = $clampSlice(v.len, startV, endV);
+    v[$S] = true;
+    return { [$T]: 'bytes', buf: v.buf, off: v.off + s, len: e - s, [$S]: true };
+  }
+  if (typeof v === 'string') {
+    if ($isAscii(v)) {
+      const [s, e] = $clampSlice(v.length, startV, endV);
+      return v.slice(s, e);
+    }
+    const chs = Array.from(v);
+    const [s, e] = $clampSlice(chs.length, startV, endV);
+    return chs.slice(s, e).join('');
+  }
+  throw new $HardErr('TYP002', 'slice expects list, str, or bytes');
+}
+function $recSpread(dst, src) {
+  if (!$isRec(src)) throw new $HardErr('TYP002', 'record spread expects record');
+  const ks = Object.keys(src);
+  for (let i = 0; i < ks.length; i++) dst[ks[i]] = $share(src[ks[i]]);
+}")
+
+  p.push(r"function $mutSetPath(root, path, val) {
+  const n = path.length;
+  if (n === 0) return $share(val);
+  const stack = new Array(n);
+  let cur = root;
+  for (let i = 0; i < n; i++) {
+    const seg = path[i];
+    if (seg.k === 'f') {
+      if (!$isRec(cur)) throw new $HardErr('FLD003', 'cannot set field on non-record');
+      cur = $cowRec(cur);
+      stack[i] = cur;
+      if (i + 1 < n) {
+        if (!Object.prototype.hasOwnProperty.call(cur, seg.v)) throw new $HardErr('FLD002', 'missing field \'' + seg.v + '\'');
+        cur = cur[seg.v];
+      } else {
+        cur[seg.v] = $share(val);
+      }
+    } else {
+      const ix = seg.v;
+      if ($isList(cur)) {
+        if (typeof ix !== 'bigint') throw new $HardErr('IDX002', 'list index must be int');
+        if (ix < 0n || ix >= BigInt(cur.length)) throw new $HardErr('VM003', 'list index out of bounds');
+        cur = $cowList(cur);
+        stack[i] = cur;
+        const ii = Number(ix);
+        if (i + 1 < n) cur = cur[ii];
+        else cur[ii] = $share(val);
+      } else if ($isRec(cur)) {
+        if (typeof ix !== 'string') throw new $HardErr('IDX002', 'record key must be str');
+        cur = $cowRec(cur);
+        stack[i] = cur;
+        if (i + 1 < n) {
+          if (!Object.prototype.hasOwnProperty.call(cur, ix)) throw new $HardErr('FLD002', 'missing key \'' + ix + '\'');
+          cur = cur[ix];
+        } else {
+          cur[ix] = $share(val);
+        }
+      } else if ($isBytes(cur) && i + 1 === n) {
+        if (typeof ix !== 'bigint') throw new $HardErr('IDX002', 'bytes index must be int');
+        if (ix < 0n || ix >= BigInt(cur.len)) throw new $HardErr('VM003', 'bytes index out of bounds');
+        if (typeof val !== 'bigint' || val < 0n || val > 255n) throw new $HardErr('VM002', 'bytes element must be int in 0..255');
+        cur = $cowBytes(cur, 0);
+        cur.buf[cur.off + Number(ix)] = Number(val);
+        stack[i] = cur;
+      } else {
+        throw new $HardErr('IDX002', 'invalid index assignment target');
+      }
+    }
+  }
+  for (let i = n - 2; i >= 0; i--) {
+    const seg = path[i];
+    if (seg.k === 'f') stack[i][seg.v] = stack[i + 1];
+    else if ($isList(stack[i])) stack[i][Number(seg.v)] = stack[i + 1];
+    else stack[i][seg.v] = stack[i + 1];
+  }
+  return stack[0];
+}
+function $mutOpPath(root, path, op, arg) {
+  const n = path.length;
+  const stack = new Array(n + 1);
+  let cur = root;
+  for (let i = 0; i < n; i++) {
+    const seg = path[i];
+    if (seg.k === 'f') {
+      if (!$isRec(cur)) throw new $HardErr('FLD003', 'cannot traverse field on non-record');
+      cur = $cowRec(cur);
+      stack[i] = cur;
+      if (!Object.prototype.hasOwnProperty.call(cur, seg.v)) throw new $HardErr('FLD002', 'missing field \'' + seg.v + '\'');
+      cur = cur[seg.v];
+    } else {
+      const ix = seg.v;
+      if ($isList(cur)) {
+        if (typeof ix !== 'bigint') throw new $HardErr('IDX002', 'list index must be int');
+        if (ix < 0n || ix >= BigInt(cur.length)) throw new $HardErr('VM003', 'list index out of bounds');
+        cur = $cowList(cur);
+        stack[i] = cur;
+        cur = cur[Number(ix)];
+      } else if ($isRec(cur)) {
+        if (typeof ix !== 'string') throw new $HardErr('IDX002', 'record key must be str');
+        cur = $cowRec(cur);
+        stack[i] = cur;
+        if (!Object.prototype.hasOwnProperty.call(cur, ix)) throw new $HardErr('FLD002', 'missing key \'' + ix + '\'');
+        cur = cur[ix];
+      } else {
+        throw new $HardErr('IDX002', 'invalid mutable path target');
+      }
+    }
+  }
+  let retVal = null;
+  if (op === 'push') {
+    if ($isList(cur)) {
+      cur = $cowList(cur);
+      cur.push($share(arg));
+    } else if ($isBytes(cur)) {
+      if (typeof arg !== 'bigint' || arg < 0n || arg > 255n) throw new $HardErr('VM002', 'bytes.push expects int in 0..255');
+      cur = $cowBytes(cur, 1);
+      cur.buf[cur.off + cur.len] = Number(arg);
+      cur.len++;
+    } else {
+      throw new $HardErr('TYP002', 'push expects list or bytes');
+    }
+  } else if (op === 'pop') {
+    if ($isList(cur)) {
+      cur = $cowList(cur);
+      retVal = cur.length > 0 ? cur.pop() : null;
+    } else if ($isBytes(cur)) {
+      if (cur.len === 0) { retVal = null; }
+      else {
+        cur = $cowBytes(cur, 0);
+        cur.len--;
+        retVal = BigInt(cur.buf[cur.off + cur.len]);
+      }
+    } else {
+      throw new $HardErr('TYP002', 'pop expects list or bytes');
+    }
+  } else if (op === 'remove') {
+    if (!$isRec(cur)) throw new $HardErr('TYP002', 'remove expects record/map');
+    if (typeof arg !== 'string') throw new $HardErr('TYP002', 'remove key must be str');
+    cur = $cowRec(cur);
+    if (Object.prototype.hasOwnProperty.call(cur, arg)) {
+      retVal = cur[arg];
+      delete cur[arg];
+    } else {
+      retVal = null;
+    }
+  }
+  stack[n] = cur;
+  for (let i = n - 1; i >= 0; i--) {
+    const seg = path[i];
+    if (seg.k === 'f') stack[i][seg.v] = stack[i + 1];
+    else if ($isList(stack[i])) stack[i][Number(seg.v)] = stack[i + 1];
+    else stack[i][seg.v] = stack[i + 1];
+  }
+  return [stack[0], retVal];
+}")
+
+  p.push(r"function $fmtFloat(f) {
+  if (!Number.isFinite(f)) return 'null';
+  if (Object.is(f, -0)) return '-0.0';
+  if (f === 0) return '0.0';
+  const s = String(f);
+  if (!s.includes('.') && !s.includes('e') && !s.includes('E')) return s + '.0';
+  return s;
+}
+function $fmtStr(v) {
+  if (v === null || v === undefined) return 'none';
+  if (typeof v === 'string') return v;
+  if (typeof v === 'bigint') return v.toString();
+  if (typeof v === 'number') return $fmtFloat(v);
+  if (typeof v === 'boolean') return v ? 'true' : 'false';
+  if ($isBytes(v)) return $b64Encode(v.buf, v.off, v.len);
+  if ($isHandle(v)) return '<handle:' + v.tag + '#' + v.id.toString() + (v.closed ? ':closed' : '') + '>';
+  if ($isVar(v)) return v.hasVal ? (v.tag + '(' + $fmtStr(v.val) + ')') : v.tag;
+  if ($isOk(v)) return 'ok(' + $fmtStr(v.val) + ')';
+  if ($isErr(v)) return 'err(' + v.code + (v.detail !== null ? (': ' + $fmtStr(v.detail)) : '') + ')';
+  if ($isClosure(v)) return '<fn>';
+  if ($isCont(v)) return '<continuation>';
+  return $toJsonRaw(v, false, 0);
+}
+function $walkCheck(root, kind) {
+  const stack = [root];
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (v === null || v === undefined || typeof v !== 'object') continue;
+    if ($isHandle(v)) {
+      if (kind === 'closed' && v.closed) throw new $HardErr('EXT002', 'use of closed handle<' + v.tag + '#' + v.id + '>');
+      if (kind === 'handle') throw new $HardErr('ISO005', 'opaque handle<' + v.tag + '> cannot cross boundary or be serialized');
+      continue;
+    }
+    if ($isClosure(v)) {
+      if (kind === 'closure') throw new $HardErr('ISO004', 'closure cannot cross cell/wire boundary');
+      for (let i = 0; i < v.caps.length; i++) stack.push(v.caps[i]);
+      continue;
+    }
+    if ($isCont(v)) {
+      if (kind === 'cont') throw new $HardErr('EFF003', 'effect continuation cannot cross boundary or be serialized');
+      continue;
+    }
+    if ($isList(v)) {
+      for (let i = 0; i < v.length; i++) stack.push(v[i]);
+    } else if ($isRec(v)) {
+      const ks = Object.keys(v);
+      for (let i = 0; i < ks.length; i++) stack.push(v[ks[i]]);
+    } else if ($isVar(v) && v.hasVal) {
+      stack.push(v.val);
+    } else if ($isOk(v)) {
+      stack.push(v.val);
+    } else if ($isErr(v) && v.detail !== null) {
+      stack.push(v.detail);
+    }
+  }
+}
+function $checkBoundary(v) {
+  $walkCheck(v, 'handle');
+  $walkCheck(v, 'cont');
+  $walkCheck(v, 'closure');
+  return v;
+}
+function $checkSer(v) {
+  $walkCheck(v, 'handle');
+  $walkCheck(v, 'cont');
+}")
+
+  txt.join(items: p, sep: "\n")
+}
+
+fn js_rt_bytes_blake3() -> str {
+  let mut p: list<str> = []
+  p.push(r"const $B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const $B64_REV = new Int8Array(128).fill(-1);
+for (let i = 0; i < 64; i++) $B64_REV[$B64_CHARS.charCodeAt(i)] = i;
+function $b64Encode(buf, off, len) {
+  if (len === 0) return '';
+  let out = '';
+  let i = off;
+  const end = off + len;
+  while (i + 2 < end) {
+    const n = (buf[i] << 16) | (buf[i + 1] << 8) | buf[i + 2];
+    out += $B64_CHARS[(n >>> 18) & 63] + $B64_CHARS[(n >>> 12) & 63] + $B64_CHARS[(n >>> 6) & 63] + $B64_CHARS[n & 63];
+    i += 3;
+  }
+  const rem = end - i;
+  if (rem === 1) {
+    const n = buf[i] << 16;
+    out += $B64_CHARS[(n >>> 18) & 63] + $B64_CHARS[(n >>> 12) & 63] + '==';
+  } else if (rem === 2) {
+    const n = (buf[i] << 16) | (buf[i + 1] << 8);
+    out += $B64_CHARS[(n >>> 18) & 63] + $B64_CHARS[(n >>> 12) & 63] + $B64_CHARS[(n >>> 6) & 63] + '=';
+  }
+  return out;
+}
+function $b64DecodeRaw(s) {
+  if (s.length === 0) return { ok: true, u8: new Uint8Array(0) };
+  if ((s.length & 3) !== 0) return { ok: false, msg: 'invalid base64 length (must be multiple of 4)' };
+  let pad = 0;
+  if (s[s.length - 1] === '=') pad++;
+  if (s[s.length - 2] === '=') pad++;
+  const outLen = (s.length >>> 2) * 3 - pad;
+  const out = new Uint8Array(outLen);
+  let oi = 0;
+  for (let i = 0; i < s.length; i += 4) {
+    const isLast = (i + 4 === s.length);
+    const c0 = s.charCodeAt(i), c1 = s.charCodeAt(i + 1), c2 = s.charCodeAt(i + 2), c3 = s.charCodeAt(i + 3);
+    if (c0 >= 128 || c1 >= 128 || c2 >= 128 || c3 >= 128) return { ok: false, msg: 'invalid base64 character' };
+    const v0 = $B64_REV[c0], v1 = $B64_REV[c1];
+    if (v0 < 0 || v1 < 0) return { ok: false, msg: 'invalid base64 character' };
+    if (isLast && pad === 2) {
+      if (c2 !== 61 || c3 !== 61) return { ok: false, msg: 'invalid base64 padding' };
+      if ((v1 & 0x0F) !== 0) return { ok: false, msg: 'non-canonical base64 padding bits' };
+      out[oi++] = (v0 << 2) | (v1 >>> 4);
+    } else if (isLast && pad === 1) {
+      const v2 = $B64_REV[c2];
+      if (v2 < 0 || c3 !== 61) return { ok: false, msg: 'invalid base64 padding' };
+      if ((v2 & 0x03) !== 0) return { ok: false, msg: 'non-canonical base64 padding bits' };
+      out[oi++] = (v0 << 2) | (v1 >>> 4);
+      out[oi++] = ((v1 & 0x0F) << 4) | (v2 >>> 2);
+    } else {
+      const v2 = $B64_REV[c2], v3 = $B64_REV[c3];
+      if (v2 < 0 || v3 < 0) return { ok: false, msg: 'invalid base64 character' };
+      out[oi++] = (v0 << 2) | (v1 >>> 4);
+      out[oi++] = ((v1 & 0x0F) << 4) | (v2 >>> 2);
+      out[oi++] = ((v2 & 0x03) << 6) | v3;
+    }
+  }
+  return { ok: true, u8: out };
+}")
+
+  p.push(r"const $B3_IV = new Uint32Array([0x6A09E667,0xBB67AE85,0x3C6EF372,0xA54FF53A,0x510E527F,0x9B05688C,0x1F83D9AB,0x5BE0CD19]);
+const $B3_PERM = [2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8];
+function $b3Rotr(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
+function $b3Compress(cv, block, blen, ctrLo, ctrHi, flags) {
+  const m = new Uint32Array(16);
+  for (let i = 0; i < 16; i++) {
+    const o = i * 4;
+    m[i] = (block[o] | (block[o + 1] << 8) | (block[o + 2] << 16) | (block[o + 3] << 24)) >>> 0;
+  }
+  const s = new Uint32Array([
+    cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+    $B3_IV[0], $B3_IV[1], $B3_IV[2], $B3_IV[3],
+    ctrLo >>> 0, ctrHi >>> 0, blen >>> 0, flags >>> 0
+  ]);
+  const g = (a, b, c, d, mx, my) => {
+    s[a] = (s[a] + s[b] + mx) >>> 0; s[d] = $b3Rotr(s[d] ^ s[a], 16);
+    s[c] = (s[c] + s[d]) >>> 0;      s[b] = $b3Rotr(s[b] ^ s[c], 12);
+    s[a] = (s[a] + s[b] + my) >>> 0; s[d] = $b3Rotr(s[d] ^ s[a], 8);
+    s[c] = (s[c] + s[d]) >>> 0;      s[b] = $b3Rotr(s[b] ^ s[c], 7);
+  };
+  for (let r = 0; r < 7; r++) {
+    g(0, 4, 8, 12, m[0], m[1]);   g(1, 5, 9, 13, m[2], m[3]);
+    g(2, 6, 10, 14, m[4], m[5]);  g(3, 7, 11, 15, m[6], m[7]);
+    g(0, 5, 10, 15, m[8], m[9]);  g(1, 6, 11, 12, m[10], m[11]);
+    g(2, 7, 8, 13, m[12], m[13]); g(3, 4, 9, 14, m[14], m[15]);
+    if (r < 6) {
+      const pm = new Uint32Array(16);
+      for (let i = 0; i < 16; i++) pm[i] = m[$B3_PERM[i]];
+      m.set(pm);
+    }
+  }
+  const out = new Uint32Array(16);
+  for (let i = 0; i < 8; i++) {
+    out[i] = (s[i] ^ s[i + 8]) >>> 0;
+    out[i + 8] = (s[i + 8] ^ cv[i]) >>> 0;
+  }
+  return out;
+}
+function $blake3Hex(u8, off, len) {
+  const stack = [];
+  let chunkCounter = 0n;
+  let pos = 0;
+  let rootCv = null, rootBlock = null, rootBlen = 0, rootCtr = 0n, rootFlags = 0;
+  const writeParentBlock = (left, right) => {
+    const pb = new Uint8Array(64);
+    for (let i = 0; i < 8; i++) {
+      let w = left[i];
+      pb[i*4] = w & 255; pb[i*4+1] = (w>>>8)&255; pb[i*4+2] = (w>>>16)&255; pb[i*4+3] = (w>>>24)&255;
+      w = right[i];
+      pb[32+i*4] = w & 255; pb[32+i*4+1] = (w>>>8)&255; pb[32+i*4+2] = (w>>>16)&255; pb[32+i*4+3] = (w>>>24)&255;
+    }
+    return pb;
+  };
+  for (;;) {
+    const chunkLen = Math.min(1024, len - pos);
+    const isLastChunk = (pos + chunkLen === len);
+    let cv = new Uint32Array($B3_IV);
+    let cpos = 0, bidx = 0;
+    for (;;) {
+      const blen = Math.min(64, chunkLen - cpos);
+      const isLastBlock = (cpos + blen === chunkLen);
+      const block = new Uint8Array(64);
+      if (blen > 0) block.set(u8.subarray(off + pos + cpos, off + pos + cpos + blen), 0);
+      let flags = 0;
+      if (bidx === 0) flags |= 1;
+      if (isLastBlock) flags |= 2;
+      if (isLastBlock && isLastChunk && stack.length === 0) {
+        rootCv = cv; rootBlock = block; rootBlen = blen; rootCtr = chunkCounter; rootFlags = flags | 8;
+        break;
+      }
+      const out = $b3Compress(cv, block, blen, Number(chunkCounter & 0xFFFFFFFFn), Number(chunkCounter >> 32n), flags);
+      cv = out.subarray(0, 8);
+      cpos += blen; bidx++;
+      if (isLastBlock) break;
+    }
+    if (rootCv !== null) break;
+    pos += chunkLen;
+    if (isLastChunk) {
+      let right = cv;
+      while (stack.length > 0) {
+        const left = stack.pop();
+        const pb = writeParentBlock(left, right);
+        if (stack.length === 0) {
+          rootCv = $B3_IV; rootBlock = pb; rootBlen = 64; rootCtr = 0n; rootFlags = 4 | 8;
+          break;
+        }
+        right = $b3Compress($B3_IV, pb, 64, 0, 0, 4).subarray(0, 8);
+      }
+      break;
+    } else {
+      chunkCounter += 1n;
+      let tc = chunkCounter;
+      let cur = cv;
+      while ((tc & 1n) === 0n && stack.length > 0) {
+        const left = stack.pop();
+        const pb = writeParentBlock(left, cur);
+        cur = $b3Compress($B3_IV, pb, 64, 0, 0, 4).subarray(0, 8);
+        tc >>= 1n;
+      }
+      stack.push(cur);
+    }
+  }
+  const fin = $b3Compress(rootCv, rootBlock, rootBlen, Number(rootCtr & 0xFFFFFFFFn), Number(rootCtr >> 32n), rootFlags);
+  const HEX = '0123456789abcdef';
+  let hex = '';
+  for (let i = 0; i < 8; i++) {
+    const w = fin[i];
+    for (let b = 0; b < 4; b++) {
+      const byte = (w >>> (b * 8)) & 0xFF;
+      hex += HEX[byte >>> 4] + HEX[byte & 15];
+    }
+  }
+  return hex;
+}")
+
+  p.push(r"const $bytes = {
+  empty() { return { [$T]: 'bytes', buf: new Uint8Array(0), off: 0, len: 0, [$S]: false }; },
+  alloc(lenV) {
+    if (typeof lenV !== 'bigint') throw new $HardErr('ARG_ERR', 'bytes.alloc expects len: int');
+    if (lenV < 0n || lenV > 268435456n) return $err('BYTES001', 'bytes.alloc len out of range');
+    const n = Number(lenV);
+    return $ok({ [$T]: 'bytes', buf: new Uint8Array(n), off: 0, len: n, [$S]: false });
+  },
+  from_str(text) {
+    if (typeof text !== 'string') throw new $HardErr('ARG_ERR', 'bytes.from_str expects text: str');
+    const u8 = $TE.encode(text);
+    return { [$T]: 'bytes', buf: u8, off: 0, len: u8.length, [$S]: false };
+  },
+  to_str(data) {
+    if (!$isBytes(data)) throw new $HardErr('ARG_ERR', 'bytes.to_str expects data: bytes');
+    try {
+      return $ok($TD_FATAL.decode(data.buf.subarray(data.off, data.off + data.len)));
+    } catch (_) {
+      return $err('BYTES002', 'invalid UTF-8 byte sequence');
+    }
+  },
+  from_list(items) {
+    if (!$isList(items)) throw new $HardErr('ARG_ERR', 'bytes.from_list expects items: list<int>');
+    const u8 = new Uint8Array(items.length);
+    for (let i = 0; i < items.length; i++) {
+      const v = items[i];
+      if (typeof v !== 'bigint' || v < 0n || v > 255n) return $err('BYTES001', 'byte value out of range 0..255');
+      u8[i] = Number(v);
+    }
+    return $ok({ [$T]: 'bytes', buf: u8, off: 0, len: u8.length, [$S]: false });
+  },
+  to_list(data) {
+    if (!$isBytes(data)) throw new $HardErr('ARG_ERR', 'bytes.to_list expects data: bytes');
+    const out = new Array(data.len);
+    for (let i = 0; i < data.len; i++) out[i] = BigInt(data.buf[data.off + i]);
+    out[$S] = false;
+    return out;
+  },
+  from_hex(text) {
+    if (typeof text !== 'string') throw new $HardErr('ARG_ERR', 'bytes.from_hex expects text: str');
+    if ((text.length & 1) !== 0) return $err('BYTES003', 'hex string must have even length');
+    const u8 = new Uint8Array(text.length >>> 1);
+    const hv = (c) => (c >= 48 && c <= 57) ? c - 48 : (c >= 97 && c <= 102 ? c - 87 : (c >= 65 && c <= 70 ? c - 55 : -1));
+    for (let i = 0; i < text.length; i += 2) {
+      const h = hv(text.charCodeAt(i)), l = hv(text.charCodeAt(i + 1));
+      if (h < 0 || l < 0) return $err('BYTES003', 'invalid hex character');
+      u8[i >>> 1] = (h << 4) | l;
+    }
+    return $ok({ [$T]: 'bytes', buf: u8, off: 0, len: u8.length, [$S]: false });
+  },
+  to_hex(data) {
+    if (!$isBytes(data)) throw new $HardErr('ARG_ERR', 'bytes.to_hex expects data: bytes');
+    const HEX = '0123456789abcdef';
+    let s = '';
+    for (let i = 0; i < data.len; i++) {
+      const b = data.buf[data.off + i];
+      s += HEX[b >>> 4] + HEX[b & 15];
+    }
+    return s;
+  },
+  from_base64(text) {
+    if (typeof text !== 'string') throw new $HardErr('ARG_ERR', 'bytes.from_base64 expects text: str');
+    const r = $b64DecodeRaw(text);
+    if (!r.ok) return $err('BYTES004', r.msg);
+    return $ok({ [$T]: 'bytes', buf: r.u8, off: 0, len: r.u8.length, [$S]: false });
+  },
+  to_base64(data) {
+    if (!$isBytes(data)) throw new $HardErr('ARG_ERR', 'bytes.to_base64 expects data: bytes');
+    return $b64Encode(data.buf, data.off, data.len);
+  },
+  slice(data, startV, endV = null) {
+    if (!$isBytes(data)) throw new $HardErr('ARG_ERR', 'bytes.slice expects data: bytes');
+    return $slice(data, startV, endV);
+  },
+  concat(items) {
+    if (!$isList(items)) throw new $HardErr('VM002', 'bytes.concat expects items: list<bytes>');
+    let total = 0;
+    for (let i = 0; i < items.length; i++) {
+      if (!$isBytes(items[i])) throw new $HardErr('VM002', 'bytes.concat expects list<bytes>');
+      total += items[i].len;
+    }
+    const u8 = new Uint8Array(total);
+    let pos = 0;
+    for (let i = 0; i < items.length; i++) {
+      const b = items[i];
+      if (b.len > 0) { u8.set(b.buf.subarray(b.off, b.off + b.len), pos); pos += b.len; }
+    }
+    return { [$T]: 'bytes', buf: u8, off: 0, len: total, [$S]: false };
+  },
+  index_of(data, sub) {
+    if (!$isBytes(data) || !$isBytes(sub)) throw new $HardErr('ARG_ERR', 'bytes.index_of expects bytes');
+    if (sub.len === 0) return 0n;
+    if (sub.len > data.len) return -1n;
+    const lim = data.len - sub.len;
+    const first = sub.buf[sub.off];
+    for (let i = 0; i <= lim; i++) {
+      if (data.buf[data.off + i] === first) {
+        let ok = true;
+        for (let j = 1; j < sub.len; j++) {
+          if (data.buf[data.off + i + j] !== sub.buf[sub.off + j]) { ok = false; break; }
+        }
+        if (ok) return BigInt(i);
+      }
+    }
+    return -1n;
+  },
+  hash(data) {
+    if (!$isBytes(data)) throw new $HardErr('ARG_ERR', 'bytes.hash expects data: bytes');
+    return $blake3Hex(data.buf, data.off, data.len);
+  },
+  read_int(data, offsetV, widthV, signedV = null, endianV = null) {
+    if (!$isBytes(data)) throw new $HardErr('ARG_ERR', 'bytes.read_int expects data: bytes');
+    if (typeof offsetV !== 'bigint' || typeof widthV !== 'bigint') throw new $HardErr('ARG_ERR', 'bytes.read_int expects int offset/width');
+    let isSigned = false;
+    if (typeof signedV === 'boolean') isSigned = signedV;
+    else if (signedV !== null && signedV !== undefined) throw new $HardErr('ARG_ERR', 'bytes.read_int expects signed: bool');
+    let isLe = true;
+    if (typeof endianV === 'string') {
+      if (endianV === 'le') isLe = true;
+      else if (endianV === 'be') isLe = false;
+      else return $err('BYTES005', 'bytes.read_int invalid endian (expected \'le\' or \'be\')');
+    } else if (endianV !== null && endianV !== undefined) throw new $HardErr('ARG_ERR', 'bytes.read_int expects endian: str');
+    if (widthV !== 1n && widthV !== 2n && widthV !== 4n && widthV !== 8n) return $err('BYTES005', 'bytes.read_int invalid width (expected 1, 2, 4, or 8)');
+    const w = Number(widthV);
+    if (offsetV < 0n || offsetV > BigInt(data.len) || widthV > BigInt(data.len) - offsetV) return $err('BYTES005', 'bytes.read_int out of bounds');
+    const p = data.off + Number(offsetV);
+    let u = 0n;
+    if (isLe) {
+      for (let i = 0; i < w; i++) u |= BigInt(data.buf[p + i]) << BigInt(i * 8);
+    } else {
+      for (let i = 0; i < w; i++) u = (u << 8n) | BigInt(data.buf[p + i]);
+    }
+    const res = (w === 8 || isSigned) ? BigInt.asIntN(w * 8, u) : u;
+    return $ok(res);
+  },
+  from_int(valV, widthV, endianV = null) {
+    if (typeof valV !== 'bigint' || typeof widthV !== 'bigint') throw new $HardErr('ARG_ERR', 'bytes.from_int expects int value/width');
+    let isLe = true;
+    if (typeof endianV === 'string') {
+      if (endianV === 'le') isLe = true;
+      else if (endianV === 'be') isLe = false;
+      else return $err('BYTES005', 'bytes.from_int invalid endian (expected \'le\' or \'be\')');
+    } else if (endianV !== null && endianV !== undefined) throw new $HardErr('ARG_ERR', 'bytes.from_int expects endian: str');
+    if (widthV !== 1n && widthV !== 2n && widthV !== 4n && widthV !== 8n) return $err('BYTES005', 'bytes.from_int invalid width (expected 1, 2, 4, or 8)');
+    const w = Number(widthV);
+    const u = BigInt.asUintN(64, valV);
+    const u8 = new Uint8Array(w);
+    if (isLe) {
+      for (let i = 0; i < w; i++) u8[i] = Number((u >> BigInt(i * 8)) & 0xFFn);
+    } else {
+      for (let i = 0; i < w; i++) u8[i] = Number((u >> BigInt((w - 1 - i) * 8)) & 0xFFn);
+    }
+    return $ok({ [$T]: 'bytes', buf: u8, off: 0, len: w, [$S]: false });
+  }
+};")
+
+  txt.join(items: p, sep: "\n")
+}
+
+fn js_rt_data_types() -> str {
+  let mut p: list<str> = []
+  p.push(r"function $jsonEsc(s) {
+  let out = $Q;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 34) out += '\\\x22';
+    else if (c === 92) out += '\\\\';
+    else if (c === 8) out += '\\b';
+    else if (c === 12) out += '\\f';
+    else if (c === 10) out += '\\n';
+    else if (c === 13) out += '\\r';
+    else if (c === 9) out += '\\t';
+    else if (c === 60) out += '\\u003c';
+    else if (c < 0x20) out += '\\u' + c.toString(16).padStart(4, '0');
+    else out += s[i];
+  }
+  return out + $Q;
+}
+function $toJsonRaw(v, pretty, ind) {
+  if (v === null || v === undefined) return 'null';
+  if (typeof v === 'boolean') return v ? 'true' : 'false';
+  if (typeof v === 'bigint') return v.toString();
+  if (typeof v === 'number') return $fmtFloat(v);
+  if (typeof v === 'string') return $jsonEsc(v);
+  if ($isBytes(v)) return $jsonEsc($b64Encode(v.buf, v.off, v.len));
+  if ($isOk(v)) return $toJsonRaw(v.val, pretty, ind);
+  if ($isErr(v)) {
+    const o = Object.create(null);
+    o.code = v.code; o.msg = v.msg;
+    if (v.detail !== null) o.detail = v.detail;
+    return $toJsonRaw(o, pretty, ind);
+  }
+  if ($isVar(v)) {
+    if (!v.hasVal) return $jsonEsc(v.tag);
+    return pretty ? ('{\n' + '  '.repeat(ind + 1) + $jsonEsc(v.tag) + ': ' + $toJsonRaw(v.val, true, ind + 1) + '\n' + '  '.repeat(ind) + '}')
+                  : ('{' + $jsonEsc(v.tag) + ':' + $toJsonRaw(v.val, false, ind + 1) + '}');
+  }
+  if ($isList(v)) {
+    if (v.length === 0) return '[]';
+    const items = new Array(v.length);
+    for (let i = 0; i < v.length; i++) items[i] = $toJsonRaw(v[i], pretty, ind + 1);
+    if (!pretty) return '[' + items.join(',') + ']';
+    const pad = '\n' + '  '.repeat(ind + 1);
+    return '[' + pad + items.join(',' + pad) + '\n' + '  '.repeat(ind) + ']';
+  }
+  if ($isRec(v)) {
+    const ks = Object.keys(v).sort($utf8Cmp);
+    if (ks.length === 0) return '{}';
+    const sep = pretty ? ': ' : ':';
+    const items = new Array(ks.length);
+    for (let i = 0; i < ks.length; i++) items[i] = $jsonEsc(ks[i]) + sep + $toJsonRaw(v[ks[i]], pretty, ind + 1);
+    if (!pretty) return '{' + items.join(',') + '}';
+    const pad = '\n' + '  '.repeat(ind + 1);
+    return '{' + pad + items.join(',' + pad) + '\n' + '  '.repeat(ind) + '}';
+  }
+  return 'null';
+}
+function $parseJson(src) {
+  let i = 0;
+  const n = src.length;
+  const numRe = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
+  const ws = () => { while (i < n) { const c = src.charCodeAt(i); if (c===32||c===9||c===10||c===13) i++; else break; } };
+  const parseStr = () => {
+    i++;
+    let s = '';
+    while (i < n) {
+      const c = src.charCodeAt(i++);
+      if (c === 34) return s;
+      if (c < 0x20) throw new Error('unescaped control character in string');
+      if (c === 92) {
+        if (i >= n) throw new Error('unterminated escape');
+        const e = src[i++];
+        if (e === $Q || e === '\\' || e === '/') s += e;
+        else if (e === 'b') s += '\b';
+        else if (e === 'f') s += '\f';
+        else if (e === 'n') s += '\n';
+        else if (e === 'r') s += '\r';
+        else if (e === 't') s += '\t';
+        else if (e === 'u') {
+          const hex = src.slice(i, i + 4);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw new Error('invalid unicode escape');
+          i += 4;
+          s += String.fromCharCode(parseInt(hex, 16));
+        } else throw new Error('invalid escape \\' + e);
+      } else s += String.fromCharCode(c);
+    }
+    throw new Error('unterminated string');
+  };
+  const parseVal = (d) => {
+    if (d > 256) throw new Error('JSON nesting too deep');
+    ws();
+    if (i >= n) throw new Error('unexpected end of JSON');
+    const c = src[i];
+    if (c === $Q) return parseStr();
+    if (c === '{') {
+      i++; ws();
+      const o = Object.create(null); o[$S] = false;
+      if (i < n && src[i] === '}') { i++; return o; }
+      for (;;) {
+        ws();
+        if (i >= n || src[i] !== $Q) throw new Error('expected object key string');
+        const k = parseStr();
+        ws();
+        if (i >= n || src[i] !== ':') throw new Error('expected :');
+        i++;
+        o[k] = parseVal(d + 1);
+        ws();
+        if (i < n && src[i] === ',') { i++; continue; }
+        if (i < n && src[i] === '}') { i++; return o; }
+        throw new Error('expected , or }');
+      }
+    }
+    if (c === '[') {
+      i++; ws();
+      const a = []; a[$S] = false;
+      if (i < n && src[i] === ']') { i++; return a; }
+      for (;;) {
+        a.push(parseVal(d + 1));
+        ws();
+        if (i < n && src[i] === ',') { i++; continue; }
+        if (i < n && src[i] === ']') { i++; return a; }
+        throw new Error('expected , or ]');
+      }
+    }
+    if (src.startsWith('true', i)) { i += 4; return true; }
+    if (src.startsWith('false', i)) { i += 5; return false; }
+    if (src.startsWith('null', i)) { i += 4; return null; }
+    numRe.lastIndex = i;
+    const m = numRe.exec(src);
+    if (!m) throw new Error('unexpected token at ' + i);
+    const raw = m[0];
+    i += raw.length;
+    if (!raw.includes('.') && !raw.includes('e') && !raw.includes('E')) {
+      const bi = BigInt(raw);
+      if (bi >= $I64_MIN && bi <= $I64_MAX) return bi;
+    }
+    const f = Number(raw);
+    if (!Number.isFinite(f)) throw new Error('non-finite number');
+    return f;
+  };
+  const val = parseVal(0);
+  ws();
+  if (i !== n) throw new Error('trailing characters in JSON');
+  return val;
+}")
+
+  p.push(r"function $resolveTd(td) {
+  let cur = td.trim();
+  for (let hop = 0; hop < 32; hop++) {
+    if (cur.startsWith('$T_')) {
+      const id = Number(cur.slice(3));
+      if (id >= 0 && id < $TYPES.length) { cur = $TYPES[id].trim(); continue; }
+    }
+    break;
+  }
+  return cur;
+}
+function $splitTopLevel(s, sep) {
+  const out = [];
+  let dep = 0, inStr = false, esc = false, st = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === $Q) inStr = false;
+      continue;
+    }
+    if (c === $Q) { inStr = true; continue; }
+    if (c === '<' || c === '(' || c === '{' || c === '[') dep++;
+    else if (c === '>' || c === ')' || c === '}' || c === ']') dep--;
+    else if (dep === 0 && c === sep) { out.push(s.slice(st, i).trim()); st = i + 1; }
+  }
+  const tail = s.slice(st).trim();
+  if (tail.length > 0 || out.length > 0) out.push(tail);
+  return out;
+}
+function $coerceVal(val, tdRaw, depth = 0) {
+  if (depth > 48) return { ok: true, val };
+  const td = $resolveTd(tdRaw || 'any');
+  if (td === 'any' || td === '') return { ok: true, val };
+  if (td.endsWith('!')) {
+    if ($isErr(val)) return { ok: true, val };
+    const inner = $isOk(val) ? val.val : val;
+    const r = $coerceVal(inner, td.slice(0, -1), depth + 1);
+    return r.ok ? { ok: true, val: $isOk(val) ? $ok(r.val) : r.val } : r;
+  }
+  if (td.endsWith('?')) {
+    if (val === null || val === undefined) return { ok: true, val: null };
+    return $coerceVal(val, td.slice(0, -1), depth + 1);
+  }
+  if (td.startsWith('opt<') && td.endsWith('>')) {
+    if (val === null || val === undefined) return { ok: true, val: null };
+    return $coerceVal(val, td.slice(4, -1), depth + 1);
+  }
+  if (td === 'int' || (td.startsWith('int(') && td.endsWith(')'))) {
+    if (typeof val !== 'bigint') return { ok: false, msg: 'expected int' };
+    if (val < $I64_MIN || val > $I64_MAX) return { ok: false, msg: 'int ' + val + ' out of i64 range' };
+    if (td.startsWith('int(')) {
+      const inner = td.slice(4, -1);
+      const dd = inner.indexOf('..');
+      if (dd >= 0) {
+        const lo = BigInt(inner.slice(0, dd).trim());
+        const hi = BigInt(inner.slice(dd + 2).trim());
+        if (val < lo || val > hi) return { ok: false, msg: 'int ' + val + ' out of range ' + lo + '..' + hi };
+      }
+    }
+    return { ok: true, val };
+  }
+  if (td === 'float') {
+    if (typeof val === 'number') return { ok: true, val };
+    if (typeof val === 'bigint') return { ok: true, val: Number(val) };
+    return { ok: false, msg: 'expected float' };
+  }
+  if (td === 'bool') {
+    if (typeof val === 'boolean') return { ok: true, val };
+    return { ok: false, msg: 'expected bool' };
+  }
+  if (td === 'str' || td === 'str(non_empty)' || td === 'path') {
+    if (typeof val !== 'string') return { ok: false, msg: 'expected ' + td };
+    if (td === 'str(non_empty)' && val.length === 0) return { ok: false, msg: 'expected non-empty str' };
+    return { ok: true, val };
+  }
+  if (td === 'bytes') {
+    if ($isBytes(val)) return { ok: true, val };
+    if (typeof val === 'string') {
+      const d = $b64DecodeRaw(val);
+      if (!d.ok) return { ok: false, msg: 'invalid base64 for bytes: ' + d.msg };
+      return { ok: true, val: { [$T]: 'bytes', buf: d.u8, off: 0, len: d.u8.length, [$S]: false } };
+    }
+    return { ok: false, msg: 'expected bytes (or base64 string)' };
+  }
+  if (td.startsWith('handle<') && td.endsWith('>')) {
+    const tag = td.slice(7, -1);
+    if (!$isHandle(val) || val.tag !== tag) return { ok: false, msg: 'expected handle<' + tag + '>' };
+    return { ok: true, val };
+  }
+  if (td.startsWith('enum(') && td.endsWith(')')) {
+    if (typeof val !== 'string') return { ok: false, msg: 'expected enum string' };
+    const parts = $splitTopLevel(td.slice(5, -1), '|');
+    for (const p of parts) {
+      try { if ($parseJson(p) === val) return { ok: true, val }; } catch (_) {}
+    }
+    return { ok: false, msg: 'invalid enum value \'' + val + '\'' };
+  }
+  if (td.startsWith('tagged(') && td.endsWith(')')) {
+    const arms = $splitTopLevel(td.slice(7, -1), '|');
+    const defs = Object.create(null);
+    for (const a of arms) {
+      const lp = a.indexOf('(');
+      if (lp < 0) defs[a.trim()] = null;
+      else defs[a.slice(0, lp).trim()] = a.slice(lp + 1, -1).trim();
+    }
+    if ($isVar(val)) {
+      if (!(val.tag in defs)) return { ok: false, msg: 'unknown variant \'' + val.tag + '\'' };
+      const ptd = defs[val.tag];
+      if (ptd === null) return val.hasVal ? { ok: false, msg: 'unit variant \'' + val.tag + '\' takes no payload' } : { ok: true, val };
+      if (!val.hasVal) return { ok: false, msg: 'variant \'' + val.tag + '\' requires payload' };
+      const cr = $coerceVal(val.val, ptd, depth + 1);
+      return cr.ok ? { ok: true, val: $variant(val.tag, true, cr.val) } : cr;
+    }
+    if (typeof val === 'string') {
+      if (val in defs && defs[val] === null) return { ok: true, val: $variant(val, false, null) };
+      return { ok: false, msg: 'invalid unit variant \'' + val + '\'' };
+    }
+    if ($isRec(val)) {
+      const ks = Object.keys(val);
+      if (ks.length === 1 && ks[0] in defs && defs[ks[0]] !== null) {
+        const cr = $coerceVal(val[ks[0]], defs[ks[0]], depth + 1);
+        return cr.ok ? { ok: true, val: $variant(ks[0], true, cr.val) } : cr;
+      }
+    }
+    return { ok: false, msg: 'invalid tagged enum value' };
+  }
+  if (td.startsWith('list<') && td.endsWith('>')) {
+    if (!$isList(val)) return { ok: false, msg: 'expected list' };
+    const etd = td.slice(5, -1);
+    const out = new Array(val.length);
+    for (let i = 0; i < val.length; i++) {
+      const r = $coerceVal(val[i], etd, depth + 1);
+      if (!r.ok) return r;
+      out[i] = $share(r.val);
+    }
+    out[$S] = false;
+    return { ok: true, val: out };
+  }
+  if (td.startsWith('map<') && td.endsWith('>')) {
+    if (!$isRec(val)) return { ok: false, msg: 'expected map/record' };
+    const parts = $splitTopLevel(td.slice(4, -1), ',');
+    const vtd = parts.length >= 2 ? parts[1] : 'any';
+    const out = Object.create(null); out[$S] = false;
+    for (const k of Object.keys(val)) {
+      const r = $coerceVal(val[k], vtd, depth + 1);
+      if (!r.ok) return r;
+      out[k] = $share(r.val);
+    }
+    return { ok: true, val: out };
+  }
+  if (td.startsWith('{') && td.endsWith('}')) {
+    if (!$isRec(val)) return { ok: false, msg: 'expected record' };
+    const inner = td.slice(1, -1).trim();
+    const out = Object.create(null); out[$S] = false;
+    for (const k of Object.keys(val)) out[k] = $share(val[k]);
+    if (inner.length > 0) {
+      const flds = $splitTopLevel(inner, ',');
+      for (const fl of flds) {
+        const col = fl.indexOf(':');
+        if (col < 0) continue;
+        const fnm = fl.slice(0, col).trim();
+        const ftd = fl.slice(col + 1).trim();
+        const fRes = $resolveTd(ftd);
+        const isOpt = fRes.endsWith('?') || (fRes.startsWith('opt<') && fRes.endsWith('>'));
+        if (!Object.prototype.hasOwnProperty.call(val, fnm)) {
+          if (isOpt) { out[fnm] = null; continue; }
+          return { ok: false, msg: 'missing required field \'' + fnm + '\'' };
+        }
+        const r = $coerceVal(val[fnm], ftd, depth + 1);
+        if (!r.ok) return r;
+        out[fnm] = $share(r.val);
+      }
+    }
+    return { ok: true, val: out };
+  }
+  return { ok: true, val };
+}")
+
+  p.push(r"function $parseToml(src) {
+  const root = Object.create(null); root[$S] = false;
+  let cur = root;
+  const lines = src.replace(/\r\n/g, '\n').split('\n');
+  const unq = (s) => (s.startsWith($Q) && s.endsWith($Q)) ? s.slice(1, -1) : s;
+  const parseVal = (raw) => {
+    const s = raw.trim();
+    if (s === 'true') return true;
+    if (s === 'false') return false;
+    if (s.startsWith($Q) && s.endsWith($Q)) return $parseJson(s);
+    if (s.startsWith('\'') && s.endsWith('\'')) return s.slice(1, -1);
+    if (s.startsWith('[') && s.endsWith(']')) {
+      const inner = s.slice(1, -1).trim();
+      const a = []; a[$S] = false;
+      if (!inner) return a;
+      for (const it of $splitTopLevel(inner, ',')) if (it.length > 0) a.push(parseVal(it));
+      return a;
+    }
+    if (s.startsWith('{') && s.endsWith('}')) {
+      const inner = s.slice(1, -1).trim();
+      const o = Object.create(null); o[$S] = false;
+      if (!inner) return o;
+      for (const it of $splitTopLevel(inner, ',')) {
+        const eq = it.indexOf('=');
+        if (eq < 0) throw new Error('invalid inline table entry');
+        const k = unq(it.slice(0, eq).trim());
+        o[k] = parseVal(it.slice(eq + 1));
+      }
+      return o;
+    }
+    if (/^[+-]?[0-9_]+$/.test(s)) return $i64(BigInt(s.replace(/_/g, '')));
+    if (/^[+-]?[0-9_]+(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?$/.test(s)) return Number(s.replace(/_/g, ''));
+    throw new Error('invalid TOML value: ' + s);
+  };
+  for (let li = 0; li < lines.length; li++) {
+    let line = lines[li].trim();
+    if (!line || line.startsWith('#')) continue;
+    let inS = false, esc = false, hash = -1;
+    for (let j = 0; j < line.length; j++) {
+      const c = line[j];
+      if (inS) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === $Q) inS = false; }
+      else if (c === $Q) inS = true;
+      else if (c === '#') { hash = j; break; }
+    }
+    if (hash >= 0) line = line.slice(0, hash).trim();
+    if (!line) continue;
+    if (line.startsWith('[') && line.endsWith(']')) {
+      const segs = line.slice(1, -1).trim().split('.').map(x => unq(x.trim()));
+      cur = root;
+      for (const seg of segs) {
+        if (!cur[seg] || !$isRec(cur[seg])) { const t = Object.create(null); t[$S] = false; cur[seg] = t; }
+        cur = cur[seg];
+      }
+      continue;
+    }
+    const eq = line.indexOf('=');
+    if (eq < 0) throw new Error('expected = on line ' + (li + 1));
+    const k = unq(line.slice(0, eq).trim());
+    cur[k] = parseVal(line.slice(eq + 1));
+  }
+  return root;
+}
+function $tomlKey(k) { return /^[A-Za-z0-9_-]+$/.test(k) ? k : $jsonEsc(k); }
+function $tomlInline(v) {
+  if (typeof v === 'boolean') return v ? 'true' : 'false';
+  if (typeof v === 'bigint') return v.toString();
+  if (typeof v === 'number') return $fmtFloat(v);
+  if (typeof v === 'string') return $jsonEsc(v);
+  if ($isBytes(v)) return $jsonEsc($b64Encode(v.buf, v.off, v.len));
+  if ($isList(v)) return '[' + v.map($tomlInline).join(', ') + ']';
+  if ($isRec(v)) return '{ ' + Object.keys(v).map(k => $tomlKey(k) + ' = ' + $tomlInline(v[k])).join(', ') + ' }';
+  if ($isVar(v)) return v.hasVal ? ('{ ' + $tomlKey(v.tag) + ' = ' + $tomlInline(v.val) + ' }') : $jsonEsc(v.tag);
+  return $Q + $Q;
+}
+function $tomlTable(r, prefix, out) {
+  for (const k of Object.keys(r)) {
+    const v = r[k];
+    if (v === null || $isRec(v)) continue;
+    out.push($tomlKey(k) + ' = ' + $tomlInline(v));
+  }
+  for (const k of Object.keys(r)) {
+    const v = r[k];
+    if (!$isRec(v)) continue;
+    const hdr = prefix ? (prefix + '.' + $tomlKey(k)) : $tomlKey(k);
+    if (out.length > 0) out.push('');
+    out.push('[' + hdr + ']');
+    $tomlTable(v, hdr, out);
+  }
+}
+function $parseCsv(src) {
+  const rows = [];
+  let row = [], cell = '', inQ = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (inQ) {
+      if (c === $Q) {
+        if (src[i + 1] === $Q) { cell += $Q; i++; }
+        else inQ = false;
+      } else cell += c;
+    } else {
+      if (c === $Q) inQ = true;
+      else if (c === ',') { row.push(cell); cell = ''; }
+      else if (c === '\r') { if (src[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
+      else if (c === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
+      else cell += c;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) { row.push(cell); rows.push(row); }
+  if (rows.length === 0) return $list([]);
+  const hdr = rows[0];
+  const out = []; out[$S] = false;
+  for (let r = 1; r < rows.length; r++) {
+    if (rows[r].length === 1 && rows[r][0] === '') continue;
+    const rec = Object.create(null); rec[$S] = false;
+    for (let c = 0; c < hdr.length; c++) rec[hdr[c]] = c < rows[r].length ? rows[r][c] : '';
+    out.push(rec);
+  }
+  return out;
+}
+function $toCsv(rows) {
+  if (!$isList(rows)) return $err('csv_ser_err', 'data.to_csv expects list<record>');
+  if (rows.length === 0) return $ok('');
+  const hdr = $isRec(rows[0]) ? Object.keys(rows[0]).sort($utf8Cmp) : [];
+  const esc = (s) => (s.includes(',') || s.includes($Q) || s.includes('\n') || s.includes('\r')) ? ($Q + s.split($Q).join($Q + $Q) + $Q) : s;
+  const lines = [hdr.map(esc).join(',')];
+  for (let i = 0; i < rows.length; i++) {
+    if (!$isRec(rows[i])) return $err('csv_ser_err', 'data.to_csv row must be record');
+    lines.push(hdr.map(k => esc(rows[i][k] === undefined || rows[i][k] === null ? '' : $fmtStr(rows[i][k]))).join(','));
+  }
+  return $ok(lines.join('\n') + '\n');
+}
+const $data = {
+  from_json(text, td = null) {
+    if (typeof text !== 'string') throw new $HardErr('ARG_ERR', 'data.from_json expects text: str');
+    let parsed;
+    try { parsed = $parseJson(text); } catch (e) { return $err('json_parse_err', String(e.message || e)); }
+    if (td) {
+      const cr = $coerceVal(parsed, td, 0);
+      if (!cr.ok) return $err('schema_mismatch', cr.msg);
+      return $ok(cr.val);
+    }
+    return $ok(parsed);
+  },
+  to_json(val, pretty = false) {
+    $checkSer(val);
+    return $ok($toJsonRaw(val, !!pretty, 0));
+  },
+  from_toml(text) {
+    if (typeof text !== 'string') throw new $HardErr('ARG_ERR', 'data.from_toml expects text: str');
+    try { return $ok($parseToml(text)); } catch (e) { return $err('toml_parse_err', String(e.message || e)); }
+  },
+  to_toml(val) {
+    $checkSer(val);
+    if (!$isRec(val)) return $err('toml_ser_err', 'data.to_toml expects top-level record');
+    const out = [];
+    $tomlTable(val, '', out);
+    return $ok(out.join('\n') + (out.length ? '\n' : ''));
+  },
+  from_csv(text) {
+    if (typeof text !== 'string') throw new $HardErr('ARG_ERR', 'data.from_csv expects text: str');
+    return $ok($parseCsv(text));
+  },
+  to_csv(rows) {
+    $checkSer(rows);
+    return $toCsv(rows);
+  },
+  hash(text) {
+    if (typeof text !== 'string') throw new $HardErr('ARG_ERR', 'data.hash expects text: str');
+    const u8 = $TE.encode(text);
+    return $blake3Hex(u8, 0, u8.length);
+  }
+};")
+
+  txt.join(items: p, sep: "\n")
+}
+
+fn js_rt_txt_path_sys() -> str {
+  let mut p: list<str> = []
+  p.push(r"const $txt = {
+  contains(t, sub) { return String(t).includes(String(sub)); },
+  count(t, sub) {
+    const s = String(t), q = String(sub);
+    if (q.length === 0) return BigInt($cpLen(s) + 1);
+    let c = 0n, i = 0;
+    while ((i = s.indexOf(q, i)) !== -1) { c++; i += q.length; }
+    return c;
+  },
+  replace(t, from, to) { return String(t).split(String(from)).join(String(to)); },
+  split(t, sep) {
+    const a = String(t).split(String(sep));
+    a[$S] = false;
+    return a;
+  },
+  join(items, sep) {
+    if (!$isList(items)) throw new $HardErr('ARG_ERR', 'txt.join expects list');
+    return items.map($fmtStr).join(String(sep));
+  },
+  trim(t) { return String(t).trim(); },
+  lower(t) { return String(t).toLowerCase(); },
+  upper(t) { return String(t).toUpperCase(); },
+  lines(t) {
+    const s = String(t);
+    if (s.length === 0) return $list([]);
+    const a = s.replace(/\r\n/g, '\n').split('\n');
+    if (a.length > 0 && a[a.length - 1] === '') a.pop();
+    a[$S] = false;
+    return a;
+  },
+  words(t) {
+    const s = String(t).trim();
+    if (!s) return $list([]);
+    const a = s.split(/\s+/);
+    a[$S] = false;
+    return a;
+  },
+  starts_with(t, pfx) { return String(t).startsWith(String(pfx)); },
+  ends_with(t, sfx) { return String(t).endsWith(String(sfx)); },
+  regex_find(t, pat) {
+    try {
+      const re = new RegExp(String(pat), 'g');
+      const out = []; out[$S] = false;
+      let m;
+      while ((m = re.exec(String(t))) !== null) {
+        out.push(m[0]);
+        if (m[0].length === 0) re.lastIndex++;
+      }
+      return $ok(out);
+    } catch (e) { return $err('regex_err', String(e.message || e)); }
+  },
+  regex_replace(t, pat, to) {
+    try {
+      const re = new RegExp(String(pat), 'g');
+      return $ok(String(t).replace(re, String(to)));
+    } catch (e) { return $err('regex_err', String(e.message || e)); }
+  },
+  chars(t) {
+    const a = $cpChars(String(t));
+    a[$S] = false;
+    return a;
+  },
+  slice(t, startV, endV = null) { return $slice(String(t), startV, endV); },
+  index_of(t, sub) {
+    const s = String(t), q = String(sub);
+    const idx = s.indexOf(q);
+    if (idx < 0) return -1n;
+    if ($isAscii(s)) return BigInt(idx);
+    return BigInt($cpLen(s.slice(0, idx)));
+  },
+  char_code(ch) {
+    const s = String(ch);
+    if (s.length === 0) return -1n;
+    return BigInt(s.codePointAt(0));
+  },
+  from_char_code(code) {
+    if (typeof code !== 'bigint') throw new $HardErr('ARG_ERR', 'txt.from_char_code expects int');
+    if (code < 0n || code > 0x10FFFFn || (code >= 0xD800n && code <= 0xDFFFn)) return '';
+    return String.fromCodePoint(Number(code));
+  }
+};
+const $path = {
+  _norm(p) { return String(p).replace(/\\/g, '/'); },
+  join(base, child) {
+    const b = $path._norm(base), c = $path._norm(child);
+    if (!b) return c;
+    if (!c) return b;
+    if (c.startsWith('/') || /^[A-Za-z]:\//.test(c)) return c;
+    return (b.endsWith('/') ? b : b + '/') + c;
+  },
+  dir(p) {
+    let s = $path._norm(p);
+    while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+    const idx = s.lastIndexOf('/');
+    if (idx < 0) return '';
+    if (idx === 0) return '/';
+    return s.slice(0, idx);
+  },
+  name(p) {
+    let s = $path._norm(p);
+    while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+    const idx = s.lastIndexOf('/');
+    return idx < 0 ? s : s.slice(idx + 1);
+  },
+  stem(p) {
+    const nm = $path.name(p);
+    const dot = nm.lastIndexOf('.');
+    return dot <= 0 ? nm : nm.slice(0, dot);
+  },
+  ext(p) {
+    const nm = $path.name(p);
+    const dot = nm.lastIndexOf('.');
+    return dot <= 0 ? '' : nm.slice(dot + 1);
+  }
+};")
+
+  p.push(r"function $getNodeMod(name) {
+  try {
+    if (typeof process !== 'undefined' && process && typeof process.getBuiltinModule === 'function') {
+      return process.getBuiltinModule(name) || null;
+    }
+  } catch (_) {}
+  return null;
+}
+const $time = {
+  now() { return new Date().toISOString(); },
+  unix_ms() { return BigInt(Date.now()); }
+};
+const $env = {
+  os() {
+    if (typeof process !== 'undefined' && process && process.platform) {
+      if (process.platform === 'win32') return 'windows';
+      if (process.platform === 'darwin') return 'macos';
+      return process.platform;
+    }
+    return 'browser';
+  },
+  get(name) {
+    if (typeof process !== 'undefined' && process && process.env) {
+      const v = process.env[String(name)];
+      return v === undefined ? null : v;
+    }
+    return null;
+  },
+  cwd() {
+    if (typeof process !== 'undefined' && process && typeof process.cwd === 'function') {
+      return $path._norm(process.cwd());
+    }
+    return '/';
+  }
+};
+const $fs = {
+  _mod() { return $getNodeMod('node:fs'); },
+  read(p) {
+    const m = $fs._mod();
+    if (!m) throw new $HardErr('CAP001', 'fs.read unavailable in browser environment');
+    try { $recordOp('fs'); return $ok(m.readFileSync(String(p), 'utf8')); }
+    catch (e) { return $err('fs_read_err', String(e.message || e)); }
+  },
+  read_bytes(p) {
+    const m = $fs._mod();
+    if (!m) throw new $HardErr('CAP001', 'fs.read_bytes unavailable in browser environment');
+    try {
+      $recordOp('fs');
+      const buf = m.readFileSync(String(p));
+      const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
+      return $ok({ [$T]: 'bytes', buf: u8, off: 0, len: u8.length, [$S]: false });
+    } catch (e) { return $err('fs_read_err', String(e.message || e)); }
+  },
+  exists(p) {
+    const m = $fs._mod();
+    if (!m) return false;
+    try { return m.existsSync(String(p)); } catch (_) { return false; }
+  },
+  stat(p) {
+    const m = $fs._mod();
+    if (!m) throw new $HardErr('CAP001', 'fs.stat unavailable in browser environment');
+    try {
+      if (!m.existsSync(String(p))) return $ok($rec([['exists', false], ['is_dir', false], ['size', 0n]]));
+      const st = m.statSync(String(p));
+      return $ok($rec([['exists', true], ['is_dir', st.isDirectory()], ['size', BigInt(st.size)]]));
+    } catch (e) { return $err('fs_stat_err', String(e.message || e)); }
+  },
+  write(p, text) {
+    const m = $fs._mod();
+    if (!m) throw new $HardErr('CAP001', 'fs.write unavailable in browser environment');
+    try {
+      $recordOp('fs');
+      const u8 = $TE.encode(String(text));
+      m.writeFileSync(String(p), u8);
+      return $ok($rec([['path', String(p)], ['bytes', BigInt(u8.length)]]));
+    } catch (e) { return $err('fs_write_err', String(e.message || e)); }
+  },
+  write_bytes(p, data) {
+    const m = $fs._mod();
+    if (!m) throw new $HardErr('CAP001', 'fs.write_bytes unavailable in browser environment');
+    if (!$isBytes(data)) throw new $HardErr('ARG_ERR', 'fs.write_bytes expects data: bytes');
+    try {
+      $recordOp('fs');
+      m.writeFileSync(String(p), data.buf.subarray(data.off, data.off + data.len));
+      return $ok($rec([['path', String(p)], ['bytes', BigInt(data.len)]]));
+    } catch (e) { return $err('fs_write_err', String(e.message || e)); }
+  },
+  append(p, text) {
+    const m = $fs._mod();
+    if (!m) throw new $HardErr('CAP001', 'fs.append unavailable in browser environment');
+    try {
+      $recordOp('fs');
+      const u8 = $TE.encode(String(text));
+      m.appendFileSync(String(p), u8);
+      return $ok($rec([['path', String(p)], ['bytes', BigInt(u8.length)]]));
+    } catch (e) { return $err('fs_write_err', String(e.message || e)); }
+  },
+  mkdir(p) {
+    const m = $fs._mod();
+    if (!m) throw new $HardErr('CAP001', 'fs.mkdir unavailable in browser environment');
+    try { $recordOp('fs'); m.mkdirSync(String(p), { recursive: true }); return $ok(true); }
+    catch (e) { return $err('fs_mkdir_err', String(e.message || e)); }
+  },
+  move(from, to) {
+    const m = $fs._mod();
+    if (!m) throw new $HardErr('CAP001', 'fs.move unavailable in browser environment');
+    try { $recordOp('fs'); m.renameSync(String(from), String(to)); return $ok(true); }
+    catch (e) { return $err('fs_move_err', String(e.message || e)); }
+  },
+  del(p) {
+    const m = $fs._mod();
+    if (!m) throw new $HardErr('CAP001', 'fs.del unavailable in browser environment');
+    try { $recordOp('fs'); m.rmSync(String(p), { recursive: true, force: true }); return $ok(true); }
+    catch (e) { return $err('fs_del_err', String(e.message || e)); }
+  },
+  find(dir, glob, excludeDirs = null) {
+    const m = $fs._mod();
+    if (!m) throw new $HardErr('CAP001', 'fs.find unavailable in browser environment');
+    const ex = new Set($isList(excludeDirs) ? excludeDirs.map(String) : []);
+    const re = new RegExp('^' + String(glob).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+    const out = []; out[$S] = false;
+    const walk = (d) => {
+      for (const ent of m.readdirSync(d, { withFileTypes: true })) {
+        const full = $path.join(d, ent.name);
+        if (ent.isDirectory()) { if (!ex.has(ent.name)) walk(full); }
+        else if (re.test(ent.name)) out.push(full);
+      }
+    };
+    try { $recordOp('fs'); walk($path._norm(dir)); out.sort($utf8Cmp); return $ok(out); }
+    catch (e) { return $err('fs_find_err', String(e.message || e)); }
+  }
+};
+const $exec = {
+  run(bin, args, cwd = null, timeoutMs = null, envRec = null) {
+    const cp = $getNodeMod('node:child_process');
+    if (!cp) throw new $HardErr('CAP001', 'exec.run unavailable in browser environment');
+    try {
+      $recordOp('exec');
+      const opts = { encoding: 'utf8' };
+      if (cwd !== null && cwd !== undefined) opts.cwd = String(cwd);
+      if (typeof timeoutMs === 'bigint') opts.timeout = Number(timeoutMs);
+      if ($isRec(envRec)) {
+        opts.env = Object.assign({}, process.env);
+        for (const k of Object.keys(envRec)) opts.env[k] = $fmtStr(envRec[k]);
+      }
+      const r = cp.spawnSync(String(bin), ($isList(args) ? args.map($fmtStr) : []), opts);
+      if (r.error) return $err('exec_err', String(r.error.message || r.error));
+      return $ok($rec([['code', BigInt(r.status ?? -1)], ['stdout', r.stdout || ''], ['stderr', r.stderr || '']]));
+    } catch (e) { return $err('exec_err', String(e.message || e)); }
+  }
+};")
+
+  txt.join(items: p, sep: "\n")
+}
+
+fn js_rt_builtins() -> str {
+  let mut p: list<str> = []
+  p.push(r"function $callHof(cb, args) {
+  if (!$isClosure(cb) && !$isCont(cb) && typeof cb !== 'function') {
+    throw new $HardErr('CAL002', 'HOF callback is not callable');
+  }
+  $hofDepth++;
+  try {
+    let r = $isClosure(cb) ? cb.fn(...args) : ($isCont(cb) ? cb.invoke(args.length, args.length > 0 ? args[0] : null) : cb(...args));
+    if ($isGen(r)) {
+      const s = r.next();
+      if (!s.done) {
+        try { r.return(); } catch (_) {}
+        const ef = s.value;
+        if (ef && ef.$eff && !$hasOuterHandler(ef.key)) {
+          throw new $HardErr('EFF001', 'unhandled effect ' + (ef.op || 'operation'));
+        }
+        throw new $HardErr('EFF003', 'cannot suspend effect across builtin HOF callback');
+      }
+      r = s.value;
+    }
+    return r;
+  } finally {
+    $hofDepth--;
+  }
+}
+const $bi = {
+  ok(v) { return $ok(v); },
+  str(v) { return $fmtStr(v); },
+  int(v) {
+    if (typeof v === 'bigint') return $ok(v);
+    if (typeof v === 'number') {
+      if (!Number.isFinite(v)) return $err('parse_int_err', 'cannot convert non-finite float to int');
+      const t = Math.trunc(v);
+      if (t < -9223372036854775808 || t >= 9223372036854775808) return $err('parse_int_err', 'float out of i64 range');
+      return $ok(BigInt(t));
+    }
+    if (typeof v === 'boolean') return $ok(v ? 1n : 0n);
+    if (typeof v === 'string') {
+      const s = v.trim();
+      if (/^[+-]?[0-9]+$/.test(s)) {
+        const bi = BigInt(s);
+        if (bi >= $I64_MIN && bi <= $I64_MAX) return $ok(bi);
+        return $err('parse_int_err', 'integer out of i64 range');
+      }
+      return $err('parse_int_err', 'cannot parse int from \'' + v + '\'');
+    }
+    return $err('parse_int_err', 'cannot convert value to int');
+  },
+  float(v) {
+    if (typeof v === 'number') return $ok(v);
+    if (typeof v === 'bigint') return $ok(Number(v));
+    if (typeof v === 'string') {
+      const s = v.trim();
+      if (s.length > 0 && !/^0[xX]/.test(s)) {
+        const f = Number(s);
+        if (Number.isFinite(f)) return $ok(f);
+      }
+      return $err('parse_float_err', 'cannot parse float from \'' + v + '\'');
+    }
+    return $err('parse_float_err', 'cannot convert value to float');
+  },
+  keys(r) {
+    if (!$isRec(r)) throw new $HardErr('TYP002', 'keys expects record/map');
+    const a = Object.keys(r);
+    a[$S] = false;
+    return a;
+  },
+  values(r) {
+    if (!$isRec(r)) throw new $HardErr('TYP002', 'values expects record/map');
+    const ks = Object.keys(r);
+    const a = new Array(ks.length);
+    for (let i = 0; i < ks.length; i++) a[i] = $share(r[ks[i]]);
+    a[$S] = false;
+    return a;
+  },
+  entries(r) {
+    if (!$isRec(r)) throw new $HardErr('TYP002', 'entries expects record/map');
+    const ks = Object.keys(r);
+    const a = new Array(ks.length);
+    for (let i = 0; i < ks.length; i++) a[i] = $rec([['key', ks[i]], ['value', r[ks[i]]]]);
+    a[$S] = false;
+    return a;
+  },
+  reverse(xs) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'reverse expects list');
+    const out = new Array(xs.length);
+    for (let i = 0; i < xs.length; i++) out[i] = $share(xs[xs.length - 1 - i]);
+    out[$S] = false;
+    return out;
+  },
+  unique(xs) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'unique expects list');
+    const out = []; out[$S] = false;
+    for (let i = 0; i < xs.length; i++) {
+      let dup = false;
+      for (let j = 0; j < out.length; j++) if ($eq(out[j], xs[i])) { dup = true; break; }
+      if (!dup) out.push($share(xs[i]));
+    }
+    return out;
+  },
+  take(xs, n) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'take expects list');
+    if (typeof n !== 'bigint') throw new $HardErr('TYP002', 'take n must be int');
+    const k = n <= 0n ? 0 : (n >= BigInt(xs.length) ? xs.length : Number(n));
+    return $slice(xs, 0n, BigInt(k));
+  },
+  skip(xs, n) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'skip expects list');
+    if (typeof n !== 'bigint') throw new $HardErr('TYP002', 'skip n must be int');
+    const k = n <= 0n ? 0 : (n >= BigInt(xs.length) ? xs.length : Number(n));
+    return $slice(xs, BigInt(k), BigInt(xs.length));
+  },
+  slice(xs, startV, endV = null) { return $slice(xs, startV, endV); },
+  map(xs, cb) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'map expects list');
+    const hasTry = $isClosure(cb) && cb.hasTry;
+    const out = new Array(xs.length);
+    try {
+      for (let i = 0; i < xs.length; i++) {
+        $step();
+        const r = $callHof(cb, [xs[i]]);
+        if (hasTry && $isErr(r)) return r;
+        out[i] = $share(hasTry ? $unwrapOk(r) : r);
+      }
+    } catch (e) { if (e instanceof $PropErr) return e.val; throw e; }
+    out[$S] = false;
+    return hasTry ? $ok(out) : out;
+  },
+  par_map(xs, cb) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'par_map expects list');
+    $checkBoundary(xs);
+    if ($isClosure(cb)) {
+      for (let i = 0; i < cb.caps.length; i++) $checkBoundary(cb.caps[i]);
+    }
+    return $bi.map(xs, cb);
+  },
+  flat_map(xs, cb) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'flat_map expects list');
+    const hasTry = $isClosure(cb) && cb.hasTry;
+    const out = []; out[$S] = false;
+    try {
+      for (let i = 0; i < xs.length; i++) {
+        $step();
+        let r = $callHof(cb, [xs[i]]);
+        if (hasTry && $isErr(r)) return r;
+        if (hasTry) r = $unwrapOk(r);
+        if (!$isList(r)) throw new $HardErr('TYP002', 'flat_map callback must return list');
+        for (let j = 0; j < r.length; j++) out.push($share(r[j]));
+      }
+    } catch (e) { if (e instanceof $PropErr) return e.val; throw e; }
+    return hasTry ? $ok(out) : out;
+  },
+  filter_map(xs, cb) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'filter_map expects list');
+    const hasTry = $isClosure(cb) && cb.hasTry;
+    const out = []; out[$S] = false;
+    try {
+      for (let i = 0; i < xs.length; i++) {
+        $step();
+        let r = $callHof(cb, [xs[i]]);
+        if (hasTry && $isErr(r)) return r;
+        if (hasTry) r = $unwrapOk(r);
+        if (r !== null && r !== undefined) out.push($share(r));
+      }
+    } catch (e) { if (e instanceof $PropErr) return e.val; throw e; }
+    return hasTry ? $ok(out) : out;
+  },
+  filter(xs, cb) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'filter expects list');
+    const hasTry = $isClosure(cb) && cb.hasTry;
+    const out = []; out[$S] = false;
+    try {
+      for (let i = 0; i < xs.length; i++) {
+        $step();
+        let r = $callHof(cb, [xs[i]]);
+        if (hasTry && $isErr(r)) return r;
+        if (hasTry) r = $unwrapOk(r);
+        if ($expectBool(r, 'filter predicate requires bool')) out.push($share(xs[i]));
+      }
+    } catch (e) { if (e instanceof $PropErr) return e.val; throw e; }
+    return hasTry ? $ok(out) : out;
+  },
+  fold(xs, init, cb) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'fold expects list');
+    const hasTry = $isClosure(cb) && cb.hasTry;
+    let acc = $share(init);
+    try {
+      for (let i = 0; i < xs.length; i++) {
+        $step();
+        let r = $callHof(cb, [acc, xs[i]]);
+        if (hasTry && $isErr(r)) return r;
+        acc = $share(hasTry ? $unwrapOk(r) : r);
+      }
+    } catch (e) { if (e instanceof $PropErr) return e.val; throw e; }
+    return hasTry ? $ok(acc) : acc;
+  },
+  any(xs, cb) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'any expects list');
+    const hasTry = $isClosure(cb) && cb.hasTry;
+    try {
+      for (let i = 0; i < xs.length; i++) {
+        $step();
+        let r = $callHof(cb, [xs[i]]);
+        if (hasTry && $isErr(r)) return r;
+        if (hasTry) r = $unwrapOk(r);
+        if ($expectBool(r, 'any predicate requires bool')) return hasTry ? $ok(true) : true;
+      }
+    } catch (e) { if (e instanceof $PropErr) return e.val; throw e; }
+    return hasTry ? $ok(false) : false;
+  },
+  all(xs, cb) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'all expects list');
+    const hasTry = $isClosure(cb) && cb.hasTry;
+    try {
+      for (let i = 0; i < xs.length; i++) {
+        $step();
+        let r = $callHof(cb, [xs[i]]);
+        if (hasTry && $isErr(r)) return r;
+        if (hasTry) r = $unwrapOk(r);
+        if (!$expectBool(r, 'all predicate requires bool')) return hasTry ? $ok(false) : false;
+      }
+    } catch (e) { if (e instanceof $PropErr) return e.val; throw e; }
+    return hasTry ? $ok(true) : true;
+  },
+  find(xs, cb) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'find expects list');
+    const hasTry = $isClosure(cb) && cb.hasTry;
+    try {
+      for (let i = 0; i < xs.length; i++) {
+        $step();
+        let r = $callHof(cb, [xs[i]]);
+        if (hasTry && $isErr(r)) return r;
+        if (hasTry) r = $unwrapOk(r);
+        if ($expectBool(r, 'find predicate requires bool')) return hasTry ? $ok(xs[i]) : xs[i];
+      }
+    } catch (e) { if (e instanceof $PropErr) return e.val; throw e; }
+    return hasTry ? $ok(null) : null;
+  },
+  group_by(xs, by) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'group_by expects list');
+    const hasTry = $isClosure(by) && by.hasTry;
+    const out = Object.create(null); out[$S] = false;
+    try {
+      for (let i = 0; i < xs.length; i++) {
+        $step();
+        let k = $callHof(by, [xs[i]]);
+        if (hasTry && $isErr(k)) return k;
+        if (hasTry) k = $unwrapOk(k);
+        const ks = $fmtStr(k);
+        if (!Object.prototype.hasOwnProperty.call(out, ks)) { out[ks] = []; out[ks][$S] = false; }
+        out[ks].push($share(xs[i]));
+      }
+    } catch (e) { if (e instanceof $PropErr) return e.val; throw e; }
+    return hasTry ? $ok(out) : out;
+  },
+  sort_by(xs, by, desc = false) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'sort_by expects list');
+    const isDesc = $expectBool(desc, 'sort_by desc requires bool');
+    const hasTry = $isClosure(by) && by.hasTry;
+    const pairs = new Array(xs.length);
+    try {
+      for (let i = 0; i < xs.length; i++) {
+        $step();
+        let k = $callHof(by, [xs[i]]);
+        if (hasTry && $isErr(k)) return k;
+        if (hasTry) k = $unwrapOk(k);
+        pairs[i] = [k, xs[i]];
+      }
+    } catch (e) { if (e instanceof $PropErr) return e.val; throw e; }
+    pairs.sort((a, b) => {
+      const c = $cmp(a[0], b[0]);
+      return isDesc ? -c : c;
+    });
+    const out = pairs.map(p => $share(p[1]));
+    out[$S] = false;
+    return hasTry ? $ok(out) : out;
+  },
+  sum(xs, by = null) {
+    if (!$isList(xs)) throw new $HardErr('TYP002', 'sum expects list');
+    const hasTry = by !== null && $isClosure(by) && by.hasTry;
+    let isFloat = false, accI = 0n, accF = 0.0;
+    try {
+      for (let i = 0; i < xs.length; i++) {
+        $step();
+        let v = by !== null ? $callHof(by, [xs[i]]) : xs[i];
+        if (hasTry && $isErr(v)) return v;
+        if (hasTry) v = $unwrapOk(v);
+        if (typeof v === 'bigint') {
+          if (isFloat) accF += Number(v);
+          else accI = $i64(accI + v, 'sum overflow');
+        } else if (typeof v === 'number') {
+          if (!isFloat) { accF = Number(accI); isFloat = true; }
+          accF += v;
+        } else throw new $HardErr('TYP002', 'sum expects numeric values');
+      }
+    } catch (e) { if (e instanceof $PropErr) return e.val; throw e; }
+    const res = isFloat ? accF : accI;
+    return hasTry ? $ok(res) : res;
+  }
+};")
+
+  txt.join(items: p, sep: "\n")
+}
+
+fn js_rt_effects_cli() -> str {
+  let mut p: list<str> = []
+  p.push(r"function $perform(effCanon, opName, args) {
+  return { $eff: true, key: effCanon + '::' + opName, eff: effCanon, op: opName, args };
+}
+function $hasOuterHandler(effKey) {
+  let cur = $curScope;
+  while (cur !== null) {
+    if (cur.alive && !cur.suspended && cur.clauses && Object.prototype.hasOwnProperty.call(cur.clauses, effKey)) {
+      return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+function $runIsolated(fn) {
+  const r = fn();
+  if ($isGen(r)) {
+    const s = r.next();
+    if (!s.done) {
+      try { r.return(); } catch (_) {}
+      const ef = s.value;
+      if (ef && ef.$eff && $hasOuterHandler(ef.key)) {
+        throw new $HardErr('EFF003', 'cannot suspend effect across cell/wire isolation boundary');
+      }
+      throw new $HardErr('EFF001', 'unhandled effect ' + (ef && ef.op ? ef.op : 'operation'));
+    }
+    return s.value;
+  }
+  return r;
+}
+function* $callGen(callee, args) {
+  let r;
+  if ($isClosure(callee)) r = callee.fn(...args);
+  else if ($isCont(callee)) r = callee.invoke(args.length, args.length > 0 ? args[0] : null);
+  else if (typeof callee === 'function') r = callee(...args);
+  else throw new $HardErr('CAL002', 'value is not callable');
+  if ($isGen(r)) return yield* r;
+  return r;
+}
+function $callSync(callee, args) {
+  let r;
+  if ($isClosure(callee)) r = callee.fn(...args);
+  else if ($isCont(callee)) r = callee.invoke(args.length, args.length > 0 ? args[0] : null);
+  else if (typeof callee === 'function') r = callee(...args);
+  else throw new $HardErr('CAL002', 'value is not callable');
+  if ($isGen(r)) {
+    const s = r.next();
+    if (!s.done) {
+      try { r.return(); } catch (_) {}
+      const ef = s.value;
+      if (ef && ef.$eff && $hasOuterHandler(ef.key)) {
+        if ($hofDepth > 0) throw new $HardErr('EFF003', 'cannot suspend effect across builtin HOF callback');
+        throw new $HardErr('EFF003', 'cannot suspend effect across isolation boundary');
+      }
+      throw new $HardErr('EFF001', 'unhandled effect ' + (ef && ef.op ? ef.op : 'operation'));
+    }
+    return s.value;
+  }
+  return r;
+}
+function* $handle(bodyGenFn, clauses) {
+  const parentScope = $curScope;
+  const scope = {
+    alive: true,
+    suspended: false,
+    parent: parentScope,
+    hofDepth: $hofDepth,
+    isoDepth: $isoDepth,
+    clauses
+  };
+  const gen = bodyGenFn();
+  let suspendedFrames = 0;
+  function checkScopeChain(sc) {
+    let cur = sc;
+    while (cur !== null) {
+      if (!cur.alive) throw new $HardErr('EFF003', 'cannot resume expired effect continuation after handle exited');
+      if (cur.suspended) throw new $HardErr('EFF003', 'cannot resume effect continuation while enclosing handler is suspended');
+      cur = cur.parent;
+    }
+    if (sc.hofDepth < $hofDepth) throw new $HardErr('EFF003', 'cannot resume effect continuation across builtin HOF callback');
+    if (sc.isoDepth < $isoDepth) throw new $HardErr('EFF003', 'cannot resume effect continuation across cell/wire isolation boundary');
+  }
+  function nextBody(sendVal, isStart) {
+    if ($depth + suspendedFrames > $MAX_DEPTH) {
+      throw new $HardErr('VM004', 'call depth limit exceeded (' + $MAX_DEPTH + ')');
+    }
+    const baseDepth = $depth;
+    $depth = baseDepth + suspendedFrames;
+    suspendedFrames = 0;
+    const prevScope = $curScope;
+    $curScope = scope;
+    let step;
+    try {
+      step = isStart ? gen.next() : gen.next(sendVal);
+    } finally {
+      $curScope = prevScope;
+    }
+    if (!step.done) {
+      suspendedFrames = $depth > baseDepth ? ($depth - baseDepth) : 0;
+      $depth = baseDepth;
+    }
+    return step;
+  }
+  function* driveClause(clGen) {
+    let finished = false;
+    try {
+      let cs = clGen.next();
+      while (!cs.done) {
+        const prevSusp = scope.suspended;
+        scope.suspended = true;
+        let crv;
+        try {
+          crv = yield cs.value;
+        } finally {
+          scope.suspended = prevSusp;
+        }
+        cs = clGen.next(crv);
+      }
+      finished = true;
+      return cs.value;
+    } finally {
+      if (!finished) { try { clGen.return(); } catch (_) {} }
+    }
+  }
+  function* drive(sendVal, isStart) {
+    let step = nextBody(sendVal, isStart);
+    while (!step.done) {
+      const eff = step.value;
+      if (!eff || !eff.$eff) {
+        step = nextBody(null, false);
+        continue;
+      }
+      const hFn = clauses[eff.key];
+      if (hFn) {
+        if (scope.hofDepth < $hofDepth) {
+          throw new $HardErr('EFF003', 'cannot suspend effect across builtin HOF callback');
+        }
+        if (scope.isoDepth < $isoDepth) {
+          throw new $HardErr('EFF003', 'cannot suspend effect across cell/wire isolation boundary');
+        }
+        let used = false;
+        const resumeCont = {
+          [$T]: 'cont',
+          invoke: function*(argc, arg) {
+            if (argc !== 1) throw new $HardErr('VM002', 'effect continuation expects exactly 1 argument');
+            if (used) throw new $HardErr('EFF002', 'one-shot continuation resumed more than once');
+            checkScopeChain(scope);
+            used = true;
+            return yield* drive(arg, false);
+          }
+        };
+        const clGen = $callGen(hFn, [...eff.args, resumeCont]);
+        return yield* driveClause(clGen);
+      } else {
+        const prevSusp = scope.suspended;
+        scope.suspended = true;
+        let rv;
+        try {
+          rv = yield eff;
+        } finally {
+          scope.suspended = prevSusp;
+        }
+        step = nextBody(rv, false);
+      }
+    }
+    return step.value;
+  }
+  try {
+    return yield* drive(undefined, true);
+  } finally {
+    scope.alive = false;
+    const dBefore = $depth;
+    $depth += suspendedFrames;
+    suspendedFrames = 0;
+    try { gen.return(); } catch (_) {}
+    $depth = dBefore;
+  }
+}
+function $runRoot(fn, arg) {
+  let r = fn(arg);
+  if ($isGen(r)) {
+    const s = r.next();
+    if (!s.done) {
+      try { r.return(); } catch (_) {}
+      const ef = s.value;
+      throw new $HardErr('EFF001', 'unhandled effect ' + (ef && ef.op ? ef.op : 'operation'));
+    }
+    r = s.value;
+  }
+  return r;
+}")
+
+  p.push(r"function $checkExternRet(val, retDesc, isFallible) {
+  const v = val === undefined ? null : val;
+  if (!isFallible && ($isErr(v) || $isOk(v))) {
+    throw new $HardErr('EXT004', 'non-fallible @extern returned err/ok value');
+  }
+  if (isFallible && $isErr(v)) return v;
+  let inner = v;
+  let td = retDesc;
+  if (isFallible) {
+    if ($isOk(v)) inner = v.val;
+    if (td.endsWith('!')) td = td.slice(0, -1);
+  }
+  const rtd = $resolveTd(td);
+  if ((rtd === 'int' || rtd.startsWith('int(')) && typeof inner === 'number' && Number.isInteger(inner) && Number.isSafeInteger(inner)) {
+    inner = BigInt(inner);
+  }
+  const cr = $coerceVal(inner, td, 0);
+  if (!cr.ok) throw new $HardErr('EXT004', '@extern return type mismatch: ' + cr.msg);
+  return isFallible ? $ok(cr.val) : cr.val;
+}
+function $jsToDado(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'boolean' || typeof v === 'string' || typeof v === 'bigint') return v;
+  if (typeof v === 'number') return Number.isInteger(v) && Number.isSafeInteger(v) ? BigInt(v) : v;
+  if (v instanceof Uint8Array) return { [$T]: 'bytes', buf: v.slice(), off: 0, len: v.length, [$S]: false };
+  if (typeof v === 'object' && v[$T]) return v;
+  if (Array.isArray(v)) { const a = v.map($jsToDado); a[$S] = false; return a; }
+  if (typeof v === 'object') {
+    const o = Object.create(null); o[$S] = false;
+    for (const k of Object.keys(v)) o[k] = $jsToDado(v[k]);
+    return o;
+  }
+  return null;
+}
+function $dadoToJs(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'boolean' || typeof v === 'string' || typeof v === 'number') return v;
+  if (typeof v === 'bigint') return (v >= -9007199254740991n && v <= 9007199254740991n) ? Number(v) : v;
+  if ($isBytes(v)) return v.buf.subarray(v.off, v.off + v.len).slice();
+  if ($isList(v)) return v.map($dadoToJs);
+  if ($isRec(v)) {
+    const o = {};
+    for (const k of Object.keys(v)) {
+      Object.defineProperty(o, k, { value: $dadoToJs(v[k]), enumerable: true, writable: true, configurable: true });
+    }
+    return o;
+  }
+  if ($isVar(v)) {
+    if (!v.hasVal) return v.tag;
+    const o = {};
+    Object.defineProperty(o, v.tag, { value: $dadoToJs(v.val), enumerable: true, writable: true, configurable: true });
+    return o;
+  }
+  if ($isOk(v)) return $dadoToJs(v.val);
+  return v;
+}
+export const $dado = {
+  isBytes: $isBytes,
+  bytes(u8) { const b = u8 instanceof Uint8Array ? u8.slice() : $TE.encode(String(u8)); return { [$T]: 'bytes', buf: b, off: 0, len: b.length, [$S]: false }; },
+  toUint8Array(b) { if (!$isBytes(b)) throw new $HardErr('TYP002', 'expected bytes'); return b.buf.subarray(b.off, b.off + b.len).slice(); },
+  variant: $variant,
+  ok: $ok,
+  err: $err,
+  handle: $mkHandle,
+  closeHandle: $closeHandle,
+  isHandle: $isHandle,
+  isClosed(h) { return $isHandle(h) && !!h.closed; },
+  rec(obj) { const o = Object.create(null); o[$S] = false; if (obj) for (const k of Object.keys(obj)) o[k] = $share(obj[k]); return o; },
+  list: $list,
+  toJs: $dadoToJs,
+  fromJs: $jsToDado
+};")
+
+  p.push(r"function $coerceCliStr(s, tdRaw) {
+  const td = $resolveTd(tdRaw || 'any');
+  if (td.endsWith('?')) {
+    if (s === 'none' || s === 'null') return { ok: true, val: null };
+    return $coerceCliStr(s, td.slice(0, -1));
+  }
+  if (td.startsWith('opt<') && td.endsWith('>')) {
+    if (s === 'none' || s === 'null') return { ok: true, val: null };
+    return $coerceCliStr(s, td.slice(4, -1));
+  }
+  if (td === 'int' || td.startsWith('int(')) {
+    if (!/^[+-]?[0-9]+$/.test(s)) return { ok: false, code: 'IN_ARG', msg: 'expected integer' };
+    const bi = BigInt(s);
+    if (bi < $I64_MIN || bi > $I64_MAX) return { ok: false, code: 'IN_ARG', msg: 'expected integer' };
+    const cr = $coerceVal(bi, td, 0);
+    return cr.ok ? cr : { ok: false, code: 'IN003', msg: cr.msg };
+  }
+  if (td === 'float') {
+    if (s.length === 0 || /^\s/.test(s) || /^0[xX]/.test(s)) return { ok: false, code: 'IN_ARG', msg: 'expected float' };
+    const f = Number(s);
+    if (!Number.isFinite(f)) return { ok: false, code: 'IN_ARG', msg: 'expected float' };
+    return { ok: true, val: f };
+  }
+  if (td === 'bool') {
+    if (s === 'true' || s === '1') return { ok: true, val: true };
+    if (s === 'false' || s === '0') return { ok: true, val: false };
+    return { ok: false, code: 'IN_ARG', msg: 'expected bool' };
+  }
+  if (td === 'str' || td.startsWith('str(') || td.startsWith('enum(') || td === 'path' || td === 'bytes') {
+    const cr = $coerceVal(s, td, 0);
+    return cr.ok ? cr : { ok: false, code: 'IN003', msg: cr.msg };
+  }
+  try {
+    const parsed = $parseJson(s);
+    const cr = $coerceVal(parsed, td, 0);
+    return cr.ok ? cr : { ok: false, code: 'IN003', msg: cr.msg };
+  } catch (e) {
+    if (td === 'any') return { ok: true, val: s };
+    if (td.startsWith('tagged(')) {
+      const cr = $coerceVal(s, td, 0);
+      return cr.ok ? cr : { ok: false, code: 'IN003', msg: cr.msg };
+    }
+    return { ok: false, code: 'IN_ARG', msg: String(e.message || 'expected JSON for structured input') };
+  }
+}
+function $importJsInput(v, tdRaw, depth = 0) {
+  if (depth > 64) return null;
+  const td = $resolveTd(tdRaw || 'any');
+  if (td.endsWith('!')) return $importJsInput(v, td.slice(0, -1), depth);
+  if (td.endsWith('?')) return (v === null || v === undefined) ? null : $importJsInput(v, td.slice(0, -1), depth);
+  if (td.startsWith('opt<') && td.endsWith('>')) return (v === null || v === undefined) ? null : $importJsInput(v, td.slice(4, -1), depth);
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'boolean' || typeof v === 'string' || typeof v === 'bigint') return v;
+  if (typeof v === 'number') {
+    if ((td === 'int' || td.startsWith('int(') || td === 'any' || td === '') && Number.isInteger(v) && Number.isSafeInteger(v)) {
+      return BigInt(v);
+    }
+    return v;
+  }
+  if (v instanceof Uint8Array) {
+    return { [$T]: 'bytes', buf: v.slice(), off: 0, len: v.length, [$S]: true };
+  }
+  if (typeof v === 'object' && v[$T]) return $share(v);
+  if (Array.isArray(v)) {
+    const etd = (td.startsWith('list<') && td.endsWith('>')) ? td.slice(5, -1) : 'any';
+    const out = new Array(v.length);
+    for (let i = 0; i < v.length; i++) out[i] = $importJsInput(v[i], etd, depth + 1);
+    out[$S] = true;
+    return out;
+  }
+  if (typeof v === 'object') {
+    const o = Object.create(null); o[$S] = true;
+    if (td.startsWith('map<') && td.endsWith('>')) {
+      const parts = $splitTopLevel(td.slice(4, -1), ',');
+      const vtd = parts.length >= 2 ? parts[1] : 'any';
+      for (const k of Object.keys(v)) o[k] = $importJsInput(v[k], vtd, depth + 1);
+    } else if (td.startsWith('{') && td.endsWith('}')) {
+      const ftds = Object.create(null);
+      const inner = td.slice(1, -1).trim();
+      if (inner.length > 0) {
+        for (const fl of $splitTopLevel(inner, ',')) {
+          const col = fl.indexOf(':');
+          if (col >= 0) ftds[fl.slice(0, col).trim()] = fl.slice(col + 1).trim();
+        }
+      }
+      for (const k of Object.keys(v)) o[k] = $importJsInput(v[k], ftds[k] || 'any', depth + 1);
+    } else if (td.startsWith('tagged(') && td.endsWith(')')) {
+      const defs = Object.create(null);
+      for (const a of $splitTopLevel(td.slice(7, -1), '|')) {
+        const lp = a.indexOf('(');
+        if (lp >= 0) defs[a.slice(0, lp).trim()] = a.slice(lp + 1, -1).trim();
+      }
+      for (const k of Object.keys(v)) o[k] = $importJsInput(v[k], defs[k] || 'any', depth + 1);
+    } else {
+      for (const k of Object.keys(v)) o[k] = $importJsInput(v[k], 'any', depth + 1);
+    }
+    return o;
+  }
+  return v;
+}
+function $makeRun(entryFn, spec) {
+  return function run(rawInputs = {}) {
+    $initLimits();
+    const inRec = Object.create(null); inRec[$S] = false;
+    if (rawInputs && typeof rawInputs === 'object') {
+      for (const k of Object.keys(rawInputs)) {
+        const ps = spec.params.find(p => p.name === k);
+        inRec[k] = $importJsInput(rawInputs[k], ps ? ps.td : 'any', 0);
+      }
+    }
+    for (const p of spec.params) {
+      if (p.required && !Object.prototype.hasOwnProperty.call(inRec, p.name)) {
+        return { ok: false, code: 'IN002', cell: spec.tool, line: 0, msg: 'missing required input \'' + p.name + '\'', locals: {}, committed_ops: 0 };
+      }
+    }
+    try {
+      const res = $runRoot(entryFn, inRec);
+      if ($isErr(res)) {
+        const out = { ok: false, code: res.code, cell: spec.tool, line: 0, msg: res.msg, locals: {}, committed_ops: $committedOps };
+        if (res.detail !== null) out.detail = $dadoToJs(res.detail);
+        return out;
+      }
+      const val = $unwrapOk(res);
+      const out = { ok: true, mode: 'run', out: $dadoToJs(val), _raw: val };
+      if ($committedOps > 0) out.ops = Object.assign({}, $opsCounts);
+      return out;
+    } catch (e) {
+      if (e instanceof $HardErr) {
+        const out = { ok: false, code: e.code, cell: spec.tool, line: 0, msg: e.msg, locals: {}, committed_ops: $committedOps };
+        if (e.detail !== null) out.detail = $dadoToJs(e.detail);
+        return out;
+      }
+      return { ok: false, code: 'VM_ERR', cell: spec.tool, line: 0, msg: String(e && e.message ? e.message : e), locals: {}, committed_ops: $committedOps };
+    }
+  };
+}
+function $emitJsonLine(s, hasMax, maxChars) {
+  let line = s;
+  if (hasMax && line.length > maxChars) {
+    line = '{\x22ok\x22:true,\x22truncated\x22:true,\x22max_chars\x22:' + maxChars + ',\x22total_chars\x22:' + line.length + ',\x22preview\x22:' + $jsonEsc(line.slice(0, maxChars)) + '}';
+  }
+  if (typeof process !== 'undefined' && process && process.stdout) process.stdout.write(line + '\n');
+  else console.log(line);
+}
+function $runCli(entryFn, spec, argv) {
+  $initLimits();
+  let flagSchema = false, hasMax = false, maxChars = 0, passthrough = false;
+  const inputs = Object.create(null); inputs[$S] = false;
+  const emitInArg = (msg) => {
+    $emitJsonLine('{\x22ok\x22:false,\x22code\x22:\x22IN_ARG\x22,\x22msg\x22:' + $jsonEsc(msg) + ',\x22schema\x22:' + spec.schemaJson + '}', false, 0);
+  };
+  let i = 0;
+  while (i < argv.length) {
+    const a = argv[i];
+    if (!passthrough) {
+      if (a === '--') { passthrough = true; i++; continue; }
+      if (a === '--schema' || a === '--help' || a === '-h') { flagSchema = true; i++; continue; }
+      if (a.startsWith('--max-chars=')) {
+        const mv = a.slice(12);
+        if (!/^[1-9][0-9]*$/.test(mv)) { $emitJsonLine('{\x22ok\x22:false,\x22code\x22:\x22CLI_ARG\x22,\x22msg\x22:\x22invalid \'--max-chars\' value\x22}', false, 0); return 2; }
+        hasMax = true; maxChars = Number(mv); i++; continue;
+      }
+      if (a === '--max-chars') {
+        if (i + 1 >= argv.length) { $emitJsonLine('{\x22ok\x22:false,\x22code\x22:\x22CLI_ARG\x22,\x22msg\x22:\x22missing value for \'--max-chars\'\x22}', false, 0); return 2; }
+        const mv = argv[++i];
+        if (!/^[1-9][0-9]*$/.test(mv)) { $emitJsonLine('{\x22ok\x22:false,\x22code\x22:\x22CLI_ARG\x22,\x22msg\x22:\x22invalid \'--max-chars\' value\x22}', false, 0); return 2; }
+        hasMax = true; maxChars = Number(mv); i++; continue;
+      }
+    }
+    if (!a.startsWith('--')) { emitInArg('unexpected positional argument \'' + a + '\'; use --name value'); return 2; }
+    const body = a.slice(2);
+    const eq = body.indexOf('=');
+    let ps = null, rawVal = null;
+    if (eq >= 0) {
+      const nm = body.slice(0, eq);
+      ps = spec.params.find(p => p.name === nm) || null;
+      rawVal = body.slice(eq + 1);
+    } else {
+      if (body.startsWith('no-')) {
+        const bp = spec.params.find(p => p.name === body.slice(3) && p.isBool);
+        if (bp) { inputs[bp.name] = false; i++; continue; }
+      }
+      ps = spec.params.find(p => p.name === body) || null;
+      if (ps && ps.isBool && (i + 1 >= argv.length || argv[i + 1].startsWith('--'))) {
+        inputs[ps.name] = true; i++; continue;
+      }
+      if (!ps) { emitInArg('unknown input flag \'--' + body + '\''); return 2; }
+      if (i + 1 >= argv.length) { emitInArg('missing value for \'--' + body + '\''); return 2; }
+      rawVal = argv[++i];
+    }
+    if (!ps) { emitInArg('unknown input flag \'' + a + '\''); return 2; }
+    let resolved = rawVal;
+    if (!ps.isPath && rawVal.startsWith('@')) {
+      const fsMod = $getNodeMod('node:fs');
+      if (!fsMod) { emitInArg('cannot read @file/@- without fs'); return 2; }
+      try { resolved = rawVal === '@-' ? fsMod.readFileSync(0, 'utf8') : fsMod.readFileSync(rawVal.slice(1), 'utf8'); }
+      catch (e) { emitInArg(String(e.message || e)); return 2; }
+    }
+    const cr = $coerceCliStr(resolved, ps.td);
+    if (!cr.ok) {
+      if (cr.code === 'IN_ARG') { emitInArg(cr.msg); return 2; }
+      $emitJsonLine('{\x22ok\x22:false,\x22code\x22:' + $jsonEsc(cr.code) + ',\x22cell\x22:' + $jsonEsc(spec.tool) + ',\x22line\x22:0,\x22msg\x22:' + $jsonEsc(cr.msg) + ',\x22locals\x22:{},\x22committed_ops\x22:0}', hasMax, maxChars);
+      return 1;
+    }
+    inputs[ps.name] = cr.val;
+    i++;
+  }
+  if (flagSchema) { $emitJsonLine(spec.schemaJson, hasMax, maxChars); return 0; }
+  for (const p of spec.params) {
+    if (p.required && !Object.prototype.hasOwnProperty.call(inputs, p.name)) {
+      $emitJsonLine('{\x22ok\x22:false,\x22code\x22:\x22IN002\x22,\x22cell\x22:' + $jsonEsc(spec.tool) + ',\x22line\x22:0,\x22msg\x22:' + $jsonEsc('missing required input \'' + p.name + '\'') + ',\x22locals\x22:{},\x22committed_ops\x22:0}', hasMax, maxChars);
+      return 1;
+    }
+  }
+  try {
+    const res = $runRoot(entryFn, inputs);
+    if ($isErr(res)) {
+      let s = '{\x22ok\x22:false,\x22code\x22:' + $jsonEsc(res.code) + ',\x22cell\x22:' + $jsonEsc(spec.tool) + ',\x22line\x22:0,\x22msg\x22:' + $jsonEsc(res.msg);
+      if (res.detail !== null) s += ',\x22detail\x22:' + $toJsonRaw(res.detail, false, 0);
+      s += ',\x22locals\x22:{},\x22committed_ops\x22:' + $committedOps + '}';
+      $emitJsonLine(s, hasMax, maxChars);
+      return 1;
+    }
+    const val = $unwrapOk(res);
+    let s = '{\x22ok\x22:true,\x22mode\x22:\x22run\x22,\x22out\x22:' + $toJsonRaw(val, false, 0);
+    if ($committedOps > 0) {
+      const ks = Object.keys($opsCounts).sort($utf8Cmp);
+      s += ',\x22ops\x22:{' + ks.map(k => $jsonEsc(k) + ':' + $opsCounts[k]).join(',') + '}';
+    }
+    s += '}';
+    $emitJsonLine(s, hasMax, maxChars);
+    return 0;
+  } catch (e) {
+    const code = e instanceof $HardErr ? e.code : 'VM_ERR';
+    const msg = e instanceof $HardErr ? e.msg : String(e && e.message ? e.message : e);
+    let s = '{\x22ok\x22:false,\x22code\x22:' + $jsonEsc(code) + ',\x22cell\x22:' + $jsonEsc(spec.tool) + ',\x22line\x22:0,\x22msg\x22:' + $jsonEsc(msg);
+    if (e instanceof $HardErr && e.detail !== null) s += ',\x22detail\x22:' + $toJsonRaw(e.detail, false, 0);
+    s += ',\x22locals\x22:{},\x22committed_ops\x22:' + $committedOps + '}';
+    $emitJsonLine(s, hasMax, maxChars);
+    return 1;
+  }
+}
+function $isMainModule(meta) {
+  if (typeof Bun !== 'undefined' && meta && typeof meta.main === 'boolean') return meta.main;
+  if (typeof process !== 'undefined' && process && Array.isArray(process.argv) && process.argv.length >= 2 && meta && meta.url) {
+    try {
+      const u = meta.url.replace(/^file:\/\/\/?/, '');
+      const a = String(process.argv[1]).replace(/\\/g, '/').replace(/^\/+/, '');
+      const n = decodeURIComponent(u).replace(/^\/+/, '');
+      return n.toLowerCase() === a.toLowerCase();
+    } catch (_) {}
+  }
+  return false;
+}")
+
+  txt.join(items: p, sep: "\n")
+}
+
+fn js_runtime_source() -> str {
+  txt.join(items: [
+    js_rt_core(),
+    js_rt_bytes_blake3(),
+    js_rt_data_types(),
+    js_rt_txt_path_sys(),
+    js_rt_builtins(),
+    js_rt_effects_cli()
+  ], sep: "\n\n")
+}

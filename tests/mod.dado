@@ -1,5 +1,5 @@
 // Official Pure-Dado Comprehensive Regression Test Suite (Zero-Rust)
-// Covers all 9 thematic suites:
+// Covers all 10 thematic suites:
 //   1. core_lang
 //   2. ide_and_pkg
 //   3. bytes_bitwise
@@ -9,6 +9,7 @@
 //   7. native_aot
 //   8. manifest_and_cli_units
 //   9. concurrency
+//  10. js_backend
 
 use "./cases_core.dado" {
   src_core_syntax_cow_adt, src_core_autofix, src_core_mat002, src_core_hard_faults,
@@ -16,7 +17,7 @@ use "./cases_core.dado" {
   src_ide_helper, src_ide_main, src_pkg_mod, src_pkg_consumer, src_pkg_escape_consumer,
   src_sidecar_dummy_c, src_sidecar_demo_dado, src_sidecar_iso004_dado,
   src_bundle_demo, cases_manifest_strip_verbatim, cases_manifest_strip_base,
-  cases_builder_sha256, cases_http_validate_url, cases_http_validate_header
+  cases_builder_sha256
 }
 use "./cases_features.dado" {
   src_bytes_bitwise_parity, src_bytes_errors,
@@ -29,7 +30,11 @@ use "./cases_features.dado" {
   src_concurrency_wire_auto_dag, src_concurrency_wire_write_barrier,
   src_concurrency_p0_utf8_aba, src_concurrency_p0_shared_closure_iso004,
   src_concurrency_p0_wire_closure_rec, src_concurrency_p0_wire_soft_vs_hard,
-  src_concurrency_p0_par_map_handle_eff001
+  src_concurrency_p0_par_map_handle_eff001,
+  src_js_three_engine_parity, src_js_p0_cow_hof_extern, src_js_p0_dangling_owner,
+  src_js_p0_cell_isolation_barrier, src_js_p0_reserved_extern,
+  src_js_sec_bridge_mjs, src_js_sec_toml, src_js_sec_main,
+  src_js_esm_nested_in, src_js_bld005_c_abi
 }
 use "./cases_security.dado" {
   src_aot_nanbox_and_leak, src_aot_pch_smoke
@@ -1243,7 +1248,7 @@ cell run_tests {
     }
 
     // =========================================================================
-    // Suite 6: effects + @http unit tests (Dual Engine: interp vs --native)
+    // Suite 6: effects (Dual Engine: interp vs --native)
     // =========================================================================
     if should_run_suite(req: suite, name: "effects") {
       let s_name = "effects"
@@ -1391,40 +1396,6 @@ cell run_tests {
                       }
                     }
                   }
-                }
-              }
-            }
-          }
-        }
-        if fail_msg == "" {
-          sp = sp + 1
-        } else {
-          sf = sf + 1
-          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
-        }
-      }
-
-      // 6.4 @http pure function unit tests via dado test --fn --cases
-      {
-        let c_name = "http_pure_fn_unit_tests"
-        let mut fail_msg = ""
-        if !fs.exists("packages/http/mod.dado") {
-          fail_msg = "missing packages/http/mod.dado"
-        } else {
-          let p_c1 = path.join(base: d6, child: "http_url_cases.json")
-          let p_c2 = path.join(base: d6, child: "http_hdr_cases.json")
-          let j1 = data.to_json(value: cases_http_validate_url()) !? "[]"
-          let j2 = data.to_json(value: cases_http_validate_header()) !? "[]"
-          let _ = fs.write(path: p_c1, text: j1)
-          let _ = fs.write(path: p_c2, text: j2)
-          for pair in [{ fn_n: "validate_http_url", cf: str(p_c1) }, { fn_n: "validate_header_pair", cf: str(p_c2) }] {
-            if fail_msg != "" { break }
-            match exec.run(bin: dado, args: ["test", "packages/http/mod.dado", "--fn", str(pair.fn_n), "--cases", str(pair.cf)], timeout_ms: 15000) {
-              err(e) => { fail_msg = f"{pair.fn_n} exec: {e.detail}" },
-              ok(ex) => {
-                let j = parse_json_obj(ex.stdout)
-                if (ex.code != 0) || ((j == none) || (j["ok"] != true)) {
-                  fail_msg = f"@http {pair.fn_n} failed: {clip(s: ex.stdout, max_len: 200)}"
                 }
               }
             }
@@ -2398,6 +2369,431 @@ cell run_tests {
               let ec = err_code_of(parse_json_obj(ex.stdout))
               if (ex.code == 0) || (ec != "EFF001") {
                 fail_msg = f"native DADO_THREADS=1 expected EFF001, got exit={ex.code} code={ec} out={clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      total_passed = total_passed + sp
+      total_failed = total_failed + sf
+      suites_out.push({ name: s_name, passed: sp, failed: sf, total: sp + sf, elapsed_ms: time.unix_ms() - ts0 })
+    }
+
+    // =========================================================================
+    // Suite 10: js_backend (Three-Engine Parity, P0 Audit Regressions, @async, @dom, Security)
+    // =========================================================================
+    if should_run_suite(req: suite, name: "js_backend") {
+      let s_name = "js_backend"
+      let ts0 = time.unix_ms()
+      let mut sp = 0
+      let mut sf = 0
+      let d10 = path.join(base: root_dir, child: "s10_js")
+      let _ = fs.mkdir(d10)
+
+      // 10.1 Three-engine parity (interp vs --native vs --target js + bun)
+      {
+        let c_name = "js_three_engine_parity"
+        let p_src = path.join(base: d10, child: "parity.dado")
+        let p_bin = exe_file(base: str(path.join(base: d10, child: "parity_nat")), is_win: is_win)
+        let p_mjs = path.join(base: d10, child: "parity.mjs")
+        let _ = fs.write(path: p_src, text: src_js_three_engine_parity())
+        let mut fail_msg = ""
+        let mut out_interp: any = none
+        let mut out_native: any = none
+        let mut out_js: any = none
+        match exec.run(bin: dado, args: ["run", str(p_src)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"interp run: {e.detail}" },
+          ok(ex) => {
+            if ex.code != 0 { fail_msg = f"interp exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" }
+            else { out_interp = normalize_run_json(ex.stdout) }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--native", "-o", p_bin], timeout_ms: 60000) {
+            err(e) => { fail_msg = f"native build: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"native build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" } }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: p_bin, args: [], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"native run: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 { fail_msg = f"native exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" }
+              else { out_native = normalize_run_json(ex.stdout) }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--target", "js", "-o", str(p_mjs)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"js build: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"js build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" } }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: "bun", args: [str(p_mjs)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"bun run: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 { fail_msg = f"bun exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" }
+              else { out_js = normalize_run_json(ex.stdout) }
+            }
+          }
+        }
+        if fail_msg == "" {
+          if ((out_interp == none) || (out_native == none)) || (out_js == none) {
+            fail_msg = "one of the 3 engines returned invalid JSON"
+          } else if (out_interp != out_native) || (out_native != out_js) {
+            fail_msg = f"3-engine output mismatch: interp={data.to_json(value: out_interp) !? ""} vs js={data.to_json(value: out_js) !? ""}"
+          } else {
+            let ov = out_js["out"] ?? {}
+            if ((ov["own_len"] != 777) || (ov["map_len"] != 2)) || ((ov["tree_total"] != 42) || (ov["builtins_ok"] != true)) {
+              fail_msg = f"unexpected parity values: {data.to_json(value: ov) !? ""}"
+            }
+          }
+        }
+        if fail_msg == "" {
+          for fp in [{ f: "ovf", code: "OVF001" }, { f: "div", code: "DIV001" }] {
+            if fail_msg != "" { break }
+            for eng in [{ nm: "interp", bin: dado, args: ["run", str(p_src), "--fault", str(fp.f)] }, { nm: "native", bin: p_bin, args: ["--fault", str(fp.f)] }, { nm: "js", bin: "bun", args: [str(p_mjs), "--fault", str(fp.f)] }] {
+              if fail_msg != "" { break }
+              match exec.run(bin: str(eng.bin), args: eng.args, timeout_ms: 15000) {
+                err(e) => { fail_msg = f"{eng.nm} {fp.f}: {e.detail}" },
+                ok(ex) => {
+                  let ec = err_code_of(parse_json_obj(ex.stdout))
+                  if (ex.code == 0) || (ec != str(fp.code)) {
+                    fail_msg = f"{eng.nm} {fp.f} expected {fp.code}, got exit={ex.code} code={ec}"
+                  }
+                }
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 10.2 All 4 P0 audit regressions (COW ok/err/variant, HOF handle, dangling owner + cell isolation, reserved extern)
+      {
+        let c_name = "js_p0_audit_regressions"
+        let mut fail_msg = ""
+        // P0-1, P0-2, P0-4 positive (Math.floor)
+        let p_pos = path.join(base: d10, child: "p0_pos.dado")
+        let p_pos_mjs = path.join(base: d10, child: "p0_pos.mjs")
+        let _ = fs.write(path: p_pos, text: src_js_p0_cow_hof_extern())
+        match exec.run(bin: dado, args: ["build", str(p_pos), "--target", "js", "-o", str(p_pos_mjs)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"p0_pos build: {e.detail}" },
+          ok(ex) => { if ex.code != 0 { fail_msg = f"p0_pos build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" } }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: "bun", args: [str(p_pos_mjs)], timeout_ms: 15000) {
+            err(e) => { fail_msg = f"p0_pos bun: {e.detail}" },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              let o = if j != none { j["out"] ?? {} } else { {} }
+              if (ex.code != 0) || (j == none) {
+                fail_msg = f"p0_pos bun exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}"
+              } else if (((o["ok_first"] != 1) || (o["err_first"] != 10)) || ((o["var_first"] != 7) || (o["floored"] != 3))) || (o["hof_handled"] != [11, 12, 13]) {
+                fail_msg = f"p0_pos mismatch: {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        // P0-3a dangling owner in nested $handle -> EFF003
+        if fail_msg == "" {
+          let p_do = path.join(base: d10, child: "p0_dangle.dado")
+          let p_do_mjs = path.join(base: d10, child: "p0_dangle.mjs")
+          let _ = fs.write(path: p_do, text: src_js_p0_dangling_owner())
+          match exec.run(bin: dado, args: ["build", str(p_do), "--target", "js", "-o", str(p_do_mjs)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"p0_dangle build: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"p0_dangle build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" } }
+          }
+          if fail_msg == "" {
+            match exec.run(bin: "bun", args: [str(p_do_mjs)], timeout_ms: 15000) {
+              err(e) => { fail_msg = f"p0_dangle bun: {e.detail}" },
+              ok(ex) => {
+                let ec = err_code_of(parse_json_obj(ex.stdout))
+                if (ex.code == 0) || (ec != "EFF003") {
+                  fail_msg = f"p0_dangle expected EFF003, got exit={ex.code} code={ec} out={clip(s: ex.stdout, max_len: 200)}"
+                }
+              }
+            }
+          }
+        }
+        // P0-3b cell/wire effect isolation barrier -> EFF003
+        if fail_msg == "" {
+          let p_iso = path.join(base: d10, child: "p0_iso.dado")
+          let p_iso_mjs = path.join(base: d10, child: "p0_iso.mjs")
+          let _ = fs.write(path: p_iso, text: src_js_p0_cell_isolation_barrier())
+          match exec.run(bin: dado, args: ["build", str(p_iso), "--target", "js", "-o", str(p_iso_mjs)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"p0_iso build: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"p0_iso build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" } }
+          }
+          if fail_msg == "" {
+            match exec.run(bin: "bun", args: [str(p_iso_mjs)], timeout_ms: 15000) {
+              err(e) => { fail_msg = f"p0_iso bun: {e.detail}" },
+              ok(ex) => {
+                let ec = err_code_of(parse_json_obj(ex.stdout))
+                if (ex.code == 0) || (ec != "EFF003") {
+                  fail_msg = f"p0_iso expected EFF003, got exit={ex.code} code={ec} out={clip(s: ex.stdout, max_len: 200)}"
+                }
+              }
+            }
+          }
+        }
+        // P0-4 reserved ESM strict-mode root & internal $_dado_ root -> EXT003
+        if fail_msg == "" {
+          for bad_sym in ["implements", "interface", "$_dado_p0"] {
+            if fail_msg != "" { break }
+            let p_res = path.join(base: d10, child: f"p0_res_{bad_sym}.dado")
+            let _ = fs.write(path: p_res, text: src_js_p0_reserved_extern(bad_sym))
+            match exec.run(bin: dado, args: ["check", str(p_res)], timeout_ms: 15000) {
+              err(e) => { fail_msg = f"p0_res {bad_sym} check: {e.detail}" },
+              ok(ex) => {
+                let j = parse_json_obj(ex.stdout)
+                if (ex.code == 0) || !diag_has_code(obj: j, code: "EXT003") {
+                  fail_msg = f"p0_res '{bad_sym}' expected EXT003, got exit={ex.code} out={clip(s: ex.stdout, max_len: 200)}"
+                }
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 10.3 @async package JS (Bun) vs C99 Native byte-exact trace_hash & vtime_ms == 60000
+      {
+        let c_name = "js_async_parity_with_native"
+        let p_nat = exe_file(base: str(path.join(base: d10, child: "async_nat")), is_win: is_win)
+        let p_mjs = path.join(base: d10, child: "async.mjs")
+        let mut fail_msg = ""
+        let mut nat_j: any = none
+        let mut js_j: any = none
+        if !fs.exists("packages/async/mod.dado") {
+          fail_msg = "missing packages/async/mod.dado"
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", "packages/async/mod.dado", "--native", "-o", p_nat], timeout_ms: 60000) {
+            err(e) => { fail_msg = f"async native build: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"async native build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" } }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", "packages/async/mod.dado", "--target", "js", "-o", str(p_mjs)], timeout_ms: 25000) {
+            err(e) => { fail_msg = f"async js build: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"async js build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" } }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: p_nat, args: ["--mode", "all", "--seed", "42"], timeout_ms: 30000) {
+            err(e) => { fail_msg = f"async native run: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 { fail_msg = f"async native run exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" }
+              else { nat_j = normalize_run_json(ex.stdout) }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: "bun", args: [str(p_mjs), "--mode", "all", "--seed", "42"], timeout_ms: 30000) {
+            err(e) => { fail_msg = f"async bun run: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 { fail_msg = f"async bun run exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" }
+              else { js_j = normalize_run_json(ex.stdout) }
+            }
+          }
+        }
+        if fail_msg == "" {
+          if (nat_j == none) || (js_j == none) {
+            fail_msg = "async produced invalid JSON"
+          } else {
+            let no = nat_j["out"] ?? {}
+            let jo = js_j["out"] ?? {}
+            let nat_dst = no["dst"] ?? {}
+            let js_dst = jo["dst"] ?? {}
+            let nat_t60 = nat_dst["timeout_60s"] ?? {}
+            let js_t60 = js_dst["timeout_60s"] ?? {}
+            let nat_pipe = nat_dst["pipeline"] ?? {}
+            let js_pipe = js_dst["pipeline"] ?? {}
+            let nat_exp = no["explore"] ?? {}
+            let js_exp = jo["explore"] ?? {}
+            if (jo["ok"] != true) || (js_t60["vtime_ms"] != 60000) {
+              fail_msg = f"async js ok/vtime mismatch: ok={jo["ok"]} vtime={js_t60["vtime_ms"]}"
+            } else if (str(js_t60["trace_hash"] ?? "") != str(nat_t60["trace_hash"] ?? "")) || (str(js_pipe["trace_hash"] ?? "") != str(nat_pipe["trace_hash"] ?? "")) {
+              fail_msg = f"async trace_hash mismatch: js_t60={js_t60["trace_hash"]} vs nat_t60={nat_t60["trace_hash"]}"
+            } else if str(js_exp["failing_trace_hash"] ?? "") != str(nat_exp["failing_trace_hash"] ?? "") {
+              fail_msg = f"async explore failing_trace_hash mismatch: js={js_exp["failing_trace_hash"]} vs nat={nat_exp["failing_trace_hash"]}"
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 10.4 @dom pure SSR + examples/web_app interactive Bun demo verification
+      {
+        let c_name = "js_dom_ssr_and_web_app"
+        let p_dom_mjs = path.join(base: d10, child: "dom_ssr.mjs")
+        let p_app_mjs = path.join(base: d10, child: "web_app.mjs")
+        let mut fail_msg = ""
+        if !fs.exists("packages/dom/mod.dado") || !fs.exists("examples/web_app/main.dado") {
+          fail_msg = "missing packages/dom/mod.dado or examples/web_app/main.dado"
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", "packages/dom/mod.dado", "--target", "js", "-o", str(p_dom_mjs)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"dom build: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"dom build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" } }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: "bun", args: [str(p_dom_mjs)], timeout_ms: 15000) {
+            err(e) => { fail_msg = f"dom bun run: {e.detail}" },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              let o = if j != none { j["out"] ?? {} } else { {} }
+              if ((ex.code != 0) || (o["ok"] != true)) || (((o["escaped_xss"] != true) || (o["blocked_js_url"] != true)) || (o["blocked_onclick"] != true)) {
+                fail_msg = f"@dom SSR failed: exit={ex.code} out={clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", "examples/web_app/main.dado", "--target", "js", "-o", str(p_app_mjs)], timeout_ms: 25000) {
+            err(e) => { fail_msg = f"web_app build: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"web_app build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" } }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: "bun", args: [str(p_app_mjs), "--mode", "demo"], timeout_ms: 15000) {
+            err(e) => { fail_msg = f"web_app bun demo: {e.detail}" },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              let o = if j != none { j["out"] ?? {} } else { {} }
+              if ((ex.code != 0) || (o["ok"] != true)) || (((o["renders"] != 9) || (o["xss_escaped"] != true)) || (o["unmounted"] != true)) {
+                fail_msg = f"web_app demo mismatch: exit={ex.code} out={clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 10.5 JS security boundaries (BLD003, BLD005, EXT002, EXT004, ISO005) & ESM import { run, schema }
+      {
+        let c_name = "js_security_boundaries_and_esm"
+        let mut fail_msg = ""
+        // BLD003: js_sources path escape
+        let d_bld3 = path.join(base: d10, child: "bld003_pkg")
+        let _ = fs.mkdir(d_bld3)
+        let _ = fs.write(path: path.join(base: d_bld3, child: "dado.toml"), text: "[package]\nname = \"bad_js\"\nversion = \"0.1.0\"\n\n[extern]\njs_sources = [\"../escape.mjs\"]\n")
+        let p_b3_main = path.join(base: d_bld3, child: "main.dado")
+        let _ = fs.write(path: p_b3_main, text: "cell b3 { in {} out { v: int } run { { v: 1 } } }\n")
+        match exec.run(bin: dado, args: ["build", str(p_b3_main), "--target", "js", "-o", str(path.join(base: d_bld3, child: "out.mjs"))], timeout_ms: 15000) {
+          err(e) => { fail_msg = f"bld003 build: {e.detail}" },
+          ok(ex) => {
+            let j = parse_json_obj(ex.stdout)
+            if (ex.code == 0) || !diag_has_code(obj: j, code: "BLD003") {
+              fail_msg = f"expected BLD003, got exit={ex.code} out={clip(s: ex.stdout, max_len: 200)}"
+            }
+          }
+        }
+        // BLD005: --target js with abi: "c"
+        if fail_msg == "" {
+          let p_b5 = path.join(base: d10, child: "bld005.dado")
+          let _ = fs.write(path: p_b5, text: src_js_bld005_c_abi())
+          match exec.run(bin: dado, args: ["build", str(p_b5), "--target", "js", "-o", str(path.join(base: d10, child: "bld005.mjs"))], timeout_ms: 15000) {
+            err(e) => { fail_msg = f"bld005 build: {e.detail}" },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              if (ex.code == 0) || !diag_has_code(obj: j, code: "BLD005") {
+                fail_msg = f"expected BLD005, got exit={ex.code} out={clip(s: ex.stdout, max_len: 200)}"
+              }
+            }
+          }
+        }
+        // EXT002, EXT004 (type & i64 BigInt range), ISO005
+        if fail_msg == "" {
+          let d_sec = path.join(base: d10, child: "sec_pkg")
+          let _ = fs.mkdir(d_sec)
+          let _ = fs.write(path: path.join(base: d_sec, child: "dado.toml"), text: src_js_sec_toml())
+          let _ = fs.write(path: path.join(base: d_sec, child: "sec_bridge.mjs"), text: src_js_sec_bridge_mjs())
+          let p_sec_main = path.join(base: d_sec, child: "main.dado")
+          let p_sec_mjs = path.join(base: d_sec, child: "sec.mjs")
+          let _ = fs.write(path: p_sec_main, text: src_js_sec_main())
+          match exec.run(bin: dado, args: ["build", str(p_sec_main), "--target", "js", "-o", str(p_sec_mjs)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"sec_pkg build: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"sec_pkg build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" } }
+          }
+          if fail_msg == "" {
+            for sc in [
+              { mode: "ext002", want: "EXT002" },
+              { mode: "ext004_type", want: "EXT004" },
+              { mode: "ext004_i64", want: "EXT004" },
+              { mode: "iso005", want: "ISO005" }
+            ] {
+              if fail_msg != "" { break }
+              match exec.run(bin: "bun", args: [str(p_sec_mjs), "--mode", str(sc.mode)], timeout_ms: 15000) {
+                err(e) => { fail_msg = f"sec {sc.mode}: {e.detail}" },
+                ok(ex) => {
+                  let ec = err_code_of(parse_json_obj(ex.stdout))
+                  if (ex.code == 0) || (ec != str(sc.want)) {
+                    fail_msg = f"sec {sc.mode} expected {sc.want}, got exit={ex.code} code={ec} out={clip(s: ex.stdout, max_len: 200)}"
+                  }
+                }
+              }
+            }
+          }
+        }
+        // ESM import { run, schema } + P1-3 nested plain JS object / Uint8Array / caller immutability
+        if fail_msg == "" {
+          let p_esm_src = path.join(base: d10, child: "esm_mod.dado")
+          let p_esm_mjs = path.join(base: d10, child: "esm_mod.mjs")
+          let p_driver = path.join(base: d10, child: "esm_driver.mjs")
+          let _ = fs.write(path: p_esm_src, text: src_js_esm_nested_in())
+          match exec.run(bin: dado, args: ["build", str(p_esm_src), "--target", "js", "-o", str(p_esm_mjs)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"esm build: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"esm build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 200)}" } }
+          }
+          if fail_msg == "" {
+            let drv = txt.join(items: [
+              "import { run, schema } from './esm_mod.mjs';",
+              "const inputObj = { nums: [10, 20, 30], meta: { tag: 'hello', count: 5 } };",
+              "const rawBytes = new Uint8Array([1, 2, 3, 4]);",
+              "const res = run({ payload: inputObj, raw: rawBytes });",
+              "const ok = res.ok === true && schema.tool === 'esm_nested_in' && res.out.sum === 65 && res.out.mut_first === 999 && res.out.tag === 'hello' && res.out.byte_len === 4 && inputObj.nums[0] === 10;",
+              "console.log(JSON.stringify({ ok, res_ok: res.ok, orig_first: inputObj.nums[0], tool: schema.tool, out: res.out }));",
+              "if (!ok) process.exit(1);"
+            ], sep: "\n")
+            let _ = fs.write(path: p_driver, text: drv)
+            match exec.run(bin: "bun", args: [str(p_driver)], timeout_ms: 15000) {
+              err(e) => { fail_msg = f"esm driver bun: {e.detail}" },
+              ok(ex) => {
+                let j = parse_json_obj(ex.stdout)
+                if (ex.code != 0) || ((j == none) || (j["ok"] != true)) {
+                  fail_msg = f"esm driver failed: exit={ex.code} out={clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+                }
               }
             }
           }

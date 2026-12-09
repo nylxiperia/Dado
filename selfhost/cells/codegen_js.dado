@@ -1,0 +1,1676 @@
+// Pure Dado AST -> Modern ES Module (.mjs) Compiler Backend (0 cap)
+// Reuses `build_program_index` and type descriptor helpers from `codegen_types.dado`.
+
+use "./codegen_types.dado" {
+  Diag, c_safe, expr_tag, stmt_tag, ty_tag, is_pure_builtin, std_pack_op_info,
+  build_program_index, resolve_type_info, q_type_to_desc, type_to_desc,
+  type_to_json_schema, make_tparam_set
+}
+use "./codegen_expr.dado" {
+  expr_has_try, collect_free_in_expr, collect_free_in_block
+}
+use "./codegen_js_rt.dado" { js_runtime_source }
+
+// ============================================================================
+// 1. JS Escaping, Literal Formatting & Symbol Security Validation
+// ============================================================================
+
+fn js_hex4(n: int) -> str {
+  let digs = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+  let d0 = digs[(n >> 12) & 15]
+  let d1 = digs[(n >> 8) & 15]
+  let d2 = digs[(n >> 4) & 15]
+  let d3 = digs[n & 15]
+  d0 + d1 + d2 + d3
+}
+
+fn js_str_lit(s: str) -> str {
+  let chs = txt.chars(text: s)
+  let mut parts: list<str> = ["\""]
+  for ch in chs {
+    let c = txt.char_code(ch: ch)
+    if c == 34 {
+      parts.push("\\\"")
+    } else if c == 92 {
+      parts.push("\\\\")
+    } else if c == 10 {
+      parts.push("\\n")
+    } else if c == 13 {
+      parts.push("\\r")
+    } else if c == 9 {
+      parts.push("\\t")
+    } else if c == 8 {
+      parts.push("\\b")
+    } else if c == 12 {
+      parts.push("\\f")
+    } else if c == 60 {
+      parts.push("\\u003c")
+    } else if (c < 32) || (c == 8232) || (c == 8233) {
+      parts.push("\\u" + js_hex4(c))
+    } else {
+      parts.push(ch)
+    }
+  }
+  parts.push("\"")
+  txt.join(items: parts, sep: "")
+}
+
+fn js_int_lit(n: int) -> str {
+  if n < 0 {
+    f"({n}n)"
+  } else {
+    f"{n}n"
+  }
+}
+
+fn js_float_lit(v: any) -> str {
+  let s = str(v)
+  if !txt.contains(text: s, sub: ".") && !txt.contains(text: s, sub: "e") && !txt.contains(text: s, sub: "E") {
+    s + ".0"
+  } else {
+    s
+  }
+}
+
+fn js_is_valid_ident_seg(s: str) -> bool {
+  if s.len == 0 { ret false }
+  if (s == "__proto__") || (s == "prototype") || (s == "constructor") { ret false }
+  let chs = txt.chars(text: s)
+  let mut i = 0
+  while i < chs.len {
+    let c = txt.char_code(ch: chs[i])
+    let is_start = (((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122))) || ((c == 95) || (c == 36))
+    let is_digit = (c >= 48) && (c <= 57)
+    if i == 0 {
+      if !is_start { ret false }
+    } else {
+      if !is_start && !is_digit { ret false }
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn js_is_reserved_root(s: str) -> bool {
+  if txt.starts_with(text: s, prefix: "$_dado_") { ret true }
+  match s {
+    "break" => true, "case" => true, "catch" => true, "class" => true,
+    "const" => true, "continue" => true, "debugger" => true, "default" => true,
+    "delete" => true, "do" => true, "else" => true, "enum" => true,
+    "export" => true, "extends" => true, "false" => true, "finally" => true,
+    "for" => true, "function" => true, "if" => true, "implements" => true,
+    "import" => true, "in" => true, "instanceof" => true, "interface" => true,
+    "new" => true, "null" => true, "package" => true, "private" => true,
+    "protected" => true, "public" => true, "return" => true, "super" => true,
+    "switch" => true, "this" => true, "throw" => true, "true" => true,
+    "try" => true, "typeof" => true, "var" => true, "void" => true,
+    "while" => true, "with" => true, "yield" => true, "await" => true,
+    "let" => true, "static" => true, "eval" => true, "arguments" => true,
+    _ => false
+  }
+}
+
+fn js_is_valid_extern_sym(sym: str) -> bool {
+  if sym.len == 0 { ret false }
+  let segs = txt.split(text: sym, sep: ".")
+  if segs.len == 0 { ret false }
+  let mut i = 0
+  for seg in segs {
+    if !js_is_valid_ident_seg(seg) { ret false }
+    if (i == 0) && js_is_reserved_root(seg) { ret false }
+    i = i + 1
+  }
+  true
+}
+
+fn js_pack_call_name(pack: str, op: str) -> str {
+  f"${pack}.{op}"
+}
+
+fn js_std_def_expr(def_c: str) -> str {
+  if def_c == "dado_bool(false)" { ret "false" }
+  if def_c == "dado_bool(true)" { ret "true" }
+  "null"
+}
+
+// ============================================================================
+// 2. Effect / Generator Call-Graph Analysis (`may_eff`)
+// ============================================================================
+
+fn scan_eff_expr(e: any, cur_mod: str, idx: any, bound: map<str, bool>, may_eff: map<str, bool>) -> bool {
+  if e == none { ret false }
+  let tag = expr_tag(e)
+  if tag == "Handle" { ret true }
+  if tag == "FStr" {
+    for fp in e.kind["FStr"] {
+      if keys(fp)[0] == "Expr" {
+        if scan_eff_expr(fp["Expr"], cur_mod, idx, bound, may_eff) { ret true }
+      }
+    }
+    ret false
+  }
+  if tag == "List" {
+    for x in e.kind["List"] {
+      if scan_eff_expr(x, cur_mod, idx, bound, may_eff) { ret true }
+    }
+    ret false
+  }
+  if tag == "Record" {
+    for en in e.kind["Record"] {
+      let ek = keys(en)[0]
+      if ek == "Field" {
+        if scan_eff_expr(en["Field"][1], cur_mod, idx, bound, may_eff) { ret true }
+      } else if ek == "Spread" {
+        if scan_eff_expr(en["Spread"], cur_mod, idx, bound, may_eff) { ret true }
+      }
+    }
+    ret false
+  }
+  if tag == "Unary" {
+    ret scan_eff_expr(e.kind["Unary"].expr, cur_mod, idx, bound, may_eff)
+  }
+  if tag == "Binary" {
+    let b = e.kind["Binary"]
+    if scan_eff_expr(b.left, cur_mod, idx, bound, may_eff) { ret true }
+    ret scan_eff_expr(b.right, cur_mod, idx, bound, may_eff)
+  }
+  if tag == "Field" {
+    ret scan_eff_expr(e.kind["Field"].target, cur_mod, idx, bound, may_eff)
+  }
+  if tag == "Index" {
+    let ix = e.kind["Index"]
+    if scan_eff_expr(ix.target, cur_mod, idx, bound, may_eff) { ret true }
+    ret scan_eff_expr(ix.index, cur_mod, idx, bound, may_eff)
+  }
+  if tag == "Slice" {
+    let sl = e.kind["Slice"]
+    if scan_eff_expr(sl.target, cur_mod, idx, bound, may_eff) { ret true }
+    if (sl.start != none) && scan_eff_expr(sl.start, cur_mod, idx, bound, may_eff) { ret true }
+    if (sl.end != none) && scan_eff_expr(sl.end, cur_mod, idx, bound, may_eff) { ret true }
+    ret false
+  }
+  if tag == "Pop" {
+    for seg in e.kind["Pop"].path {
+      if (keys(seg)[0] == "Index") && scan_eff_expr(seg["Index"], cur_mod, idx, bound, may_eff) { ret true }
+    }
+    ret false
+  }
+  if tag == "Remove" {
+    let rv = e.kind["Remove"]
+    for seg in rv.path {
+      if (keys(seg)[0] == "Index") && scan_eff_expr(seg["Index"], cur_mod, idx, bound, may_eff) { ret true }
+    }
+    ret scan_eff_expr(rv.key, cur_mod, idx, bound, may_eff)
+  }
+  if tag == "Try" {
+    ret scan_eff_expr(e.kind["Try"], cur_mod, idx, bound, may_eff)
+  }
+  if tag == "ErrVal" {
+    let ev = e.kind["ErrVal"]
+    if scan_eff_expr(ev.code, cur_mod, idx, bound, may_eff) { ret true }
+    if (ev.detail != none) && scan_eff_expr(ev.detail, cur_mod, idx, bound, may_eff) { ret true }
+    ret false
+  }
+  if tag == "Lambda" {
+    // Creating a lambda does not itself suspend the enclosing function!
+    ret false
+  }
+  if tag == "If" {
+    let iv = e.kind["If"]
+    if scan_eff_expr(iv.cond, cur_mod, idx, bound, may_eff) { ret true }
+    if scan_eff_block(iv.then_block, cur_mod, idx, bound, may_eff) { ret true }
+    if (iv.else_block != none) && scan_eff_block(iv.else_block, cur_mod, idx, bound, may_eff) { ret true }
+    ret false
+  }
+  if tag == "Match" {
+    let mv = e.kind["Match"]
+    if scan_eff_expr(mv.subject, cur_mod, idx, bound, may_eff) { ret true }
+    for arm in mv.arms {
+      let mut ab = bound
+      let pat = arm.pat
+      if (pat != "Wild") && (pat != "None") {
+        let pk = keys(pat)[0]
+        if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
+          let bn = str(pat[pk])
+          if (bn != "") && (bn != "_") { ab[bn] = true }
+        } else if pk == "Variant" {
+          let pv = pat["Variant"]
+          if (pv.bind != none) && (str(pv.bind) != "_") { ab[str(pv.bind)] = true }
+        }
+      }
+      if scan_eff_expr(arm.body, cur_mod, idx, ab, may_eff) { ret true }
+    }
+    ret false
+  }
+  if tag == "Block" {
+    ret scan_eff_block(e.kind["Block"], cur_mod, idx, bound, may_eff)
+  }
+  if tag == "Call" {
+    let cv = e.kind["Call"]
+    for a in cv.args {
+      if scan_eff_expr(a.value, cur_mod, idx, bound, may_eff) { ret true }
+    }
+    let callee = cv.callee
+    let cur_sc = idx.scopes[cur_mod]
+    if expr_tag(callee) == "Field" {
+      let fv = callee.kind["Field"]
+      if expr_tag(fv.target) == "Ident" {
+        let pack = str(fv.target.kind["Ident"])
+        let field = str(fv.field)
+        if !(bound[pack] ?? false) {
+          if std_pack_op_info(pack, field) != none { ret false }
+          if (cur_sc != none) && (cur_sc.effects[pack] != none) { ret true }
+          if (cur_sc != none) && (cur_sc.tagged_enums[pack] ?? false) { ret false }
+        }
+      }
+      if scan_eff_expr(callee, cur_mod, idx, bound, may_eff) { ret true }
+      // Dynamic call on field value -> may be effectful closure/continuation
+      ret true
+    }
+    if expr_tag(callee) == "Ident" {
+      let nm = str(callee.kind["Ident"])
+      if !(bound[nm] ?? false) {
+        if is_pure_builtin(nm) { ret false }
+        if (cur_sc != none) && (cur_sc.fns[nm] != none) {
+          let fi = cur_sc.fns[nm]
+          ret may_eff[str(fi.c_name)] ?? false
+        }
+        if (cur_sc != none) && (cur_sc.cells[nm] != none) {
+          // Cell boundary is an effect isolation barrier and never yields to callers.
+          ret false
+        }
+        if (cur_sc != none) && (cur_sc.wires[nm] != none) {
+          // Wire boundary is an effect isolation barrier and never yields to callers.
+          ret false
+        }
+      }
+      // Local variable call (closure or resume continuation!) -> may suspend!
+      ret true
+    }
+    if scan_eff_expr(callee, cur_mod, idx, bound, may_eff) { ret true }
+    ret true
+  }
+  false
+}
+
+fn scan_eff_block(blk: any, cur_mod: str, idx: any, bound0: map<str, bool>, may_eff: map<str, bool>) -> bool {
+  if blk == none { ret false }
+  let mut bound = bound0
+  for s in blk.stmts {
+    let sk = stmt_tag(s)
+    if sk == "Let" {
+      let lv = s["Let"]
+      if scan_eff_expr(lv.value, cur_mod, idx, bound, may_eff) { ret true }
+      bound[str(lv.name)] = true
+    } else if sk == "Assign" {
+      let av = s["Assign"]
+      for seg in av.path {
+        if (keys(seg)[0] == "Index") && scan_eff_expr(seg["Index"], cur_mod, idx, bound, may_eff) { ret true }
+      }
+      if scan_eff_expr(av.value, cur_mod, idx, bound, may_eff) { ret true }
+    } else if sk == "IndexAssign" {
+      let ia = s["IndexAssign"]
+      if scan_eff_expr(ia.index, cur_mod, idx, bound, may_eff) { ret true }
+      if scan_eff_expr(ia.value, cur_mod, idx, bound, may_eff) { ret true }
+    } else if sk == "Push" {
+      let pv = s["Push"]
+      for seg in pv.path {
+        if (keys(seg)[0] == "Index") && scan_eff_expr(seg["Index"], cur_mod, idx, bound, may_eff) { ret true }
+      }
+      if scan_eff_expr(pv.value, cur_mod, idx, bound, may_eff) { ret true }
+    } else if sk == "Ret" {
+      if scan_eff_expr(s["Ret"].value, cur_mod, idx, bound, may_eff) { ret true }
+    } else if sk == "For" {
+      let fv = s["For"]
+      if scan_eff_expr(fv.iter, cur_mod, idx, bound, may_eff) { ret true }
+      let mut fb = bound
+      fb[str(fv.var)] = true
+      if scan_eff_block(fv.body, cur_mod, idx, fb, may_eff) { ret true }
+    } else if sk == "While" {
+      let wv = s["While"]
+      if scan_eff_expr(wv.cond, cur_mod, idx, bound, may_eff) { ret true }
+      if scan_eff_block(wv.body, cur_mod, idx, bound, may_eff) { ret true }
+    } else if sk == "Expr" {
+      if scan_eff_expr(s["Expr"], cur_mod, idx, bound, may_eff) { ret true }
+    }
+  }
+  if (blk.tail != none) && scan_eff_expr(blk.tail, cur_mod, idx, bound, may_eff) { ret true }
+  false
+}
+
+fn compute_may_eff(modules: any, idx: any) -> map<str, bool> {
+  let mut may_eff: map<str, bool> = {}
+  // Seed functions with `with` effects
+  for mk in idx.mod_keys {
+    let m = modules[mk]
+    let sc = idx.scopes[mk]
+    for f in m.fns {
+      if f["extern_spec"] != none { continue }
+      let fi = sc.fns[str(f.name)]
+      if (f["effects"] ?? []).len > 0 {
+        may_eff[str(fi.c_name)] = true
+      }
+    }
+  }
+  // Fixed-point propagation (dynamic bound: total units + 2, minimum 64)
+  let mut total_units = 0
+  for mk in idx.mod_keys {
+    let m = modules[mk]
+    total_units = total_units + m.fns.len + m.cells.len + m.wires.len
+  }
+  let max_iter = if (total_units + 2) > 64 { total_units + 2 } else { 64 }
+  let mut changed = true
+  let mut iter = 0
+  while changed && (iter < max_iter) {
+    changed = false
+    iter = iter + 1
+    for mk in idx.mod_keys {
+      let m = modules[mk]
+      let sc = idx.scopes[mk]
+      for f in m.fns {
+        if f["extern_spec"] != none { continue }
+        let fi = sc.fns[str(f.name)]
+        let cn = str(fi.c_name)
+        if may_eff[cn] ?? false { continue }
+        let mut b: map<str, bool> = {}
+        for p in fi.params { b[str(p)] = true }
+        if scan_eff_block(f.body, mk, idx, b, may_eff) {
+          may_eff[cn] = true
+          changed = true
+        }
+      }
+      for c in m.cells {
+        let ci = sc.cells[str(c.name)]
+        let cn = str(ci.c_name)
+        if may_eff[cn] ?? false { continue }
+        let mut b: map<str, bool> = {}
+        for inp in c.inputs { b[str(inp.name)] = true }
+        if scan_eff_block(c.run, mk, idx, b, may_eff) {
+          may_eff[cn] = true
+          changed = true
+        }
+      }
+      for w in m.wires {
+        let wi = sc.wires[str(w.name)]
+        let cn = str(wi.c_name)
+        if may_eff[cn] ?? false { continue }
+        let mut b: map<str, bool> = {}
+        for inp in w.inputs { b[str(inp.name)] = true }
+        if scan_eff_block(w.body, mk, idx, b, may_eff) {
+          may_eff[cn] = true
+          changed = true
+        }
+      }
+    }
+  }
+  may_eff
+}
+
+// ============================================================================
+// 3. Expression, Statement & Block Compiler (Statement-Oriented JS Emission)
+// ============================================================================
+
+fn js_alloc_tmp(st: any) -> any {
+  let id: int = st.next_id
+  { name: f"_t{id}", st: { next_id: id + 1 } }
+}
+
+fn js_alloc_var(st: any, hint: str) -> any {
+  let id: int = st.next_id
+  { name: f"v{id}_{c_safe(hint)}", st: { next_id: id + 1 } }
+}
+
+fn js_is_fresh_expr(e: any) -> bool {
+  let t = expr_tag(e)
+  (t == "List") || (t == "Record")
+}
+
+fn js_emit_mut_path_js(path: list<any>, ctx: any, st0: any) -> any {
+  let mut st = st0
+  let mut pre: list<str> = []
+  let mut segs: list<str> = []
+  for seg in path {
+    let sk = keys(seg)[0]
+    if sk == "Field" {
+      segs.push(f"{{k:'f',v:{js_str_lit(str(seg["Field"]))}}}")
+    } else {
+      let ir = js_emit_expr(seg["Index"], ctx, st)
+      st = ir.st
+      pre.push(ir.code)
+      segs.push(f"{{k:'i',v:{ir.val}}}")
+    }
+  }
+  { pre: txt.join(items: pre, sep: ""), arr: "[" + txt.join(items: segs, sep: ",") + "]", st: st }
+}
+
+fn js_emit_call(callee: any, type_arg: any, type_args: list<any>, args: list<any>, pipe_val: str?, ctx: any, st0: any) -> any {
+  let mut st = st0
+  let mut parts: list<str> = []
+  let has_pipe = pipe_val != none
+  let mut arg_vals: list<any> = []
+  for a in args {
+    let ar = js_emit_expr(a.value, ctx, st)
+    st = ar.st
+    parts.push(ar.code)
+    arg_vals.push({ name: a.name, val: ar.val })
+  }
+  let cur_sc = ctx.idx.scopes[ctx.cur_mod]
+  let in_gen: bool = ctx.in_gen
+
+  // Case 1: Pack op, Effect op, or TaggedEnum constructor (Ident.field(...))
+  if expr_tag(callee) == "Field" {
+    let fv = callee.kind["Field"]
+    if expr_tag(fv.target) == "Ident" {
+      let pack = str(fv.target.kind["Ident"])
+      let field = str(fv.field)
+      if ctx.vars[pack] == none {
+        let pinfo = std_pack_op_info(pack, field)
+        if pinfo != none {
+          let mut bound: map<str, str> = {}
+          let mut pos: list<str> = []
+          for av in arg_vals {
+            if av.name != none { bound[str(av.name)] = str(av.val) }
+            else { pos.push(str(av.val)) }
+          }
+          if has_pipe && (pinfo.pipe != none) && (bound[str(pinfo.pipe)] == none) {
+            bound[str(pinfo.pipe)] = str(pipe_val)
+          }
+          let mut pi = 0
+          for pnm in pinfo.params {
+            if (bound[str(pnm)] == none) && (pi < pos.len) {
+              bound[str(pnm)] = pos[pi]
+              pi = pi + 1
+            }
+          }
+          let mut cargs: list<str> = []
+          let mut idx_p = 0
+          for pnm in pinfo.params {
+            if bound[str(pnm)] != none {
+              cargs.push(bound[str(pnm)])
+            } else {
+              let di = idx_p - pinfo.req
+              if (di >= 0) && (di < pinfo.defs.len) {
+                cargs.push(js_std_def_expr(str(pinfo.defs[di])))
+              } else {
+                cargs.push("null")
+              }
+            }
+            idx_p = idx_p + 1
+          }
+          let eff_targ = if type_args.len > 0 { type_args[0] } else { type_arg }
+          if ((pack == "data") && (field == "from_json")) && (eff_targ != none) {
+            let td = type_to_desc(eff_targ, ctx.cur_mod, ctx.idx, {}, ctx.bound_tparams ?? {})
+            cargs.push(js_str_lit(td))
+          }
+          let rt = js_alloc_tmp(st)
+          st = rt.st
+          let ca = txt.join(items: cargs, sep: ", ")
+          parts.push(f"const {rt.name} = {js_pack_call_name(pack, field)}({ca});\n")
+          ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+        }
+
+        // Effect op call: Eff.op(...)
+        if (cur_sc != none) && (cur_sc.effects[pack] != none) {
+          let einfo = cur_sc.effects[pack]
+          let op_info = einfo.ops[field]
+          let rt = js_alloc_tmp(st)
+          st = rt.st
+          if op_info == none {
+            parts.push(f"throw new $HardErr('EFF001', {js_str_lit(f"unknown effect op '{pack}.{field}'")});\n")
+            ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+          }
+          let mut named: map<str, str> = {}
+          let mut pos: list<str> = []
+          for av in arg_vals {
+            if av.name != none { named[str(av.name)] = str(av.val) }
+            else { pos.push(str(av.val)) }
+          }
+          let mut ord: list<str> = []
+          let mut p_idx = 0
+          let mut pos_c = 0
+          for pnm in op_info.params {
+            let mut src: str? = named[str(pnm)]
+            if (src == none) && (p_idx == 0) && has_pipe { src = pipe_val }
+            if (src == none) && (pos_c < pos.len) {
+              src = pos[pos_c]
+              pos_c = pos_c + 1
+            }
+            ord.push(src ?? "null")
+            p_idx = p_idx + 1
+          }
+          let arr_s = "[" + txt.join(items: ord, sep: ", ") + "]"
+          let perf = f"$perform({js_str_lit(str(einfo.canon))}, {js_str_lit(field)}, {arr_s})"
+          if in_gen {
+            parts.push(f"const {rt.name} = (yield {perf});\n")
+          } else {
+            parts.push(f"throw new $HardErr('EFF001', {js_str_lit(f"unhandled effect {pack}.{field}")});\n")
+          }
+          ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+        }
+
+        // TaggedEnum variant constructor: Enum.Variant(payload)
+        if (cur_sc != none) && !((ctx.bound_tparams ?? {})[pack] ?? false) && (cur_sc.tagged_enums[pack] ?? false) {
+          let rt = js_alloc_tmp(st)
+          st = rt.st
+          let payload_v = if arg_vals.len > 0 { str(arg_vals[0].val) } else if has_pipe { str(pipe_val) } else { "" }
+          if payload_v != "" {
+            parts.push(f"const {rt.name} = $variant({js_str_lit(field)}, true, $share({payload_v}));\n")
+          } else {
+            parts.push(f"const {rt.name} = $variant({js_str_lit(field)}, false, null);\n")
+          }
+          ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+        }
+      }
+    }
+  }
+
+  // Case 2: Ident callee (pure builtin, cell/wire, top-level fn)
+  if expr_tag(callee) == "Ident" {
+    let nm = str(callee.kind["Ident"])
+    if is_pure_builtin(nm) && (ctx.vars[nm] == none) {
+      let mut named: map<str, str> = {}
+      let mut pos: list<str> = []
+      for av in arg_vals {
+        if av.name != none { named[str(av.name)] = str(av.val) }
+        else { pos.push(str(av.val)) }
+      }
+      let list_explicit = has_pipe || (named["items"] != none)
+      let primary = if has_pipe { str(pipe_val) }
+        else if named["items"] != none { named["items"] }
+        else if named["rec"] != none { named["rec"] }
+        else if pos.len > 0 { pos[0] }
+        else { "null" }
+      let second = if list_explicit {
+        if pos.len > 0 { pos[0] } else { "null" }
+      } else {
+        if pos.len > 1 { pos[1] } else { "null" }
+      }
+      let rt = js_alloc_tmp(st)
+      st = rt.st
+      let mut call_s = ""
+      if ((((((((nm == "ok") || (nm == "str")) || (nm == "int")) || (nm == "float")) || (nm == "unique")) || (nm == "reverse")) || (nm == "keys")) || (nm == "values")) || (nm == "entries") {
+        call_s = f"$bi.{nm}({primary})"
+      } else if (((((((nm == "map") || (nm == "par_map")) || (nm == "flat_map")) || (nm == "filter_map")) || (nm == "filter")) || (nm == "any")) || (nm == "all")) || (nm == "find") {
+        let fn_a = named["fn"] ?? second
+        call_s = f"$bi.{nm}({primary}, {fn_a})"
+      } else if nm == "group_by" {
+        let by_a = named["by"] ?? second
+        call_s = f"$bi.group_by({primary}, {by_a})"
+      } else if (nm == "take") || (nm == "skip") {
+        let n_a = named["n"] ?? (if second != "null" { second } else { "0n" })
+        call_s = f"$bi.{nm}({primary}, {n_a})"
+      } else if nm == "sum" {
+        let by_a = named["by"] ?? second
+        call_s = f"$bi.sum({primary}, {by_a})"
+      } else if nm == "sort_by" {
+        let by_a = named["by"] ?? second
+        let desc_a = named["desc"] ?? "false"
+        call_s = f"$bi.sort_by({primary}, {by_a}, {desc_a})"
+      } else if nm == "fold" {
+        let init_a = named["init"] ?? "null"
+        let fn_a = named["fn"] ?? second
+        call_s = f"$bi.fold({primary}, {init_a}, {fn_a})"
+      } else if nm == "slice" {
+        let s_pos = if list_explicit { 0 } else { 1 }
+        let has_ns = named["start"] != none
+        let s_a = if has_ns { named["start"] } else if s_pos < pos.len { pos[s_pos] } else { "null" }
+        let e_pos = if has_ns { s_pos } else { s_pos + 1 }
+        let e_a = if named["end"] != none { named["end"] } else if e_pos < pos.len { pos[e_pos] } else { "null" }
+        call_s = f"$bi.slice({primary}, {s_a}, {e_a})"
+      }
+      parts.push(f"const {rt.name} = {call_s};\n")
+      ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+    }
+
+    // Cell or Wire call
+    let unit_info = if (cur_sc != none) && (cur_sc.cells[nm] != none) {
+      cur_sc.cells[nm]
+    } else if (cur_sc != none) && (cur_sc.wires[nm] != none) {
+      cur_sc.wires[nm]
+    } else {
+      none
+    }
+    if (unit_info != none) && (ctx.vars[nm] == none) {
+      let mut pairs: list<str> = []
+      let mut bound_names: map<str, bool> = {}
+      for av in arg_vals {
+        if av.name != none {
+          let an = str(av.name)
+          pairs.push(f"[{js_str_lit(an)}, {av.val}]")
+          bound_names[an] = true
+        }
+      }
+      if unit_info.inputs.len > 0 {
+        let first_in = str(unit_info.inputs[0].name)
+        if !(bound_names[first_in] ?? false) {
+          if has_pipe {
+            pairs.push(f"[{js_str_lit(first_in)}, {pipe_val}]")
+          } else if (arg_vals.len == 1) && (arg_vals[0].name == none) {
+            pairs.push(f"[{js_str_lit(first_in)}, {arg_vals[0].val}]")
+          }
+        }
+      }
+      let rt = js_alloc_tmp(st)
+      st = rt.st
+      let rec_e = "$rec([" + txt.join(items: pairs, sep: ", ") + "])"
+      let ucn = str(unit_info.c_name)
+      parts.push(f"const {rt.name} = {ucn}({rec_e});\n")
+      ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+    }
+
+    // Top-level fn call
+    if (cur_sc != none) && (cur_sc.fns[nm] != none) && (ctx.vars[nm] == none) {
+      let finfo = cur_sc.fns[nm]
+      let mut named: map<str, str> = {}
+      let mut pos: list<str> = []
+      for av in arg_vals {
+        if av.name != none { named[str(av.name)] = str(av.val) }
+        else { pos.push(str(av.val)) }
+      }
+      let mut cargs: list<str> = []
+      let mut pos_i = 0
+      let mut p_idx = 0
+      for pnm in finfo.params {
+        let mut chosen: str? = named[str(pnm)]
+        if (chosen == none) && (p_idx == 0) && has_pipe { chosen = pipe_val }
+        if (chosen == none) && (pos_i < pos.len) {
+          chosen = pos[pos_i]
+          pos_i = pos_i + 1
+        }
+        cargs.push(f"$share({chosen ?? "null"})")
+        p_idx = p_idx + 1
+      }
+      let rt = js_alloc_tmp(st)
+      st = rt.st
+      let ca = txt.join(items: cargs, sep: ", ")
+      let fcn = str(finfo.c_name)
+      let is_eff = ctx.may_eff[fcn] ?? false
+      if is_eff && in_gen {
+        parts.push(f"const {rt.name} = (yield* {fcn}({ca}));\n")
+      } else if is_eff {
+        parts.push(f"const {rt.name} = $callSync({fcn}, [{ca}]);\n")
+      } else {
+        parts.push(f"const {rt.name} = {fcn}({ca});\n")
+      }
+      ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+    }
+  }
+
+  // Case 3: Dynamic call (closure or continuation)
+  let cr = js_emit_expr(callee, ctx, st)
+  st = cr.st
+  parts.push(cr.code)
+  let mut pos_args: list<str> = []
+  if has_pipe { pos_args.push(f"$share({pipe_val})") }
+  for av in arg_vals {
+    if av.name == none { pos_args.push(f"$share({av.val})") }
+  }
+  let rt = js_alloc_tmp(st)
+  st = rt.st
+  let pa = "[" + txt.join(items: pos_args, sep: ", ") + "]"
+  if in_gen {
+    parts.push(f"const {rt.name} = (yield* $callGen({cr.val}, {pa}));\n")
+  } else {
+    parts.push(f"const {rt.name} = $callSync({cr.val}, {pa});\n")
+  }
+  { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+}
+
+fn js_emit_expr(e: any, ctx: any, st0: any) -> any {
+  let tag = expr_tag(e)
+  let mut st = st0
+  if tag == "None" {
+    ret { code: "", val: "null", st: st }
+  }
+  if tag == "Int" {
+    ret { code: "", val: js_int_lit(e.kind["Int"]), st: st }
+  }
+  if tag == "Float" {
+    ret { code: "", val: js_float_lit(e.kind["Float"]), st: st }
+  }
+  if tag == "Bool" {
+    ret { code: "", val: if e.kind["Bool"] == true { "true" } else { "false" }, st: st }
+  }
+  if tag == "Str" {
+    ret { code: "", val: js_str_lit(str(e.kind["Str"])), st: st }
+  }
+  if tag == "Ident" {
+    let nm = str(e.kind["Ident"])
+    let slot = ctx.vars[nm]
+    if slot != none {
+      ret { code: "", val: str(slot), st: st }
+    }
+    let rt = js_alloc_tmp(st)
+    ret { code: f"throw new $HardErr('NAM001', {js_str_lit(f"undefined variable '{nm}'")});\n", val: rt.name, st: rt.st }
+  }
+  if tag == "FStr" {
+    let fparts = e.kind["FStr"]
+    if fparts.len == 0 { ret { code: "", val: "\"\"", st: st } }
+    let mut parts: list<str> = []
+    let mut items: list<str> = []
+    for fp in fparts {
+      if keys(fp)[0] == "Lit" {
+        items.push(js_str_lit(str(fp["Lit"])))
+      } else {
+        let er = js_emit_expr(fp["Expr"], ctx, st)
+        st = er.st
+        parts.push(er.code)
+        items.push(f"$fmtStr({er.val})")
+      }
+    }
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    parts.push(f"const {rt.name} = (" + txt.join(items: items, sep: " + ") + ");\n")
+    ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+  }
+  if tag == "List" {
+    let xs = e.kind["List"]
+    let mut parts: list<str> = []
+    let mut items: list<str> = []
+    for x in xs {
+      let er = js_emit_expr(x, ctx, st)
+      st = er.st
+      parts.push(er.code)
+      items.push(er.val)
+    }
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    parts.push(f"const {rt.name} = $list([" + txt.join(items: items, sep: ", ") + "]);\n")
+    ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+  }
+  if tag == "Record" {
+    let entries = e.kind["Record"]
+    let mut parts: list<str> = []
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    parts.push(f"const {rt.name} = $rec();\n")
+    for en in entries {
+      let ek = keys(en)[0]
+      if ek == "Field" {
+        let fv = en["Field"]
+        let er = js_emit_expr(fv[1], ctx, st)
+        st = er.st
+        parts.push(er.code)
+        parts.push(f"{rt.name}[{js_str_lit(str(fv[0]))}] = $share({er.val});\n")
+      } else if ek == "Spread" {
+        let sr = js_emit_expr(en["Spread"], ctx, st)
+        st = sr.st
+        parts.push(sr.code)
+        parts.push(f"$recSpread({rt.name}, {sr.val});\n")
+      }
+    }
+    ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+  }
+  if tag == "Unary" {
+    let u = e.kind["Unary"]
+    let ir = js_emit_expr(u.expr, ctx, st)
+    st = ir.st
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    let fnm = if u.op == "Not" { "$not" } else if u.op == "BitNot" { "$bitNot" } else { "$neg" }
+    ret { code: f"{ir.code}const {rt.name} = {fnm}({ir.val});\n", val: rt.name, st: st }
+  }
+  if tag == "Binary" {
+    let b = e.kind["Binary"]
+    let op = str(b.op)
+    if op == "Pipe" {
+      let lr = js_emit_expr(b.left, ctx, st)
+      st = lr.st
+      let rtag = expr_tag(b.right)
+      if rtag == "Call" {
+        let cv = b.right.kind["Call"]
+        let cr = js_emit_call(cv.callee, cv.type_arg, cv["type_args"] ?? [], cv.args, lr.val, ctx, st)
+        ret { code: lr.code + cr.code, val: cr.val, st: cr.st }
+      }
+      if (rtag == "Try") && (expr_tag(b.right.kind["Try"]) == "Call") {
+        let cv = b.right.kind["Try"].kind["Call"]
+        let cr = js_emit_call(cv.callee, cv.type_arg, cv["type_args"] ?? [], cv.args, lr.val, ctx, st)
+        st = cr.st
+        let rt = js_alloc_tmp(st)
+        st = rt.st
+        let c = f"{lr.code}{cr.code}if ($isErr({cr.val})) throw new $PropErr({cr.val});\nconst {rt.name} = $unwrapOk({cr.val});\n"
+        ret { code: c, val: rt.name, st: st }
+      }
+      let rt = js_alloc_tmp(st)
+      ret { code: f"{lr.code}throw new $HardErr('PIP001', 'right side of |> must be a call');\n", val: rt.name, st: rt.st }
+    }
+    if (op == "And") || (op == "Or") {
+      let lr = js_emit_expr(b.left, ctx, st)
+      st = lr.st
+      let rt = js_alloc_tmp(st)
+      st = rt.st
+      let rr = js_emit_expr(b.right, ctx, st)
+      st = rr.st
+      let sym = if op == "And" { "&& requires bool" } else { "|| requires bool" }
+      if op == "And" {
+        let c = f"{lr.code}let {rt.name} = $expectBool({lr.val}, {js_str_lit(sym)});\nif ({rt.name}) {{\n{rr.code}{rt.name} = $expectBool({rr.val}, {js_str_lit(sym)});\n}}\n"
+        ret { code: c, val: rt.name, st: st }
+      } else {
+        let c = f"{lr.code}let {rt.name} = $expectBool({lr.val}, {js_str_lit(sym)});\nif (!{rt.name}) {{\n{rr.code}{rt.name} = $expectBool({rr.val}, {js_str_lit(sym)});\n}}\n"
+        ret { code: c, val: rt.name, st: st }
+      }
+    }
+    if op == "Coalesce" {
+      let lr = js_emit_expr(b.left, ctx, st)
+      st = lr.st
+      let rt = js_alloc_tmp(st)
+      st = rt.st
+      let rr = js_emit_expr(b.right, ctx, st)
+      st = rr.st
+      let c = f"{lr.code}let {rt.name} = {lr.val};\nif ({rt.name} === null || {rt.name} === undefined) {{\n{rr.code}{rt.name} = {rr.val};\n}}\n"
+      ret { code: c, val: rt.name, st: st }
+    }
+    if op == "ErrFallback" {
+      let rt = js_alloc_tmp(st)
+      st = rt.st
+      let flg = js_alloc_tmp(st)
+      st = flg.st
+      let lr = js_emit_expr(b.left, ctx, st)
+      st = lr.st
+      let rr = js_emit_expr(b.right, ctx, st)
+      st = rr.st
+      let c = f"let {rt.name} = null;\nlet {flg.name} = false;\ntry {{\n{lr.code}if ($isErr({lr.val})) {{ {flg.name} = true; }} else {{ {rt.name} = $unwrapOk({lr.val}); }}\n}} catch ($e) {{\nif ($e instanceof $PropErr) {{ {flg.name} = true; }} else throw $e;\n}}\nif ({flg.name}) {{\n{rr.code}{rt.name} = {rr.val};\n}}\n"
+      ret { code: c, val: rt.name, st: st }
+    }
+    let lr = js_emit_expr(b.left, ctx, st)
+    st = lr.st
+    let rr = js_emit_expr(b.right, ctx, st)
+    st = rr.st
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    let jfn = match op {
+      "Eq" => "$eq", "Ne" => "$neq", "Lt" => "$lt", "Le" => "$le",
+      "Gt" => "$gt", "Ge" => "$ge", "BitAnd" => "$bitAnd", "BitOr" => "$bitOr",
+      "BitXor" => "$bitXor", "Shl" => "$shl", "Shr" => "$shr",
+      "Add" => "$add", "Sub" => "$sub", "Mul" => "$mul", "Div" => "$div",
+      _ => "$mod"
+    }
+    ret { code: f"{lr.code}{rr.code}const {rt.name} = {jfn}({lr.val}, {rr.val});\n", val: rt.name, st: st }
+  }
+  if tag == "Field" {
+    let fv = e.kind["Field"]
+    let field = str(fv.field)
+    if expr_tag(fv.target) == "Ident" {
+      let tname = str(fv.target.kind["Ident"])
+      let cur_sc = ctx.idx.scopes[ctx.cur_mod]
+      if (ctx.vars[tname] == none) && (cur_sc != none) && !((ctx.bound_tparams ?? {})[tname] ?? false) && (cur_sc.tagged_enums[tname] ?? false) {
+        let rt = js_alloc_tmp(st)
+        ret { code: f"const {rt.name} = $variant({js_str_lit(field)}, false, null);\n", val: rt.name, st: rt.st }
+      }
+    }
+    let tr = js_emit_expr(fv.target, ctx, st)
+    st = tr.st
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    if field == "len" {
+      ret { code: f"{tr.code}const {rt.name} = $getLen({tr.val});\n", val: rt.name, st: st }
+    }
+    ret { code: f"{tr.code}const {rt.name} = $getField({tr.val}, {js_str_lit(field)});\n", val: rt.name, st: st }
+  }
+  if tag == "Index" {
+    let ix = e.kind["Index"]
+    let tr = js_emit_expr(ix.target, ctx, st)
+    st = tr.st
+    let ir = js_emit_expr(ix.index, ctx, st)
+    st = ir.st
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    ret { code: f"{tr.code}{ir.code}const {rt.name} = $getIndex({tr.val}, {ir.val});\n", val: rt.name, st: st }
+  }
+  if tag == "Slice" {
+    let sl = e.kind["Slice"]
+    let tr = js_emit_expr(sl.target, ctx, st)
+    st = tr.st
+    let mut parts: list<str> = [tr.code]
+    let mut s_v = "null"
+    if sl.start != none {
+      let sr = js_emit_expr(sl.start, ctx, st)
+      st = sr.st
+      parts.push(sr.code)
+      s_v = sr.val
+    }
+    let mut e_v = "null"
+    if sl.end != none {
+      let er = js_emit_expr(sl.end, ctx, st)
+      st = er.st
+      parts.push(er.code)
+      e_v = er.val
+    }
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    parts.push(f"const {rt.name} = $slice({tr.val}, {s_v}, {e_v});\n")
+    ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+  }
+  if tag == "Pop" {
+    let pv = e.kind["Pop"]
+    let root = ctx.vars[str(pv.target)]
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    if root == none {
+      ret { code: f"throw new $HardErr('NAM001', {js_str_lit(f"undefined variable '{pv.target}'")});\n", val: rt.name, st: st }
+    }
+    let mp = js_emit_mut_path_js(pv.path, ctx, st)
+    st = mp.st
+    let pair = js_alloc_tmp(st)
+    st = pair.st
+    let c = f"{mp.pre}const {pair.name} = $mutOpPath({root}, {mp.arr}, 'pop', null);\n{root} = {pair.name}[0];\nconst {rt.name} = {pair.name}[1];\n"
+    ret { code: c, val: rt.name, st: st }
+  }
+  if tag == "Remove" {
+    let rv = e.kind["Remove"]
+    let root = ctx.vars[str(rv.target)]
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    if root == none {
+      ret { code: f"throw new $HardErr('NAM001', {js_str_lit(f"undefined variable '{rv.target}'")});\n", val: rt.name, st: st }
+    }
+    let mp = js_emit_mut_path_js(rv.path, ctx, st)
+    st = mp.st
+    let kr = js_emit_expr(rv.key, ctx, st)
+    st = kr.st
+    let pair = js_alloc_tmp(st)
+    st = pair.st
+    let c = f"{mp.pre}{kr.code}const {pair.name} = $mutOpPath({root}, {mp.arr}, 'remove', {kr.val});\n{root} = {pair.name}[0];\nconst {rt.name} = {pair.name}[1];\n"
+    ret { code: c, val: rt.name, st: st }
+  }
+  if tag == "Call" {
+    let cv = e.kind["Call"]
+    ret js_emit_call(cv.callee, cv.type_arg, cv["type_args"] ?? [], cv.args, none, ctx, st)
+  }
+  if tag == "Try" {
+    let ir = js_emit_expr(e.kind["Try"], ctx, st)
+    st = ir.st
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    let c = f"{ir.code}if ($isErr({ir.val})) throw new $PropErr({ir.val});\nconst {rt.name} = $unwrapOk({ir.val});\n"
+    ret { code: c, val: rt.name, st: st }
+  }
+  if tag == "ErrVal" {
+    let ev = e.kind["ErrVal"]
+    let cr = js_emit_expr(ev.code, ctx, st)
+    st = cr.st
+    let mut parts: list<str> = [cr.code]
+    let mut dv = "null"
+    if ev.detail != none {
+      let dr = js_emit_expr(ev.detail, ctx, st)
+      st = dr.st
+      parts.push(dr.code)
+      dv = dr.val
+    }
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    parts.push(f"const {rt.name} = $err({cr.val}, {dv});\n")
+    ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+  }
+  if tag == "Lambda" {
+    let lv = e.kind["Lambda"]
+    let mut bound: map<str, bool> = {}
+    for p in lv.params { bound[str(p)] = true }
+    let free_map = collect_free_in_expr(lv.body, bound, ctx.vars, {})
+    let cap_names = keys(free_map) |> sort_by(by: k => k)
+    let has_try = expr_has_try(lv.body)
+    let mut lam_b: map<str, bool> = {}
+    for k in keys(ctx.vars) { lam_b[k] = true }
+    for p in lv.params { lam_b[str(p)] = true }
+    let lam_eff = scan_eff_expr(lv.body, ctx.cur_mod, ctx.idx, lam_b, ctx.may_eff)
+
+    let mut lvars: map<str, str> = {}
+    let mut cap_init: list<str> = []
+    let mut cap_exprs: list<str> = []
+    let mut parts: list<str> = []
+    for cn in cap_names {
+      let orig = str(ctx.vars[cn])
+      let snap = js_alloc_var(st, "cap_" + cn)
+      st = snap.st
+      parts.push(f"const {snap.name} = $share({orig});\n")
+      lvars[cn] = snap.name
+      cap_exprs.push(snap.name)
+    }
+    let mut p_decls: list<str> = []
+    for pn in lv.params {
+      let pns = str(pn)
+      let pv = js_alloc_var(st, pns)
+      st = pv.st
+      lvars[pns] = pv.name
+      p_decls.push(f"{pv.name} = null")
+    }
+    let lctx = { cur_mod: ctx.cur_mod, idx: ctx.idx, vars: lvars, bound_tparams: ctx.bound_tparams ?? {}, may_eff: ctx.may_eff, in_gen: lam_eff }
+    let br = js_emit_expr(lv.body, lctx, st)
+    st = br.st
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    let fn_kw = if lam_eff { "function*" } else { "function" }
+    let p_str = txt.join(items: p_decls, sep: ", ")
+    let ht_s = if has_try { "true" } else { "false" }
+    let caps_arr = "[" + txt.join(items: cap_exprs, sep: ", ") + "]"
+    parts.push(f"const {rt.name} = $closure({fn_kw}({p_str}) {{\n$step(); $enter();\ntry {{\n{br.code}return {br.val};\n}} catch ($e) {{\nif ($e instanceof $PropErr) return $e.val;\nthrow $e;\n}} finally {{ $leave(); }}\n}}, {ht_s}, {caps_arr});\n")
+    ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+  }
+  if tag == "If" {
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    let mut parts: list<str> = [f"let {rt.name} = null;\n"]
+    let mut cur_if = e.kind["If"]
+    let mut first = true
+    let mut done = false
+    let mut close_braces = 0
+    while !done {
+      let cr = js_emit_expr(cur_if.cond, ctx, st)
+      st = cr.st
+      let tr = js_emit_block(cur_if.then_block, ctx, st, true)
+      st = tr.st
+      if first {
+        parts.push(f"{cr.code}if ($expectBool({cr.val}, 'if condition requires bool')) {{\n{tr.code}{rt.name} = {tr.val};\n}}")
+        first = false
+      } else {
+        parts.push(f" else {{\n{cr.code}if ($expectBool({cr.val}, 'if condition requires bool')) {{\n{tr.code}{rt.name} = {tr.val};\n}}")
+        close_braces = close_braces + 1
+      }
+      if cur_if.else_block == none {
+        parts.push("\n")
+        done = true
+      } else {
+        let eb = cur_if.else_block
+        if ((eb.stmts.len == 0) && (eb.tail != none)) && (expr_tag(eb.tail) == "If") {
+          cur_if = eb.tail.kind["If"]
+        } else {
+          let er = js_emit_block(eb, ctx, st, true)
+          st = er.st
+          parts.push(f" else {{\n{er.code}{rt.name} = {er.val};\n}}\n")
+          done = true
+        }
+      }
+    }
+    let mut cb = 0
+    while cb < close_braces {
+      parts.push("}\n")
+      cb = cb + 1
+    }
+    ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+  }
+  if tag == "Match" {
+    let mv = e.kind["Match"]
+    let sr = js_emit_expr(mv.subject, ctx, st)
+    st = sr.st
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    let mflg = js_alloc_tmp(st)
+    st = mflg.st
+    let mut parts: list<str> = [sr.code, f"let {rt.name} = null;\nlet {mflg.name} = false;\n"]
+    let mut has_wild = false
+    for arm in mv.arms {
+      let pat = arm.pat
+      if pat == "Wild" {
+        has_wild = true
+        let br = js_emit_expr(arm.body, ctx, st)
+        st = br.st
+        parts.push(f"if (!{mflg.name}) {{\n{mflg.name} = true;\n{br.code}{rt.name} = {br.val};\n}}\n")
+        break
+      }
+      if pat == "None" {
+        let br = js_emit_expr(arm.body, ctx, st)
+        st = br.st
+        parts.push(f"if (!{mflg.name} && ({sr.val} === null || {sr.val} === undefined)) {{\n{mflg.name} = true;\n{br.code}{rt.name} = {br.val};\n}}\n")
+        continue
+      }
+      let pk = keys(pat)[0]
+      let pv = pat[pk]
+      if pk == "Bool" {
+        let bv = if pv == true { "true" } else { "false" }
+        let br = js_emit_expr(arm.body, ctx, st)
+        st = br.st
+        parts.push(f"if (!{mflg.name} && {sr.val} === {bv}) {{\n{mflg.name} = true;\n{br.code}{rt.name} = {br.val};\n}}\n")
+      } else if pk == "Int" {
+        let br = js_emit_expr(arm.body, ctx, st)
+        st = br.st
+        parts.push(f"if (!{mflg.name} && {sr.val} === {js_int_lit(pv)}) {{\n{mflg.name} = true;\n{br.code}{rt.name} = {br.val};\n}}\n")
+      } else if pk == "Str" {
+        let br = js_emit_expr(arm.body, ctx, st)
+        st = br.st
+        parts.push(f"if (!{mflg.name} && {sr.val} === {js_str_lit(str(pv))}) {{\n{mflg.name} = true;\n{br.code}{rt.name} = {br.val};\n}}\n")
+      } else if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
+        let bn = str(pv)
+        let mut arm_ctx = ctx
+        let mut bind_c = ""
+        if (bn != "") && (bn != "_") {
+          let bv = js_alloc_var(st, bn)
+          st = bv.st
+          let mut nvars = ctx.vars
+          nvars[bn] = bv.name
+          arm_ctx = { ...ctx, vars: nvars }
+          if pk == "Ok" {
+            bind_c = f"let {bv.name} = $share($unwrapOk({sr.val}));\n"
+          } else {
+            bind_c = f"let {bv.name} = $share({sr.val});\n"
+          }
+        }
+        let cond_c = if pk == "Ok" {
+          f"!$isErr({sr.val})"
+        } else if pk == "Err" {
+          f"$isErr({sr.val})"
+        } else {
+          f"({sr.val} !== null && {sr.val} !== undefined)"
+        }
+        let br = js_emit_expr(arm.body, arm_ctx, st)
+        st = br.st
+        parts.push(f"if (!{mflg.name} && {cond_c}) {{\n{mflg.name} = true;\n{bind_c}{br.code}{rt.name} = {br.val};\n}}\n")
+      } else if pk == "Variant" {
+        let vtag = str(pv.variant)
+        let has_p = pv.bind != none
+        let mut arm_ctx = ctx
+        let mut bind_c = ""
+        if has_p && (str(pv.bind) != "_") {
+          let bn = str(pv.bind)
+          let bv = js_alloc_var(st, bn)
+          st = bv.st
+          let mut nvars = ctx.vars
+          nvars[bn] = bv.name
+          arm_ctx = { ...ctx, vars: nvars }
+          bind_c = f"let {bv.name} = $share({sr.val}.val);\n"
+        }
+        let hp_cond = if has_p { f"{sr.val}.hasVal" } else { f"!{sr.val}.hasVal" }
+        let br = js_emit_expr(arm.body, arm_ctx, st)
+        st = br.st
+        parts.push(f"if (!{mflg.name} && $isVar({sr.val}) && {sr.val}.tag === {js_str_lit(vtag)} && {hp_cond}) {{\n{mflg.name} = true;\n{bind_c}{br.code}{rt.name} = {br.val};\n}}\n")
+      }
+    }
+    if !has_wild {
+      parts.push(f"if (!{mflg.name}) throw new $HardErr('MAT001', 'non-exhaustive match');\n")
+    }
+    ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+  }
+  if tag == "Handle" {
+    let hv = e.kind["Handle"]
+    let cur_sc = ctx.idx.scopes[ctx.cur_mod]
+    let body_free = collect_free_in_block(hv.body, {}, ctx.vars, {})
+    let body_caps = keys(body_free) |> sort_by(by: k => k)
+    let mut parts: list<str> = []
+    let mut bvars: map<str, str> = {}
+    for cn in body_caps {
+      let orig = str(ctx.vars[cn])
+      let snap = js_alloc_var(st, "hcap_" + cn)
+      st = snap.st
+      parts.push(f"const {snap.name} = $share({orig});\n")
+      bvars[cn] = snap.name
+    }
+    let bctx = { cur_mod: ctx.cur_mod, idx: ctx.idx, vars: bvars, bound_tparams: ctx.bound_tparams ?? {}, may_eff: ctx.may_eff, in_gen: true }
+    let br = js_emit_block(hv.body, bctx, st, true)
+    st = br.st
+    let mut cl_entries: list<str> = []
+    for cl in hv.clauses {
+      let ename = str(cl.effect)
+      let einfo = if cur_sc != none { cur_sc.effects[ename] } else { none }
+      let ecanon = if einfo != none { str(einfo.canon) } else { ename }
+      let op_key = f"{ecanon}::{cl.op}"
+      let mut cvars: map<str, str> = { ...ctx.vars }
+      let mut p_decls: list<str> = []
+      for pn in cl["params"] ?? [] {
+        let pns = str(pn)
+        let pv = js_alloc_var(st, pns)
+        st = pv.st
+        if pns != "_" { cvars[pns] = pv.name }
+        p_decls.push(f"{pv.name} = null")
+      }
+      let rnm = str(cl.resume)
+      let rv = js_alloc_var(st, if rnm == "_" { "unused_resume" } else { rnm })
+      st = rv.st
+      if rnm != "_" { cvars[rnm] = rv.name }
+      p_decls.push(f"{rv.name} = null")
+      let cctx = { cur_mod: ctx.cur_mod, idx: ctx.idx, vars: cvars, bound_tparams: ctx.bound_tparams ?? {}, may_eff: ctx.may_eff, in_gen: true }
+      let cr = js_emit_expr(cl.body, cctx, st)
+      st = cr.st
+      let p_str = txt.join(items: p_decls, sep: ", ")
+      cl_entries.push(f"{js_str_lit(op_key)}: function*({p_str}) {{\n$enter();\ntry {{\n{cr.code}return {cr.val};\n}} finally {{ $leave(); }}\n}}")
+    }
+    let rt = js_alloc_tmp(st)
+    st = rt.st
+    let cls_obj = "{ " + txt.join(items: cl_entries, sep: ", ") + " }"
+    parts.push(f"const {rt.name} = (yield* $handle(function*() {{\n{br.code}return {br.val};\n}}, {cls_obj}));\n")
+    ret { code: txt.join(items: parts, sep: ""), val: rt.name, st: st }
+  }
+  if tag == "Block" {
+    ret js_emit_block(e.kind["Block"], ctx, st, true)
+  }
+  { code: "", val: "null", st: st }
+}
+
+fn js_emit_stmt(s: any, ctx: any, st0: any) -> any {
+  let sk = stmt_tag(s)
+  let mut st = st0
+  if sk == "Let" {
+    let lv = s["Let"]
+    let lnm = str(lv.name)
+    let vr = js_emit_expr(lv.value, ctx, st)
+    st = vr.st
+    let la = js_alloc_var(st, lnm)
+    st = la.st
+    let mut nvars = ctx.vars
+    nvars[lnm] = la.name
+    let init_e = if js_is_fresh_expr(lv.value) { vr.val } else { f"$share({vr.val})" }
+    ret { code: f"{vr.code}let {la.name} = {init_e};\n", ctx: { ...ctx, vars: nvars }, st: st }
+  }
+  if sk == "Assign" {
+    let av = s["Assign"]
+    let aname = str(av.name)
+    let root = ctx.vars[aname]
+    if root == none {
+      ret { code: f"throw new $HardErr('NAM001', {js_str_lit(f"undefined variable '{aname}'")});\n", ctx: ctx, st: st }
+    }
+    if av.path.len == 0 {
+      let vr = js_emit_expr(av.value, ctx, st)
+      st = vr.st
+      let rhs = if js_is_fresh_expr(av.value) { vr.val } else { f"$share({vr.val})" }
+      ret { code: f"{vr.code}{root} = {rhs};\n", ctx: ctx, st: st }
+    }
+    let mp = js_emit_mut_path_js(av.path, ctx, st)
+    st = mp.st
+    let vr = js_emit_expr(av.value, ctx, st)
+    st = vr.st
+    ret { code: f"{mp.pre}{vr.code}{root} = $mutSetPath({root}, {mp.arr}, {vr.val});\n", ctx: ctx, st: st }
+  }
+  if sk == "IndexAssign" {
+    let ia = s["IndexAssign"]
+    let root = ctx.vars[str(ia.target)]
+    if root == none {
+      ret { code: f"throw new $HardErr('NAM001', {js_str_lit(f"undefined variable '{ia.target}'")});\n", ctx: ctx, st: st }
+    }
+    let ir = js_emit_expr(ia.index, ctx, st)
+    st = ir.st
+    let vr = js_emit_expr(ia.value, ctx, st)
+    st = vr.st
+    ret { code: f"{ir.code}{vr.code}{root} = $mutSetPath({root}, [{{k:'i',v:{ir.val}}}], {vr.val});\n", ctx: ctx, st: st }
+  }
+  if sk == "Push" {
+    let pv = s["Push"]
+    let root = ctx.vars[str(pv.target)]
+    if root == none {
+      ret { code: f"throw new $HardErr('NAM001', {js_str_lit(f"undefined variable '{pv.target}'")});\n", ctx: ctx, st: st }
+    }
+    let mp = js_emit_mut_path_js(pv.path, ctx, st)
+    st = mp.st
+    let vr = js_emit_expr(pv.value, ctx, st)
+    st = vr.st
+    ret { code: f"{mp.pre}{vr.code}{root} = $mutOpPath({root}, {mp.arr}, 'push', {vr.val})[0];\n", ctx: ctx, st: st }
+  }
+  if sk == "Ret" {
+    let vr = js_emit_expr(s["Ret"].value, ctx, st)
+    st = vr.st
+    ret { code: f"{vr.code}return {vr.val};\n", ctx: ctx, st: st }
+  }
+  if sk == "For" {
+    let fv = s["For"]
+    let ir = js_emit_expr(fv.iter, ctx, st)
+    st = ir.st
+    let it_v = js_alloc_tmp(st)
+    st = it_v.st
+    let idx_v = js_alloc_tmp(st)
+    st = idx_v.st
+    let len_v = js_alloc_tmp(st)
+    st = len_v.st
+    let is_l = js_alloc_tmp(st)
+    st = is_l.st
+    let item_v = js_alloc_var(st, str(fv.var))
+    st = item_v.st
+    let mut fvars = ctx.vars
+    fvars[str(fv.var)] = item_v.name
+    let br = js_emit_block(fv.body, { ...ctx, vars: fvars }, st, false)
+    st = br.st
+    let c = f"{ir.code}const {it_v.name} = $share({ir.val});\nconst {is_l.name} = $isList({it_v.name});\nif (!{is_l.name} && !$isBytes({it_v.name})) throw new $HardErr('TYP001', 'for loop expects list or bytes');\nconst {len_v.name} = {is_l.name} ? {it_v.name}.length : {it_v.name}.len;\nfor (let {idx_v.name} = 0; {idx_v.name} < {len_v.name}; {idx_v.name}++) {{\n$step();\nlet {item_v.name} = {is_l.name} ? $share({it_v.name}[{idx_v.name}]) : BigInt({it_v.name}.buf[{it_v.name}.off + {idx_v.name}]);\n{br.code}}}\n"
+    ret { code: c, ctx: ctx, st: st }
+  }
+  if sk == "While" {
+    let wv = s["While"]
+    let cr = js_emit_expr(wv.cond, ctx, st)
+    st = cr.st
+    let br = js_emit_block(wv.body, ctx, st, false)
+    st = br.st
+    let c = f"for (;;) {{\n$step();\n{cr.code}if (!$expectBool({cr.val}, 'while condition requires bool')) break;\n{br.code}}}\n"
+    ret { code: c, ctx: ctx, st: st }
+  }
+  if sk == "Break" {
+    ret { code: "break;\n", ctx: ctx, st: st }
+  }
+  if sk == "Continue" {
+    ret { code: "continue;\n", ctx: ctx, st: st }
+  }
+  if sk == "Expr" {
+    let er = js_emit_expr(s["Expr"], ctx, st)
+    ret { code: er.code, ctx: ctx, st: er.st }
+  }
+  { code: "", ctx: ctx, st: st }
+}
+
+fn js_emit_block(blk: any, ctx0: any, st0: any, want_val: bool) -> any {
+  let mut ctx = ctx0
+  let mut st = st0
+  let mut parts: list<str> = []
+  for s in blk.stmts {
+    let sr = js_emit_stmt(s, ctx, st)
+    ctx = sr.ctx
+    st = sr.st
+    parts.push(sr.code)
+  }
+  if blk.tail != none {
+    let tr = js_emit_expr(blk.tail, ctx, st)
+    st = tr.st
+    parts.push(tr.code)
+    ret { code: txt.join(items: parts, sep: ""), val: tr.val, st: st }
+  }
+  { code: txt.join(items: parts, sep: ""), val: "null", st: st }
+}
+
+// ============================================================================
+// 4. Function, Extern, Cell/Wire & Dual Entrypoint Emission
+// ============================================================================
+
+fn js_emit_extern_fn(finfo: any, idx: any) -> str {
+  let f = finfo.decl
+  let ext = f["extern_spec"]
+  let sym = str(ext.symbol)
+  let segs = txt.split(text: sym, sep: ".")
+  let mut p_names: list<str> = []
+  let mut pi = 0
+  for p in f.params {
+    p_names.push(f"$_dado_p{pi}")
+    pi = pi + 1
+  }
+  let p_str = txt.join(items: p_names, sep: ", ")
+  let mut parts: list<str> = []
+  parts.push(f"function {finfo.c_name}({p_str}) {{\n")
+  parts.push("  $step(); $enter();\n  try {\n")
+  for pn in p_names {
+    parts.push(f"    $walkCheck({pn}, 'closed');\n")
+  }
+  let root_seg = segs[0]
+  if segs.len == 1 {
+    parts.push("    const $_dado_this = undefined;\n")
+    parts.push(f"    const $_dado_fn = (typeof {root_seg} !== 'undefined') ? {root_seg} : globalThis[{js_str_lit(root_seg)}];\n")
+  } else {
+    parts.push(f"    let $_dado_cur = (typeof {root_seg} !== 'undefined') ? {root_seg} : globalThis[{js_str_lit(root_seg)}];\n")
+    let mut si = 1
+    while si < (segs.len - 1) {
+      parts.push(f"    $_dado_cur = ($_dado_cur !== null && $_dado_cur !== undefined) ? $_dado_cur[{js_str_lit(segs[si])}] : undefined;\n")
+      si = si + 1
+    }
+    let last_seg = segs[segs.len - 1]
+    parts.push("    const $_dado_this = $_dado_cur;\n")
+    parts.push(f"    const $_dado_fn = ($_dado_cur !== null && $_dado_cur !== undefined) ? $_dado_cur[{js_str_lit(last_seg)}] : undefined;\n")
+  }
+  parts.push(f"    if (typeof $_dado_fn !== 'function') throw new $HardErr('EXT001', {js_str_lit(f"JS extern symbol '{sym}' is not a function")});\n")
+  let arg_arr = "[" + txt.join(items: p_names, sep: ", ") + "]"
+  parts.push(f"    const $_dado_raw = $_dado_fn.apply($_dado_this, {arg_arr});\n")
+  let ret_td = if f.ret_ty != none {
+    type_to_desc(f.ret_ty, str(finfo.mod), idx, {}, {})
+  } else {
+    "any"
+  }
+  let res_ret = if f.ret_ty != none {
+    resolve_type_info(f.ret_ty, str(finfo.mod), idx)
+  } else {
+    { mod: str(finfo.mod), ty: "Any" }
+  }
+  let is_fall = if ty_tag(res_ret.ty) == "Fallible" { "true" } else { "false" }
+  parts.push(f"    return $checkExternRet($_dado_raw, {js_str_lit(ret_td)}, {is_fall});\n")
+  parts.push("  } finally { $leave(); }\n}\n")
+  txt.join(items: parts, sep: "")
+}
+
+fn js_emit_fn(finfo: any, idx: any, may_eff: map<str, bool>) -> str {
+  let f = finfo.decl
+  let fcn = str(finfo.c_name)
+  let is_gen = may_eff[fcn] ?? false
+  let mut st: any = { next_id: 0 }
+  let mut vars: map<str, str> = {}
+  let mut p_decls: list<str> = []
+  for p in f.params {
+    let pnm = str(p[0])
+    let pv = js_alloc_var(st, pnm)
+    st = pv.st
+    vars[pnm] = pv.name
+    p_decls.push(f"{pv.name} = null")
+  }
+  let ctx = { cur_mod: str(finfo.mod), idx: idx, vars: vars, bound_tparams: make_tparam_set(f["type_params"]), may_eff: may_eff, in_gen: is_gen }
+  let br = js_emit_block(f.body, ctx, st, true)
+  let fn_kw = if is_gen { "function*" } else { "function" }
+  let p_str = txt.join(items: p_decls, sep: ", ")
+  f"{fn_kw} {fcn}({p_str}) {{\n  $step(); $enter();\n  try {{\n{br.code}  return {br.val};\n  }} catch ($e) {{\n    if ($e instanceof $PropErr) return $e.val;\n    throw $e;\n  }} finally {{ $leave(); }}\n}}\n"
+}
+
+fn js_emit_unit(uinfo: any, body_blk: any, is_wire: bool, idx: any, may_eff: map<str, bool>) -> str {
+  let ucn = str(uinfo.c_name)
+  let is_gen = may_eff[ucn] ?? false
+  let cur_mod = str(uinfo.mod)
+  let mut st: any = { next_id: 0 }
+  let mut vars: map<str, str> = {}
+  let mut in_parts: list<str> = []
+  in_parts.push("  $checkBoundary(p_in);\n")
+  for inp in uinfo.inputs {
+    let inm = str(inp.name)
+    let iv = js_alloc_var(st, inm)
+    st = iv.st
+    vars[inm] = iv.name
+    let td = type_to_desc(inp.ty, cur_mod, idx, {}, {})
+    let res_t = resolve_type_info(inp.ty, cur_mod, idx)
+    let is_opt = ty_tag(res_t.ty) == "Optional"
+    in_parts.push(f"  let {iv.name} = null;\n")
+    in_parts.push(f"  if (Object.prototype.hasOwnProperty.call(p_in, {js_str_lit(inm)})) {{\n")
+    in_parts.push(f"    const _cr = $coerceVal(p_in[{js_str_lit(inm)}], {js_str_lit(td)}, 0);\n")
+    in_parts.push(f"    if (!_cr.ok) return $err('IN003', {js_str_lit(f"input '{inm}': ")} + _cr.msg);\n")
+    in_parts.push(f"    {iv.name} = $share(_cr.val);\n")
+    in_parts.push("  } else {\n")
+    if inp.default != none {
+      let dctx = { cur_mod: cur_mod, idx: idx, vars: {}, bound_tparams: {}, may_eff: may_eff, in_gen: false }
+      let dr = js_emit_expr(inp.default, dctx, st)
+      st = dr.st
+      in_parts.push(dr.code)
+      in_parts.push(f"    const _cr = $coerceVal({dr.val}, {js_str_lit(td)}, 0);\n")
+      in_parts.push(f"    if (!_cr.ok) return $err('IN003', {js_str_lit(f"input '{inm}': ")} + _cr.msg);\n")
+      in_parts.push(f"    {iv.name} = $share(_cr.val);\n")
+    } else if is_opt {
+      in_parts.push(f"    {iv.name} = null;\n")
+    } else {
+      in_parts.push(f"    return $err('IN002', {js_str_lit(f"missing required input '{inm}'")});\n")
+    }
+    in_parts.push("  }\n")
+  }
+  let ctx = { cur_mod: cur_mod, idx: idx, vars: vars, bound_tparams: {}, may_eff: may_eff, in_gen: is_gen }
+  let br = js_emit_block(body_blk, ctx, st, true)
+  let in_code = txt.join(items: in_parts, sep: "")
+  let out_check_code = if uinfo.outputs.len > 0 {
+    let mut oflds: list<str> = []
+    for o in uinfo.outputs {
+      let otd = type_to_desc(o.ty, cur_mod, idx, {}, {})
+      oflds.push(f"{o.name}:{otd}")
+    }
+    let out_td = "{" + txt.join(items: oflds, sep: ",") + "}"
+    f"      const _ocr = $coerceVal(_unw, {js_str_lit(out_td)}, 0);\n      if (!_ocr.ok) return $err('OUT001', _ocr.msg);\n      return _ocr.val;\n"
+  } else {
+    "      return _unw;\n"
+  }
+  let body_exec = if is_gen {
+    f"    const _fin = $runIsolated(function*() {{\n{br.code}      return {br.val};\n    }});\n"
+  } else {
+    f"    const _fin = (function() {{\n{br.code}      return {br.val};\n    }})();\n"
+  }
+  f"function {ucn}(p_in) {{\n  $step(); $enter(); $isoDepth++;\n  try {{\n{in_code}{body_exec}    if (!$isErr(_fin)) {{\n      const _unw = $unwrapOk(_fin);\n      $checkBoundary(_unw);\n{out_check_code}    }}\n    $checkBoundary(_fin);\n    return _fin;\n  }} catch ($e) {{\n    if ($e instanceof $PropErr) {{ $checkBoundary($e.val); return $e.val; }}\n    throw $e;\n  }} finally {{ $isoDepth--; $leave(); }}\n}}\n"
+}
+
+fn js_emit_entry(entry: str, modules: any, idx: any, caps: list<str>) -> any {
+  let em = modules[entry]
+  if em == none {
+    ret { ok: false, code: "", msg: f"entry module '{entry}' not found" }
+  }
+  let mut tool_name = ""
+  let mut kind = ""
+  let mut inputs: list<any> = []
+  let mut outputs: list<any> = []
+  let mut target_fn = ""
+  let esc = idx.scopes[entry]
+  if em.wires.len > 0 {
+    let w = em.wires[0]
+    tool_name = str(w.name)
+    kind = "wire"
+    inputs = w.inputs
+    outputs = w.outputs
+    target_fn = str(esc.wires[tool_name].c_name)
+  } else if em.cells.len > 0 {
+    let c = em.cells[0]
+    tool_name = str(c.name)
+    kind = "cell"
+    inputs = c.inputs
+    outputs = c.outputs
+    target_fn = str(esc.cells[tool_name].c_name)
+  } else {
+    ret { ok: false, code: "", msg: "no entry cell or wire found to build" }
+  }
+  let mut in_props: map<str, any> = {}
+  let mut req_names: list<str> = []
+  let mut param_rows: list<str> = []
+  for f in inputs {
+    let fnm = str(f.name)
+    in_props[fnm] = type_to_json_schema(f.ty, entry, idx, {})
+    let res_t = resolve_type_info(f.ty, entry, idx)
+    let is_opt = ty_tag(res_t.ty) == "Optional"
+    let is_req = (f.default == none) && !is_opt
+    if is_req { req_names.push(fnm) }
+    let mut inner_t = res_t
+    if ty_tag(inner_t.ty) == "Optional" {
+      inner_t = resolve_type_info(inner_t.ty["Optional"], str(inner_t.mod), idx)
+    } else if ty_tag(inner_t.ty) == "Fallible" {
+      inner_t = resolve_type_info(inner_t.ty["Fallible"], str(inner_t.mod), idx)
+    }
+    let is_bool = ty_tag(inner_t.ty) == "Bool"
+    let is_path = ty_tag(inner_t.ty) == "Path"
+    let td = type_to_desc(f.ty, entry, idx, {}, {})
+    let req_s = if is_req { "true" } else { "false" }
+    let bool_s = if is_bool { "true" } else { "false" }
+    let path_s = if is_path { "true" } else { "false" }
+    param_rows.push(f"  {{ name: {js_str_lit(fnm)}, td: {js_str_lit(td)}, required: {req_s}, isBool: {bool_s}, isPath: {path_s} }}")
+  }
+  let mut out_props: map<str, any> = {}
+  for f in outputs {
+    out_props[str(f.name)] = type_to_json_schema(f.ty, entry, idx, {})
+  }
+  let schema_obj = {
+    tool: tool_name,
+    kind: kind,
+    input: { "type": "object", properties: in_props, required: req_names },
+    output: { "type": "object", properties: out_props }
+  }
+  let schema_json = data.to_json(value: schema_obj, pretty: false) !? "{}"
+  let caps_json = data.to_json(value: caps, pretty: false) !? "[]"
+  let mut parts: list<str> = []
+  parts.push(f"const $DADO_SPEC = {{\n  tool: {js_str_lit(tool_name)},\n  kind: {js_str_lit(kind)},\n  params: [\n" + txt.join(items: param_rows, sep: ",\n") + f"\n  ],\n  schemaJson: {js_str_lit(schema_json)}\n}};\n")
+  parts.push(f"export const toolMeta = {{ tool: {js_str_lit(tool_name)}, kind: {js_str_lit(kind)}, caps: {caps_json} }};\n")
+  parts.push(f"export const schema = JSON.parse({js_str_lit(schema_json)});\n")
+  parts.push(f"export const run = $makeRun({target_fn}, $DADO_SPEC);\n")
+  parts.push("if ($isMainModule(import.meta)) {\n")
+  parts.push("  const $argv = (typeof process !== 'undefined' && process && Array.isArray(process.argv)) ? process.argv.slice(2) : [];\n")
+  parts.push(f"  const $rc = $runCli({target_fn}, $DADO_SPEC, $argv);\n")
+  parts.push("  if (typeof process !== 'undefined' && process) {\n")
+  parts.push("    if ($rc !== 0 && typeof process.exit === 'function') process.exit($rc);\n")
+  parts.push("    else process.exitCode = $rc;\n")
+  parts.push("  }\n")
+  parts.push("}\n")
+  { ok: true, code: txt.join(items: parts, sep: ""), msg: "" }
+}
+
+// ============================================================================
+// 5. Top-Level Cell: `emit_js_program`
+// ============================================================================
+
+cell emit_js_program {
+  in  { entry: str, modules: any, module_deps: any, extra_js: list<any>?, caps: list<str>? }
+  out { ok: bool, js_source: str, diags: list<Diag> }
+  run {
+    let idx = build_program_index(entry, modules, module_deps)
+    let may_eff = compute_may_eff(modules, idx)
+    let mut bld_diags: list<Diag> = []
+    let mut seen_ext_syms: map<str, int> = {}
+    let mut fn_defs: list<str> = []
+    let mut unit_defs: list<str> = []
+
+    for mk in idx.mod_keys {
+      let m = modules[mk]
+      let sc = idx.scopes[mk]
+      for f in m.fns {
+        let finfo = sc.fns[str(f.name)]
+        let ext = f["extern_spec"]
+        if ext != none {
+          let abi_s = str(ext.abi)
+          let sym_s = str(ext.symbol)
+          let fsp = f["span"]
+          let ln = if fsp != none { fsp["line"] } else { none }
+          if abi_s != "js" {
+            bld_diags.push({ code: "BLD005", file: mk, line: ln, msg: f"JS backend does not support extern abi '{abi_s}' on '{f.name}' (expected 'js')" })
+            continue
+          }
+          if !js_is_valid_extern_sym(sym_s) {
+            bld_diags.push({ code: "EXT003", file: mk, line: ln, msg: f"invalid JS extern symbol '{sym_s}' on '{f.name}'" })
+            continue
+          }
+          let prev_arity = seen_ext_syms[sym_s]
+          if (prev_arity != none) && ((prev_arity ?? -1) != f.params.len) {
+            bld_diags.push({ code: "EXT003", file: mk, line: ln, msg: f"conflicting @extern arity for (js, '{sym_s}'): previously declared with {prev_arity} parameter(s), got {f.params.len}" })
+            continue
+          }
+          seen_ext_syms[sym_s] = f.params.len
+          fn_defs.push(js_emit_extern_fn(finfo, idx))
+          continue
+        }
+        fn_defs.push(js_emit_fn(finfo, idx, may_eff))
+      }
+      for c in m.cells {
+        let cinfo = sc.cells[str(c.name)]
+        unit_defs.push(js_emit_unit(cinfo, c.run, false, idx, may_eff))
+      }
+      for w in m.wires {
+        let winfo = sc.wires[str(w.name)]
+        unit_defs.push(js_emit_unit(winfo, w.body, true, idx, may_eff))
+      }
+    }
+
+    if bld_diags.len > 0 {
+      ret { ok: false, js_source: "", diags: bld_diags }
+    }
+
+    let ent = js_emit_entry(entry, modules, idx, caps ?? [])
+    if !ent.ok {
+      ret { ok: false, js_source: "", diags: [{ code: "BLD002", file: entry, msg: ent.msg }] }
+    }
+
+    let mut out_parts: list<str> = []
+    out_parts.push("// Generated by Dado Self-Hosted JavaScript (ES Module) Backend (codegen_js.dado)\n\n")
+    out_parts.push(js_runtime_source())
+    out_parts.push("\n\n")
+
+    if idx.type_list.len > 0 {
+      let mut td_rows: list<str> = []
+      for t in idx.type_list {
+        let td_str = q_type_to_desc(t.q_ty, idx, {}, 0)
+        td_rows.push("  " + js_str_lit(td_str))
+      }
+      out_parts.push("$TYPES = [\n" + txt.join(items: td_rows, sep: ",\n") + "\n];\n\n")
+    }
+
+    let js_list: list<any> = extra_js ?? []
+    if js_list.len > 0 {
+      out_parts.push("// === Embedded [extern] js_sources ===\n")
+      for js_item in js_list {
+        let lbl = txt.replace(text: txt.replace(text: str(js_item.label ?? "bridge.mjs"), from: "\r", to: " "), from: "\n", to: " ")
+        let src = str(js_item.source ?? "")
+        out_parts.push(f"// --- js_source: {lbl} ---\n{src}\n")
+      }
+      out_parts.push("\n")
+    }
+
+    out_parts.push("// === Compiled Dado Functions ===\n")
+    for s in fn_defs { out_parts.push(s) }
+    out_parts.push("\n// === Compiled Dado Cells & Wires ===\n")
+    for s in unit_defs { out_parts.push(s) }
+    out_parts.push("\n// === Dual ES Module & CLI Entrypoint ===\n")
+    out_parts.push(ent.code)
+
+    { ok: true, js_source: txt.join(items: out_parts, sep: ""), diags: [] }
+  }
+}

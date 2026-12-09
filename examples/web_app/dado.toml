@@ -1,0 +1,6 @@
+[project]
+name = "web_app"
+entry = "main.dado"
+
+[packages]
+dom = { path = "../../packages/dom" }

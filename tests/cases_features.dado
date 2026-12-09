@@ -836,3 +836,301 @@ fn src_concurrency_p0_par_map_handle_eff001() -> str {
     ""
   ], sep: "\n")
 }
+
+// ============================================================================
+// Suite 10: js_backend test fixtures
+// ============================================================================
+
+fn src_js_three_engine_parity() -> str {
+  txt.join(items: [
+    "type Tree<T> = enum(Leaf(T) | Node({ left: Tree<T>, right: Tree<T> }))",
+    "",
+    "fn tree_sum(t: Tree<int>) -> int {",
+    "  match t {",
+    "    Tree.Leaf(v) => v,",
+    "    Tree.Node(n) => tree_sum(n.left) + tree_sum(n.right)",
+    "  }",
+    "}",
+    "",
+    "cell js_three_engine_parity {",
+    "  in  { fault: str = \"none\" }",
+    "  out {",
+    "    big_i64: int, b3_hash: str, b_i32: int, tree_total: int,",
+    "    own_len: int, map_len: int, builtins_ok: bool",
+    "  }",
+    "  run {",
+    "    if fault == \"ovf\" {",
+    "      let _x = 9223372036854775807 + 1",
+    "    }",
+    "    if fault == \"div\" {",
+    "      let _y = 10 / 0",
+    "    }",
+    "    let big_i64 = (1 << 60) + 123456789",
+    "    let raw = bytes.from_str(\"dado-js-backend-v0.18\")",
+    "    let b3_hash = bytes.hash(raw)",
+    "    let enc = bytes.from_int(value: -123456, width: 4, endian: \"le\") !? bytes.empty()",
+    "    let b_i32 = bytes.read_int(data: enc, offset: 0, width: 4, signed: true, endian: \"le\") !? 0",
+    "    let t: Tree<int> = Tree.Node({",
+    "      left: Tree.Leaf(10),",
+    "      right: Tree.Node({ left: Tree.Leaf(20), right: Tree.Leaf(12) })",
+    "    })",
+    "    let tree_total = tree_sum(t)",
+    "    let rec_with_len = { len: 777, a: 1 }",
+    "    let rec_plain = { a: 1, b: 2 }",
+    "    let own_len = rec_with_len.len",
+    "    let map_len = rec_plain.len",
+    "    let xs = [3, 1, 2, 1, 4]",
+    "    let mapped = xs |> map(x => x * 2)",
+    "    let pmapped = xs |> par_map(x => x + 1)",
+    "    let filt = xs |> filter(x => x >= 2)",
+    "    let flat = [[1, 2], [3]] |> flat_map(a => a)",
+    "    let fmp = xs |> filter_map(x => if x > 2 { x * 10 } else { none })",
+    "    let folded = xs |> fold(init: 0, fn: (acc, x) => acc + x)",
+    "    let sorted = xs |> sort_by(by: x => x)",
+    "    let grpd = xs |> group_by(by: x => if (x % 2) == 0 { \"even\" } else { \"odd\" })",
+    "    let summed = xs |> sum()",
+    "    let uniq = xs |> unique()",
+    "    let rev = [1, 2, 3] |> reverse()",
+    "    let tk = xs |> take(n: 2)",
+    "    let sk = xs |> skip(n: 3)",
+    "    let sl = xs |> slice(start: 1, end: 4)",
+    "    let ks = keys(rec_plain)",
+    "    let vs = values(rec_plain)",
+    "    let es = entries(rec_plain)",
+    "    let has_big = xs |> any(x => x > 3)",
+    "    let all_pos = xs |> all(x => x > 0)",
+    "    let fnd = xs |> find(x => x == 4)",
+    "    let ok_v = ok(5) !? 0",
+    "    let i_v = int(\"42\") !? 0",
+    "    let f_v = float(\"2.5\") !? 0.0",
+    "    let s_v = str(i_v)",
+    "    let builtins_ok = (((((((mapped.len == 5) && (pmapped[0] == 4)) && (filt.len == 3)) && (flat.len == 3)) && (fmp.len == 2)) && ((folded == 11) && (sorted[0] == 1))) && ((((grpd[\"even\"].len == 2) && (summed == 11)) && ((uniq.len == 4) && (rev[0] == 3))) && (((tk.len == 2) && (sk.len == 2)) && ((sl.len == 3) && (ks.len == 2))))) && ((((vs.len == 2) && (es.len == 2)) && ((has_big && all_pos) && (fnd == 4))) && (((ok_v == 5) && (i_v == 42)) && ((f_v > 2.0) && (s_v == \"42\"))))",
+    "    {",
+    "      big_i64: big_i64, b3_hash: b3_hash, b_i32: b_i32, tree_total: tree_total,",
+    "      own_len: own_len, map_len: map_len, builtins_ok: builtins_ok",
+    "    }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_js_p0_cow_hof_extern() -> str {
+  txt.join(items: [
+    "type Box = enum(Wrap(list<int>))",
+    "effect Ask { get() -> int }",
+    "",
+    "@extern(abi: \"js\", symbol: \"Math.floor\", cap: \"js.math\")",
+    "fn js_floor(x: float) -> int",
+    "",
+    "cell js_p0_cow_hof_extern {",
+    "  cap js.math",
+    "  in  {}",
+    "  out { ok_first: int, err_first: int, var_first: int, hof_handled: list<int>, floored: int }",
+    "  run {",
+    "    let mut a = [1, 2]",
+    "    let w = ok(a)",
+    "    a[0] = 99",
+    "    let ok_first = match w {",
+    "      ok(xs) => xs[0],",
+    "      err(_) => -1",
+    "    }",
+    "    let mut b = [10, 20]",
+    "    let e = err(\"E\", b)",
+    "    b[0] = 88",
+    "    let err_first = match e {",
+    "      ok(_) => -1,",
+    "      err(ev) => ev.detail[0]",
+    "    }",
+    "    let mut c = [7, 8]",
+    "    let v = Box.Wrap(c)",
+    "    c[0] = 77",
+    "    let var_first = match v {",
+    "      Box.Wrap(xs) => xs[0]",
+    "    }",
+    "    let hof_handled = [1, 2, 3] |> map(x => handle { Ask.get() + x } with { Ask.get(r) => r(10) })",
+    "    let floored = js_floor(3.9)",
+    "    { ok_first: ok_first, err_first: err_first, var_first: var_first, hof_handled: hof_handled, floored: floored }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_js_p0_dangling_owner() -> str {
+  txt.join(items: [
+    "effect Inner { op() -> int }",
+    "effect Outer { steal(k: any) -> int }",
+    "",
+    "cell js_p0_dangling_owner {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run {",
+    "    let v = handle {",
+    "      handle {",
+    "        Inner.op()",
+    "      } with {",
+    "        Inner.op(ri) => Outer.steal(ri)",
+    "      }",
+    "    } with {",
+    "      Outer.steal(k, _ro) => k(42)",
+    "    }",
+    "    { v: v }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_js_p0_cell_isolation_barrier() -> str {
+  txt.join(items: [
+    "effect Ping { op() -> int }",
+    "",
+    "fn do_ping() -> int with Ping {",
+    "  Ping.op()",
+    "}",
+    "",
+    "cell inner_cell {",
+    "  cap Ping",
+    "  in  {}",
+    "  out { v: int }",
+    "  run {",
+    "    let v = do_ping()",
+    "    { v: v }",
+    "  }",
+    "}",
+    "",
+    "wire outer_wire {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run {",
+    "    let v = handle {",
+    "      let r = inner_cell()?",
+    "      r.v",
+    "    } with {",
+    "      Ping.op(r) => r(7)",
+    "    }",
+    "    { v: v }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_js_p0_reserved_extern(sym: str) -> str {
+  txt.join(items: [
+    f"@extern(abi: \"js\", symbol: \"{sym}\", cap: \"js.test\")",
+    "fn bad_ext(x: int) -> int",
+    "",
+    "cell bad_ext_cell {",
+    "  cap js.test",
+    "  in  { x: int = 1 }",
+    "  out { y: int }",
+    "  run { { y: bad_ext(x) } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_js_sec_bridge_mjs() -> str {
+  txt.join(items: [
+    "const dadoSecBridge = {",
+    "  openHandle() { return $dado.handle('SecRes', { live: true }); },",
+    "  closeHandle(h) { $dado.closeHandle(h); return true; },",
+    "  useHandle(h) { return h.id; },",
+    "  badRetType() { return 'not-an-int'; },",
+    "  hugeBigInt() { return 1n << 80n; }",
+    "};",
+    ""
+  ], sep: "\n")
+}
+
+fn src_js_sec_toml() -> str {
+  txt.join(items: [
+    "[package]",
+    "name = \"js_sec_demo\"",
+    "version = \"0.1.0\"",
+    "",
+    "[extern]",
+    "js_sources = [\"sec_bridge.mjs\"]",
+    ""
+  ], sep: "\n")
+}
+
+fn src_js_sec_main() -> str {
+  txt.join(items: [
+    "@extern(abi: \"js\", symbol: \"dadoSecBridge.openHandle\", cap: \"sec.bridge\")",
+    "fn sec_open() -> handle<SecRes>",
+    "",
+    "@extern(abi: \"js\", symbol: \"dadoSecBridge.closeHandle\", cap: \"sec.bridge\")",
+    "fn sec_close(h: handle<SecRes>) -> bool",
+    "",
+    "@extern(abi: \"js\", symbol: \"dadoSecBridge.useHandle\", cap: \"sec.bridge\")",
+    "fn sec_use(h: handle<SecRes>) -> int",
+    "",
+    "@extern(abi: \"js\", symbol: \"dadoSecBridge.badRetType\", cap: \"sec.bridge\")",
+    "fn sec_bad_ret() -> int",
+    "",
+    "@extern(abi: \"js\", symbol: \"dadoSecBridge.hugeBigInt\", cap: \"sec.bridge\")",
+    "fn sec_huge_bi() -> int",
+    "",
+    "cell js_sec_main {",
+    "  cap sec.bridge",
+    "  in  { mode: str = \"ext002\" }",
+    "  out { out_v: any }",
+    "  run {",
+    "    if mode == \"ext002\" {",
+    "      let h = sec_open()",
+    "      let _ = sec_close(h)",
+    "      ret { out_v: sec_use(h) }",
+    "    }",
+    "    if mode == \"ext004_type\" {",
+    "      ret { out_v: sec_bad_ret() }",
+    "    }",
+    "    if mode == \"ext004_i64\" {",
+    "      ret { out_v: sec_huge_bi() }",
+    "    }",
+    "    if mode == \"iso005\" {",
+    "      let h = sec_open()",
+    "      ret { out_v: h }",
+    "    }",
+    "    { out_v: 0 }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_js_esm_nested_in() -> str {
+  txt.join(items: [
+    "type Payload = { nums: list<int>, meta: { tag: str, count: int } }",
+    "",
+    "cell esm_nested_in {",
+    "  in  { payload: Payload, raw: bytes }",
+    "  out { sum: int, mut_first: int, tag: str, byte_len: int }",
+    "  run {",
+    "    let mut xs = payload.nums",
+    "    xs[0] = 999",
+    "    let mut total = payload.meta.count",
+    "    for v in payload.nums { total = total + v }",
+    "    { sum: total, mut_first: xs[0], tag: payload.meta.tag, byte_len: raw.len }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_js_bld005_c_abi() -> str {
+  txt.join(items: [
+    "@extern(abi: \"c\", symbol: \"my_c_fn\", cap: \"c.native\")",
+    "fn my_c_fn(x: int) -> int",
+    "",
+    "cell bld005_cell {",
+    "  cap c.native",
+    "  in  { x: int = 1 }",
+    "  out { y: int }",
+    "  run { { y: my_c_fn(x) } }",
+    "}",
+    ""
+  ], sep: "\n")
+}

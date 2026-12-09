@@ -357,21 +357,3 @@ fn cases_builder_sha256() -> list<any> {
     { name: "abc", args: ["YWJj"], expect: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }
   ]
 }
-
-fn cases_http_validate_url() -> list<any> {
-  [
-    { name: "https_ok", args: ["https://example.com/api?q=1"], expect: true },
-    { name: "http_ok", args: ["http://localhost:8080/health"], expect: true },
-    { name: "reject_flag", args: ["-o/tmp/x"], expect: false },
-    { name: "reject_file", args: ["file:///etc/passwd"], expect: false },
-    { name: "reject_ctrl", args: ["https://example.com/a\nb"], expect: false }
-  ]
-}
-
-fn cases_http_validate_header() -> list<any> {
-  [
-    { name: "valid", args: ["X-Custom-Token", "abc-123"], expect: true },
-    { name: "reject_crlf", args: ["X-Test", "val\r\nEvil: 1"], expect: false },
-    { name: "reject_bad_name", args: ["Bad Name", "v"], expect: false }
-  ]
-}

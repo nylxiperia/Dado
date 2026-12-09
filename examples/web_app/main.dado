@@ -1,0 +1,250 @@
+// Dado Task Board (Dado 榫卯任务看板) — Interactive Elm/MVU Web App powered by @dom
+// Compiles to a zero-dependency ES module via `dado build examples/web_app/main.dado --target js -o examples/web_app/app.mjs`
+
+use "@dom" {
+  VNode, DomStats,
+  text, attr, on_click, on_input, on_submit, el, el_ev,
+  dom_mount, dom_unmount, dom_read_html, dom_trigger, dom_stats
+}
+
+type Filter = enum(All | Active | Done)
+type Task = { id: int, title: str, done: bool }
+type AppState = { tasks: list<Task>, draft: str, filter: Filter, next_id: int }
+type Msg = enum(SetDraft(str) | AddTask | Toggle(int) | Remove(int) | SetFilter(Filter))
+
+// ============================================================================
+// 1. Pure Elm/MVU Model, Action Parser & Reducer (0 cap)
+// ============================================================================
+
+fn init_state() -> AppState {
+  {
+    tasks: [{ id: 1, title: "Design @dom VNode AST", done: false }],
+    draft: "",
+    filter: Filter.All,
+    next_id: 2
+  }
+}
+
+fn update(st: AppState, msg: Msg) -> AppState {
+  match msg {
+    Msg.SetDraft(s) => { ...st, draft: s },
+    Msg.AddTask => {
+      let clean = txt.trim(st.draft)
+      if clean.len == 0 {
+        ret st
+      }
+      let mut next_tasks = st.tasks
+      next_tasks.push({ id: st.next_id, title: clean, done: false })
+      { ...st, tasks: next_tasks, draft: "", next_id: st.next_id + 1 }
+    },
+    Msg.Toggle(target_id) => {
+      let next_tasks = st.tasks |> map(t => if t.id == target_id { { ...t, done: !t.done } } else { t })
+      { ...st, tasks: next_tasks }
+    },
+    Msg.Remove(target_id) => {
+      let next_tasks = st.tasks |> filter(t => t.id != target_id)
+      { ...st, tasks: next_tasks }
+    },
+    Msg.SetFilter(f) => { ...st, filter: f }
+  }
+}
+
+fn parse_action(action: str, payload: str) -> Msg? {
+  if action == "draft" {
+    ret Msg.SetDraft(payload)
+  }
+  if action == "add" {
+    ret Msg.AddTask
+  }
+  if action == "filter:all" {
+    ret Msg.SetFilter(Filter.All)
+  }
+  if action == "filter:active" {
+    ret Msg.SetFilter(Filter.Active)
+  }
+  if action == "filter:done" {
+    ret Msg.SetFilter(Filter.Done)
+  }
+  if txt.starts_with(text: action, prefix: "toggle:") {
+    let raw_id = txt.slice(text: action, start: 7)
+    ret match int(raw_id) {
+      ok(id) => Msg.Toggle(id),
+      err(_) => none
+    }
+  }
+  if txt.starts_with(text: action, prefix: "remove:") {
+    let raw_id = txt.slice(text: action, start: 7)
+    ret match int(raw_id) {
+      ok(id) => Msg.Remove(id),
+      err(_) => none
+    }
+  }
+  none
+}
+
+fn dispatch_action(st: AppState, action: str, payload: str) -> AppState {
+  match parse_action(action, payload) {
+    some(msg) => update(st, msg),
+    none => st
+  }
+}
+
+fn count_done(tasks: list<Task>) -> int {
+  let mut n = 0
+  for t in tasks {
+    if t.done {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn filter_key(f: Filter) -> str {
+  match f {
+    Filter.All => "all",
+    Filter.Active => "active",
+    Filter.Done => "done"
+  }
+}
+
+fn visible_tasks(st: AppState) -> list<Task> {
+  match st.filter {
+    Filter.All => st.tasks,
+    Filter.Active => st.tasks |> filter(t => !t.done),
+    Filter.Done => st.tasks |> filter(t => t.done)
+  }
+}
+
+// ============================================================================
+// 2. Pure Declarative View (0 cap)
+// ============================================================================
+
+fn filter_button(label: str, key: str, active_key: str) -> VNode {
+  let cls = if key == active_key { "filter-btn active" } else { "filter-btn" }
+  el_ev("button", [attr("type", "button"), attr("class", cls), attr("data-filter", key)], [on_click(f"filter:{key}")], [
+    text(label)
+  ])
+}
+
+fn render_task_item(t: Task) -> VNode {
+  let item_cls = if t.done { "task-item is-done" } else { "task-item" }
+  let check_lbl = if t.done { "已完成" } else { "待办" }
+  let check_mark = if t.done { "✓" } else { "○" }
+  el("li", [attr("class", item_cls), attr("data-id", str(t.id))], [
+    el_ev("button", [attr("type", "button"), attr("class", "task-toggle"), attr("aria-label", check_lbl)], [on_click(f"toggle:{t.id}")], [
+      text(check_mark)
+    ]),
+    el("span", [attr("class", "task-title")], [text(t.title)]),
+    el_ev("button", [attr("type", "button"), attr("class", "task-remove")], [on_click(f"remove:{t.id}")], [
+      text("移除")
+    ])
+  ])
+}
+
+fn view(st: AppState) -> VNode {
+  let total = st.tasks.len
+  let done_n = count_done(st.tasks)
+  let active_n = total - done_n
+  let cur_f = filter_key(st.filter)
+  let vis = visible_tasks(st)
+  let task_nodes = if vis.len == 0 {
+    [el("li", [attr("class", "task-empty")], [text("当前筛选下暂无任务")])]
+  } else {
+    vis |> map(t => render_task_item(t))
+  }
+
+  el("main", [attr("class", "board")], [
+    el("header", [attr("class", "board-head")], [
+      el("div", [attr("class", "brand-col")], [
+        el("p", [attr("class", "eyebrow")], [text("DADO · @dom · ELM/MVU")]),
+        el("h1", [attr("class", "title")], [text("榫卯任务看板")])
+      ]),
+      el("div", [attr("class", "stats-row")], [
+        el("span", [attr("class", "pill")], [text(f"总计 {total}")]),
+        el("span", [attr("class", "pill pill-accent")], [text(f"进行中 {active_n}")]),
+        el("span", [attr("class", "pill pill-done")], [text(f"已完成 {done_n}")])
+      ])
+    ]),
+    el_ev("form", [attr("class", "composer")], [on_submit("add")], [
+      el_ev("input", [
+        attr("type", "text"),
+        attr("class", "composer-input"),
+        attr("placeholder", "输入新任务标题，按回车或点击添加…"),
+        attr("value", st.draft)
+      ], [on_input("draft")], []),
+      el_ev("button", [attr("type", "button"), attr("class", "btn-primary")], [on_click("add")], [
+        text("添加任务")
+      ])
+    ]),
+    el("nav", [attr("class", "filters"), attr("aria-label", "任务筛选")], [
+      filter_button("全部", "all", cur_f),
+      filter_button("进行中", "active", cur_f),
+      filter_button("已完成", "done", cur_f)
+    ]),
+    el("ul", [attr("class", "task-list")], task_nodes),
+    el("footer", [attr("class", "board-foot")], [
+      el("span", [], [text(f"当前视图：{cur_f} · 显示 {vis.len} / {total} 项")]),
+      el("span", [], [text("纯 Dado 声明式渲染 · 自动 XSS 防护")])
+    ])
+  ])
+}
+
+// ============================================================================
+// 3. Dual-Mode Entry Cell: Real Browser Mount & Headless Bun Demo Verification
+// ============================================================================
+
+cell web_app {
+  cap dom
+  in  { mode: enum("mount"|"demo") = "mount", selector: str = "#app" }
+  out { ok: bool, renders: int, task_count: int, done_count: int, xss_escaped: bool, final_html: str, unmounted: bool }
+  run {
+    let st0 = init_state()
+    let h = dom_mount(selector, st0, s => view(s), (s, act, pay) => dispatch_action(s, act, pay))?
+
+    if mode == "mount" {
+      let st_info: DomStats = dom_stats(h)?
+      let html = dom_read_html(h)?
+      ret {
+        ok: st_info.mounted,
+        renders: st_info.renders,
+        task_count: st0.tasks.len,
+        done_count: count_done(st0.tasks),
+        xss_escaped: !txt.contains(text: html, sub: "<script>"),
+        final_html: html,
+        unmounted: false
+      }
+    }
+
+    // Headless interactive event flow verification
+    let _ = dom_trigger(h, "draft", "Write JS backend")?
+    let _ = dom_trigger(h, "add", "")?
+    let _ = dom_trigger(h, "draft", "<script>alert(1)</script>")?
+    let _ = dom_trigger(h, "add", "")?
+    let _ = dom_trigger(h, "toggle:1", "")?
+    let _ = dom_trigger(h, "filter:done", "")?
+    let html_done = dom_read_html(h)?
+    let _ = dom_trigger(h, "filter:all", "")?
+    let st_final: AppState = dom_trigger(h, "remove:2", "")?
+
+    let final_html = dom_read_html(h)?
+    let st_info: DomStats = dom_stats(h)?
+    let unmounted = dom_unmount(h)?
+
+    let task_count = st_final.tasks.len
+    let done_count = count_done(st_final.tasks)
+    let xss_escaped = txt.contains(text: final_html, sub: "&lt;script&gt;alert(1)&lt;/script&gt;") && !txt.contains(text: final_html, sub: "<script>")
+    let filter_done_ok = txt.contains(text: html_done, sub: "Design @dom VNode AST") && !txt.contains(text: html_done, sub: "Write JS backend")
+    let removed_ok = !txt.contains(text: final_html, sub: "Write JS backend")
+    let ok = ((((st_info.renders == 9) && (task_count == 2)) && (done_count == 1)) && (xss_escaped && filter_done_ok)) && (removed_ok && unmounted)
+
+    {
+      ok: ok,
+      renders: st_info.renders,
+      task_count: task_count,
+      done_count: done_count,
+      xss_escaped: xss_escaped,
+      final_html: final_html,
+      unmounted: unmounted
+    }
+  }
+}

@@ -1015,7 +1015,7 @@ fn p_call_args(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Di
     let before = pos
     let before_diags = diags.len
     let t0 = tok_at(tokens, pos)
-    let is_named = is_ident_or_ctx(t0.kind) && tok_at(tokens, pos + 1).kind == "Colon"
+    let is_named = (is_ident_or_ctx(t0.kind) || (t0.kind == "Fn")) && (tok_at(tokens, pos + 1).kind == "Colon")
     if is_named {
       let aname = t0.val
       pos = pos + 2
@@ -1851,6 +1851,93 @@ fn is_valid_c_ident(s: str) -> bool {
   true
 }
 
+fn is_valid_js_ident_seg(s: str) -> bool {
+  if s.len == 0 { ret false }
+  if s == "__proto__" || s == "prototype" || s == "constructor" { ret false }
+  let chs = txt.chars(text: s)
+  let mut i = 0
+  while i < chs.len {
+    let code = txt.char_code(ch: chs[i])
+    let is_start = (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95 || code == 36
+    let is_digit = code >= 48 && code <= 57
+    if i == 0 {
+      if !is_start { ret false }
+    } else {
+      if !is_start && !is_digit { ret false }
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn is_reserved_js_root_ident(s: str) -> bool {
+  if txt.starts_with(text: s, prefix: "$_dado_") { ret true }
+  match s {
+    "break" => true,
+    "case" => true,
+    "catch" => true,
+    "class" => true,
+    "const" => true,
+    "continue" => true,
+    "debugger" => true,
+    "default" => true,
+    "delete" => true,
+    "do" => true,
+    "else" => true,
+    "enum" => true,
+    "export" => true,
+    "extends" => true,
+    "false" => true,
+    "finally" => true,
+    "for" => true,
+    "function" => true,
+    "if" => true,
+    "implements" => true,
+    "import" => true,
+    "in" => true,
+    "instanceof" => true,
+    "interface" => true,
+    "new" => true,
+    "null" => true,
+    "package" => true,
+    "private" => true,
+    "protected" => true,
+    "public" => true,
+    "return" => true,
+    "super" => true,
+    "switch" => true,
+    "this" => true,
+    "throw" => true,
+    "true" => true,
+    "try" => true,
+    "typeof" => true,
+    "var" => true,
+    "void" => true,
+    "while" => true,
+    "with" => true,
+    "yield" => true,
+    "await" => true,
+    "let" => true,
+    "static" => true,
+    "eval" => true,
+    "arguments" => true,
+    _ => false
+  }
+}
+
+fn is_valid_js_extern_symbol(sym: str) -> bool {
+  if sym.len == 0 { ret false }
+  let segs = txt.split(text: sym, sep: ".")
+  if segs.len == 0 { ret false }
+  let mut idx = 0
+  for seg in segs {
+    if !is_valid_js_ident_seg(seg) { ret false }
+    if idx == 0 && is_reserved_js_root_ident(seg) { ret false }
+    idx = idx + 1
+  }
+  true
+}
+
 fn is_valid_cap_path(s: str) -> bool {
   if s.len == 0 { ret false }
   let segs = txt.split(text: s, sep: ".")
@@ -2164,6 +2251,11 @@ cell parse_tokens {
         }
         if !(seen_attr["symbol"] ?? false) {
           diags.push(mk_diag("EXT003", file, at_tok, "@extern missing required attribute 'symbol'"))
+        } else if (attrs["abi"] ?? "") == "js" {
+          if !is_valid_js_extern_symbol(attrs["symbol"] ?? "") {
+            let bad_sym = attrs["symbol"] ?? ""
+            diags.push(mk_diag("EXT003", file, at_tok, f"invalid JS @extern symbol '{bad_sym}' (must be a safe JS identifier or dotted property path without '__proto__'/'prototype'/'constructor')"))
+          }
         } else if !is_valid_c_ident(attrs["symbol"] ?? "") {
           let bad_sym = attrs["symbol"] ?? ""
           diags.push(mk_diag("EXT003", file, at_tok, f"invalid @extern symbol '{bad_sym}' (must match [A-Za-z_][A-Za-z0-9_]*)"))

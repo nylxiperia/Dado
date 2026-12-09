@@ -274,7 +274,7 @@ fn default_manifest(name: str, entry: str?) -> any {
     project: { name: name, entry: entry },
     packages: {},
     capabilities: {},
-    extern_cfg: { c_sources: [], include_dirs: [], link_libs: [] }
+    extern_cfg: { c_sources: [], include_dirs: [], link_libs: [], js_sources: [] }
   }
 }
 
@@ -406,6 +406,7 @@ fn parse_manifest_toml(raw: str, manifest_path: str) -> any {
   let mut c_sources: list<str> = []
   let mut include_dirs: list<str> = []
   let mut link_libs: list<str> = []
+  let mut js_sources: list<str> = []
   if root["extern"] != none {
     let xv: IVal = root["extern"]
     if xv.t != "rec" {
@@ -427,6 +428,11 @@ fn parse_manifest_toml(raw: str, manifest_path: str) -> any {
       if !r.ok { ret { ok: false, manifest: none, err: f"invalid dado.toml '{manifest_path}': {r.err}" } }
       link_libs = r.items
     }
+    if xm["js_sources"] != none {
+      let r = iv_as_str_list(xm["js_sources"], "extern.js_sources")
+      if !r.ok { ret { ok: false, manifest: none, err: f"invalid dado.toml '{manifest_path}': {r.err}" } }
+      js_sources = r.items
+    }
   }
 
   {
@@ -435,7 +441,7 @@ fn parse_manifest_toml(raw: str, manifest_path: str) -> any {
       project: { name: proj_name, entry: proj_entry },
       packages: packages,
       capabilities: capabilities,
-      extern_cfg: { c_sources: c_sources, include_dirs: include_dirs, link_libs: link_libs }
+      extern_cfg: { c_sources: c_sources, include_dirs: include_dirs, link_libs: link_libs, js_sources: js_sources }
     },
     err: ""
   }
@@ -518,12 +524,14 @@ fn serialize_manifest_toml(manifest: any) -> str {
     let cs: list<str> = ec["c_sources"] ?? []
     let idirs: list<str> = ec["include_dirs"] ?? []
     let llibs: list<str> = ec["link_libs"] ?? []
-    if ((cs.len > 0) || (idirs.len > 0)) || (llibs.len > 0) {
+    let js_s: list<str> = ec["js_sources"] ?? []
+    if (((cs.len > 0) || (idirs.len > 0)) || (llibs.len > 0)) || (js_s.len > 0) {
       lines.push("")
       lines.push("[extern]")
       if cs.len > 0 { lines.push("c_sources = " + toml_str_array(cs)) }
       if idirs.len > 0 { lines.push("include_dirs = " + toml_str_array(idirs)) }
       if llibs.len > 0 { lines.push("link_libs = " + toml_str_array(llibs)) }
+      if js_s.len > 0 { lines.push("js_sources = " + toml_str_array(js_s)) }
     }
   }
 

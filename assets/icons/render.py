@@ -215,11 +215,11 @@ def export_all(cfg: dict):
                     tmp.unlink()
         build_ico(HERE / "favicon.ico", ico_entries)
 
-    # 2. Updated gap=2 joinery banners (2-block default, 3-block default, 3-block multi-wood)
+    # 2. Updated gap=2 joinery banners (each Dado gets its own playful expression!)
     j2 = HERE / "dado-joinery.svg"
-    j2.write_text(build_joinery_svg([def_wood, def_wood], ["idle", "idle"], pin_color, gap, 24), encoding="utf-8")
+    j2.write_text(build_joinery_svg([def_wood, def_wood], ["look-right", "wink"], pin_color, gap, 24), encoding="utf-8")
     j3 = HERE / "dado-joinery-3.svg"
-    j3.write_text(build_joinery_svg([def_wood, def_wood, def_wood], ["idle", "idle", "idle"], pin_color, gap, 20), encoding="utf-8")
+    j3.write_text(build_joinery_svg([def_wood, def_wood, def_wood], ["look-right", "happy", "wink"], pin_color, gap, 20), encoding="utf-8")
     if has_resvg:
         resvg_render(j2, HERE / "dado-joinery.png")
         resvg_render(j3, HERE / "dado-joinery-3.png")
@@ -266,7 +266,8 @@ def main():
     woods_map = cfg["woods"]
     if args.joinery:
         wlist = [woods_map[w] for w in args.joinery]
-        elist = args.exprs if args.exprs else ["idle"] * len(wlist)
+        default_cycle = ["look-right", "happy", "wink", "look-up", "blink", "look-left", "idle"]
+        elist = args.exprs if args.exprs else [default_cycle[i % len(default_cycle)] for i in range(len(wlist))]
         if len(elist) != len(wlist):
             sys.exit("--exprs count must match --joinery count")
         svg = build_joinery_svg(wlist, elist, pin_color=args.pin, gap=args.gap)

@@ -1,4 +1,4 @@
-# Dado v0.17.0-concurrency — LLM & Agent Cheat Sheet
+# Dado v0.18.0-js-backend — LLM & Agent Cheat Sheet
 
 Agent-first, canonical, Lego-modular, **Zero-Rust purely self-hosted** language (`.dado`, CLI `dado`). Every `cell`/`wire` auto-synthesizes CLI flags (`--arg`, `@-` stdin, `@path`), validation, `--schema`, `--max-chars`, and compact JSON output. Full spec: [SPEC.md](SPEC.md).
 
@@ -7,16 +7,19 @@ Agent-first, canonical, Lego-modular, **Zero-Rust purely self-hosted** language 
 - **Imports**: `use "./rel.dado" { A, B }`, `use "@pkg" { A }`, `use "@pkg/sub.dado" { B }` (`dado.toml` `[packages]`/`[capabilities]`/`[extern]`, upward discovery). Module-isolated lexical scope (`DUP001` on clash).
 - **Isolation**: `cell` cannot call `cell`/`wire` (`ISO001`); `wire` cannot call caps/`@extern`/unhandled effects (`ISO002`, no cycles `WIR001`); pure `fn` & `in` defaults cannot call caps/`@extern`/cells/wires/undeclared effects (`ISO003`); no closures across cell/wire boundaries (`ISO004`); no opaque `handle<Tag>` across cell/wire boundaries or serialization (`ISO005`); one-shot effect continuations (`resume`) cannot escape exited `handle`, cross cell/wire/HOF boundaries, or be serialized (`EFF003`).
 - **Algebraic Effects (`effect` / `with` / `handle`)**: Declare `effect Log { emit(msg: str) -> any }`; mark effectful fns `fn f(s: str) -> int with Log` (cells reuse `cap Log`); invoke via ordinary call/pipe syntax (`Log.emit("hi")`, `"hi" |> Log.emit()` — zero `async`/`await` coloring); intercept via `handle { ... } with { Log.emit(msg, resume) => { ...; resume(none) } }` (body captures outer vars read-only `MUT001`; clauses may mutate outer same-frame `let mut` and invoke one-shot `resume(v)` at most once `EFF002`, or abort early with deterministic RAII cleanup; `?` propagates out to enclosing `!?`/unit boundary). Hard faults: `EFF001` (unhandled/unknown op), `EFF002` (double resume), `EFF003` (expired/suspended-owner resume, HOF/cell/wire/JSON boundary).
-- **Controlled Host Bridge (`@extern`)**: `@extern(abi: "c"|"js"|"wasm"|"jni", symbol: "...", cap: "...") fn name(p: T) -> R` (no body; mandatory `cap`; `EXT003` on bad attrs, reserved C symbols `dado_*`/`main`/C99 keywords, or conflicting arity). Callable only inside a `cell` with matching `cap` (`CAP001`). Offline tests mock `"extern.<symbol>"` via `--mock-cap` (`EXT001` if unmocked); native C99 builds (`dado build --native`) compile/link `[extern]` `c_sources`/`include_dirs`/`link_libs` with embedded `"dado_extern.h"` (`BLD002` in bundle mode, `BLD005` for non-`"c"` ABI). Runtime return-type/`handle<Tag>` violations fail hard `EXT004`.
+- **Controlled Host Bridge (`@extern`)**: `@extern(abi: "c"|"js"|"wasm"|"jni", symbol: "...", cap: "...") fn name(p: T) -> R` (no body; mandatory `cap`; `EXT003` on bad attrs, reserved C symbols `dado_*`/`main`/C99 keywords, reserved JS/ESM strict-mode roots `implements`/`interface`/`package`/`private`/`protected`/`public`/`$_dado_*`/`__proto__`/`prototype`/`constructor`, or conflicting arity). Callable only inside a `cell` with matching `cap` (`CAP001`). Offline tests mock `"extern.<symbol>"` via `--mock-cap` (`EXT001` if unmocked); `--native` compiles/links `[extern]` `c_sources`/`include_dirs`/`link_libs` with `"dado_extern.h"`, `--target js` / `--js` embeds `[extern] js_sources` with `$dado` helpers (`BLD002` in bundle mode, `BLD003` on path escape, `BLD005` on ABI mismatch). Runtime return-type/i64-range/`handle<Tag>` violations fail hard `EXT004`.
 
 ```dado
-use "@http" { http_get }
+use "@dom" { el, attr, text, render_html }
 type Item = { id: str, score: int }
 fn top_n(xs: list<Item>, n: int) -> list<Item> { xs |> sort_by(by: x => x.score, desc: true) |> take(n) }
 cell rank {
   in  { items: list<Item>, n: int(1..100) = 10 }
-  out { picked: list<Item> }
-  run { { picked: top_n(xs: items, n:) } } // final expr or `ret expr`; implicitly `Out!`
+  out { picked: list<Item>, html: str }
+  run {
+    let picked = top_n(xs: items, n:)
+    { picked:, html: render_html(el("p", [attr("class", "ok")], [text(f"top {picked.len}")])) } // final expr or `ret expr`; implicitly `Out!`
+  }
 }
 ```
 
@@ -55,11 +58,11 @@ Declare caps in `cell` via `cap fs.read, fs.write, exec` (or broad `cap fs`, `ca
 - **`env` (3, `env.read`)**: `get(name:) -> str?`, `cwd() -> path`, `os() -> str`.
 - **`time` (2, `time`)**: `now() -> str` (RFC3339), `unix_ms() -> int`.
 - **`exec` (1, `exec`)**: `run(bin:,args:,cwd?:,timeout_ms?:,env?:) -> {code,stdout,stderr}!`.
-- **Official Pure-Dado Suite & 6 Packages**: `tests/mod.dado` (9-suite / 40-test Zero-Rust regression harness incl. `concurrency`), `@http`, `@fuzz` (3-oracle interp-vs-native/fix/mutation fuzzer), `@gate` (Zero-Rust 6-step release gate, 9 strict targets), `@lens` (multi-language symbol outline/slice/refs/replace), `@bench` (10-workload native/interp benchmark suite incl. `par_multi_core`), `@async` (colorless algebraic-effect pluggable scheduler & DST).
+- **Official Pure-Dado Suite & 6 Packages**: `tests/mod.dado` (10-suite / 49-test Zero-Rust regression harness incl. `concurrency` & `js_backend`), `@dom` (Elm/MVU `VNode` + XSS-safe SSR + JS DOM bridge + `examples/web_app/`), `@fuzz` (3-oracle interp-vs-native/fix/mutation fuzzer), `@gate` (Zero-Rust 6-step release gate, 10 strict targets), `@lens` (multi-language symbol outline/slice/refs/replace), `@bench` (10-workload native/interp benchmark suite incl. `par_multi_core`), `@async` (colorless algebraic-effect pluggable scheduler & DST, parity-verified on CEK/C99/JS).
 
 ## 6. Zero-Rust Bootstrap, CLI, IDE & Diagnostic Codes
 - **Cold Bootstrap (0 Rust, C99 compiler only)**: `scripts/bootstrap.ps1` (Windows) or `./scripts/bootstrap.sh` (POSIX) compiles `runtime_c/` + `selfhost/bootstrap.c.gz` -> `target/dado(.exe)`. Use `-FromSource` / `--from-source` to rebuild from `selfhost/cli/main.dado`.
-- `dado check|fix|run|test|build|ast|run-ast|bootstrap|doc` (`build --native [--emit-c f.c] [--cc cc]` with automatic Clang PCH cache + corrupt-PCH self-heal, on-demand `DADO_ENABLE_EXTERN`, bounded Fiber pool, Record `_ic`/O(1) spread/zero-rehash clone/slab buckets, scalar-slot SROA, local `int64_t` reg promotion & 256B stack-inline `DadoBuf`; `test --fn f --args/--in/--expect/--cases` | `--cell c --in --mock-cap`).
+- `dado check|fix|run|test|build|ast|run-ast|bootstrap|doc` (`build --native [--emit-c f.c] [--cc cc]` with automatic Clang PCH cache + corrupt-PCH self-heal, on-demand `DADO_ENABLE_EXTERN`, bounded Fiber pool, Record `_ic`/O(1) spread/zero-rehash clone/slab buckets, scalar-slot SROA, local `int64_t` reg promotion & 256B stack-inline `DadoBuf`; `build --target js|--js -o app.mjs` zero-dependency ES Module `{ run, schema, toolMeta, $dado }` + CLI dual entrypoint with `BigInt` i64, BLAKE3, COW, generator effects, browser `CAP001` hard faults & `[extern] js_sources`; `test --fn f --args/--in/--expect/--cases` | `--cell c --in --mock-cap`).
 - `dado map|def|refs|inspect|trace`, `dado refactor rename|swap [--apply]`, `dado init|add|remove|list`.
 - Codes: `SYN005` `NAM001` `DUP001` `TYP000/001/002/005` `FLD002` `CAL001` `MUT001` `CTL001` `MAT002` `CAP001` `ISO001..005` `EXT001..004` `EFF001..003` `WIR001` `MOD004` `REF001..004` `IN003` `OUT001` `DIV001` `OVF001` `BYTES001..005` `VM002..005` `BLD001..005` `BUNDLE_CORRUPT`.
 

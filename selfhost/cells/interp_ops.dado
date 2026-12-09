@@ -265,6 +265,10 @@ fn eval_field(v: IVal, field: str) -> OpRes {
     }
     if t == "rec" {
       let m: map<str, IVal> = v.v
+      let fv = m["len"]
+      if fv != none {
+        ret op_ok(fv)
+      }
       ret op_ok(iv_int(keys(m).len))
     }
     ret op_err("FLD003", f"cannot access '.len' on {ival_type_name(v)}")

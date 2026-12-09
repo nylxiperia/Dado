@@ -10,11 +10,12 @@ use "./manifest.dado" {
 
 fn parse_build_args(rest: list<str>) -> any {
   if rest.len == 0 {
-    ret { ok: false, err: "usage: dado build <file.dado> [-o <output_bin>] [--native] [--emit-c <out.c>] [--cc <compiler>]" }
+    ret { ok: false, err: "usage: dado build <file.dado> [-o <output>] [--native | --target js | --js] [--emit-c <out.c>] [--cc <compiler>]" }
   }
   let entry = rest[0]
   let mut out_path: str? = none
   let mut native_mode = false
+  let mut js_mode = false
   let mut emit_c_path: str? = none
   let mut cc_override: str? = none
   let mut i = 1
@@ -32,6 +33,34 @@ fn parse_build_args(rest: list<str>) -> any {
       out_path = v
     } else if a == "--native" {
       native_mode = true
+    } else if a == "--js" {
+      js_mode = true
+    } else if a == "--target" {
+      if (i + 1) >= rest.len {
+        ret { ok: false, err: "missing value for '--target'" }
+      }
+      i = i + 1
+      let tv = rest[i]
+      if tv == "js" {
+        js_mode = true
+      } else if tv == "native" {
+        native_mode = true
+      } else if tv == "bundle" {
+        // default bundle mode
+      } else {
+        ret { ok: false, err: f"unknown build target '{tv}' (expected 'js', 'native', or 'bundle')" }
+      }
+    } else if txt.starts_with(text: a, prefix: "--target=") {
+      let tv = txt.slice(text: a, start: 9)
+      if tv == "js" {
+        js_mode = true
+      } else if tv == "native" {
+        native_mode = true
+      } else if tv == "bundle" {
+        // default bundle mode
+      } else {
+        ret { ok: false, err: f"unknown build target '{tv}' (expected 'js', 'native', or 'bundle')" }
+      }
     } else if a == "--emit-c" {
       if (i + 1) >= rest.len {
         ret { ok: false, err: "missing value for '--emit-c'" }
@@ -57,6 +86,9 @@ fn parse_build_args(rest: list<str>) -> any {
     }
     i = i + 1
   }
+  if js_mode && (native_mode || (emit_c_path != none)) {
+    ret { ok: false, err: "'--target js' / '--js' cannot be combined with '--native' or '--emit-c'" }
+  }
   if (cc_override != none) && !native_mode {
     ret { ok: false, err: "'--cc' can only be used together with '--native'" }
   }
@@ -65,6 +97,7 @@ fn parse_build_args(rest: list<str>) -> any {
     entry: entry,
     out_path: out_path,
     native_mode: native_mode,
+    js_mode: js_mode,
     emit_c_path: emit_c_path,
     cc_override: cc_override,
     err: ""
