@@ -12,7 +12,7 @@ use "./builder.dado" {
   check_bundle_trailer, validate_bundle_payload_json
 }
 use "./cli_common.dado" {
-  compute_unified_diff
+  compute_unified_diff, extract_top_level_exports_from_src
 }
 
 cell cell_clock {
@@ -638,6 +638,61 @@ cell cell_readonly_io {
       }
       let sorted_files = out_files |> sort_by(by: p => p)
       ret { ok: true, code: "", err: "", result: { is_dir: true, files: sorted_files } }
+    }
+
+    if op == "scan_project_exports" {
+      let raw_root = str(payload.project_root ?? "")
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+      let is_win: bool = payload.is_win ?? false
+      if raw_root == "" {
+        ret { ok: true, code: "", err: "", result: { exports: {}, canon_root: "" } }
+      }
+      let canon_root = match dcli_realpath(raw_root) {
+        ok(r) => strip_win_verbatim_prefix(r),
+        err(_) => norm_path(raw_root)
+      }
+      let found = match fs.find(dir: canon_root, glob: "*.dado", exclude_dirs: ["target", ".git", "node_modules"]) {
+        ok(xs) => xs,
+        err(_) => { ret { ok: true, code: "", err: "", result: { exports: {}, canon_root: canon_root } } }
+      }
+      let mut cand_paths: list<str> = []
+      for fp in found {
+        cand_paths.push(norm_path(str(fp)))
+      }
+      let sorted_paths = cand_paths |> sort_by(by: p => p)
+      let mut exports: map<str, list<any>> = {}
+      let mut seen_files: map<str, bool> = {}
+      for sp in sorted_paths {
+        let canon_p = match dcli_realpath(sp) {
+          ok(r) => strip_win_verbatim_prefix(r),
+          err(_) => ""
+        }
+        if canon_p == "" { continue }
+        if !path_starts_with(canon_p, canon_root, is_win) { continue }
+        let mut in_pkg = false
+        for alias in keys(c_roots) {
+          if path_starts_with(canon_p, c_roots[alias], is_win) {
+            in_pkg = true
+            break
+          }
+        }
+        if in_pkg { continue }
+        let fkey = path_cmp_key(canon_p, is_win)
+        if seen_files[fkey] ?? false { continue }
+        seen_files[fkey] = true
+        let src = match fs.read(path: canon_p) {
+          ok(s) => s,
+          err(_) => { continue }
+        }
+        let items = extract_top_level_exports_from_src(src)
+        for it in items {
+          let sym = str(it.name)
+          let mut arr: list<any> = exports[sym] ?? []
+          arr.push({ file: canon_p, kind: str(it.kind) })
+          exports[sym] = arr
+        }
+      }
+      ret { ok: true, code: "", err: "", result: { exports: exports, canon_root: canon_root } }
     }
 
     { ok: false, code: "CLI_INTERNAL", err: f"unknown readonly op '{op}'", result: none }

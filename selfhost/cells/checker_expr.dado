@@ -1,4 +1,4 @@
-use "./checker_types.dado" { Span, VarInfo, ScopeLookup, Side, CheckRes, PathIndices, PathTyRes, is_pure_builtin, all_pure_builtins, is_known_pack, is_known_op, known_ops_for_pack, lookup_std_synonym, lookup_cross_pack_synonym, lookup_builtin_spec, lookup_builtin_synonym, cap_required_for_any, std_op_sig, extra_op_sig, edit_dist, best_suggestion, get_span, short_sym_name, make_tparam_set, ast_to_ty_in_scope, ty_tag, ty_display, subst_ty, ty_contains_typevar, ty_contains_handle, ty_contains_cont, resolve_ty, is_optional_ty, is_num_or_any, is_str_like_or_any, is_bool_or_any, is_int_or_any, is_bytes_or_any, check_assignable, unify_ty, unify_generic_param, check_ast_type_known, empty_side, side_of, ok_res, make_res, add_span_diag, add_span_diag_hint, add_repair, add_rewrite, merge_side }
+use "./checker_types.dado" { Span, VarInfo, ScopeLookup, Side, CheckRes, PathIndices, PathTyRes, is_pure_builtin, all_pure_builtins, is_known_pack, is_known_op, known_ops_for_pack, lookup_std_synonym, lookup_cross_pack_synonym, lookup_builtin_spec, lookup_builtin_synonym, cap_required_for_any, std_op_sig, extra_op_sig, edit_dist, best_suggestion, get_span, short_sym_name, make_tparam_set, ast_to_ty_in_scope, ty_tag, ty_display, subst_ty, ty_contains_typevar, ty_contains_handle, ty_contains_cont, resolve_ty, is_optional_ty, is_num_or_any, is_str_like_or_any, is_bool_or_any, is_int_or_any, is_bytes_or_any, check_assignable, unify_ty, unify_generic_param, check_ast_type_known, check_ast_type_known_ext, lookup_project_export_candidates, format_auto_import_hint, empty_side, side_of, ok_res, make_res, add_span_diag, add_span_diag_hint, add_repair, add_rewrite, merge_side }
 
 fn scope_lookup(scopes: list<any>, name: str) -> VarInfo? {
   let mut idx = scopes.len - 1
@@ -264,7 +264,28 @@ fn block_contains_try(b: any) -> bool {
   (b.tail != none) && expr_contains_try(b.tail)
 }
 
-fn emit_nam001(side: Side, name: str, scopes: list<any>, env: any, sp: Span, locals_only: bool) -> Side {
+fn record_auto_import_rewrite(side0: Side, sym: str, cand: any, line: int) -> Side {
+  add_rewrite(side0, f"auto_import:{sym}", {
+    kind: "auto_import",
+    sym: sym,
+    target_file: str(cand.file),
+    rel_spec: str(cand.rel_spec),
+    line: line
+  })
+}
+
+fn emit_nam001(side0: Side, name: str, scopes: list<any>, env: any, sp: Span, locals_only: bool) -> Side {
+  let mut side = side0
+  if !locals_only && (env["project_exports"] != none) {
+    let pcands = lookup_project_export_candidates(name, [], env.file, env["project_exports"], env["module_deps"])
+    if pcands.len > 0 {
+      let ahint = format_auto_import_hint(name, pcands)
+      if (env["fix_mode"] ?? false) && (pcands.len == 1) {
+        side = record_auto_import_rewrite(side, name, pcands[0], sp.line)
+      }
+      ret add_span_diag_hint(side, "NAM001", env.file, sp, f"undefined identifier '{name}'", ahint)
+    }
+  }
   let cands = if locals_only {
     collect_local_names(scopes)
   } else {
@@ -934,14 +955,23 @@ fn check_match_pat_one(pat: any, subj_ty: any, subj_tag: str, rs_ty: any, env: a
     } else {
       let ekey = env.mod_scope.types[ename]
       if ekey == none {
-        let sug = best_suggestion(ename, keys(env.mod_scope.types))
-        let msg = if sug != none {
-          f"unknown type '{ename}'; did you mean '{sug ?? ""}'?"
+        let pcands = lookup_project_export_candidates(ename, ["type"], env.file, env["project_exports"], env["module_deps"])
+        if pcands.len > 0 {
+          let ahint = format_auto_import_hint(ename, pcands)
+          if (env["fix_mode"] ?? false) && (pcands.len == 1) {
+            side = record_auto_import_rewrite(side, ename, pcands[0], asp.line)
+          }
+          side = add_span_diag_hint(side, "TYP001", env.file, asp, f"unknown type '{ename}'", ahint)
         } else {
-          f"unknown type '{ename}'"
+          let sug = best_suggestion(ename, keys(env.mod_scope.types))
+          let msg = if sug != none {
+            f"unknown type '{ename}'; did you mean '{sug ?? ""}'?"
+          } else {
+            f"unknown type '{ename}'"
+          }
+          let hint: str? = if sug != none { f"replace '{ename}' with '{sug ?? ""}'" } else { none }
+          side = add_span_diag_hint(side, "TYP001", env.file, asp, msg, hint)
         }
-        let hint: str? = if sug != none { f"replace '{ename}' with '{sug ?? ""}'" } else { none }
-        side = add_span_diag_hint(side, "TYP001", env.file, asp, msg, hint)
         if (bind != none) && (bind != "_") { binds[str(bind)] = "Any" }
       } else {
         let etps = env.type_params_map[ekey] ?? []
@@ -1033,8 +1063,12 @@ fn check_block(b: any, scopes0: list<any>, env: any, loop_depth: int, piped_ty: 
     }
     if sk == "Let" {
       if p.ty != none {
-        for d in check_ast_type_known(p.ty, env.mod_scope.types, env.type_params_map, env.bound_tparams, env.file, ssp) {
+        let tk = check_ast_type_known_ext(p.ty, env.mod_scope.types, env.type_params_map, env.bound_tparams, env.file, ssp, env["project_exports"], env["module_deps"], env["fix_mode"] ?? false)
+        for d in tk.diags {
           side.diags.push(d)
+        }
+        for ai in tk.auto_imports {
+          side = add_rewrite(side, f"auto_import:{ai.sym}", { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line })
         }
       }
       let rv = check_expr(p.value, scopes, env, loop_depth, none)
@@ -2292,7 +2326,16 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
       let op_name = str(cl.op)
       let eck = env.mod_scope.effects[eff_name]
       if eck == none {
-        side = add_span_diag(side, "EFF001", env.file, csp, f"unknown effect '{eff_name}' in handle clause")
+        let pcands = lookup_project_export_candidates(eff_name, ["effect"], env.file, env["project_exports"], env["module_deps"])
+        if pcands.len > 0 {
+          let ahint = format_auto_import_hint(eff_name, pcands)
+          if (env["fix_mode"] ?? false) && (pcands.len == 1) {
+            side = record_auto_import_rewrite(side, eff_name, pcands[0], csp.line)
+          }
+          side = add_span_diag_hint(side, "EFF001", env.file, csp, f"unknown effect '{eff_name}' in handle clause", ahint)
+        } else {
+          side = add_span_diag(side, "EFF001", env.file, csp, f"unknown effect '{eff_name}' in handle clause")
+        }
         resolved_clauses.push({ cl: cl, op_sig: none, eff_canon: none })
         continue
       }
@@ -2947,8 +2990,12 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
   }
   let mut explicit_targs = []
   for ta in raw_targs {
-    for d in check_ast_type_known(ta, env.mod_scope.types, env.type_params_map, env.bound_tparams, env.file, sp) {
+    let tk = check_ast_type_known_ext(ta, env.mod_scope.types, env.type_params_map, env.bound_tparams, env.file, sp, env["project_exports"], env["module_deps"], env["fix_mode"] ?? false)
+    for d in tk.diags {
       side.diags.push(d)
+    }
+    for ai in tk.auto_imports {
+      side = add_rewrite(side, f"auto_import:{ai.sym}", { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line })
     }
     explicit_targs.push(ast_to_ty_in_scope(ta, env.mod_scope.types, env.bound_tparams))
   }
@@ -3316,6 +3363,17 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
         ret make_res("Any", side)
       },
       none => {}
+    }
+    if env["project_exports"] != none {
+      let pcands = lookup_project_export_candidates(cname, ["fn", "cell", "wire"], env.file, env["project_exports"], env["module_deps"])
+      if pcands.len > 0 {
+        let ahint = format_auto_import_hint(cname, pcands)
+        if (env["fix_mode"] ?? false) && (pcands.len == 1) {
+          side = record_auto_import_rewrite(side, cname, pcands[0], sp.line)
+        }
+        side = add_span_diag_hint(side, "CAL001", env.file, sp, f"unknown function, cell, or wire '{cname}'", ahint)
+        ret make_res("Any", side)
+      }
     }
     let cands = collect_ident_candidates(scopes, env, false)
     let sug = best_suggestion(cname, cands)

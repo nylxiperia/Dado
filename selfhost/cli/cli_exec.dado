@@ -87,6 +87,9 @@ wire execute_program_wire {
   if !run_r.ok {
     if run_r.fault != none {
       let mut fv: map<str, any> = clean_fault_obj(run_r.fault)
+      if run_r.blame != none {
+        fv["blame"] = run_r.blame
+      }
       if (flags.profile ?? false) && (prof_obj != none) {
         fv["profile"] = prof_obj
       }
@@ -411,14 +414,18 @@ wire cmd_trace_wire {
   )?
   if !run_r.ok {
     if run_r.fault != none {
+      let mut resp: map<str, any> = {
+        ok: false,
+        fault: clean_fault_obj(run_r.fault),
+        events: run_r.trace_events,
+        truncated: run_r.trace_truncated
+      }
+      if run_r.blame != none {
+        resp["blame"] = run_r.blame
+      }
       ret {
         exit_code: 1,
-        stdout: json_line({
-          ok: false,
-          fault: clean_fault_obj(run_r.fault),
-          events: run_r.trace_events,
-          truncated: run_r.trace_truncated
-        }),
+        stdout: json_line(resp),
         stderr: run_r.stderr
       }
     }
@@ -602,13 +609,19 @@ wire cmd_test_wire {
         if !run_r.ok {
           failed = failed + 1
           let mut det = run_r.err
+          let mut fn_blame: any = run_r.blame
           if (run_r.out_val != none) && ((run_r.out_val["cases"] ?? []).len > 0) {
             let flt = run_r.out_val["cases"][0]["fault"]
             if flt != none {
               det = f"{flt["code"] ?? "VM001"}: {flt["msg"] ?? ""}"
             }
+            if fn_blame == none {
+              fn_blame = run_r.out_val["cases"][0]["blame"]
+            }
           }
-          results.push({ file: tf, test: fnm, ok: false, detail: det })
+          let mut entry_r: map<str, any> = { file: tf, test: fnm, ok: false, detail: det }
+          if fn_blame != none { entry_r["blame"] = fn_blame }
+          results.push(entry_r)
         } else {
           let rv = if run_r.out_val != none { run_r.out_val["out"] } else { none }
           let ev = eval_discovered_test_val(rv, run_r.is_err)
@@ -649,7 +662,9 @@ wire cmd_test_wire {
           } else {
             run_r.err
           }
-          results.push({ file: tf, test: cnm, ok: false, detail: det })
+          let mut entry_r: map<str, any> = { file: tf, test: cnm, ok: false, detail: det }
+          if run_r.blame != none { entry_r["blame"] = run_r.blame }
+          results.push(entry_r)
         } else {
           let ev = eval_discovered_test_val(run_r.out_val, run_r.is_err)
           if ev.ok {
@@ -738,7 +753,11 @@ wire cmd_test_wire {
   )?
   if !run_r.ok {
     if run_r.fault != none {
-      ret { exit_code: 1, stdout: json_line(clean_fault_obj(run_r.fault)), stderr: run_r.stderr }
+      let mut fv: map<str, any> = clean_fault_obj(run_r.fault)
+      if run_r.blame != none {
+        fv["blame"] = run_r.blame
+      }
+      ret { exit_code: 1, stdout: json_line(fv), stderr: run_r.stderr }
     }
     ret cli_err(run_r.exit_code, run_r.code, run_r.err)
   }

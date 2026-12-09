@@ -1,0 +1,1693 @@
+// Self-hosted Five-View Protocol (View 5): `dado patch` Semantic Edit Engine & Impact Receipt
+// Pure zero-cap AST semantic surgery (6 atomic ops) + `semantic_diff` analyzer.
+
+use "./lexer.dado" { lex_source }
+use "./parser.dado" { parse_tokens, is_valid_cap_path }
+use "./index.dado" {
+  build_program_index,
+  display_compact_ty,
+  fmt_tparams,
+  expr_tag,
+  get_line
+}
+use "./query.dado" { ide_find_refs, get_end_line }
+use "./refactor.dado" {
+  neutralize_decl_spans,
+  add_use_symbols,
+  mod_declares_symbol,
+  resolve_use_target_for_mod,
+  rf_norm_path,
+  rf_path_key,
+  rf_resolve_rel
+}
+use "./formatter.dado" {
+  format_module,
+  fmt_type,
+  fmt_fields,
+  fmt_block_lines,
+  escape_str
+}
+use "./interp_val.dado" { IVal, json_to_ival }
+
+// ============================================================================
+// 1. Path & Containment Helpers (Zero-Cap Pure)
+// ============================================================================
+
+fn pat_path_starts_with(child: str, root: str, is_win: bool) -> bool {
+  let ck = rf_path_key(child, is_win)
+  let rk = rf_path_key(root, is_win)
+  if rk == "" { ret false }
+  if ck == rk { ret true }
+  let prefix = if txt.ends_with(text: rk, suffix: "/") { rk } else { rk + "/" }
+  txt.starts_with(text: ck, prefix: prefix)
+}
+
+fn pat_is_in_pkg_roots(p: str, canon_pkg_roots: map<str, str>, is_win: bool) -> bool {
+  for alias in keys(canon_pkg_roots) {
+    if pat_path_starts_with(p, canon_pkg_roots[alias], is_win) {
+      ret true
+    }
+  }
+  false
+}
+
+fn resolve_patch_target_file(
+  op_file: str?,
+  entry: str,
+  modules: map<str, any>,
+  pkg_files: map<str, bool>,
+  canon_pkg_roots: map<str, str>,
+  cwd: str,
+  is_win: bool
+) -> any {
+  let mut key_by_cmp: map<str, str> = {}
+  for mk in keys(modules) {
+    key_by_cmp[rf_path_key(mk, is_win)] = mk
+  }
+
+  let raw_f = txt.trim(op_file ?? "")
+  if raw_f == "" {
+    if (pkg_files[entry] ?? false) || pat_is_in_pkg_roots(entry, canon_pkg_roots, is_win) {
+      ret { ok: false, code: "MOD004", file: "", msg: f"refusing to patch read-only @pkg module '{entry}'" }
+    }
+    if modules[entry] == none {
+      ret { ok: false, code: "PAT004", file: "", msg: f"entry module '{entry}' is not loaded" }
+    }
+    ret { ok: true, code: "", file: entry, msg: "" }
+  }
+
+  // 1. Direct normalized path match
+  let direct_norm = rf_norm_path(raw_f)
+  let hit_direct = key_by_cmp[rf_path_key(direct_norm, is_win)]
+  if hit_direct != none {
+    let mk = str(hit_direct)
+    if (pkg_files[mk] ?? false) || pat_is_in_pkg_roots(mk, canon_pkg_roots, is_win) {
+      ret { ok: false, code: "MOD004", file: "", msg: f"refusing to patch read-only @pkg module '{mk}'" }
+    }
+    ret { ok: true, code: "", file: mk, msg: "" }
+  }
+
+  // 2. Entry-directory relative resolution
+  let ed = path.dir(rf_norm_path(entry))
+  let rel_entry = rf_resolve_rel(ed, raw_f)
+  let hit_entry = key_by_cmp[rf_path_key(rel_entry, is_win)]
+  if hit_entry != none {
+    let mk = str(hit_entry)
+    if (pkg_files[mk] ?? false) || pat_is_in_pkg_roots(mk, canon_pkg_roots, is_win) {
+      ret { ok: false, code: "MOD004", file: "", msg: f"refusing to patch read-only @pkg module '{mk}'" }
+    }
+    ret { ok: true, code: "", file: mk, msg: "" }
+  }
+
+  // 3. CWD relative resolution
+  let rel_cwd = rf_resolve_rel(rf_norm_path(cwd), raw_f)
+  let hit_cwd = key_by_cmp[rf_path_key(rel_cwd, is_win)]
+  if hit_cwd != none {
+    let mk = str(hit_cwd)
+    if (pkg_files[mk] ?? false) || pat_is_in_pkg_roots(mk, canon_pkg_roots, is_win) {
+      ret { ok: false, code: "MOD004", file: "", msg: f"refusing to patch read-only @pkg module '{mk}'" }
+    }
+    ret { ok: true, code: "", file: mk, msg: "" }
+  }
+
+  // 4. Reject if any candidate path points into @pkg roots (even if unloaded)
+  if (pat_is_in_pkg_roots(direct_norm, canon_pkg_roots, is_win) || pat_is_in_pkg_roots(rel_entry, canon_pkg_roots, is_win)) || pat_is_in_pkg_roots(rel_cwd, canon_pkg_roots, is_win) {
+    ret { ok: false, code: "MOD004", file: "", msg: f"refusing to patch read-only @pkg path '{raw_f}'" }
+  }
+
+  // 5. Unique basename fallback when op.file has no path separators
+  if !txt.contains(text: raw_f, sub: "/") && !txt.contains(text: raw_f, sub: "\\") {
+    let target_bn = rf_path_key(raw_f, is_win)
+    let mut matches: list<str> = []
+    for mk in keys(modules) |> sort_by(by: k => k) {
+      let bn = rf_path_key(path.name(rf_norm_path(mk)), is_win)
+      if bn == target_bn {
+        matches.push(mk)
+      }
+    }
+    if matches.len == 1 {
+      let mk = matches[0]
+      if (pkg_files[mk] ?? false) || pat_is_in_pkg_roots(mk, canon_pkg_roots, is_win) {
+        ret { ok: false, code: "MOD004", file: "", msg: f"refusing to patch read-only @pkg module '{mk}'" }
+      }
+      ret { ok: true, code: "", file: mk, msg: "" }
+    }
+    if matches.len > 1 {
+      ret { ok: false, code: "PAT004", file: "", msg: f"ambiguous target file '{raw_f}'; pass a relative or full path" }
+    }
+  }
+
+  { ok: false, code: "PAT004", file: "", msg: f"target file '{raw_f}' is outside the loaded program" }
+}
+
+// ============================================================================
+// 2. Strict `--ops` JSON Parser & Validator (Zero-Cap via `json_to_ival`)
+// ============================================================================
+
+fn parse_cap_str_list(v: IVal, field: str, op_idx: int) -> any {
+  if v.t != "list" {
+    ret { ok: false, code: "PAT005", msg: f"op[{op_idx}] update_caps.{field} must be a JSON array of capability strings", items: [] }
+  }
+  let xs: list<IVal> = v.v
+  let mut out: list<str> = []
+  for it in xs {
+    if it.t != "str" {
+      ret { ok: false, code: "PAT005", msg: f"op[{op_idx}] update_caps.{field} contains non-string capability entry", items: [] }
+    }
+    let cs = txt.trim(str(it.v))
+    if (cs == "") || !is_valid_cap_path(cs) {
+      ret { ok: false, code: "PAT005", msg: f"op[{op_idx}] update_caps.{field} has invalid capability name '{str(it.v)}'", items: [] }
+    }
+    out.push(cs)
+  }
+  { ok: true, code: "", msg: "", items: out }
+}
+
+fn get_req_nonempty_str(mp: map<str, IVal>, field: str, op_name: str, op_idx: int) -> any {
+  let v = mp[field]
+  if v == none {
+    ret { ok: false, code: "PAT005", msg: f"op[{op_idx}] {op_name} missing required string field '{field}'", val: "" }
+  }
+  if v.t != "str" {
+    ret { ok: false, code: "PAT005", msg: f"op[{op_idx}] {op_name}.{field} must be a string", val: "" }
+  }
+  let s = str(v.v)
+  if txt.trim(s) == "" {
+    ret { ok: false, code: "PAT005", msg: f"op[{op_idx}] {op_name}.{field} must be non-empty", val: "" }
+  }
+  { ok: true, code: "", msg: "", val: s }
+}
+
+fn parse_patch_ops_json(raw_json: str) -> any {
+  let jr = json_to_ival(raw_json)
+  if !jr.ok {
+    ret { ok: false, code: "PAT005", msg: f"invalid --ops JSON: {jr.msg}", ops: [] }
+  }
+  let root: IVal = jr.val
+  let mut raw_items: list<IVal> = []
+  if root.t == "list" {
+    raw_items = root.v
+  } else if root.t == "rec" {
+    raw_items = [root]
+  } else {
+    ret { ok: false, code: "PAT005", msg: "--ops must be a JSON op object or array of op objects", ops: [] }
+  }
+
+  let mut ops: list<any> = []
+  let mut idx = 0
+  while idx < raw_items.len {
+    let item = raw_items[idx]
+    if item.t != "rec" {
+      ret { ok: false, code: "PAT005", msg: f"op[{idx}] must be a JSON object", ops: [] }
+    }
+    let mp: map<str, IVal> = item.v
+
+    // Optional file field
+    let mut op_file: str? = none
+    if mp["file"] != none {
+      let fv = mp["file"]
+      if fv.t != "none" {
+        if fv.t != "str" {
+          ret { ok: false, code: "PAT005", msg: f"op[{idx}].file must be a string", ops: [] }
+        }
+        let fs = txt.trim(str(fv.v))
+        if fs == "" {
+          ret { ok: false, code: "PAT005", msg: f"op[{idx}].file must be non-empty when specified", ops: [] }
+        }
+        op_file = fs
+      }
+    }
+
+    let op_r = get_req_nonempty_str(mp, "op", "patch", idx)
+    if !op_r.ok { ret { ok: false, code: op_r.code, msg: op_r.msg, ops: [] } }
+    let op_kind = str(op_r.val)
+
+    if op_kind == "replace_unit" {
+      let ur = get_req_nonempty_str(mp, "unit", op_kind, idx)
+      if !ur.ok { ret { ok: false, code: ur.code, msg: ur.msg, ops: [] } }
+      let cr = get_req_nonempty_str(mp, "code", op_kind, idx)
+      if !cr.ok { ret { ok: false, code: cr.code, msg: cr.msg, ops: [] } }
+      ops.push({ op: "replace_unit", unit: txt.trim(str(ur.val)), code: str(cr.val), file: op_file })
+    } else if op_kind == "add_unit" {
+      let cr = get_req_nonempty_str(mp, "code", op_kind, idx)
+      if !cr.ok { ret { ok: false, code: cr.code, msg: cr.msg, ops: [] } }
+      ops.push({ op: "add_unit", code: str(cr.val), file: op_file })
+    } else if op_kind == "delete_unit" {
+      let ur = get_req_nonempty_str(mp, "unit", op_kind, idx)
+      if !ur.ok { ret { ok: false, code: ur.code, msg: ur.msg, ops: [] } }
+      ops.push({ op: "delete_unit", unit: txt.trim(str(ur.val)), file: op_file })
+    } else if op_kind == "rewire_call" {
+      let wr = get_req_nonempty_str(mp, "wire", op_kind, idx)
+      if !wr.ok { ret { ok: false, code: wr.code, msg: wr.msg, ops: [] } }
+      let fr = get_req_nonempty_str(mp, "from", op_kind, idx)
+      if !fr.ok { ret { ok: false, code: fr.code, msg: fr.msg, ops: [] } }
+      let tr = get_req_nonempty_str(mp, "to", op_kind, idx)
+      if !tr.ok { ret { ok: false, code: tr.code, msg: tr.msg, ops: [] } }
+      ops.push({ op: "rewire_call", wire: txt.trim(str(wr.val)), from: txt.trim(str(fr.val)), to: txt.trim(str(tr.val)), file: op_file })
+    } else if op_kind == "update_caps" {
+      let cr = get_req_nonempty_str(mp, "cell", op_kind, idx)
+      if !cr.ok { ret { ok: false, code: cr.code, msg: cr.msg, ops: [] } }
+      let mut has_any = false
+      let mut add_list: list<str> = []
+      let mut rem_list: list<str> = []
+      if (mp["add"] != none) && (mp["add"].t != "none") {
+        has_any = true
+        let ar = parse_cap_str_list(mp["add"], "add", idx)
+        if !ar.ok { ret { ok: false, code: ar.code, msg: ar.msg, ops: [] } }
+        add_list = ar.items
+      }
+      if (mp["remove"] != none) && (mp["remove"].t != "none") {
+        has_any = true
+        let rr = parse_cap_str_list(mp["remove"], "remove", idx)
+        if !rr.ok { ret { ok: false, code: rr.code, msg: rr.msg, ops: [] } }
+        rem_list = rr.items
+      }
+      if !has_any {
+        ret { ok: false, code: "PAT005", msg: f"op[{idx}] update_caps requires 'add' and/or 'remove'", ops: [] }
+      }
+      ops.push({ op: "update_caps", cell: txt.trim(str(cr.val)), add: add_list, remove: rem_list, file: op_file })
+    } else if op_kind == "reject_guess" {
+      let lv = mp["line"]
+      if (lv == none) || (lv.t != "int") {
+        ret { ok: false, code: "PAT005", msg: f"op[{idx}] reject_guess.line must be a positive integer", ops: [] }
+      }
+      let line_n: int = lv.v
+      if line_n < 1 {
+        ret { ok: false, code: "PAT005", msg: f"op[{idx}] reject_guess.line must be >= 1, got {line_n}", ops: [] }
+      }
+      let fr = get_req_nonempty_str(mp, "from", op_kind, idx)
+      if !fr.ok { ret { ok: false, code: fr.code, msg: fr.msg, ops: [] } }
+      let tv = mp["to"]
+      if (tv == none) || (tv.t != "str") {
+        ret { ok: false, code: "PAT005", msg: f"op[{idx}] reject_guess.to must be a string", ops: [] }
+      }
+      ops.push({ op: "reject_guess", line: line_n, from: str(fr.val), to: str(tv.v), file: op_file })
+    } else {
+      ret { ok: false, code: "PAT005", msg: f"op[{idx}] unknown patch op '{op_kind}' (expected replace_unit, add_unit, delete_unit, rewire_call, update_caps, or reject_guess)", ops: [] }
+    }
+    idx = idx + 1
+  }
+
+  { ok: true, code: "", msg: "", ops: ops }
+}
+
+// ============================================================================
+// 3. AST Surgery Helpers (Units, Comments, Uses, Rewire Calls, Caps, Line Edit)
+// ============================================================================
+
+fn extract_single_unit_from_snippet(snippet_mod: any) -> any {
+  let mut found_items: list<any> = []
+  for t in (snippet_mod.types ?? []) {
+    found_items.push({ kind: "type", name: str(t.name), node: t })
+  }
+  for e in (snippet_mod["effects"] ?? []) {
+    found_items.push({ kind: "effect", name: str(e.name), node: e })
+  }
+  for f in (snippet_mod.fns ?? []) {
+    found_items.push({ kind: "fn", name: str(f.name), node: f })
+  }
+  for c in (snippet_mod.cells ?? []) {
+    found_items.push({ kind: "cell", name: str(c.name), node: c })
+  }
+  for w in (snippet_mod.wires ?? []) {
+    found_items.push({ kind: "wire", name: str(w.name), node: w })
+  }
+  if found_items.len != 1 {
+    ret { ok: false, count: found_items.len, kind: "", name: "", node: none }
+  }
+  let it = found_items[0]
+  { ok: true, count: 1, kind: str(it.kind), name: str(it.name), node: it.node }
+}
+
+fn find_unit_in_mod(m: any, name: str, prefer_kind: str) -> any {
+  let kinds_order: list<str> = if prefer_kind != "" {
+    [prefer_kind, "type", "effect", "fn", "cell", "wire"]
+  } else {
+    ["type", "effect", "fn", "cell", "wire"]
+  }
+  let mut seen: map<str, bool> = {}
+  for k in kinds_order {
+    if seen[k] ?? false { continue }
+    seen[k] = true
+    let arr: list<any> = if k == "type" {
+      m.types ?? []
+    } else if k == "effect" {
+      m["effects"] ?? []
+    } else if k == "fn" {
+      m.fns ?? []
+    } else if k == "cell" {
+      m.cells ?? []
+    } else {
+      m.wires ?? []
+    }
+    let mut i = 0
+    while i < arr.len {
+      if str(arr[i].name) == name {
+        ret { found: true, kind: k, index: i, node: arr[i] }
+      }
+      i = i + 1
+    }
+  }
+  { found: false, kind: "", index: -1, node: none }
+}
+
+fn filter_comments_outside_range(comments: any, start_line: int, end_line: int) -> list<any> {
+  let cs: list<any> = comments ?? []
+  if (start_line <= 0) || (end_line < start_line) {
+    ret cs
+  }
+  let mut out: list<any> = []
+  for cm in cs {
+    let ln: int = cm["line"] ?? 0
+    if (ln < start_line) || (ln > end_line) {
+      out.push(cm)
+    }
+  }
+  out
+}
+
+fn merge_snippet_uses(target_uses: list<any>, snippet_uses: list<any>) -> list<any> {
+  let mut out = target_uses
+  for u in snippet_uses {
+    let mut nms: list<str> = []
+    for n in (u.names ?? []) {
+      nms.push(str(n))
+    }
+    out = add_use_symbols(out, str(u.path), nms)
+  }
+  out
+}
+
+fn replace_decl_in_mod(m: any, old_kind: str, old_idx: int, old_node: any, new_kind: str, new_node: any, snippet_uses: list<any>) -> any {
+  let old_start = get_line(old_node)
+  let old_end = get_end_line(old_node)
+  let new_comments = filter_comments_outside_range(m["comments"], old_start, old_end)
+  let merged_uses = merge_snippet_uses(m.uses ?? [], snippet_uses)
+  let clean_node = neutralize_decl_spans(new_kind, new_node)
+
+  let mut types_l: list<any> = []
+  let mut effects_l: list<any> = []
+  let mut fns_l: list<any> = []
+  let mut cells_l: list<any> = []
+  let mut wires_l: list<any> = []
+
+  let mut i = 0
+  for t in (m.types ?? []) {
+    if (old_kind == "type") && (i == old_idx) {
+      if new_kind == "type" { types_l.push(clean_node) }
+    } else {
+      types_l.push(t)
+    }
+    i = i + 1
+  }
+  i = 0
+  for e in (m["effects"] ?? []) {
+    if (old_kind == "effect") && (i == old_idx) {
+      if new_kind == "effect" { effects_l.push(clean_node) }
+    } else {
+      effects_l.push(e)
+    }
+    i = i + 1
+  }
+  i = 0
+  for f in (m.fns ?? []) {
+    if (old_kind == "fn") && (i == old_idx) {
+      if new_kind == "fn" { fns_l.push(clean_node) }
+    } else {
+      fns_l.push(f)
+    }
+    i = i + 1
+  }
+  i = 0
+  for c in (m.cells ?? []) {
+    if (old_kind == "cell") && (i == old_idx) {
+      if new_kind == "cell" { cells_l.push(clean_node) }
+    } else {
+      cells_l.push(c)
+    }
+    i = i + 1
+  }
+  i = 0
+  for w in (m.wires ?? []) {
+    if (old_kind == "wire") && (i == old_idx) {
+      if new_kind == "wire" { wires_l.push(clean_node) }
+    } else {
+      wires_l.push(w)
+    }
+    i = i + 1
+  }
+
+  if old_kind != new_kind {
+    if new_kind == "type" { types_l.push(clean_node) }
+    else if new_kind == "effect" { effects_l.push(clean_node) }
+    else if new_kind == "fn" { fns_l.push(clean_node) }
+    else if new_kind == "cell" { cells_l.push(clean_node) }
+    else if new_kind == "wire" { wires_l.push(clean_node) }
+  }
+
+  {
+    ...m,
+    uses: merged_uses,
+    types: types_l,
+    effects: effects_l,
+    fns: fns_l,
+    cells: cells_l,
+    wires: wires_l,
+    comments: new_comments
+  }
+}
+
+fn add_decl_to_mod(m: any, new_kind: str, new_node: any, snippet_uses: list<any>) -> any {
+  let merged_uses = merge_snippet_uses(m.uses ?? [], snippet_uses)
+  let clean_node = neutralize_decl_spans(new_kind, new_node)
+
+  let mut types_l: list<any> = []
+  for t in (m.types ?? []) { types_l.push(t) }
+  let mut effects_l: list<any> = []
+  for e in (m["effects"] ?? []) { effects_l.push(e) }
+  let mut fns_l: list<any> = []
+  for f in (m.fns ?? []) { fns_l.push(f) }
+  let mut cells_l: list<any> = []
+  for c in (m.cells ?? []) { cells_l.push(c) }
+  let mut wires_l: list<any> = []
+  for w in (m.wires ?? []) { wires_l.push(w) }
+
+  if new_kind == "type" { types_l.push(clean_node) }
+  else if new_kind == "effect" { effects_l.push(clean_node) }
+  else if new_kind == "fn" { fns_l.push(clean_node) }
+  else if new_kind == "cell" { cells_l.push(clean_node) }
+  else if new_kind == "wire" { wires_l.push(clean_node) }
+
+  {
+    ...m,
+    uses: merged_uses,
+    types: types_l,
+    effects: effects_l,
+    fns: fns_l,
+    cells: cells_l,
+    wires: wires_l
+  }
+}
+
+fn rebuild_cur_module_deps(cur_modules: map<str, any>, orig_module_deps: any, is_win: bool) -> map<str, list<any>> {
+  let mut key_by_cmp: map<str, str> = {}
+  for mk in keys(cur_modules) {
+    key_by_cmp[rf_path_key(mk, is_win)] = mk
+  }
+  let mut out: map<str, list<any>> = {}
+  for mk in keys(cur_modules) {
+    let m = cur_modules[mk]
+    let mut deps: list<any> = []
+    for u in (m.uses ?? []) {
+      let up = str(u.path)
+      let tgt = resolve_use_target_for_mod(mk, up, orig_module_deps, key_by_cmp, is_win) ?? ""
+      let sp = u["span"] ?? {}
+      deps.push({
+        target: tgt,
+        spec: up,
+        names: u.names ?? [],
+        line: sp["line"] ?? 1,
+        col: sp["col"] ?? 1,
+        offset: sp["offset"] ?? 0,
+        len: sp["len"] ?? 0
+      })
+    }
+    out[mk] = deps
+  }
+  out
+}
+
+fn delete_decl_from_mod(m: any, kind: str, idx: int, old_node: any) -> any {
+  let old_start = get_line(old_node)
+  let old_end = get_end_line(old_node)
+  let new_comments = filter_comments_outside_range(m["comments"], old_start, old_end)
+
+  let mut types_l: list<any> = []
+  let mut i = 0
+  for t in (m.types ?? []) {
+    if !((kind == "type") && (i == idx)) { types_l.push(t) }
+    i = i + 1
+  }
+  let mut effects_l: list<any> = []
+  i = 0
+  for e in (m["effects"] ?? []) {
+    if !((kind == "effect") && (i == idx)) { effects_l.push(e) }
+    i = i + 1
+  }
+  let mut fns_l: list<any> = []
+  i = 0
+  for f in (m.fns ?? []) {
+    if !((kind == "fn") && (i == idx)) { fns_l.push(f) }
+    i = i + 1
+  }
+  let mut cells_l: list<any> = []
+  i = 0
+  for c in (m.cells ?? []) {
+    if !((kind == "cell") && (i == idx)) { cells_l.push(c) }
+    i = i + 1
+  }
+  let mut wires_l: list<any> = []
+  i = 0
+  for w in (m.wires ?? []) {
+    if !((kind == "wire") && (i == idx)) { wires_l.push(w) }
+    i = i + 1
+  }
+
+  {
+    ...m,
+    types: types_l,
+    effects: effects_l,
+    fns: fns_l,
+    cells: cells_l,
+    wires: wires_l,
+    comments: new_comments
+  }
+}
+
+// --- `rewire_call` AST Rewriter (call targets + pipe RHS, shadow-aware) ---
+
+fn collect_pat_bound_names(p: any, inner0: map<str, bool>) -> map<str, bool> {
+  let mut inner = inner0
+  if (p == "None") || (p == "Wild") { ret inner }
+  let ks = keys(p)
+  if ks.len == 0 { ret inner }
+  let tag = ks[0]
+  let pv = p[tag]
+  if tag == "Or" {
+    for sub in pv {
+      inner = collect_pat_bound_names(sub, inner)
+    }
+    ret inner
+  }
+  if (((tag == "Ok") || (tag == "Err")) || (tag == "Some")) || (tag == "Bind") {
+    if str(pv) != "_" { inner[str(pv)] = true }
+    ret inner
+  }
+  if tag == "Variant" {
+    if (pv.bind != none) && (str(pv.bind) != "_") {
+      inner[str(pv.bind)] = true
+    }
+  }
+  inner
+}
+
+fn rewire_calls_in_path(segs: any, from_sym: str, to_sym: str, shadowed: map<str, bool>) -> any {
+  if segs == none { ret { node: [], count: 0 } }
+  let mut out: list<any> = []
+  let mut total = 0
+  for seg in segs {
+    if keys(seg)[0] == "Index" {
+      let r = rewire_calls_in_expr(seg["Index"], from_sym, to_sym, shadowed)
+      out.push({ Index: r.node })
+      total = total + r.count
+    } else {
+      out.push(seg)
+    }
+  }
+  { node: out, count: total }
+}
+
+fn rewire_calls_in_block(b: any, from_sym: str, to_sym: str, outer_shadowed: map<str, bool>) -> any {
+  let mut shadowed = outer_shadowed
+  let mut total = 0
+  let mut out_stmts: list<any> = []
+  for s in (b.stmts ?? []) {
+    let tag = keys(s)[0]
+    let v = s[tag]
+    if tag == "Let" {
+      let rv = rewire_calls_in_expr(v.value, from_sym, to_sym, shadowed)
+      total = total + rv.count
+      shadowed[str(v.name)] = true
+      out_stmts.push({ Let: { ...v, value: rv.node } })
+    } else if tag == "LetDestr" {
+      let rv = rewire_calls_in_expr(v.value, from_sym, to_sym, shadowed)
+      total = total + rv.count
+      for df in v.fields {
+        shadowed[str(df.bind)] = true
+      }
+      out_stmts.push({ LetDestr: { ...v, value: rv.node } })
+    } else if tag == "Assign" {
+      let rp = rewire_calls_in_path(v["path"], from_sym, to_sym, shadowed)
+      let rv = rewire_calls_in_expr(v.value, from_sym, to_sym, shadowed)
+      total = total + rp.count + rv.count
+      out_stmts.push({ Assign: { ...v, "path": rp.node, value: rv.node } })
+    } else if tag == "Push" {
+      let rp = rewire_calls_in_path(v["path"], from_sym, to_sym, shadowed)
+      let rv = rewire_calls_in_expr(v.value, from_sym, to_sym, shadowed)
+      total = total + rp.count + rv.count
+      out_stmts.push({ Push: { ...v, "path": rp.node, value: rv.node } })
+    } else if tag == "IndexAssign" {
+      let ri = rewire_calls_in_expr(v.index, from_sym, to_sym, shadowed)
+      let rv = rewire_calls_in_expr(v.value, from_sym, to_sym, shadowed)
+      total = total + ri.count + rv.count
+      out_stmts.push({ IndexAssign: { ...v, index: ri.node, value: rv.node } })
+    } else if tag == "Ret" {
+      let rv = rewire_calls_in_expr(v.value, from_sym, to_sym, shadowed)
+      total = total + rv.count
+      out_stmts.push({ Ret: { ...v, value: rv.node } })
+    } else if tag == "For" {
+      let ri = rewire_calls_in_expr(v.iter, from_sym, to_sym, shadowed)
+      total = total + ri.count
+      let mut inner = shadowed
+      if v["index_var"] != none { inner[str(v["index_var"])] = true }
+      inner[str(v.var)] = true
+      let rb = rewire_calls_in_block(v.body, from_sym, to_sym, inner)
+      total = total + rb.count
+      out_stmts.push({ For: { ...v, iter: ri.node, body: rb.node } })
+    } else if tag == "ForRange" {
+      let rs = rewire_calls_in_expr(v.start, from_sym, to_sym, shadowed)
+      let re = rewire_calls_in_expr(v.end, from_sym, to_sym, shadowed)
+      total = total + rs.count + re.count
+      let mut inner = shadowed
+      inner[str(v.var)] = true
+      let rb = rewire_calls_in_block(v.body, from_sym, to_sym, inner)
+      total = total + rb.count
+      out_stmts.push({ ForRange: { ...v, start: rs.node, end: re.node, body: rb.node } })
+    } else if tag == "While" {
+      let rc = rewire_calls_in_expr(v.cond, from_sym, to_sym, shadowed)
+      let rb = rewire_calls_in_block(v.body, from_sym, to_sym, shadowed)
+      total = total + rc.count + rb.count
+      out_stmts.push({ While: { ...v, cond: rc.node, body: rb.node } })
+    } else if tag == "Expr" {
+      let re = rewire_calls_in_expr(v, from_sym, to_sym, shadowed)
+      total = total + re.count
+      out_stmts.push({ Expr: re.node })
+    } else {
+      out_stmts.push(s)
+    }
+  }
+  let mut tail_out = b.tail
+  if b.tail != none {
+    let rt = rewire_calls_in_expr(b.tail, from_sym, to_sym, shadowed)
+    tail_out = rt.node
+    total = total + rt.count
+  }
+  { node: { ...b, stmts: out_stmts, tail: tail_out }, count: total }
+}
+
+fn rewire_calls_in_expr(e: any, from_sym: str, to_sym: str, shadowed: map<str, bool>) -> any {
+  if e == none { ret { node: e, count: 0 } }
+  let tag = expr_tag(e)
+  if ((((tag == "None") || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || ((tag == "Str") || (tag == "Ident")) {
+    ret { node: e, count: 0 }
+  }
+  let v = e.kind[tag]
+  if tag == "Call" {
+    let mut total = 0
+    let mut callee_out = v.callee
+    if expr_tag(v.callee) == "Ident" {
+      let n = str(v.callee.kind["Ident"])
+      if (n == from_sym) && !(shadowed[n] ?? false) {
+        callee_out = { ...v.callee, kind: { Ident: to_sym } }
+        total = total + 1
+      }
+    } else {
+      let rc = rewire_calls_in_expr(v.callee, from_sym, to_sym, shadowed)
+      callee_out = rc.node
+      total = total + rc.count
+    }
+    let mut args_out: list<any> = []
+    for a in (v.args ?? []) {
+      let ra = rewire_calls_in_expr(a.value, from_sym, to_sym, shadowed)
+      total = total + ra.count
+      args_out.push({ ...a, value: ra.node })
+    }
+    ret { node: { ...e, kind: { Call: { ...v, callee: callee_out, args: args_out } } }, count: total }
+  }
+  if tag == "Binary" {
+    let rl = rewire_calls_in_expr(v.left, from_sym, to_sym, shadowed)
+    let mut total = rl.count
+    let mut r_node = v.right
+    if (v.op == "Pipe") && (expr_tag(v.right) == "Ident") {
+      let rnm = str(v.right.kind["Ident"])
+      if (rnm == from_sym) && !(shadowed[rnm] ?? false) {
+        r_node = { ...v.right, kind: { Ident: to_sym } }
+        total = total + 1
+      }
+    } else {
+      let rr = rewire_calls_in_expr(v.right, from_sym, to_sym, shadowed)
+      r_node = rr.node
+      total = total + rr.count
+    }
+    ret { node: { ...e, kind: { Binary: { ...v, left: rl.node, right: r_node } } }, count: total }
+  }
+  if tag == "Try" {
+    let rx = rewire_calls_in_expr(v, from_sym, to_sym, shadowed)
+    ret { node: { ...e, kind: { Try: rx.node } }, count: rx.count }
+  }
+  if tag == "Unary" {
+    let rx = rewire_calls_in_expr(v.expr, from_sym, to_sym, shadowed)
+    ret { node: { ...e, kind: { Unary: { ...v, expr: rx.node } } }, count: rx.count }
+  }
+  if tag == "Field" {
+    let rt = rewire_calls_in_expr(v.target, from_sym, to_sym, shadowed)
+    ret { node: { ...e, kind: { Field: { ...v, target: rt.node } } }, count: rt.count }
+  }
+  if tag == "Index" {
+    let rt = rewire_calls_in_expr(v.target, from_sym, to_sym, shadowed)
+    let ri = rewire_calls_in_expr(v.index, from_sym, to_sym, shadowed)
+    ret { node: { ...e, kind: { Index: { target: rt.node, index: ri.node } } }, count: rt.count + ri.count }
+  }
+  if tag == "Slice" {
+    let rt = rewire_calls_in_expr(v.target, from_sym, to_sym, shadowed)
+    let mut total = rt.count
+    let mut st_out = v.start
+    if v.start != none {
+      let rs = rewire_calls_in_expr(v.start, from_sym, to_sym, shadowed)
+      st_out = rs.node
+      total = total + rs.count
+    }
+    let mut en_out = v.end
+    if v.end != none {
+      let re = rewire_calls_in_expr(v.end, from_sym, to_sym, shadowed)
+      en_out = re.node
+      total = total + re.count
+    }
+    ret { node: { ...e, kind: { Slice: { target: rt.node, start: st_out, end: en_out } } }, count: total }
+  }
+  if tag == "FStr" {
+    let mut parts_out: list<any> = []
+    let mut total = 0
+    for p in v {
+      if keys(p)[0] == "Expr" {
+        let rp = rewire_calls_in_expr(p["Expr"], from_sym, to_sym, shadowed)
+        parts_out.push({ Expr: rp.node })
+        total = total + rp.count
+      } else {
+        parts_out.push(p)
+      }
+    }
+    ret { node: { ...e, kind: { FStr: parts_out } }, count: total }
+  }
+  if tag == "List" {
+    let mut xs_out: list<any> = []
+    let mut total = 0
+    for x in v {
+      let rx = rewire_calls_in_expr(x, from_sym, to_sym, shadowed)
+      xs_out.push(rx.node)
+      total = total + rx.count
+    }
+    ret { node: { ...e, kind: { List: xs_out } }, count: total }
+  }
+  if tag == "Record" {
+    let mut fs_out: list<any> = []
+    let mut total = 0
+    for entry in v {
+      let etag = keys(entry)[0]
+      if etag == "Field" {
+        let pair = entry["Field"]
+        let rv = rewire_calls_in_expr(pair[1], from_sym, to_sym, shadowed)
+        fs_out.push({ Field: [pair[0], rv.node] })
+        total = total + rv.count
+      } else if etag == "Spread" {
+        let rv = rewire_calls_in_expr(entry["Spread"], from_sym, to_sym, shadowed)
+        fs_out.push({ Spread: rv.node })
+        total = total + rv.count
+      } else {
+        fs_out.push(entry)
+      }
+    }
+    ret { node: { ...e, kind: { Record: fs_out } }, count: total }
+  }
+  if tag == "Remove" {
+    let rp = rewire_calls_in_path(v["path"], from_sym, to_sym, shadowed)
+    let rk = rewire_calls_in_expr(v.key, from_sym, to_sym, shadowed)
+    ret { node: { ...e, kind: { Remove: { ...v, "path": rp.node, key: rk.node } } }, count: rp.count + rk.count }
+  }
+  if tag == "Pop" {
+    let rp = rewire_calls_in_path(v["path"], from_sym, to_sym, shadowed)
+    ret { node: { ...e, kind: { Pop: { ...v, "path": rp.node } } }, count: rp.count }
+  }
+  if tag == "ErrVal" {
+    let rc = rewire_calls_in_expr(v.code, from_sym, to_sym, shadowed)
+    let mut total = rc.count
+    let mut det_out = v.detail
+    if v.detail != none {
+      let rd = rewire_calls_in_expr(v.detail, from_sym, to_sym, shadowed)
+      det_out = rd.node
+      total = total + rd.count
+    }
+    ret { node: { ...e, kind: { ErrVal: { code: rc.node, detail: det_out } } }, count: total }
+  }
+  if tag == "Lambda" {
+    let mut inner = shadowed
+    for p in (v.params ?? []) { inner[str(p)] = true }
+    let rb = rewire_calls_in_expr(v.body, from_sym, to_sym, inner)
+    ret { node: { ...e, kind: { Lambda: { ...v, body: rb.node } } }, count: rb.count }
+  }
+  if tag == "If" {
+    let rc = rewire_calls_in_expr(v.cond, from_sym, to_sym, shadowed)
+    let rt = rewire_calls_in_block(v.then_block, from_sym, to_sym, shadowed)
+    let mut total = rc.count + rt.count
+    let mut eb_out = v.else_block
+    if v.else_block != none {
+      let re = rewire_calls_in_block(v.else_block, from_sym, to_sym, shadowed)
+      eb_out = re.node
+      total = total + re.count
+    }
+    ret { node: { ...e, kind: { If: { cond: rc.node, then_block: rt.node, else_block: eb_out } } }, count: total }
+  }
+  if tag == "Match" {
+    let rs = rewire_calls_in_expr(v.subject, from_sym, to_sym, shadowed)
+    let mut total = rs.count
+    let mut arms_out: list<any> = []
+    for a in (v.arms ?? []) {
+      let inner = collect_pat_bound_names(a.pat, shadowed)
+      let mut g_out = a["guard"]
+      if a["guard"] != none {
+        let rg = rewire_calls_in_expr(a["guard"], from_sym, to_sym, inner)
+        total = total + rg.count
+        g_out = rg.node
+      }
+      let rb = rewire_calls_in_expr(a.body, from_sym, to_sym, inner)
+      total = total + rb.count
+      arms_out.push({ ...a, guard: g_out, body: rb.node })
+    }
+    ret { node: { ...e, kind: { Match: { subject: rs.node, arms: arms_out } } }, count: total }
+  }
+  if tag == "Handle" {
+    let rb = rewire_calls_in_block(v.body, from_sym, to_sym, shadowed)
+    let mut total = rb.count
+    let mut cls_out: list<any> = []
+    for cl in (v.clauses ?? []) {
+      let mut inner = shadowed
+      for p in (cl["params"] ?? []) {
+        if str(p) != "_" { inner[str(p)] = true }
+      }
+      if str(cl.resume) != "_" { inner[str(cl.resume)] = true }
+      let rcb = rewire_calls_in_expr(cl.body, from_sym, to_sym, inner)
+      total = total + rcb.count
+      cls_out.push({ ...cl, body: rcb.node })
+    }
+    ret { node: { ...e, kind: { Handle: { body: rb.node, clauses: cls_out } } }, count: total }
+  }
+  if tag == "Block" {
+    let rb = rewire_calls_in_block(v, from_sym, to_sym, shadowed)
+    ret { node: { ...e, kind: { Block: rb.node } }, count: rb.count }
+  }
+  { node: e, count: 0 }
+}
+
+fn apply_rewire_call_ast(m: any, wire_name: str, from_sym: str, to_sym: str) -> any {
+  let mut found = false
+  let mut total_edits = 0
+  let mut out_wires: list<any> = []
+  for w in (m.wires ?? []) {
+    if str(w.name) == wire_name {
+      found = true
+      let mut shadowed: map<str, bool> = {}
+      for inp in (w.inputs ?? []) {
+        shadowed[str(inp.name)] = true
+      }
+      let rw = rewire_calls_in_block(w.body, from_sym, to_sym, shadowed)
+      total_edits = rw.count
+      out_wires.push({ ...w, body: rw.node })
+    } else {
+      out_wires.push(w)
+    }
+  }
+  if !found {
+    ret { ok: false, code: "PAT001", msg: f"wire '{wire_name}' not found in '{m.file}'", module_ast: m, edits: 0 }
+  }
+  if total_edits == 0 {
+    ret { ok: false, code: "PAT001", msg: f"no call to '{from_sym}' found in wire '{wire_name}'", module_ast: m, edits: 0 }
+  }
+  { ok: true, code: "", msg: "", module_ast: { ...m, wires: out_wires }, edits: total_edits }
+}
+
+// --- `update_caps` AST Editor ---
+
+fn apply_update_caps_ast(m: any, cell_name: str, add_caps: list<str>, remove_caps: list<str>) -> any {
+  let mut remove_set: map<str, bool> = {}
+  for rc in remove_caps {
+    remove_set[rc] = true
+  }
+  let zsp = { offset: 0, len: 0, line: 0, col: 0 }
+  let mut found = false
+  let mut out_cells: list<any> = []
+  for c in (m.cells ?? []) {
+    if str(c.name) == cell_name {
+      found = true
+      let mut seen: map<str, bool> = {}
+      let mut new_caps: list<any> = []
+      for pair in (c.caps ?? []) {
+        let cname = str(pair[0])
+        if !(remove_set[cname] ?? false) && !(seen[cname] ?? false) {
+          seen[cname] = true
+          new_caps.push(pair)
+        }
+      }
+      for ac in add_caps {
+        if !(seen[ac] ?? false) {
+          seen[ac] = true
+          new_caps.push([ac, zsp])
+        }
+      }
+      out_cells.push({ ...c, caps: new_caps })
+    } else {
+      out_cells.push(c)
+    }
+  }
+  if !found {
+    ret { ok: false, code: "PAT001", msg: f"cell '{cell_name}' not found in '{m.file}'", module_ast: m }
+  }
+  { ok: true, code: "", msg: "", module_ast: { ...m, cells: out_cells } }
+}
+
+// --- `reject_guess` Line-Scoped Source Replacement ---
+
+fn apply_reject_guess_line(src: str, line_no: int, from_s: str, to_s: str, file: str) -> any {
+  let norm = txt.replace(text: txt.replace(text: src, from: "\r\n", to: "\n"), from: "\r", to: "\n")
+  let mut lines = txt.split(text: norm, sep: "\n")
+  if (line_no < 1) || (line_no > lines.len) {
+    ret { ok: false, code: "PAT001", msg: f"line {line_no} out of range in '{file}' (file has {lines.len} lines)", source: src }
+  }
+  let target_line = lines[line_no - 1]
+  let pos = txt.index_of(text: target_line, sub: from_s)
+  if pos < 0 {
+    ret { ok: false, code: "PAT001", msg: f"'{from_s}' not found on line {line_no} of '{file}'", source: src }
+  }
+  let from_len = txt.chars(from_s).len
+  let updated_line = txt.slice(text: target_line, start: 0, end: pos) + to_s + txt.slice(text: target_line, start: pos + from_len)
+  lines[line_no - 1] = updated_line
+  { ok: true, code: "", msg: "", source: txt.join(items: lines, sep: "\n") }
+}
+
+// ============================================================================
+// 4. `semantic_diff` Impact Analyzer (Zero-Cap Pure)
+// ============================================================================
+
+fn fmt_unit_io_sig(inputs: any, outputs: any) -> str {
+  let mut in_parts: list<str> = []
+  for f in (inputs ?? []) {
+    let ty_s = display_compact_ty(f.ty)
+    if f.default != none {
+      in_parts.push(f"{f.name}?: {ty_s}")
+    } else {
+      in_parts.push(f"{f.name}: {ty_s}")
+    }
+  }
+  let mut out_parts: list<str> = []
+  for o in (outputs ?? []) {
+    out_parts.push(f"{o.name}: {display_compact_ty(o.ty)}")
+  }
+  let in_s = "(" + txt.join(items: in_parts, sep: ", ") + ")"
+  let out_s = if out_parts.len == 0 { "{}" } else { "{ " + txt.join(items: out_parts, sep: ", ") + " }" }
+  f"in {in_s} -> out {out_s}"
+}
+
+fn fmt_fn_contract_sig(f: any) -> str {
+  let tp_s = fmt_tparams(f["type_params"])
+  let mut ps: list<str> = []
+  for pair in (f.params ?? []) {
+    ps.push(f"{pair[0]}: {display_compact_ty(pair[1])}")
+  }
+  let ret_s = if f.ret_ty != none { f" -> {display_compact_ty(f.ret_ty)}" } else { "" }
+  let ext = f["extern_spec"]
+  if ext != none {
+    ret f"@extern({ext.abi}:{ext.symbol}, cap:{ext.cap}) ({txt.join(items: ps, sep: ", ")}){ret_s}"
+  }
+  let effs = f["effects"] ?? []
+  let eff_s = if effs.len > 0 { " with " + txt.join(items: effs, sep: ", ") } else { "" }
+  f"{tp_s}({txt.join(items: ps, sep: ", ")}){ret_s}{eff_s}"
+}
+
+fn fmt_decl_contract(kind: str, d: any) -> str {
+  if (kind == "cell") || (kind == "wire") {
+    ret fmt_unit_io_sig(d.inputs, d.outputs)
+  }
+  if kind == "fn" {
+    ret fmt_fn_contract_sig(d)
+  }
+  if kind == "type" {
+    ret f"{fmt_tparams(d["type_params"])} = {display_compact_ty(d.ty)}"
+  }
+  if kind == "effect" {
+    let mut ops_s: list<str> = []
+    for op in (d["ops"] ?? []) {
+      let mut ps: list<str> = []
+      for pair in (op.params ?? []) {
+        ps.push(f"{pair[0]}: {display_compact_ty(pair[1])}")
+      }
+      ops_s.push(f"{op.name}({txt.join(items: ps, sep: ", ")}) -> {display_compact_ty(op.ret_ty)}")
+    }
+    ret "{ " + txt.join(items: ops_s, sep: "; ") + " }"
+  }
+  ""
+}
+
+fn canonical_decl_str(kind: str, d: any) -> str {
+  if kind == "type" {
+    let tps = d["type_params"] ?? []
+    let tp_s = if tps.len > 0 { "<" + txt.join(items: tps, sep: ", ") + ">" } else { "" }
+    ret f"type {d.name}{tp_s} = {fmt_type(d.ty)}"
+  }
+  if kind == "effect" {
+    let mut el: list<str> = ["effect " + str(d.name) + " {"]
+    for op in (d["ops"] ?? []) {
+      let mut ps: list<str> = []
+      for pair in (op.params ?? []) { ps.push(f"{pair[0]}: {fmt_type(pair[1])}") }
+      el.push("  " + str(op.name) + "(" + txt.join(items: ps, sep: ", ") + ") -> " + fmt_type(op.ret_ty))
+    }
+    el.push("}")
+    ret txt.join(items: el, sep: "\n")
+  }
+  if kind == "fn" {
+    let tps = d["type_params"] ?? []
+    let tp_s = if tps.len > 0 { "<" + txt.join(items: tps, sep: ", ") + ">" } else { "" }
+    let mut ps: list<str> = []
+    for pair in (d.params ?? []) { ps.push(f"{pair[0]}: {fmt_type(pair[1])}") }
+    let p_str = txt.join(items: ps, sep: ", ")
+    let ret_s = if d.ret_ty != none { f" -> {fmt_type(d.ret_ty)}" } else { "" }
+    let ext = d["extern_spec"]
+    if ext != none {
+      let hdr = "@extern(abi: \"" + escape_str(str(ext.abi)) + "\", symbol: \"" + escape_str(str(ext.symbol)) + "\", cap: \"" + escape_str(str(ext.cap)) + "\")\n"
+      ret hdr + "fn " + str(d.name) + "(" + p_str + ")" + ret_s
+    }
+    let effs = d["effects"] ?? []
+    let eff_s = if effs.len > 0 { " with " + txt.join(items: effs, sep: ", ") } else { "" }
+    let b_str = txt.join(items: fmt_block_lines(d.body, 1), sep: "\n")
+    ret "fn " + str(d.name) + tp_s + "(" + p_str + ")" + ret_s + eff_s + " {\n" + b_str + "\n}"
+  }
+  if kind == "cell" {
+    let mut cl: list<str> = ["cell " + str(d.name) + " {"]
+    let caps = d.caps ?? []
+    if caps.len > 0 {
+      let mut cnames: list<str> = []
+      for pair in caps { cnames.push(str(pair[0])) }
+      cl.push("  cap " + txt.join(items: cnames, sep: ", "))
+    }
+    if (d.inputs ?? []).len > 0 {
+      cl.push("  in  { " + fmt_fields(d.inputs) + " }")
+    }
+    if (d.outputs ?? []).len > 0 {
+      cl.push("  out { " + fmt_fields(d.outputs) + " }")
+    }
+    cl.push("  run {\n" + txt.join(items: fmt_block_lines(d.run, 2), sep: "\n") + "\n  }")
+    cl.push("}")
+    ret txt.join(items: cl, sep: "\n")
+  }
+  if kind == "wire" {
+    let mut wl: list<str> = ["wire " + str(d.name) + " {"]
+    if (d.inputs ?? []).len > 0 {
+      wl.push("  in  { " + fmt_fields(d.inputs) + " }")
+    }
+    if (d.outputs ?? []).len > 0 {
+      wl.push("  out { " + fmt_fields(d.outputs) + " }")
+    }
+    for bl in fmt_block_lines(d.body, 1) { wl.push(bl) }
+    wl.push("}")
+    ret txt.join(items: wl, sep: "\n")
+  }
+  ""
+}
+
+fn collect_called_in_path(segs: any, shadowed: map<str, bool>, out0: map<str, bool>) -> map<str, bool> {
+  let mut out = out0
+  for seg in (segs ?? []) {
+    if keys(seg)[0] == "Index" {
+      out = collect_called_in_expr(seg["Index"], shadowed, out)
+    }
+  }
+  out
+}
+
+fn collect_called_in_block(b: any, outer_shadowed: map<str, bool>, out0: map<str, bool>) -> map<str, bool> {
+  if b == none { ret out0 }
+  let mut shadowed = outer_shadowed
+  let mut out = out0
+  for s in (b.stmts ?? []) {
+    let tag = keys(s)[0]
+    let v = s[tag]
+    if tag == "Let" {
+      out = collect_called_in_expr(v.value, shadowed, out)
+      shadowed[str(v.name)] = true
+    } else if tag == "LetDestr" {
+      out = collect_called_in_expr(v.value, shadowed, out)
+      for df in v.fields { shadowed[str(df.bind)] = true }
+    } else if (tag == "Assign") || (tag == "Push") {
+      out = collect_called_in_path(v["path"], shadowed, out)
+      out = collect_called_in_expr(v.value, shadowed, out)
+    } else if tag == "IndexAssign" {
+      out = collect_called_in_expr(v.index, shadowed, out)
+      out = collect_called_in_expr(v.value, shadowed, out)
+    } else if tag == "Ret" {
+      out = collect_called_in_expr(v.value, shadowed, out)
+    } else if tag == "For" {
+      out = collect_called_in_expr(v.iter, shadowed, out)
+      let mut inner = shadowed
+      if v["index_var"] != none { inner[str(v["index_var"])] = true }
+      inner[str(v.var)] = true
+      out = collect_called_in_block(v.body, inner, out)
+    } else if tag == "ForRange" {
+      out = collect_called_in_expr(v.start, shadowed, out)
+      out = collect_called_in_expr(v.end, shadowed, out)
+      let mut inner = shadowed
+      inner[str(v.var)] = true
+      out = collect_called_in_block(v.body, inner, out)
+    } else if tag == "While" {
+      out = collect_called_in_expr(v.cond, shadowed, out)
+      out = collect_called_in_block(v.body, shadowed, out)
+    } else if tag == "Expr" {
+      out = collect_called_in_expr(v, shadowed, out)
+    }
+  }
+  if b.tail != none {
+    out = collect_called_in_expr(b.tail, shadowed, out)
+  }
+  out
+}
+
+fn collect_called_in_expr(e: any, shadowed: map<str, bool>, out0: map<str, bool>) -> map<str, bool> {
+  if e == none { ret out0 }
+  let mut out = out0
+  let tag = expr_tag(e)
+  if ((((tag == "None") || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || ((tag == "Str") || (tag == "Ident")) {
+    ret out
+  }
+  let v = e.kind[tag]
+  if tag == "Call" {
+    if expr_tag(v.callee) == "Ident" {
+      let nm = str(v.callee.kind["Ident"])
+      if !(shadowed[nm] ?? false) {
+        out[nm] = true
+      }
+    } else {
+      out = collect_called_in_expr(v.callee, shadowed, out)
+    }
+    for a in (v.args ?? []) {
+      out = collect_called_in_expr(a.value, shadowed, out)
+    }
+    ret out
+  }
+  if tag == "Binary" {
+    out = collect_called_in_expr(v.left, shadowed, out)
+    if (v.op == "Pipe") && (expr_tag(v.right) == "Ident") {
+      let nm = str(v.right.kind["Ident"])
+      if !(shadowed[nm] ?? false) {
+        out[nm] = true
+      }
+      ret out
+    }
+    ret collect_called_in_expr(v.right, shadowed, out)
+  }
+  if tag == "Try" { ret collect_called_in_expr(v, shadowed, out) }
+  if tag == "Unary" { ret collect_called_in_expr(v.expr, shadowed, out) }
+  if tag == "Field" { ret collect_called_in_expr(v.target, shadowed, out) }
+  if tag == "Index" {
+    out = collect_called_in_expr(v.target, shadowed, out)
+    ret collect_called_in_expr(v.index, shadowed, out)
+  }
+  if tag == "Slice" {
+    out = collect_called_in_expr(v.target, shadowed, out)
+    if v.start != none { out = collect_called_in_expr(v.start, shadowed, out) }
+    if v.end != none { out = collect_called_in_expr(v.end, shadowed, out) }
+    ret out
+  }
+  if tag == "FStr" {
+    for p in v {
+      if keys(p)[0] == "Expr" {
+        out = collect_called_in_expr(p["Expr"], shadowed, out)
+      }
+    }
+    ret out
+  }
+  if tag == "List" {
+    for x in v { out = collect_called_in_expr(x, shadowed, out) }
+    ret out
+  }
+  if tag == "Record" {
+    for entry in v {
+      let etag = keys(entry)[0]
+      if etag == "Field" {
+        out = collect_called_in_expr(entry["Field"][1], shadowed, out)
+      } else if etag == "Spread" {
+        out = collect_called_in_expr(entry["Spread"], shadowed, out)
+      }
+    }
+    ret out
+  }
+  if tag == "Remove" {
+    out = collect_called_in_path(v["path"], shadowed, out)
+    ret collect_called_in_expr(v.key, shadowed, out)
+  }
+  if tag == "Pop" { ret collect_called_in_path(v["path"], shadowed, out) }
+  if tag == "ErrVal" {
+    out = collect_called_in_expr(v.code, shadowed, out)
+    if v.detail != none { out = collect_called_in_expr(v.detail, shadowed, out) }
+    ret out
+  }
+  if tag == "Lambda" {
+    let mut inner = shadowed
+    for p in (v.params ?? []) { inner[str(p)] = true }
+    ret collect_called_in_expr(v.body, inner, out)
+  }
+  if tag == "If" {
+    out = collect_called_in_expr(v.cond, shadowed, out)
+    out = collect_called_in_block(v.then_block, shadowed, out)
+    if v.else_block != none { out = collect_called_in_block(v.else_block, shadowed, out) }
+    ret out
+  }
+  if tag == "Match" {
+    out = collect_called_in_expr(v.subject, shadowed, out)
+    for a in (v.arms ?? []) {
+      let inner = collect_pat_bound_names(a.pat, shadowed)
+      if a["guard"] != none { out = collect_called_in_expr(a["guard"], inner, out) }
+      out = collect_called_in_expr(a.body, inner, out)
+    }
+    ret out
+  }
+  if tag == "Handle" {
+    out = collect_called_in_block(v.body, shadowed, out)
+    for cl in (v.clauses ?? []) {
+      let mut inner = shadowed
+      for p in (cl["params"] ?? []) {
+        if str(p) != "_" { inner[str(p)] = true }
+      }
+      if str(cl.resume) != "_" { inner[str(cl.resume)] = true }
+      out = collect_called_in_expr(cl.body, inner, out)
+    }
+    ret out
+  }
+  if tag == "Block" { ret collect_called_in_block(v, shadowed, out) }
+  out
+}
+
+fn collect_mod_units_map(m: any) -> map<str, any> {
+  let mut out: map<str, any> = {}
+  if m == none { ret out }
+  for t in (m.types ?? []) {
+    out[f"type:{t.name}"] = { kind: "type", name: str(t.name), node: t }
+  }
+  for e in (m["effects"] ?? []) {
+    out[f"effect:{e.name}"] = { kind: "effect", name: str(e.name), node: e }
+  }
+  for f in (m.fns ?? []) {
+    out[f"fn:{f.name}"] = { kind: "fn", name: str(f.name), node: f }
+  }
+  for c in (m.cells ?? []) {
+    out[f"cell:{c.name}"] = { kind: "cell", name: str(c.name), node: c }
+  }
+  for w in (m.wires ?? []) {
+    out[f"wire:{w.name}"] = { kind: "wire", name: str(w.name), node: w }
+  }
+  out
+}
+
+fn dedup_sorted(xs: list<str>) -> list<str> {
+  let mut seen: map<str, bool> = {}
+  let mut out: list<str> = []
+  for x in xs {
+    if (x != "") && !(seen[x] ?? false) {
+      seen[x] = true
+      out.push(x)
+    }
+  }
+  out |> sort_by(by: s => s)
+}
+
+fn compute_semantic_diff(pre_modules: any, post_modules: any, tracked_files: map<str, bool>) -> any {
+  let mut compare_files_set: map<str, bool> = {}
+  if pre_modules != none {
+    for mk in keys(pre_modules) { compare_files_set[mk] = true }
+  }
+  for mk in keys(tracked_files) {
+    if tracked_files[mk] ?? false { compare_files_set[mk] = true }
+  }
+  let compare_files = keys(compare_files_set) |> sort_by(by: k => k)
+
+  let mut caps_added: list<any> = []
+  let mut caps_removed: list<any> = []
+  let mut contracts_changed: list<any> = []
+  let mut units_added_raw: list<str> = []
+  let mut units_removed_raw: list<str> = []
+  let mut units_modified_raw: list<str> = []
+  let mut impact_names: map<str, bool> = {}
+
+  for mk in compare_files {
+    let pre_m = if pre_modules != none { pre_modules[mk] } else { none }
+    let post_m = if post_modules != none { post_modules[mk] } else { none }
+    let pre_u = collect_mod_units_map(pre_m)
+    let post_u = collect_mod_units_map(post_m)
+
+    // Added & modified units
+    for uk in keys(post_u) |> sort_by(by: k => k) {
+      let pu = post_u[uk]
+      let kind = str(pu.kind)
+      let uname = str(pu.name)
+      let before_u = pre_u[uk]
+      if before_u == none {
+        units_added_raw.push(uname)
+        if kind == "cell" {
+          for pair in (pu.node.caps ?? []) {
+            caps_added.push({ cell: uname, cap: str(pair[0]) })
+          }
+        }
+      } else {
+        let pre_sig = fmt_decl_contract(kind, before_u.node)
+        let post_sig = fmt_decl_contract(kind, pu.node)
+        if pre_sig != post_sig {
+          contracts_changed.push({ unit: uname, kind: kind, before: pre_sig, after: post_sig })
+          impact_names[uname] = true
+        }
+        let pre_canon = canonical_decl_str(kind, before_u.node)
+        let post_canon = canonical_decl_str(kind, pu.node)
+        if pre_canon != post_canon {
+          units_modified_raw.push(uname)
+          impact_names[uname] = true
+        }
+        if kind == "cell" {
+          let mut pre_cset: map<str, bool> = {}
+          let mut pre_clist: list<str> = []
+          for pair in (before_u.node.caps ?? []) {
+            let cn = str(pair[0])
+            if !(pre_cset[cn] ?? false) {
+              pre_cset[cn] = true
+              pre_clist.push(cn)
+            }
+          }
+          let mut post_cset: map<str, bool> = {}
+          let mut post_clist: list<str> = []
+          for pair in (pu.node.caps ?? []) {
+            let cn = str(pair[0])
+            if !(post_cset[cn] ?? false) {
+              post_cset[cn] = true
+              post_clist.push(cn)
+            }
+          }
+          for cn in post_clist {
+            if !(pre_cset[cn] ?? false) {
+              caps_added.push({ cell: uname, cap: cn })
+            }
+          }
+          for cn in pre_clist {
+            if !(post_cset[cn] ?? false) {
+              caps_removed.push({ cell: uname, cap: cn })
+            }
+          }
+        }
+      }
+    }
+
+    // Removed units
+    for uk in keys(pre_u) |> sort_by(by: k => k) {
+      if post_u[uk] == none {
+        let bu = pre_u[uk]
+        let kind = str(bu.kind)
+        let uname = str(bu.name)
+        units_removed_raw.push(uname)
+        impact_names[uname] = true
+        if kind == "cell" {
+          for pair in (bu.node.caps ?? []) {
+            caps_removed.push({ cell: uname, cap: str(pair[0]) })
+          }
+        }
+      }
+    }
+  }
+
+  // Affected wires: any wire in post_modules calling a modified / contract-changed / removed unit (fixed-point)
+  let mut wire_callees: list<any> = []
+  if post_modules != none {
+    for mk in keys(post_modules) |> sort_by(by: k => k) {
+      let pm = post_modules[mk]
+      for w in (pm.wires ?? []) {
+        let mut sh: map<str, bool> = {}
+        for inp in (w.inputs ?? []) { sh[str(inp.name)] = true }
+        let called = collect_called_in_block(w.body, sh, {})
+        wire_callees.push({ name: str(w.name), called: called })
+      }
+    }
+  }
+
+  let mut affected_set: map<str, bool> = {}
+  let mut changed_loop = true
+  while changed_loop {
+    changed_loop = false
+    for wc in wire_callees {
+      let wname = str(wc.name)
+      if affected_set[wname] ?? false { continue }
+      let cset: map<str, bool> = wc.called
+      let mut hit = false
+      for cname in keys(cset) {
+        if impact_names[cname] ?? false {
+          hit = true
+          break
+        }
+      }
+      if hit {
+        affected_set[wname] = true
+        impact_names[wname] = true
+        changed_loop = true
+      }
+    }
+  }
+
+  let affected_wires = keys(affected_set) |> sort_by(by: k => k)
+
+  {
+    caps_added: caps_added,
+    caps_removed: caps_removed,
+    contracts_changed: contracts_changed,
+    units_added: dedup_sorted(units_added_raw),
+    units_removed: dedup_sorted(units_removed_raw),
+    units_modified: dedup_sorted(units_modified_raw),
+    affected_wires: affected_wires
+  }
+}
+
+// ============================================================================
+// 5. Patch Execution Wire (Zero-Cap Pure Orchestration)
+// ============================================================================
+
+wire apply_patch_ops_wire {
+  in  {
+    entry: str,
+    modules: any,
+    module_deps: any,
+    orig_sources: any,
+    ops: list<any>,
+    pkg_files: map<str, bool>,
+    canon_pkg_roots: map<str, str>,
+    cwd: str,
+    is_win: bool
+  }
+  out {
+    ok: bool,
+    code: str,
+    msg: str,
+    refs: list<any>,
+    diagnostics: list<any>,
+    modules: any,
+    modified_files: map<str, bool>,
+    repairs: list<any>
+  }
+
+  let mut cur_modules: map<str, any> = {}
+  for mk in keys(modules) { cur_modules[mk] = modules[mk] }
+  let mut cur_sources: map<str, str> = {}
+  for sk in keys(orig_sources) { cur_sources[sk] = str(orig_sources[sk]) }
+  let mut modified_files: map<str, bool> = {}
+  let mut dirty_ast: map<str, bool> = {}
+  let mut repairs: list<any> = []
+
+  for op in ops {
+    let op_kind = str(op.op)
+    let op_file: str? = op["file"]
+    let tr = resolve_patch_target_file(op_file, entry, cur_modules, pkg_files, canon_pkg_roots, cwd, is_win)
+    if !tr.ok {
+      ret {
+        ok: false, code: str(tr.code), msg: str(tr.msg), refs: [], diagnostics: [],
+        modules: cur_modules, modified_files: modified_files, repairs: repairs
+      }
+    }
+    let target_file = str(tr.file)
+    let target_mod = cur_modules[target_file]
+
+    if op_kind == "replace_unit" {
+      let unit_name = str(op.unit)
+      let code_s = str(op.code)
+      let lx = lex_source(file: target_file, src: code_s, allow_repairs: true)?
+      for rp in lx.repairs { repairs.push(rp) }
+      let pr = parse_tokens(file: target_file, tokens: lx.tokens, allow_repairs: true, comments: lx.comments)?
+      for rp in pr.repairs { repairs.push(rp) }
+      let mut s_diags: list<any> = []
+      for d in lx.diags { s_diags.push(d) }
+      for d in pr.diags { s_diags.push(d) }
+      if s_diags.len > 0 {
+        ret {
+          ok: false, code: "PAT005", msg: f"replace_unit '{unit_name}' code failed to parse",
+          refs: [], diagnostics: s_diags, modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      let su = extract_single_unit_from_snippet(pr.module_ast)
+      if !su.ok {
+        ret {
+          ok: false, code: "PAT005",
+          msg: f"replace_unit '{unit_name}' code must define exactly 1 top-level unit, found {su.count}",
+          refs: [], diagnostics: [], modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      if str(su.name) != unit_name {
+        ret {
+          ok: false, code: "PAT005",
+          msg: f"replace_unit expected unit '{unit_name}', but code defined '{su.name}'",
+          refs: [], diagnostics: [], modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      let existing = find_unit_in_mod(target_mod, unit_name, str(su.kind))
+      if !existing.found {
+        ret {
+          ok: false, code: "PAT001", msg: f"unit '{unit_name}' not found in '{target_file}'",
+          refs: [], diagnostics: [], modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      cur_modules[target_file] = replace_decl_in_mod(
+        target_mod, str(existing.kind), existing.index, existing.node,
+        str(su.kind), su.node, pr.module_ast.uses ?? []
+      )
+      modified_files[target_file] = true
+      dirty_ast[target_file] = true
+    } else if op_kind == "add_unit" {
+      let code_s = str(op.code)
+      let lx = lex_source(file: target_file, src: code_s, allow_repairs: true)?
+      for rp in lx.repairs { repairs.push(rp) }
+      let pr = parse_tokens(file: target_file, tokens: lx.tokens, allow_repairs: true, comments: lx.comments)?
+      for rp in pr.repairs { repairs.push(rp) }
+      let mut s_diags: list<any> = []
+      for d in lx.diags { s_diags.push(d) }
+      for d in pr.diags { s_diags.push(d) }
+      if s_diags.len > 0 {
+        ret {
+          ok: false, code: "PAT005", msg: "add_unit code failed to parse",
+          refs: [], diagnostics: s_diags, modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      let su = extract_single_unit_from_snippet(pr.module_ast)
+      if !su.ok {
+        ret {
+          ok: false, code: "PAT005",
+          msg: f"add_unit code must define exactly 1 top-level unit, found {su.count}",
+          refs: [], diagnostics: [], modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      let new_name = str(su.name)
+      if mod_declares_symbol(target_mod, new_name) {
+        ret {
+          ok: false, code: "PAT002", msg: f"top-level unit '{new_name}' already exists in '{target_file}'",
+          refs: [], diagnostics: [], modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      cur_modules[target_file] = add_decl_to_mod(target_mod, str(su.kind), su.node, pr.module_ast.uses ?? [])
+      modified_files[target_file] = true
+      dirty_ast[target_file] = true
+    } else if op_kind == "delete_unit" {
+      let unit_name = str(op.unit)
+      let existing = find_unit_in_mod(target_mod, unit_name, "")
+      if !existing.found {
+        ret {
+          ok: false, code: "PAT001", msg: f"unit '{unit_name}' not found in '{target_file}'",
+          refs: [], diagnostics: [], modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      let self_ctx = f"{existing.kind}:{unit_name}"
+      let fresh_deps = rebuild_cur_module_deps(cur_modules, module_deps, is_win)
+      let idx = build_program_index(target_file, cur_modules, fresh_deps)
+      let ref_res = ide_find_refs(idx, unit_name)
+      let mut blocking: list<any> = []
+      for r in (ref_res.refs ?? []) {
+        let rf = str(r.file)
+        let rc = str(r.context)
+        let is_self = (rf_path_key(rf, is_win) == rf_path_key(target_file, is_win)) && (rc == self_ctx)
+        if !is_self {
+          blocking.push({ file: rf, line: r.line, context: rc })
+        }
+      }
+      if blocking.len > 0 {
+        ret {
+          ok: false, code: "PAT003",
+          msg: f"cannot delete '{unit_name}': still referenced by {blocking.len} site(s)",
+          refs: blocking, diagnostics: [], modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      cur_modules[target_file] = delete_decl_from_mod(target_mod, str(existing.kind), existing.index, existing.node)
+      modified_files[target_file] = true
+      dirty_ast[target_file] = true
+    } else if op_kind == "rewire_call" {
+      let rw = apply_rewire_call_ast(target_mod, str(op.wire), str(op.from), str(op.to))
+      if !rw.ok {
+        ret {
+          ok: false, code: str(rw.code), msg: str(rw.msg),
+          refs: [], diagnostics: [], modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      cur_modules[target_file] = rw.module_ast
+      modified_files[target_file] = true
+      dirty_ast[target_file] = true
+    } else if op_kind == "update_caps" {
+      let uc = apply_update_caps_ast(target_mod, str(op.cell), op.add, op.remove)
+      if !uc.ok {
+        ret {
+          ok: false, code: str(uc.code), msg: str(uc.msg),
+          refs: [], diagnostics: [], modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      cur_modules[target_file] = uc.module_ast
+      modified_files[target_file] = true
+      dirty_ast[target_file] = true
+    } else if op_kind == "reject_guess" {
+      let line_n: int = op.line
+      let from_s = str(op.from)
+      let to_s = str(op.to)
+      let mut base_src = cur_sources[target_file] ?? ""
+      if dirty_ast[target_file] ?? false {
+        let fm = format_module(module_ast: target_mod)?
+        base_src = fm.source
+      }
+      let mut rg = apply_reject_guess_line(base_src, line_n, from_s, to_s, target_file)
+      if !rg.ok && !(dirty_ast[target_file] ?? false) {
+        // Fallback: if the Agent passed the post-repair text from a receipt, try formatted post-repair AST source
+        let fm = format_module(module_ast: target_mod)?
+        let rg2 = apply_reject_guess_line(fm.source, line_n, from_s, to_s, target_file)
+        if rg2.ok {
+          rg = rg2
+        }
+      }
+      if !rg.ok {
+        ret {
+          ok: false, code: str(rg.code), msg: str(rg.msg),
+          refs: [], diagnostics: [], modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      let new_src = str(rg.source)
+      let lx = lex_source(file: target_file, src: new_src, allow_repairs: true)?
+      for rp in lx.repairs { repairs.push(rp) }
+      let pr = parse_tokens(file: target_file, tokens: lx.tokens, allow_repairs: true, comments: lx.comments)?
+      for rp in pr.repairs { repairs.push(rp) }
+      let mut s_diags: list<any> = []
+      for d in lx.diags { s_diags.push(d) }
+      for d in pr.diags { s_diags.push(d) }
+      if s_diags.len > 0 {
+        ret {
+          ok: false, code: "PAT005", msg: f"reject_guess on line {line_n} produced syntax error",
+          refs: [], diagnostics: s_diags, modules: cur_modules, modified_files: modified_files, repairs: repairs
+        }
+      }
+      cur_sources[target_file] = new_src
+      cur_modules[target_file] = pr.module_ast
+      modified_files[target_file] = true
+      dirty_ast[target_file] = false
+    }
+  }
+
+  {
+    ok: true,
+    code: "",
+    msg: "",
+    refs: [],
+    diagnostics: [],
+    modules: cur_modules,
+    modified_files: modified_files,
+    repairs: repairs
+  }
+}

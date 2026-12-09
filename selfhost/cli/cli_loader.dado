@@ -6,7 +6,8 @@ use "./manifest.dado" {
 }
 use "./cli_common.dado" {
   DfsFrame, module_has_symbol, is_lenient_ide_action, is_refactor_ide_action,
-  has_dup_diag, resolve_pkg_candidates_pure, find_wire_file_in_mods
+  has_dup_diag, resolve_pkg_candidates_pure, find_wire_file_in_mods,
+  enrich_repairs_with_ids, has_unresolved_sym_diag
 }
 use "./cli_io.dado" {
   cell_readonly_io, cell_probe_sidecars
@@ -18,6 +19,58 @@ use "../cells/formatter.dado" { format_module }
 use "../cells/query.dado" { query_code }
 use "../cells/refactor.dado" { refactor_code }
 use "../cells/codegen_c.dado" { emit_c_program }
+
+fn is_path_in_pkg_roots(p: str, canon_pkg_roots: map<str, str>, ci: bool) -> bool {
+  for alias in keys(canon_pkg_roots) {
+    if path_starts_with(p, canon_pkg_roots[alias], ci) {
+      ret true
+    }
+  }
+  false
+}
+
+fn deps_map_has_cycle(deps_map: map<str, list<any>>, ci: bool) -> bool {
+  let mut adj: map<str, list<str>> = {}
+  let mut nodes: list<str> = []
+  for mk in keys(deps_map) {
+    let k = path_cmp_key(mk, ci)
+    nodes.push(k)
+    let mut ts: list<str> = []
+    for d in deps_map[mk] ?? [] {
+      let tk = path_cmp_key(str(d["target"] ?? ""), ci)
+      if tk != "" { ts.push(tk) }
+    }
+    adj[k] = ts
+  }
+  // 3-color iterative DFS: 0=unvisited, 1=visiting, 2=done
+  let mut color: map<str, int> = {}
+  for start in nodes {
+    if (color[start] ?? 0) != 0 { continue }
+    let mut stack: list<any> = [{ n: start, enter: true }]
+    while stack.len > 0 {
+      let it: any = stack.pop() ?? none
+      if it == none { break }
+      let u = str(it.n)
+      if it.enter {
+        let cu = color[u] ?? 0
+        if cu == 2 { continue }
+        if cu == 1 { ret true }
+        color[u] = 1
+        stack.push({ n: u, enter: false })
+        for v in adj[u] ?? [] {
+          let cv = color[v] ?? 0
+          if cv == 1 { ret true }
+          if cv == 0 {
+            stack.push({ n: v, enter: true })
+          }
+        }
+      } else {
+        color[u] = 2
+      }
+    }
+  }
+  false
+}
 
 wire load_project_wire {
   in  {
@@ -267,22 +320,289 @@ wire load_project_wire {
   if diags.len > 0 {
     ret {
       ctx_ok: true, ctx_err: "", ok: false, entry: entry_norm, clean_file: entry_norm,
-      modules: modules, module_deps: module_deps, diags: diags, repairs: repairs,
+      modules: modules, module_deps: module_deps, diags: diags, repairs: enrich_repairs_with_ids(repairs),
       effective_caps: [], formatted_modules: none, orig_sources: orig_sources, ide_result: none,
       loaded_files: loaded_files, c_source: none, token_count: total_tokens,
       manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars
     }
   }
 
-  let ck = check_program(modules: modules, module_deps: module_deps, extra_packs: extra_packs, allow_repairs: allow_repairs, fix_mode: fix_mode)?
+  let mut ck = check_program(modules: modules, module_deps: module_deps, extra_packs: extra_packs, allow_repairs: allow_repairs, fix_mode: fix_mode)?
+  let mut extra_ai_repairs: list<any> = []
+  if (allow_repairs && !ck.ok) && has_unresolved_sym_diag(ck.diags) {
+    let scan = cell_readonly_io(op: "scan_project_exports", payload: {
+      project_root: ctx.manifest_dir,
+      canon_pkg_roots: canon_pkg_roots,
+      is_win: is_win
+    })?
+    if scan.ok && (keys(scan.result.exports ?? {}).len > 0) {
+      let proj_exports = scan.result.exports
+      let canon_root = str(scan.result.canon_root ?? ctx.manifest_dir)
+      if !fix_mode {
+        ck = check_program(
+          modules: modules,
+          module_deps: module_deps,
+          extra_packs: extra_packs,
+          allow_repairs: allow_repairs,
+          fix_mode: false,
+          project_exports: proj_exports
+        )?
+      } else {
+        let ck_ai = check_program(
+          modules: modules,
+          module_deps: module_deps,
+          extra_packs: extra_packs,
+          allow_repairs: allow_repairs,
+          fix_mode: true,
+          project_exports: proj_exports
+        )?
+        let mut ai_rps: list<any> = []
+        for rp in ck_ai.repairs {
+          if str(rp["kind"] ?? "") == "auto_import" {
+            let rpf = str(rp["file"] ?? "")
+            if !is_path_in_pkg_roots(rpf, canon_pkg_roots, ci_paths) {
+              ai_rps.push(rp)
+            }
+          }
+        }
+        if ai_rps.len == 0 {
+          ck = ck_ai
+        } else {
+          // Stage updated uses (never mutating @pkg files), load newly imported project files safely
+          let mut cand_modules: map<str, any> = {}
+          let mut cand_origs: map<str, str> = { ...orig_sources }
+          let mut cand_loaded: list<str> = []
+          for lf in loaded_files { cand_loaded.push(lf) }
+          let mut cand_tokens = total_tokens
+          let mut cand_key_to_path: map<str, str> = { ...key_to_path }
+          let mut cand_visited: map<str, bool> = { ...visited }
+          let mut new_targets: list<str> = []
+          let mut ai_safe_ok = true
+
+          for mk in keys(modules) {
+            if is_path_in_pkg_roots(mk, canon_pkg_roots, ci_paths) {
+              cand_modules[mk] = modules[mk]
+            } else {
+              let cm = ck_ai.modules[mk]
+              let new_uses = if cm != none { cm.uses ?? [] } else { modules[mk].uses ?? [] }
+              cand_modules[mk] = { ...modules[mk], uses: new_uses }
+              let cur_dir = path.dir(mk)
+              let base_dir = if cur_dir == "" { "." } else { cur_dir }
+              for u in new_uses {
+                let up = str(u.path)
+                if txt.starts_with(text: up, prefix: "@") { continue }
+                let tgt = resolve_path(base_dir, up)
+                let tkey = path_cmp_key(tgt, ci_paths)
+                if !(cand_visited[tkey] ?? false) {
+                  if !path_starts_with(tgt, canon_root, ci_paths) || is_path_in_pkg_roots(tgt, canon_pkg_roots, ci_paths) {
+                    ai_safe_ok = false
+                    break
+                  }
+                  new_targets.push(tgt)
+                }
+              }
+              if !ai_safe_ok { break }
+            }
+          }
+
+          // Load newly discovered target modules and their transitive dependencies
+          let mut ai_visiting: map<str, bool> = {}
+          let mut ai_frames: list<DfsFrame> = []
+          let mut nti = new_targets.len - 1
+          while nti >= 0 {
+            ai_frames.push(DfsFrame.Enter(new_targets[nti]))
+            nti = nti - 1
+          }
+          while ai_safe_ok && (ai_frames.len > 0) {
+            let fr = ai_frames.pop() ?? DfsFrame.Exit({ path: "", deps: [] })
+            match fr {
+              DfsFrame.Exit(ex) => {
+                let cur_k = path_cmp_key(ex.path, ci_paths)
+                let _ = ai_visiting.remove(cur_k)
+                cand_visited[cur_k] = true
+              },
+              DfsFrame.Enter(cur) => {
+                let cur_k = path_cmp_key(cur, ci_paths)
+                if cand_visited[cur_k] ?? false { continue }
+                if ai_visiting[cur_k] ?? false {
+                  ai_safe_ok = false
+                  break
+                }
+                ai_visiting[cur_k] = true
+                cand_key_to_path[cur_k] = cur
+                cand_loaded.push(cur)
+                let rd = cell_readonly_io(op: "read_checked", payload: {
+                  path: cur, canon_pkg_roots: canon_pkg_roots, is_win: is_win
+                })?
+                if !rd.ok {
+                  ai_safe_ok = false
+                  break
+                }
+                let src_s = str(rd.result.src)
+                cand_origs[cur] = src_s
+                let lx = lex_source(file: cur, src: src_s, allow_repairs: allow_repairs)?
+                cand_tokens = cand_tokens + lx.tokens.len
+                if lx.diags.len > 0 {
+                  ai_safe_ok = false
+                  break
+                }
+                let pr = parse_tokens(file: cur, tokens: lx.tokens, allow_repairs: allow_repairs, comments: lx.comments)?
+                if pr.diags.len > 0 {
+                  ai_safe_ok = false
+                  break
+                }
+                cand_modules[cur] = pr.module_ast
+                let cdir = path.dir(cur)
+                let bdir = if cdir == "" { "." } else { cdir }
+                let mut cdeps: list<any> = []
+                for u in pr.module_ast.uses ?? [] {
+                  let up = str(u.path)
+                  let mut tgt = ""
+                  if txt.starts_with(text: up, prefix: "@") {
+                    let rc = resolve_pkg_candidates_pure(up, pkg_roots)
+                    if !rc.ok {
+                      ai_safe_ok = false
+                      break
+                    }
+                    for cand in rc.candidates {
+                      let ex = cell_readonly_io(op: "exists_checked", payload: {
+                        path: cand, canon_pkg_roots: canon_pkg_roots, is_win: is_win
+                      })?
+                      if !ex.ok && (ex.code == "MOD004") {
+                        ai_safe_ok = false
+                        break
+                      }
+                      if ex.ok && ex.result.exists {
+                        tgt = cand
+                        break
+                      }
+                    }
+                    if !ai_safe_ok || (tgt == "") {
+                      ai_safe_ok = false
+                      break
+                    }
+                  } else {
+                    tgt = resolve_path(bdir, up)
+                    if is_path_in_pkg_roots(cur, canon_pkg_roots, ci_paths) {
+                      for alias in keys(canon_pkg_roots) {
+                        let rc_root = canon_pkg_roots[alias]
+                        if path_starts_with(cur, rc_root, ci_paths) && !path_starts_with(tgt, rc_root, ci_paths) {
+                          ai_safe_ok = false
+                          break
+                        }
+                      }
+                      if !ai_safe_ok { break }
+                    }
+                  }
+                  cdeps.push({ target: tgt, spec: up, names: u.names ?? [] })
+                }
+                if !ai_safe_ok { break }
+                ai_frames.push(DfsFrame.Exit({ path: cur, deps: cdeps }))
+                let mut cdi = cdeps.len - 1
+                while cdi >= 0 {
+                  ai_frames.push(DfsFrame.Enter(str(cdeps[cdi].target)))
+                  cdi = cdi - 1
+                }
+              }
+            }
+          }
+
+          // Reconstruct module_deps for cand_modules and verify acyclic + MOD003 clean
+          let mut cand_deps: map<str, list<any>> = {}
+          if ai_safe_ok {
+            for mk in keys(cand_modules) {
+              let m = cand_modules[mk]
+              let mdir = path.dir(mk)
+              let bdir = if mdir == "" { "." } else { mdir }
+              let mut deps_l: list<any> = []
+              for u in m.uses ?? [] {
+                let up = str(u.path)
+                let sp = u["span"] ?? {}
+                let mut tgt = ""
+                if txt.starts_with(text: up, prefix: "@") {
+                  let rc = resolve_pkg_candidates_pure(up, pkg_roots)
+                  if rc.ok {
+                    for cand in rc.candidates {
+                      let hit = cand_key_to_path[path_cmp_key(cand, ci_paths)]
+                      if hit != none {
+                        tgt = str(hit)
+                        break
+                      }
+                    }
+                  }
+                } else {
+                  let joined = resolve_path(bdir, up)
+                  tgt = cand_key_to_path[path_cmp_key(joined, ci_paths)] ?? joined
+                }
+                let tmod = cand_modules[tgt]
+                if tmod == none {
+                  ai_safe_ok = false
+                  break
+                }
+                for sym in u.names ?? [] {
+                  if !module_has_symbol(tmod, str(sym)) {
+                    ai_safe_ok = false
+                    break
+                  }
+                }
+                if !ai_safe_ok { break }
+                deps_l.push({
+                  target: tgt,
+                  spec: up,
+                  names: u.names ?? [],
+                  line: sp["line"] ?? 1,
+                  col: sp["col"] ?? 1,
+                  offset: sp["offset"] ?? 0,
+                  len: sp["len"] ?? 0
+                })
+              }
+              if !ai_safe_ok { break }
+              cand_deps[mk] = deps_l
+            }
+          }
+          if ai_safe_ok && deps_map_has_cycle(cand_deps, ci_paths) {
+            ai_safe_ok = false
+          }
+
+          if ai_safe_ok {
+            modules = cand_modules
+            module_deps = cand_deps
+            orig_sources = cand_origs
+            loaded_files = cand_loaded
+            total_tokens = cand_tokens
+            extra_ai_repairs = ai_rps
+            ck = check_program(
+              modules: modules,
+              module_deps: module_deps,
+              extra_packs: extra_packs,
+              allow_repairs: allow_repairs,
+              fix_mode: true,
+              project_exports: none
+            )?
+          } else {
+            ck = check_program(
+              modules: modules,
+              module_deps: module_deps,
+              extra_packs: extra_packs,
+              allow_repairs: allow_repairs,
+              fix_mode: false,
+              project_exports: proj_exports
+            )?
+          }
+        }
+      }
+    }
+  }
+  for rp in extra_ai_repairs { repairs.push(rp) }
   for rp in ck.repairs { repairs.push(rp) }
+  let enriched_repairs = enrich_repairs_with_ids(repairs)
   let final_modules = ck.modules
   let eff_caps: list<str> = (ck.summary["caps"] ?? []) |> sort_by(by: c => c)
   let lenient_ok = (!ck.ok && is_lenient_ide_action(ide_action)) && !has_dup_diag(ck.diags)
   if !ck.ok && !lenient_ok {
     ret {
       ctx_ok: true, ctx_err: "", ok: false, entry: entry_norm, clean_file: entry_norm,
-      modules: final_modules, module_deps: module_deps, diags: ck.diags, repairs: repairs,
+      modules: final_modules, module_deps: module_deps, diags: ck.diags, repairs: enriched_repairs,
       effective_caps: eff_caps, formatted_modules: none, orig_sources: orig_sources, ide_result: none,
       loaded_files: loaded_files, c_source: none, token_count: total_tokens,
       manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars
@@ -528,7 +848,7 @@ wire load_project_wire {
     if !cg.ok {
       ret {
         ctx_ok: true, ctx_err: "", ok: false, entry: entry_norm, clean_file: entry_norm,
-        modules: final_modules, module_deps: module_deps, diags: cg.diags, repairs: repairs,
+        modules: final_modules, module_deps: module_deps, diags: cg.diags, repairs: enriched_repairs,
         effective_caps: eff_caps, formatted_modules: formatted_modules, orig_sources: orig_sources, ide_result: ide_result,
         loaded_files: loaded_files, c_source: none, token_count: total_tokens,
         manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars
@@ -539,7 +859,7 @@ wire load_project_wire {
 
   {
     ctx_ok: true, ctx_err: "", ok: true, entry: entry_norm, clean_file: entry_norm,
-    modules: final_modules, module_deps: module_deps, diags: [], repairs: repairs,
+    modules: final_modules, module_deps: module_deps, diags: [], repairs: enriched_repairs,
     effective_caps: eff_caps, formatted_modules: formatted_modules, orig_sources: orig_sources, ide_result: ide_result,
     loaded_files: loaded_files, c_source: c_source, token_count: total_tokens,
     manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars

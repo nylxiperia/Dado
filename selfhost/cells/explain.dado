@@ -1,0 +1,1558 @@
+// Self-hosted Five-View Protocol (View 4): `dado explain` Mechanism Report
+// Pure zero-cap Architecture, Capability, Dataflow & Auto-DAG Parallelism Analyzer.
+
+use "./index.dado" {
+  short_file,
+  get_line,
+  fmt_tparams,
+  display_compact_ty
+}
+use "./codegen_types.dado" {
+  expr_tag,
+  stmt_tag,
+  build_program_index,
+  dag_plan_batch
+}
+use "./query.dado" {
+  get_end_line,
+  slice_source_lines
+}
+
+// ============================================================================
+// 1. Path, Risk Tier, Comment & Compact Signature Helpers
+// ============================================================================
+
+fn norm_slashes(p: str) -> str {
+  txt.replace(text: p, from: "\\", to: "/")
+}
+
+fn dir_of_path(p: str) -> str {
+  let s = norm_slashes(p)
+  let segs = txt.split(text: s, sep: "/")
+  if segs.len <= 1 { ret "" }
+  txt.join(items: segs[0..(segs.len - 1)], sep: "/")
+}
+
+fn display_file(mk: str, entry: str) -> str {
+  let clean = norm_slashes(mk)
+  let ed = dir_of_path(entry)
+  if ed != "" {
+    let prefix = ed + "/"
+    if txt.starts_with(text: clean, prefix: prefix) {
+      let rel = txt.slice(text: clean, start: prefix.len)
+      if rel != "" { ret rel }
+    }
+    let parent_ed = dir_of_path(ed)
+    if parent_ed != "" {
+      let pfx2 = parent_ed + "/"
+      if txt.starts_with(text: clean, prefix: pfx2) {
+        let rel2 = txt.slice(text: clean, start: pfx2.len)
+        if rel2 != "" { ret rel2 }
+      }
+    }
+  }
+  short_file(clean)
+}
+
+fn cap_risk_tier(cap_name: str) -> str {
+  if cap_name == "@extern" { ret "extern" }
+  if cap_name == "@effect" { ret "effect" }
+  if ((cap_name == "fs.read") || (cap_name == "env.read")) || ((cap_name == "env") || (cap_name == "time")) {
+    ret "read"
+  }
+  if txt.ends_with(text: cap_name, suffix: ".read") { ret "read" }
+  if (cap_name == "fs.write") || txt.ends_with(text: cap_name, suffix: ".write") {
+    ret "write"
+  }
+  if ((cap_name == "fs.del") || (cap_name == "fs")) || (txt.ends_with(text: cap_name, suffix: ".del") || txt.ends_with(text: cap_name, suffix: ".delete")) {
+    ret "destructive"
+  }
+  "exec"
+}
+
+fn tier_rank(tier: str) -> int {
+  match tier {
+    "pure" => 0,
+    "read" => 1,
+    "write" => 2,
+    "destructive" => 3,
+    "exec" => 4,
+    "extern" => 5,
+    _ => 4
+  }
+}
+
+fn compute_cell_effect_tier(caps: list<str>, externs: list<str>) -> str {
+  if externs.len > 0 { ret "extern" }
+  let mut best = "pure"
+  let mut best_r = 0
+  for c in caps {
+    let t = cap_risk_tier(c)
+    let eff_t = if t == "effect" { "pure" } else { t }
+    let r = tier_rank(eff_t)
+    if r > best_r {
+      best = eff_t
+      best_r = r
+    }
+  }
+  best
+}
+
+fn unit_real_caps(caps_map: any) -> list<str> {
+  if caps_map == none { ret [] }
+  let mut out: list<str> = []
+  for ck in keys(caps_map) {
+    if ((ck != "@impure") && (ck != "@extern")) && (ck != "@effect") {
+      if caps_map[ck] ?? false {
+        out.push(ck)
+      }
+    }
+  }
+  out |> sort_by(by: k => k)
+}
+
+fn dedup_sorted_strs(xs: list<str>) -> list<str> {
+  let mut seen: map<str, bool> = {}
+  let mut out: list<str> = []
+  for x in xs {
+    if (x != "") && !(seen[x] ?? false) {
+      seen[x] = true
+      out.push(x)
+    }
+  }
+  out |> sort_by(by: s => s)
+}
+
+fn is_divider_comment(text: str) -> bool {
+  let t = txt.trim(text)
+  if t == "" { ret true }
+  let chs = txt.chars(t)
+  let mut all_punct = true
+  for ch in chs {
+    let is_div = (((ch == "=") || (ch == "-")) || ((ch == "*") || (ch == "/"))) || ((ch == "#") || (ch == " "))
+    if !is_div {
+      all_punct = false
+      break
+    }
+  }
+  all_punct
+}
+
+fn extract_leading_comment(orig_sources: any, file: str, start_line: int) -> str? {
+  if (orig_sources == none) || (start_line <= 1) { ret none }
+  let src_v = orig_sources[file]
+  if src_v == none { ret none }
+  let norm = txt.replace(text: str(src_v), from: "\r\n", to: "\n")
+  let lines = txt.split(text: norm, sep: "\n")
+  let mut idx = start_line - 2
+  let mut collected: list<str> = []
+  let mut blank_skipped = 0
+  while idx >= 0 && idx < lines.len {
+    let raw = txt.trim(lines[idx])
+    if raw == "" {
+      if (collected.len == 0) && (blank_skipped < 1) {
+        blank_skipped = blank_skipped + 1
+        idx = idx - 1
+        continue
+      }
+      break
+    }
+    if txt.starts_with(text: raw, prefix: "///") {
+      let body = txt.trim(txt.slice(text: raw, start: 3))
+      if !is_divider_comment(body) {
+        collected.push(body)
+      }
+      idx = idx - 1
+      continue
+    }
+    if txt.starts_with(text: raw, prefix: "//") {
+      let body = txt.trim(txt.slice(text: raw, start: 2))
+      if !is_divider_comment(body) {
+        collected.push(body)
+      }
+      idx = idx - 1
+      continue
+    }
+    break
+  }
+  if collected.len == 0 { ret none }
+  let mut ordered: list<str> = []
+  let mut i = collected.len - 1
+  while i >= 0 {
+    ordered.push(collected[i])
+    i = i - 1
+  }
+  let joined = txt.join(items: ordered, sep: " ")
+  if joined.len > 120 {
+    ret txt.slice(text: joined, start: 0, end: 117) + "..."
+  }
+  joined
+}
+
+fn fmt_compact_default(e: any) -> str {
+  if e == none { ret "none" }
+  let tag = expr_tag(e)
+  if tag == "None" { ret "none" }
+  let v = e.kind[tag]
+  if tag == "Int" { ret str(v) }
+  if tag == "Float" { ret str(v) }
+  if tag == "Bool" { ret str(v) }
+  if tag == "Str" {
+    let s = str(v)
+    if s.len > 24 { ret "\"" + txt.slice(text: s, start: 0, end: 21) + "...\"" }
+    ret "\"" + s + "\""
+  }
+  if tag == "Ident" { ret str(v) }
+  if tag == "Unary" {
+    let op_s = if v.op == "Not" { "!" } else if v.op == "BitNot" { "~" } else { "-" }
+    ret f"{op_s}{fmt_compact_default(v.expr)}"
+  }
+  if tag == "Field" {
+    ret f"{fmt_compact_default(v.target)}.{v.field}"
+  }
+  if tag == "List" {
+    if v.len == 0 { ret "[]" }
+    if v.len <= 3 {
+      let mut ps: list<str> = []
+      for x in v { ps.push(fmt_compact_default(x)) }
+      ret "[" + txt.join(items: ps, sep: ", ") + "]"
+    }
+    ret f"[..{v.len}]"
+  }
+  if tag == "Record" {
+    if v.len == 0 { ret "{}" }
+    ret "{..}"
+  }
+  "..."
+}
+
+fn fmt_in_sig(inputs: any) -> str {
+  let list_in = inputs ?? []
+  let mut parts: list<str> = []
+  for f in list_in {
+    let ty_s = display_compact_ty(f.ty)
+    if f.default != none {
+      let def_s = fmt_compact_default(f.default)
+      parts.push(f"{f.name}?: {ty_s}={def_s}")
+    } else {
+      parts.push(f"{f.name}: {ty_s}")
+    }
+  }
+  "(" + txt.join(items: parts, sep: ", ") + ")"
+}
+
+fn fmt_out_sig(outputs: any) -> str {
+  let list_out = outputs ?? []
+  if list_out.len == 0 { ret "{}" }
+  let mut parts: list<str> = []
+  for o in list_out {
+    parts.push(f"{o.name}: {display_compact_ty(o.ty)}")
+  }
+  "{ " + txt.join(items: parts, sep: ", ") + " }"
+}
+
+fn fmt_field_names(fields: any, max_n: int) -> str {
+  let fs = fields ?? []
+  if fs.len == 0 { ret "" }
+  let mut names: list<str> = []
+  let mut i = 0
+  while (i < fs.len) && (i < max_n) {
+    names.push(str(fs[i].name))
+    i = i + 1
+  }
+  if fs.len > max_n {
+    names.push(f"+{fs.len - max_n}")
+  }
+  txt.join(items: names, sep: ", ")
+}
+
+// ============================================================================
+// 2. Call-Graph & Transitive @extern Scanner
+// ============================================================================
+
+fn resolve_callable_in_scope(sc: any, nm: str) -> any {
+  if sc == none { ret none }
+  if sc.cells[nm] != none {
+    let ci = sc.cells[nm]
+    ret { kind: "cell", mod: str(ci.mod), name: str(ci.name), key: f"cell::{ci.mod}::{ci.name}" }
+  }
+  if sc.wires[nm] != none {
+    let wi = sc.wires[nm]
+    ret { kind: "wire", mod: str(wi.mod), name: str(wi.name), key: f"wire::{wi.mod}::{wi.name}" }
+  }
+  if sc.fns[nm] != none {
+    let fi = sc.fns[nm]
+    ret { kind: "fn", mod: str(fi.mod), name: str(fi.name), key: f"fn::{fi.mod}::{fi.name}" }
+  }
+  none
+}
+
+fn scan_calls_expr(
+  e: any,
+  cur_mod: str,
+  scopes: map<str, any>,
+  bound: map<str, bool>,
+  branch: str?,
+  out0: list<any>
+) -> list<any> {
+  if e == none { ret out0 }
+  let mut out = out0
+  let tag = expr_tag(e)
+  if ((((tag == "None") || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || ((tag == "Str") || (tag == "Ident")) {
+    ret out
+  }
+  if tag == "Unary" {
+    ret scan_calls_expr(e.kind["Unary"].expr, cur_mod, scopes, bound, branch, out)
+  }
+  if tag == "Try" {
+    ret scan_calls_expr(e.kind["Try"], cur_mod, scopes, bound, branch, out)
+  }
+  if tag == "Binary" {
+    let b = e.kind["Binary"]
+    out = scan_calls_expr(b.left, cur_mod, scopes, bound, branch, out)
+    if (b.op == "Pipe") && (expr_tag(b.right) == "Ident") {
+      let rnm = str(b.right.kind["Ident"])
+      if !(bound[rnm] ?? false) {
+        let hit = resolve_callable_in_scope(scopes[cur_mod], rnm)
+        if hit != none {
+          out.push({ ...hit, branch: branch })
+        }
+      }
+      ret out
+    }
+    ret scan_calls_expr(b.right, cur_mod, scopes, bound, branch, out)
+  }
+  if tag == "Field" {
+    ret scan_calls_expr(e.kind["Field"].target, cur_mod, scopes, bound, branch, out)
+  }
+  if tag == "Index" {
+    let ix = e.kind["Index"]
+    out = scan_calls_expr(ix.target, cur_mod, scopes, bound, branch, out)
+    ret scan_calls_expr(ix.index, cur_mod, scopes, bound, branch, out)
+  }
+  if tag == "Slice" {
+    let sl = e.kind["Slice"]
+    out = scan_calls_expr(sl.target, cur_mod, scopes, bound, branch, out)
+    if sl.start != none { out = scan_calls_expr(sl.start, cur_mod, scopes, bound, branch, out) }
+    if sl.end != none { out = scan_calls_expr(sl.end, cur_mod, scopes, bound, branch, out) }
+    ret out
+  }
+  if tag == "List" {
+    for x in e.kind["List"] {
+      out = scan_calls_expr(x, cur_mod, scopes, bound, branch, out)
+    }
+    ret out
+  }
+  if tag == "FStr" {
+    for p in e.kind["FStr"] {
+      if keys(p)[0] == "Expr" {
+        out = scan_calls_expr(p["Expr"], cur_mod, scopes, bound, branch, out)
+      }
+    }
+    ret out
+  }
+  if tag == "Record" {
+    for en in e.kind["Record"] {
+      let ek = keys(en)[0]
+      if ek == "Field" {
+        out = scan_calls_expr(en["Field"][1], cur_mod, scopes, bound, branch, out)
+      } else if ek == "Spread" {
+        out = scan_calls_expr(en["Spread"], cur_mod, scopes, bound, branch, out)
+      }
+    }
+    ret out
+  }
+  if tag == "Call" {
+    let c = e.kind["Call"]
+    if expr_tag(c.callee) == "Ident" {
+      let nm = str(c.callee.kind["Ident"])
+      if !(bound[nm] ?? false) {
+        let hit = resolve_callable_in_scope(scopes[cur_mod], nm)
+        if hit != none {
+          out.push({ ...hit, branch: branch })
+        }
+      }
+    } else {
+      out = scan_calls_expr(c.callee, cur_mod, scopes, bound, branch, out)
+    }
+    for a in c.args {
+      out = scan_calls_expr(a.value, cur_mod, scopes, bound, branch, out)
+    }
+    ret out
+  }
+  if tag == "ErrVal" {
+    let ev = e.kind["ErrVal"]
+    out = scan_calls_expr(ev.code, cur_mod, scopes, bound, branch, out)
+    if ev.detail != none { out = scan_calls_expr(ev.detail, cur_mod, scopes, bound, branch, out) }
+    ret out
+  }
+  if tag == "Pop" {
+    for seg in e.kind["Pop"].path {
+      if keys(seg)[0] == "Index" {
+        out = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, branch, out)
+      }
+    }
+    ret out
+  }
+  if tag == "Remove" {
+    let r = e.kind["Remove"]
+    for seg in r.path {
+      if keys(seg)[0] == "Index" {
+        out = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, branch, out)
+      }
+    }
+    ret scan_calls_expr(r.key, cur_mod, scopes, bound, branch, out)
+  }
+  if tag == "Lambda" {
+    let l = e.kind["Lambda"]
+    let mut nb = bound
+    for p in l.params { nb[str(p)] = true }
+    ret scan_calls_expr(l.body, cur_mod, scopes, nb, branch, out)
+  }
+  if tag == "If" {
+    let iv = e.kind["If"]
+    out = scan_calls_expr(iv.cond, cur_mod, scopes, bound, branch, out)
+    let then_br = if branch != none { branch } else { "if" }
+    out = scan_calls_block(iv.then_block, cur_mod, scopes, bound, then_br, out)
+    if iv.else_block != none {
+      let else_br = if branch != none { branch } else { "else" }
+      out = scan_calls_block(iv.else_block, cur_mod, scopes, bound, else_br, out)
+    }
+    ret out
+  }
+  if tag == "Match" {
+    let mv = e.kind["Match"]
+    out = scan_calls_expr(mv.subject, cur_mod, scopes, bound, branch, out)
+    let mbr = if branch != none { branch } else { "match" }
+    for a in mv.arms {
+      let mut nb = bound
+      if (a.pat != "None") && (a.pat != "Wild") {
+        let pk = keys(a.pat)[0]
+        if (((pk == "Ok") || (pk == "Err")) || (pk == "Some")) || (pk == "Bind") {
+          let bn = str(a.pat[pk])
+          if (bn != "") && (bn != "_") { nb[bn] = true }
+        } else if pk == "Variant" {
+          let vb = a.pat["Variant"].bind
+          if (vb != none) && (vb != "_") { nb[str(vb)] = true }
+        }
+      }
+      if a["guard"] != none {
+        out = scan_calls_expr(a["guard"], cur_mod, scopes, nb, mbr, out)
+      }
+      out = scan_calls_expr(a.body, cur_mod, scopes, nb, mbr, out)
+    }
+    ret out
+  }
+  if tag == "Handle" {
+    let hv = e.kind["Handle"]
+    out = scan_calls_block(hv.body, cur_mod, scopes, bound, branch, out)
+    for cl in hv.clauses {
+      let mut nb = bound
+      for p in cl["params"] ?? [] { nb[str(p)] = true }
+      if str(cl.resume) != "_" { nb[str(cl.resume)] = true }
+      out = scan_calls_expr(cl.body, cur_mod, scopes, nb, branch, out)
+    }
+    ret out
+  }
+  if tag == "Block" {
+    ret scan_calls_block(e.kind["Block"], cur_mod, scopes, bound, branch, out)
+  }
+  out
+}
+
+fn scan_calls_block(
+  blk: any,
+  cur_mod: str,
+  scopes: map<str, any>,
+  bound0: map<str, bool>,
+  branch: str?,
+  out0: list<any>
+) -> list<any> {
+  if blk == none { ret out0 }
+  let mut bound = bound0
+  let mut out = out0
+  for s in blk.stmts ?? [] {
+    let sk = stmt_tag(s)
+    if sk == "Let" {
+      let lv = s["Let"]
+      out = scan_calls_expr(lv.value, cur_mod, scopes, bound, branch, out)
+      bound[str(lv.name)] = true
+    } else if sk == "Assign" {
+      let av = s["Assign"]
+      for seg in av.path {
+        if keys(seg)[0] == "Index" {
+          out = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, branch, out)
+        }
+      }
+      out = scan_calls_expr(av.value, cur_mod, scopes, bound, branch, out)
+    } else if sk == "IndexAssign" {
+      let ia = s["IndexAssign"]
+      out = scan_calls_expr(ia.index, cur_mod, scopes, bound, branch, out)
+      out = scan_calls_expr(ia.value, cur_mod, scopes, bound, branch, out)
+    } else if sk == "Push" {
+      let pv = s["Push"]
+      for seg in pv.path {
+        if keys(seg)[0] == "Index" {
+          out = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, branch, out)
+        }
+      }
+      out = scan_calls_expr(pv.value, cur_mod, scopes, bound, branch, out)
+    } else if sk == "Ret" {
+      out = scan_calls_expr(s["Ret"].value, cur_mod, scopes, bound, branch, out)
+    } else if sk == "For" {
+      let fv = s["For"]
+      out = scan_calls_expr(fv.iter, cur_mod, scopes, bound, branch, out)
+      let mut fb = bound
+      fb[str(fv.var)] = true
+      let lbr = if branch != none { branch } else { "loop" }
+      out = scan_calls_block(fv.body, cur_mod, scopes, fb, lbr, out)
+    } else if sk == "While" {
+      let wv = s["While"]
+      out = scan_calls_expr(wv.cond, cur_mod, scopes, bound, branch, out)
+      let lbr = if branch != none { branch } else { "loop" }
+      out = scan_calls_block(wv.body, cur_mod, scopes, bound, lbr, out)
+    } else if sk == "Expr" {
+      out = scan_calls_expr(s["Expr"], cur_mod, scopes, bound, branch, out)
+    }
+  }
+  if blk.tail != none {
+    out = scan_calls_expr(blk.tail, cur_mod, scopes, bound, branch, out)
+  }
+  out
+}
+
+fn compute_unit_graph(modules: any, scopes: map<str, any>, mod_keys: list<str>, entry: str) -> any {
+  let mut direct_calls: map<str, list<any>> = {}
+  let mut direct_callers: map<str, list<any>> = {}
+  let mut caller_seen: map<str, bool> = {}
+  let mut unit_extern_sets: map<str, map<str, bool>> = {}
+  let mut all_keys: list<str> = []
+
+  for mk in mod_keys {
+    let m = modules[mk]
+    let dfile = display_file(mk, entry)
+
+    for f in m.fns {
+      let uk = f"fn::{mk}::{f.name}"
+      all_keys.push(uk)
+      let mut ex_set: map<str, bool> = {}
+      let ext = f["extern_spec"]
+      if ext != none {
+        let sym = if str(ext.symbol) != "" { str(ext.symbol) } else { str(f.name) }
+        ex_set[sym] = true
+      }
+      unit_extern_sets[uk] = ex_set
+      let mut fb: map<str, bool> = {}
+      for p in f.params { fb[str(p[0])] = true }
+      let raw_calls = scan_calls_block(f.body, mk, scopes, fb, none, [])
+      direct_calls[uk] = raw_calls
+      let fline = get_line(f)
+      for rc in raw_calls {
+        let tk = str(rc.key)
+        let ckey = f"{tk}<-{uk}"
+        if !(caller_seen[ckey] ?? false) {
+          caller_seen[ckey] = true
+          let mut arr: list<any> = direct_callers[tk] ?? []
+          arr.push({ caller: str(f.name), kind: "fn", file: dfile, line: fline })
+          direct_callers[tk] = arr
+        }
+      }
+    }
+
+    for c in m.cells {
+      let uk = f"cell::{mk}::{c.name}"
+      all_keys.push(uk)
+      unit_extern_sets[uk] = {}
+      let mut cb: map<str, bool> = {}
+      let mut raw_calls: list<any> = []
+      for inp in c.inputs {
+        if inp.default != none {
+          raw_calls = scan_calls_expr(inp.default, mk, scopes, cb, none, raw_calls)
+        }
+        cb[str(inp.name)] = true
+      }
+      raw_calls = scan_calls_block(c.run, mk, scopes, cb, none, raw_calls)
+      direct_calls[uk] = raw_calls
+      let cline = get_line(c)
+      for rc in raw_calls {
+        let tk = str(rc.key)
+        let ckey = f"{tk}<-{uk}"
+        if !(caller_seen[ckey] ?? false) {
+          caller_seen[ckey] = true
+          let mut arr: list<any> = direct_callers[tk] ?? []
+          arr.push({ caller: str(c.name), kind: "cell", file: dfile, line: cline })
+          direct_callers[tk] = arr
+        }
+      }
+    }
+
+    for w in m.wires {
+      let uk = f"wire::{mk}::{w.name}"
+      all_keys.push(uk)
+      unit_extern_sets[uk] = {}
+      let mut wb: map<str, bool> = {}
+      let mut raw_calls: list<any> = []
+      for inp in w.inputs {
+        if inp.default != none {
+          raw_calls = scan_calls_expr(inp.default, mk, scopes, wb, none, raw_calls)
+        }
+        wb[str(inp.name)] = true
+      }
+      raw_calls = scan_calls_block(w.body, mk, scopes, wb, none, raw_calls)
+      direct_calls[uk] = raw_calls
+      let wline = get_line(w)
+      for rc in raw_calls {
+        let tk = str(rc.key)
+        let ckey = f"{tk}<-{uk}"
+        if !(caller_seen[ckey] ?? false) {
+          caller_seen[ckey] = true
+          let mut arr: list<any> = direct_callers[tk] ?? []
+          arr.push({ caller: str(w.name), kind: "wire", file: dfile, line: wline })
+          direct_callers[tk] = arr
+        }
+      }
+    }
+  }
+
+  // Fixed-point propagation for transitive @extern symbols
+  let max_iter = if (all_keys.len + 1) > 64 { all_keys.len + 1 } else { 64 }
+  let mut iter = 0
+  let mut changed = true
+  while changed && (iter < max_iter) {
+    changed = false
+    iter = iter + 1
+    for uk in all_keys {
+      let mut cur_ex: map<str, bool> = unit_extern_sets[uk] ?? {}
+      for rc in (direct_calls[uk] ?? []) {
+        let tex: map<str, bool> = unit_extern_sets[str(rc.key)] ?? {}
+        for ek in keys(tex) {
+          if !(cur_ex[ek] ?? false) {
+            cur_ex[ek] = true
+            changed = true
+          }
+        }
+      }
+      unit_extern_sets[uk] = cur_ex
+    }
+  }
+
+  let mut unit_externs: map<str, list<str>> = {}
+  for uk in all_keys {
+    let ks = keys(unit_extern_sets[uk] ?? {}) |> sort_by(by: s => s)
+    unit_externs[uk] = ks
+  }
+
+  {
+    direct_calls: direct_calls,
+    direct_callers: direct_callers,
+    unit_externs: unit_externs
+  }
+}
+
+// ============================================================================
+// 3. Wire Dataflow & Auto-DAG Parallelism Topology Extractor
+// ============================================================================
+
+fn fmt_step_label(hit: any, unit_caps: map<str, map<str, bool>>) -> str {
+  let nm = str(hit.name)
+  if str(hit.kind) == "fn" { ret nm }
+  let caps = unit_real_caps(unit_caps[str(hit.key)])
+  if caps.len == 0 { ret nm }
+  if caps.len <= 2 {
+    let cs = txt.join(items: caps, sep: ",")
+    ret f"{nm}({cs})"
+  }
+  f"{nm}({caps[0]},{caps[1]},+{caps.len - 2})"
+}
+
+fn direct_call_hit_from_expr(e: any, cur_mod: str, scopes: map<str, any>, bound: map<str, bool>) -> any {
+  if e == none { ret none }
+  let inner = if expr_tag(e) == "Try" { e.kind["Try"] } else { e }
+  if expr_tag(inner) != "Call" { ret none }
+  let cv = inner.kind["Call"]
+  if expr_tag(cv.callee) != "Ident" { ret none }
+  let nm = str(cv.callee.kind["Ident"])
+  if bound[nm] ?? false { ret none }
+  resolve_callable_in_scope(scopes[cur_mod], nm)
+}
+
+fn record_wire_call(
+  hit: any,
+  branch: str?,
+  unit_caps: map<str, map<str, bool>>,
+  seen: map<str, bool>,
+  calls: list<any>
+) -> any {
+  let k = str(hit.kind)
+  if (k != "cell") && (k != "wire") {
+    ret { seen: seen, calls: calls }
+  }
+  let br_tag = branch ?? ""
+  let dkey = f"{hit.key}|{br_tag}"
+  if seen[dkey] ?? false {
+    ret { seen: seen, calls: calls }
+  }
+  let mut ns = seen
+  ns[dkey] = true
+  let mut nc = calls
+  let caps = unit_real_caps(unit_caps[str(hit.key)])
+  let mut rec: map<str, any> = { target: str(hit.name), kind: k, caps: caps }
+  if branch != none {
+    rec["branch"] = str(branch)
+  }
+  nc.push(rec)
+  { seen: ns, calls: nc }
+}
+
+fn extract_stmt_unit_calls(s: any, cur_mod: str, scopes: map<str, any>, bound: map<str, bool>) -> list<any> {
+  let sk = stmt_tag(s)
+  let mut raw: list<any> = []
+  if sk == "Let" {
+    raw = scan_calls_expr(s["Let"].value, cur_mod, scopes, bound, none, [])
+  } else if sk == "Assign" {
+    raw = scan_calls_expr(s["Assign"].value, cur_mod, scopes, bound, none, [])
+  } else if sk == "Ret" {
+    raw = scan_calls_expr(s["Ret"].value, cur_mod, scopes, bound, none, [])
+  } else if sk == "Expr" {
+    raw = scan_calls_expr(s["Expr"], cur_mod, scopes, bound, none, [])
+  } else if sk == "For" {
+    let fv = s["For"]
+    raw = scan_calls_expr(fv.iter, cur_mod, scopes, bound, none, [])
+    let mut fb = bound
+    fb[str(fv.var)] = true
+    raw = scan_calls_block(fv.body, cur_mod, scopes, fb, "loop", raw)
+  } else if sk == "While" {
+    let wv = s["While"]
+    raw = scan_calls_expr(wv.cond, cur_mod, scopes, bound, none, [])
+    raw = scan_calls_block(wv.body, cur_mod, scopes, bound, "loop", raw)
+  }
+  let mut out: list<any> = []
+  for rc in raw {
+    if (str(rc.kind) == "cell") || (str(rc.kind) == "wire") {
+      out.push(rc)
+    }
+  }
+  out
+}
+
+fn analyze_wire_flow(wire_decl: any, mk: str, cg_idx: any) -> any {
+  let scopes = cg_idx.scopes
+  let unit_caps = cg_idx.unit_caps
+  let mut avail: map<str, bool> = {}
+  let mut closure_vars: map<str, bool> = {}
+  for inp in wire_decl.inputs ?? [] {
+    avail[str(inp.name)] = true
+  }
+
+  let stmts = wire_decl.body.stmts ?? []
+  let mut auto_par_batches = 0
+  let mut step_parts: list<str> = []
+  let mut call_seen: map<str, bool> = {}
+  let mut calls: list<any> = []
+
+  let mut si = 0
+  while si < stmts.len {
+    let b = dag_plan_batch(stmts, si, mk, cg_idx, avail, closure_vars)
+    if b.len >= 2 {
+      auto_par_batches = auto_par_batches + 1
+      let mut par_labels: list<str> = []
+      for item in b {
+        let hit = direct_call_hit_from_expr(item.raw_value, mk, scopes, avail)
+        if hit != none {
+          par_labels.push(fmt_step_label(hit, unit_caps))
+          let r = record_wire_call(hit, none, unit_caps, call_seen, calls)
+          call_seen = r.seen
+          calls = r.calls
+        } else {
+          par_labels.push(str(item.name))
+        }
+        let nm = str(item.name)
+        avail[nm] = true
+        closure_vars.remove(nm)
+      }
+      step_parts.push("[" + txt.join(items: par_labels, sep: " || ") + "]")
+      si = si + b.len
+    } else {
+      let s = stmts[si]
+      let sk = stmt_tag(s)
+      let mut direct_hit: any = none
+      if sk == "Let" {
+        direct_hit = direct_call_hit_from_expr(s["Let"].value, mk, scopes, avail)
+      } else if sk == "Expr" {
+        direct_hit = direct_call_hit_from_expr(s["Expr"], mk, scopes, avail)
+      } else if sk == "Ret" {
+        direct_hit = direct_call_hit_from_expr(s["Ret"].value, mk, scopes, avail)
+      }
+
+      if (direct_hit != none) && ((str(direct_hit.kind) == "cell") || (str(direct_hit.kind) == "wire")) {
+        step_parts.push(fmt_step_label(direct_hit, unit_caps))
+        let r = record_wire_call(direct_hit, none, unit_caps, call_seen, calls)
+        call_seen = r.seen
+        calls = r.calls
+      } else {
+        let sub_calls = extract_stmt_unit_calls(s, mk, scopes, avail)
+        if sub_calls.len > 0 {
+          let mut seen_lbl: map<str, bool> = {}
+          let mut lbls: list<str> = []
+          let mut any_loop = false
+          let mut any_branch = false
+          for sc_hit in sub_calls {
+            let br = sc_hit["branch"]
+            if br == "loop" { any_loop = true }
+            if (br == "if") || ((br == "else") || (br == "match")) { any_branch = true }
+            let r = record_wire_call(sc_hit, br, unit_caps, call_seen, calls)
+            call_seen = r.seen
+            calls = r.calls
+            let lb = fmt_step_label(sc_hit, unit_caps)
+            if !(seen_lbl[lb] ?? false) {
+              seen_lbl[lb] = true
+              lbls.push(lb)
+            }
+          }
+          if lbls.len > 0 {
+            if any_loop {
+              step_parts.push("loop(" + txt.join(items: lbls, sep: " -> ") + ")")
+            } else if any_branch {
+              if lbls.len == 1 {
+                step_parts.push(lbls[0] + "?")
+              } else {
+                step_parts.push("if(" + txt.join(items: lbls, sep: " | ") + ")")
+              }
+            } else {
+              for lb in lbls { step_parts.push(lb) }
+            }
+          }
+        }
+      }
+
+      if sk == "Let" {
+        let lv = s["Let"]
+        let nm = str(lv.name)
+        avail[nm] = true
+        if expr_tag(lv.value) == "Lambda" {
+          closure_vars[nm] = true
+        } else {
+          closure_vars.remove(nm)
+        }
+      }
+      si = si + 1
+    }
+  }
+
+  // Tail expression calls (if any)
+  if wire_decl.body.tail != none {
+    let t_direct = direct_call_hit_from_expr(wire_decl.body.tail, mk, scopes, avail)
+    if (t_direct != none) && ((str(t_direct.kind) == "cell") || (str(t_direct.kind) == "wire")) {
+      step_parts.push(fmt_step_label(t_direct, unit_caps))
+      let r = record_wire_call(t_direct, none, unit_caps, call_seen, calls)
+      call_seen = r.seen
+      calls = r.calls
+    } else {
+      let t_calls = scan_calls_expr(wire_decl.body.tail, mk, scopes, avail, none, [])
+      let mut seen_tl: map<str, bool> = {}
+      for tc in t_calls {
+        if (str(tc.kind) == "cell") || (str(tc.kind) == "wire") {
+          let r = record_wire_call(tc, tc["branch"], unit_caps, call_seen, calls)
+          call_seen = r.seen
+          calls = r.calls
+          let lb = fmt_step_label(tc, unit_caps)
+          if !(seen_tl[lb] ?? false) {
+            seen_tl[lb] = true
+            let suffix = if tc["branch"] != none { "?" } else { "" }
+            step_parts.push(lb + suffix)
+          }
+        }
+      }
+    }
+  }
+
+  // Cap overly long flow lines cleanly (e.g. giant CLI dispatchers)
+  let mut shown_steps: list<str> = []
+  if step_parts.len <= 10 {
+    shown_steps = step_parts
+  } else {
+    let mut k = 0
+    while k < 8 {
+      shown_steps.push(step_parts[k])
+      k = k + 1
+    }
+    shown_steps.push(f"..(+{step_parts.len - 8} steps)")
+  }
+
+  let in_part = f"in({fmt_field_names(wire_decl.inputs, 6)})"
+  let out_part = f"out({fmt_field_names(wire_decl.outputs, 6)})"
+  let mut all_parts: list<str> = [in_part]
+  for sp in shown_steps { all_parts.push(sp) }
+  all_parts.push(out_part)
+
+  {
+    flow_line: txt.join(items: all_parts, sep: " -> "),
+    auto_par_batches: auto_par_batches,
+    calls: calls
+  }
+}
+
+// ============================================================================
+// 4. Card Builders, Receipts & Focus Mode
+// ============================================================================
+
+fn build_cell_card(c: any, mk: str, entry: str, orig_sources: any, cg_idx: any, graph: any) -> any {
+  let line = get_line(c)
+  let end_line = get_end_line(c)
+  let dfile = display_file(mk, entry)
+  let uk = f"cell::{mk}::{c.name}"
+  let mut decl_caps: list<str> = []
+  for pair in (c["caps"] ?? []) {
+    decl_caps.push(str(pair[0]))
+  }
+  let caps = dedup_sorted_strs(decl_caps)
+  let externs: list<str> = graph.unit_externs[uk] ?? []
+  let tier = compute_cell_effect_tier(caps, externs)
+  let out_names = fmt_field_names(c.outputs, 5)
+  let caps_csv = txt.join(items: caps, sep: ", ")
+  let exts_csv = txt.join(items: externs, sep: ", ")
+  let fallback_sum = if caps.len > 0 {
+    f"{caps_csv} -> out({out_names})"
+  } else if externs.len > 0 {
+    f"extern({exts_csv}) -> out({out_names})"
+  } else {
+    f"pure -> out({out_names})"
+  }
+  let summary = extract_leading_comment(orig_sources, mk, line) ?? fallback_sum
+  {
+    name: str(c.name),
+    file: dfile,
+    line: line,
+    end_line: end_line,
+    summary: summary,
+    in_sig: fmt_in_sig(c.inputs),
+    out_sig: fmt_out_sig(c.outputs),
+    caps: caps,
+    externs: externs,
+    effect_tier: tier
+  }
+}
+
+fn build_wire_card(w: any, mk: str, entry: str, orig_sources: any, cg_idx: any) -> any {
+  let line = get_line(w)
+  let end_line = get_end_line(w)
+  let dfile = display_file(mk, entry)
+  let uk = f"wire::{mk}::{w.name}"
+  let flow = analyze_wire_flow(w, mk, cg_idx)
+  let trans_caps = unit_real_caps(cg_idx.unit_caps[uk])
+  let out_names = fmt_field_names(w.outputs, 5)
+  let tcaps_csv = txt.join(items: trans_caps, sep: ", ")
+  let fallback_sum = if trans_caps.len > 0 {
+    f"wire({tcaps_csv}) -> out({out_names})"
+  } else {
+    f"pure wire -> out({out_names})"
+  }
+  let summary = extract_leading_comment(orig_sources, mk, line) ?? fallback_sum
+  {
+    name: str(w.name),
+    file: dfile,
+    line: line,
+    end_line: end_line,
+    summary: summary,
+    in_sig: fmt_in_sig(w.inputs),
+    out_sig: fmt_out_sig(w.outputs),
+    flow_line: flow.flow_line,
+    auto_par_batches: flow.auto_par_batches,
+    calls: flow.calls,
+    transitive_caps: trans_caps
+  }
+}
+
+fn build_fn_card(f: any, mk: str, entry: str, orig_sources: any) -> any {
+  let line = get_line(f)
+  let end_line = get_end_line(f)
+  let dfile = display_file(mk, entry)
+  let mut ps: list<str> = []
+  for pair in f.params {
+    ps.push(f"{pair[0]}: {display_compact_ty(pair[1])}")
+  }
+  let tps = fmt_tparams(f["type_params"])
+  let ret_s = if f.ret_ty != none { f" -> {display_compact_ty(f.ret_ty)}" } else { "" }
+  let effs_raw = f["effects"] ?? []
+  let mut effs: list<str> = []
+  for ef in effs_raw { effs.push(str(ef)) }
+  let effs_csv = txt.join(items: effs, sep: ", ")
+  let with_s = if effs.len > 0 { f" with {effs_csv}" } else { "" }
+  let ext = f["extern_spec"]
+  let is_ext = ext != none
+  let ext_sym = if ext != none {
+    if str(ext.symbol) != "" { str(ext.symbol) } else { str(f.name) }
+  } else { "" }
+  let ext_pfx = if ext != none { f"@extern({ext.abi}:{ext_sym}) " } else { "" }
+  let ps_csv = txt.join(items: ps, sep: ", ")
+  let sig = f"{ext_pfx}{f.name}{tps}({ps_csv}){ret_s}{with_s}"
+  let summary = extract_leading_comment(orig_sources, mk, line) ?? sig
+  let mut card: map<str, any> = {
+    name: str(f.name),
+    file: dfile,
+    line: line,
+    end_line: end_line,
+    sig: sig,
+    summary: summary,
+    is_extern: is_ext,
+    effects: effs
+  }
+  if is_ext {
+    card["extern_symbol"] = ext_sym
+    if str(ext.cap) != "" { card["cap"] = str(ext.cap) }
+  }
+  card
+}
+
+fn build_receipts(repairs: list<any>, entry: str) -> list<any> {
+  let mut out: list<any> = []
+  let mut idx = 1
+  for r in repairs {
+    out.push({
+      id: f"#{idx}",
+      kind: str(r["kind"] ?? "repair"),
+      file: display_file(str(r["file"] ?? ""), entry),
+      line: r["line"] ?? 1,
+      from: str(r["from"] ?? ""),
+      to: str(r["to"] ?? "")
+    })
+    idx = idx + 1
+  }
+  out
+}
+
+fn order_mod_keys_entry_first(mod_keys: list<str>, entry: str) -> list<str> {
+  let mut out: list<str> = []
+  for mk in mod_keys {
+    if mk == entry { out.push(mk) }
+  }
+  for mk in mod_keys {
+    if mk != entry { out.push(mk) }
+  }
+  out
+}
+
+fn build_focus_report(
+  sym: str,
+  entry: str,
+  modules: any,
+  orig_sources: any,
+  cg_idx: any,
+  graph: any,
+  receipts: list<any>
+) -> any {
+  // Search entry module scope first, then all modules deterministically
+  let mut found_kind = ""
+  let mut found_mod = ""
+  let mut found_decl: any = none
+
+  let esc = cg_idx.scopes[entry]
+  if esc != none {
+    if esc.cells[sym] != none {
+      let ci = esc.cells[sym]
+      found_kind = "cell"
+      found_mod = str(ci.mod)
+      found_decl = ci.decl
+    } else if esc.wires[sym] != none {
+      let wi = esc.wires[sym]
+      found_kind = "wire"
+      found_mod = str(wi.mod)
+      found_decl = wi.decl
+    } else if esc.fns[sym] != none {
+      let fi = esc.fns[sym]
+      found_kind = "fn"
+      found_mod = str(fi.mod)
+      found_decl = fi.decl
+    }
+  }
+
+  if found_decl == none {
+    let ordered_mods = order_mod_keys_entry_first(cg_idx.mod_keys, entry)
+    for mk in ordered_mods {
+      let m = modules[mk]
+      for c in m.cells {
+        if str(c.name) == sym {
+          found_kind = "cell"
+          found_mod = mk
+          found_decl = c
+          break
+        }
+      }
+      if found_decl != none { break }
+      for w in m.wires {
+        if str(w.name) == sym {
+          found_kind = "wire"
+          found_mod = mk
+          found_decl = w
+          break
+        }
+      }
+      if found_decl != none { break }
+      for f in m.fns {
+        if str(f.name) == sym {
+          found_kind = "fn"
+          found_mod = mk
+          found_decl = f
+          break
+        }
+      }
+      if found_decl != none { break }
+    }
+  }
+
+  if found_decl == none {
+    ret {
+      ok: false,
+      mode: "focus",
+      code: "EXPLAIN_NOT_FOUND",
+      symbol: sym,
+      msg: f"unit '{sym}' (cell, wire, or fn) not found in loaded program"
+    }
+  }
+
+  let uk = f"{found_kind}::{found_mod}::{sym}"
+  let line = get_line(found_decl)
+  let end_line = get_end_line(found_decl)
+  let body = slice_source_lines(orig_sources, found_mod, line, end_line) ?? ""
+
+  let unit_card = if found_kind == "cell" {
+    { ...build_cell_card(found_decl, found_mod, entry, orig_sources, cg_idx, graph), kind: "cell" }
+  } else if found_kind == "wire" {
+    { ...build_wire_card(found_decl, found_mod, entry, orig_sources, cg_idx), kind: "wire" }
+  } else {
+    { ...build_fn_card(found_decl, found_mod, entry, orig_sources), kind: "fn" }
+  }
+
+  // Direct callees (deduped in call order)
+  let mut seen_callee: map<str, bool> = {}
+  let mut direct_callees: list<any> = []
+  for rc in (graph.direct_calls[uk] ?? []) {
+    let tk = str(rc.key)
+    if !(seen_callee[tk] ?? false) {
+      seen_callee[tk] = true
+      direct_callees.push({
+        target: str(rc.name),
+        kind: str(rc.kind),
+        file: display_file(str(rc.mod), entry),
+        caps: unit_real_caps(cg_idx.unit_caps[tk])
+      })
+    }
+  }
+
+  let used_by: list<any> = graph.direct_callers[uk] ?? []
+  let trans_caps = unit_real_caps(cg_idx.unit_caps[uk])
+  let trans_externs: list<str> = graph.unit_externs[uk] ?? []
+
+  let dfile = display_file(found_mod, entry)
+  let mut unit_receipts: list<any> = []
+  for r in receipts {
+    let rline: int = r.line
+    if (str(r.file) == dfile) && ((rline >= line) && (rline <= end_line)) {
+      unit_receipts.push(r)
+    }
+  }
+
+  {
+    ok: true,
+    mode: "focus",
+    symbol: sym,
+    kind: found_kind,
+    unit: unit_card,
+    body: body,
+    calls: direct_callees,
+    used_by: used_by,
+    transitive_caps: trans_caps,
+    transitive_externs: trans_externs,
+    receipts: unit_receipts
+  }
+}
+
+fn build_explain_report(
+  entry: str,
+  modules: any,
+  module_deps: any,
+  orig_sources: any,
+  repairs: list<any>,
+  effective_caps_in: list<str>,
+  focus_symbol: str?
+) -> any {
+  let cg_idx = build_program_index(entry, modules, module_deps)
+  let ordered_mods = order_mod_keys_entry_first(cg_idx.mod_keys, entry)
+  let graph = compute_unit_graph(modules, cg_idx.scopes, ordered_mods, entry)
+  let receipts = build_receipts(repairs, entry)
+
+  if (focus_symbol != none) && (str(focus_symbol ?? "") != "") {
+    ret build_focus_report(str(focus_symbol), entry, modules, orig_sources, cg_idx, graph, receipts)
+  }
+
+  // Entry unit detection
+  let mut entry_name = "none"
+  let mut entry_kind = "none"
+  let entry_mod = modules[entry]
+  if entry_mod != none {
+    if entry_mod.wires.len > 0 {
+      entry_name = str(entry_mod.wires[0].name)
+      entry_kind = "wire"
+    } else if entry_mod.cells.len > 0 {
+      entry_name = str(entry_mod.cells[0].name)
+      entry_kind = "cell"
+    }
+  }
+
+  let mut types_out: list<any> = []
+  let mut effects_out: list<any> = []
+  let mut fns_out: list<any> = []
+  let mut cells_out: list<any> = []
+  let mut wires_out: list<any> = []
+  let mut mod_names: list<str> = []
+
+  let mut all_caps_raw: list<str> = []
+  for c in effective_caps_in {
+    if ((c != "@impure") && (c != "@extern")) && (c != "@effect") {
+      all_caps_raw.push(c)
+    }
+  }
+  let mut all_externs_raw: list<str> = []
+  let mut all_effects_raw: list<str> = []
+
+  for mk in ordered_mods {
+    let m = modules[mk]
+    let dfile = display_file(mk, entry)
+    mod_names.push(dfile)
+
+    for t in m.types {
+      let tps = fmt_tparams(t["type_params"])
+      let sig = f"{t.name}{tps} = {display_compact_ty(t.ty)}"
+      types_out.push({
+        name: str(t.name),
+        file: dfile,
+        line: get_line(t),
+        end_line: get_end_line(t),
+        sig: sig
+      })
+    }
+
+    for e in (m["effects"] ?? []) {
+      let mut ops_s: list<str> = []
+      for op in (e["ops"] ?? []) {
+        let mut ps: list<str> = []
+        for pair in op.params { ps.push(f"{pair[0]}: {display_compact_ty(pair[1])}") }
+        let ps_s = txt.join(items: ps, sep: ", ")
+        ops_s.push(f"{op.name}({ps_s}) -> {display_compact_ty(op.ret_ty)}")
+      }
+      let ops_joined = txt.join(items: ops_s, sep: "; ")
+      let sig = str(e.name) + " { " + ops_joined + " }"
+      all_effects_raw.push(str(e.name))
+      effects_out.push({
+        name: str(e.name),
+        file: dfile,
+        line: get_line(e),
+        end_line: get_end_line(e),
+        ops: ops_s,
+        sig: sig
+      })
+    }
+
+    for f in m.fns {
+      let fc = build_fn_card(f, mk, entry, orig_sources)
+      if fc.is_extern {
+        all_externs_raw.push(str(fc["extern_symbol"] ?? f.name))
+      }
+      for uc in unit_real_caps(cg_idx.unit_caps[f"fn::{mk}::{f.name}"]) {
+        all_caps_raw.push(uc)
+      }
+      fns_out.push(fc)
+    }
+
+    for c in m.cells {
+      let cc = build_cell_card(c, mk, entry, orig_sources, cg_idx, graph)
+      for cap_s in cc.caps { all_caps_raw.push(cap_s) }
+      for uc in unit_real_caps(cg_idx.unit_caps[f"cell::{mk}::{c.name}"]) {
+        all_caps_raw.push(uc)
+      }
+      cells_out.push(cc)
+    }
+
+    for w in m.wires {
+      let wc = build_wire_card(w, mk, entry, orig_sources, cg_idx)
+      for tc in wc.transitive_caps { all_caps_raw.push(tc) }
+      wires_out.push(wc)
+    }
+  }
+
+  let effective_caps = dedup_sorted_strs(all_caps_raw)
+  let mut tier_read: list<str> = []
+  let mut tier_write: list<str> = []
+  let mut tier_destructive: list<str> = []
+  let mut tier_exec: list<str> = []
+  for cap_s in effective_caps {
+    let t = cap_risk_tier(cap_s)
+    if t == "read" { tier_read.push(cap_s) }
+    else if t == "write" { tier_write.push(cap_s) }
+    else if t == "destructive" { tier_destructive.push(cap_s) }
+    else { tier_exec.push(cap_s) }
+  }
+  let tier_extern = dedup_sorted_strs(all_externs_raw)
+  let tier_effect = dedup_sorted_strs(all_effects_raw)
+
+  {
+    ok: true,
+    mode: "project",
+    entry: { name: entry_name, kind: entry_kind, file: display_file(entry, entry) },
+    modules_count: ordered_mods.len,
+    modules: mod_names,
+    units_count: {
+      types: types_out.len,
+      effects: effects_out.len,
+      fns: fns_out.len,
+      cells: cells_out.len,
+      wires: wires_out.len
+    },
+    effective_caps: effective_caps,
+    caps_by_tier: {
+      read: tier_read,
+      write: tier_write,
+      destructive: tier_destructive,
+      exec: tier_exec,
+      extern: tier_extern,
+      effect: tier_effect
+    },
+    wires: wires_out,
+    cells: cells_out,
+    types: types_out,
+    effects: effects_out,
+    fns: fns_out,
+    receipts: receipts
+  }
+}
+
+// ============================================================================
+// 5. Ultra-Low-Token Compact Text Renderer (`render_explain_compact`)
+// ============================================================================
+
+fn render_focus_compact(report: any) -> str {
+  if !(report["ok"] ?? false) {
+    let emsg = str(report["msg"] ?? "unit not found")
+    ret f"EXPLAIN ERROR: {emsg}"
+  }
+  let u = report.unit
+  let kind = str(report.kind)
+  let caps: list<str> = report.transitive_caps ?? []
+  let caps_s = if caps.len > 0 { "[" + txt.join(items: caps, sep: ", ") + "]" } else { "none" }
+  let tier = if kind == "cell" { str(u.effect_tier) } else if caps.len > 0 { "effectful" } else { "pure" }
+  let mut lines: list<str> = []
+  lines.push(f"DADO FOCUS: {kind} {u.name} ({u.file}:{u.line}-{u.end_line}) [tier: {tier}, caps: {caps_s}]")
+  lines.push(f"SUMMARY: {u.summary}")
+  if kind == "fn" {
+    lines.push(f"SIG: {u.sig}")
+  } else {
+    lines.push(f"CONTRACT: in{u.in_sig} -> out{u.out_sig}")
+  }
+  if kind == "wire" {
+    lines.push(f"FLOW: {u.flow_line}  [par_batches={u.auto_par_batches}]")
+  }
+  let exts: list<str> = report.transitive_externs ?? []
+  if exts.len > 0 {
+    let exts_s = txt.join(items: exts, sep: ", ")
+    lines.push(f"EXTERNS: {exts_s}")
+  }
+
+  let calls: list<any> = report.calls ?? []
+  if calls.len == 0 {
+    lines.push("CALLS: none")
+  } else {
+    let mut cparts: list<str> = []
+    for c in calls {
+      let cc: list<str> = c.caps ?? []
+      let c_sfx = if cc.len > 0 { ":" + txt.join(items: cc, sep: ",") } else { "" }
+      cparts.push(f"{c.target}({c.kind}{c_sfx})")
+    }
+    lines.push("CALLS: " + txt.join(items: cparts, sep: ", "))
+  }
+
+  let callers: list<any> = report.used_by ?? []
+  if callers.len == 0 {
+    lines.push("USED_BY: none")
+  } else {
+    let mut uparts: list<str> = []
+    for uby in callers {
+      uparts.push(f"{uby.caller}({uby.kind}@{uby.file}:{uby.line})")
+    }
+    lines.push("USED_BY: " + txt.join(items: uparts, sep: ", "))
+  }
+
+  let recs: list<any> = report.receipts ?? []
+  if recs.len == 0 {
+    lines.push("RECEIPTS (guesses): none")
+  } else {
+    let mut rparts: list<str> = []
+    for r in recs {
+      rparts.push(f"{r.id} {r.kind} {r.file}:{r.line} {r.from} -> {r.to}")
+    }
+    lines.push("RECEIPTS (guesses): " + txt.join(items: rparts, sep: "; "))
+  }
+
+  let body_s = str(report.body ?? "")
+  if body_s != "" {
+    lines.push("BODY:")
+    lines.push(body_s)
+  }
+  txt.join(items: lines, sep: "\n")
+}
+
+fn render_explain_compact(report: any) -> str {
+  if str(report["mode"] ?? "project") == "focus" {
+    ret render_focus_compact(report)
+  }
+  let ent = report.entry
+  let caps: list<str> = report.effective_caps ?? []
+  let caps_s = if caps.len > 0 { "[" + txt.join(items: caps, sep: ", ") + "]" } else { "none" }
+  let mod_word = if report.modules_count == 1 { "module" } else { "modules" }
+  let mut lines: list<str> = []
+  lines.push(f"DADO MECHANISM: {ent.kind} {ent.name} ({report.modules_count} {mod_word}, caps: {caps_s})")
+
+  let wires: list<any> = report.wires ?? []
+  if wires.len > 0 {
+    lines.push("WIRES:")
+    for w in wires {
+      let wcaps: list<str> = w.transitive_caps ?? []
+      let wc_s = if wcaps.len > 0 { txt.join(items: wcaps, sep: ",") } else { "none" }
+      lines.push(f"  {w.name}: {w.flow_line}  [par_batches={w.auto_par_batches}, caps={wc_s}]")
+    }
+  }
+
+  let cells: list<any> = report.cells ?? []
+  if cells.len > 0 {
+    lines.push("CELLS:")
+    for c in cells {
+      let ccaps: list<str> = c.caps ?? []
+      let cexts: list<str> = c.externs ?? []
+      let ccaps_s = txt.join(items: ccaps, sep: ", ")
+      let cexts_s = txt.join(items: cexts, sep: ", ")
+      let badge = if ccaps.len > 0 {
+        f"[{c.effect_tier}: {ccaps_s}]"
+      } else if cexts.len > 0 {
+        f"[extern: {cexts_s}]"
+      } else {
+        "[pure]"
+      }
+      lines.push(f"  {c.name} {badge} ({c.file}:{c.line}-{c.end_line}): {c.summary} | in{c.in_sig} -> out{c.out_sig}")
+    }
+  }
+
+  let uc = report.units_count
+  let types_list: list<any> = report.types ?? []
+  let effects_list: list<any> = report.effects ?? []
+  let fns_list: list<any> = report.fns ?? []
+  lines.push(f"FNS/TYPES/EFFECTS: {uc.fns} fns, {uc.types} types, {uc.effects} effects")
+
+  if types_list.len > 0 {
+    let mut ts: list<str> = []
+    let mut ti = 0
+    while (ti < types_list.len) && (ti < 6) {
+      ts.push(str(types_list[ti].sig))
+      ti = ti + 1
+    }
+    let more_t = if types_list.len > 6 { f" (+{types_list.len - 6} more)" } else { "" }
+    lines.push("  types: " + txt.join(items: ts, sep: "; ") + more_t)
+  }
+
+  if effects_list.len > 0 {
+    let mut es: list<str> = []
+    let mut ei = 0
+    while (ei < effects_list.len) && (ei < 6) {
+      es.push(str(effects_list[ei].sig))
+      ei = ei + 1
+    }
+    let more_e = if effects_list.len > 6 { f" (+{effects_list.len - 6} more)" } else { "" }
+    lines.push("  effects: " + txt.join(items: es, sep: "; ") + more_e)
+  }
+
+  if fns_list.len > 0 {
+    // Prioritize @extern fns, effectful fns, then entry-module fns
+    let mut key_fns: list<any> = []
+    let mut picked: map<str, bool> = {}
+    let ent_file = str(ent.file)
+    for f in fns_list {
+      if (f.is_extern || ((f.effects ?? []).len > 0)) && (key_fns.len < 6) {
+        let fk = f"{f.file}::{f.name}"
+        if !(picked[fk] ?? false) {
+          picked[fk] = true
+          key_fns.push(f)
+        }
+      }
+    }
+    for f in fns_list {
+      if (str(f.file) == ent_file) && (key_fns.len < 6) {
+        let fk = f"{f.file}::{f.name}"
+        if !(picked[fk] ?? false) {
+          picked[fk] = true
+          key_fns.push(f)
+        }
+      }
+    }
+    for f in fns_list {
+      if key_fns.len < 6 {
+        let fk = f"{f.file}::{f.name}"
+        if !(picked[fk] ?? false) {
+          picked[fk] = true
+          key_fns.push(f)
+        }
+      }
+    }
+    let mut fs: list<str> = []
+    for kf in key_fns {
+      fs.push(str(kf.sig))
+    }
+    let more_f = if fns_list.len > key_fns.len { f" (+{fns_list.len - key_fns.len} more; --cell <name>)" } else { "" }
+    lines.push("  fns: " + txt.join(items: fs, sep: "; ") + more_f)
+  }
+
+  let recs: list<any> = report.receipts ?? []
+  if recs.len == 0 {
+    lines.push("RECEIPTS (guesses): none")
+  } else {
+    let mut rparts: list<str> = []
+    for r in recs {
+      rparts.push(f"{r.id} {r.kind} {r.file}:{r.line} {r.from} -> {r.to}")
+    }
+    lines.push("RECEIPTS (guesses): " + txt.join(items: rparts, sep: "; "))
+  }
+
+  txt.join(items: lines, sep: "\n")
+}
+
+// ============================================================================
+// 6. Pure Zero-Cap Entry Cell (`cell explain_program`)
+// ============================================================================
+
+cell explain_program {
+  in  {
+    entry: str,
+    modules: any,
+    module_deps: any,
+    orig_sources: any = none,
+    repairs: list<any> = [],
+    effective_caps: list<str> = [],
+    focus_symbol: str? = none
+  }
+  out {
+    ok: bool,
+    report: any,
+    compact: str
+  }
+  run {
+    let report = build_explain_report(
+      entry,
+      modules,
+      module_deps,
+      orig_sources,
+      repairs,
+      effective_caps,
+      focus_symbol
+    )
+    let compact = render_explain_compact(report)
+    let ok: bool = report["ok"] ?? true
+    { ok: ok, report: report, compact: compact }
+  }
+}

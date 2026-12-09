@@ -1,0 +1,331 @@
+// Zero-cap pure Dado test fixtures for Suite 12 (`five_view_v020`)
+// Covers v0.20 Five-View Protocol & `@mcp` package features:
+//   1. Unique project-local auto-import + numbered assumption receipts + ambiguity guard
+//   2. Structured runtime `blame` localization (hard fault & soft `err(...)`)
+//   3. `dado explain` (`--format json`, `--format compact`, `--cell <name>`)
+//   4. `dado patch` (all 6 atomic ops + fuzzy washing + `semantic_diff` + `CAP001` / `PAT003`)
+//   5. `@mcp` pure protocol router (`mcp_route_jsonrpc`), formatter & JSON Schema builder
+//   6. `@mcp` native AOT stdio end-to-end JSON-RPC 2.0 session
+
+// ============================================================================
+// 12.1 Auto-Import & Numbered Receipts Fixtures
+// ============================================================================
+
+fn src_fv_auto_lib() -> str {
+  txt.join(items: [
+    "fn double_it(n: int) -> int {",
+    "  n * 2",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_auto_amb1() -> str {
+  txt.join(items: [
+    "fn clash() -> int {",
+    "  1",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_auto_amb2() -> str {
+  txt.join(items: [
+    "fn clash() -> int {",
+    "  2",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_auto_app() -> str {
+  txt.join(items: [
+    "cell main_c {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run { { v: double_it(21) } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_auto_clash_app() -> str {
+  txt.join(items: [
+    "cell amb_c {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run { { v: clash() } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 12.2 Runtime Blame Localization Fixture
+// ============================================================================
+
+fn src_fv_blame_prog() -> str {
+  txt.join(items: [
+    "cell boom_c {",
+    "  in  { n: int = 0 }",
+    "  out { v: int }",
+    "  run {",
+    "    { v: 10 / n }",
+    "  }",
+    "}",
+    "",
+    "cell soft_c {",
+    "  in  { msg: str = \"nope\" }",
+    "  out { v: int! }",
+    "  run {",
+    "    err(\"BAD_DATA\", msg)",
+    "  }",
+    "}",
+    "",
+    "wire main_w {",
+    "  in  { n: int = 0 }",
+    "  out { v: int }",
+    "  let r = boom_c(n: n)?",
+    "  { v: r.v }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 12.3 `dado explain` Fixture
+// ============================================================================
+
+fn src_fv_explain_prog() -> str {
+  txt.join(items: [
+    "fn count_chars(s: str) -> int {",
+    "  s.len",
+    "}",
+    "",
+    "/// Read raw input from disk",
+    "cell read_raw {",
+    "  cap fs.read",
+    "  in  { p: path }",
+    "  out { text: str }",
+    "  run {",
+    "    { text: fs.read(path: p) !? \"\" }",
+    "  }",
+    "}",
+    "",
+    "/// Parse input text length",
+    "cell parse {",
+    "  in  { text: str }",
+    "  out { n: int }",
+    "  run {",
+    "    { n: count_chars(text) }",
+    "  }",
+    "}",
+    "",
+    "/// Hash text into uppercase digest",
+    "cell hash {",
+    "  in  { text: str }",
+    "  out { h: str }",
+    "  run {",
+    "    { h: txt.upper(text: text) }",
+    "  }",
+    "}",
+    "",
+    "wire main_w {",
+    "  in  { p: path }",
+    "  out { n: int, h: str }",
+    "  let r = read_raw(p: p)?",
+    "  let a = parse(text: r.text)?",
+    "  let b = hash(text: r.text)?",
+    "  { n: a.n, h: b.h }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 12.4 `dado patch` Fixtures
+// ============================================================================
+
+fn src_fv_patch_util() -> str {
+  txt.join(items: [
+    "fn fmt_tag(s: str) -> str {",
+    "  txt.upper(text: s)",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_patch_main() -> str {
+  txt.join(items: [
+    "cell fetch {",
+    "  in  { raw: str = \"  hi  \" }",
+    "  out { text: str }",
+    "  run {",
+    "    { text: raw }",
+    "  }",
+    "}",
+    "",
+    "// Host comment above v1",
+    "cell v1 {",
+    "  in  { text: str }",
+    "  out { out_s: str }",
+    "  run {",
+    "    { out_s: text + \"_v1\" }",
+    "  }",
+    "}",
+    "",
+    "cell v2 {",
+    "  in  { text: str }",
+    "  out { out_s: str }",
+    "  run {",
+    "    { out_s: text + \"_v2\" }",
+    "  }",
+    "}",
+    "",
+    "wire pipe_w {",
+    "  in  { raw: str = \"  hi  \" }",
+    "  out { out_s: str }",
+    "  let f = fetch(raw: raw)?",
+    "  let r = v1(text: f.text)?",
+    "  { out_s: r.out_s }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 12.5 `@mcp` Pure Protocol & Schema Unit Driver Fixture
+// ============================================================================
+
+fn src_fv_mcp_pure_unit() -> str {
+  txt.join(items: [
+    "use \"@mcp\" { mcp_route_jsonrpc, mcp_format_tool_response, mcp_build_input_schema }",
+    "",
+    "cell run_mcp_pure {",
+    "  in  {}",
+    "  out { ok: bool, msg: str }",
+    "  run {",
+    "    let inputs: list<any> = [",
+    "      { name: \"a\", ty: { Int: none }, default: none },",
+    "      { name: \"label\", ty: { Str: false }, default: { kind: { Str: \"hi\" } } },",
+    "      { name: \"opt_n\", ty: { Optional: { Int: none } }, default: none }",
+    "    ]",
+    "    let schema = mcp_build_input_schema(inputs, {})",
+    "    let req_fields: list<any> = schema[\"required\"] ?? []",
+    "    if (str(schema[\"type\"] ?? \"\") != \"object\") || (req_fields.len != 1) {",
+    "      ret { ok: false, msg: \"schema root/required mismatch\" }",
+    "    }",
+    "    if (str(req_fields[0] ?? \"\") != \"a\") || (str(schema[\"properties\"][\"label\"][\"default\"] ?? \"\") != \"hi\") {",
+    "      ret { ok: false, msg: \"schema required/default mismatch\" }",
+    "    }",
+    "",
+    "    let tools: list<any> = [{",
+    "      name: \"echo\",",
+    "      description: \"Echo input [kind: cell, caps: none]\",",
+    "      inputSchema: { type: \"object\", properties: { msg: { type: \"string\" } }, required: [\"msg\"] },",
+    "      kind: \"cell\",",
+    "      is_entry: true,",
+    "      inputs: [],",
+    "      input_types: { msg: \"str\" }",
+    "    }]",
+    "",
+    "    let r_init = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":1,\\\"method\\\":\\\"initialize\\\",\\\"params\\\":{}}\", \"test-srv\", tools)",
+    "    if (r_init[\"id\"] != 1) || (str(r_init[\"result\"][\"protocolVersion\"] ?? \"\") != \"2024-11-05\") {",
+    "      ret { ok: false, msg: \"initialize failed\" }",
+    "    }",
+    "    if str(r_init[\"result\"][\"serverInfo\"][\"name\"] ?? \"\") != \"test-srv\" {",
+    "      ret { ok: false, msg: \"initialize serverInfo.name mismatch\" }",
+    "    }",
+    "",
+    "    let r_notif = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"method\\\":\\\"notifications/initialized\\\"}\", \"test-srv\", tools)",
+    "    if str(r_notif[\"action\"] ?? \"\") != \"noop\" {",
+    "      ret { ok: false, msg: \"notifications/initialized should be noop\" }",
+    "    }",
+    "",
+    "    let r_ping = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"method\\\":\\\"ping\\\"}\", \"test-srv\", tools)",
+    "    if (r_ping[\"id\"] != 2) || (r_ping[\"result\"] == none) {",
+    "      ret { ok: false, msg: \"ping failed\" }",
+    "    }",
+    "",
+    "    let r_list = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":3,\\\"method\\\":\\\"tools/list\\\"}\", \"test-srv\", tools)",
+    "    let listed: list<any> = r_list[\"result\"][\"tools\"] ?? []",
+    "    if (listed.len != 1) || (str(listed[0][\"name\"] ?? \"\") != \"echo\") {",
+    "      ret { ok: false, msg: \"tools/list mismatch\" }",
+    "    }",
+    "",
+    "    let r_call = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":4,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"echo\\\",\\\"arguments\\\":{\\\"msg\\\":\\\"hi\\\"}}}\", \"test-srv\", tools)",
+    "    if (str(r_call[\"action\"] ?? \"\") != \"call_tool\") || (str(r_call[\"tool\"][\"name\"] ?? \"\") != \"echo\") {",
+    "      ret { ok: false, msg: \"tools/call routing failed\" }",
+    "    }",
+    "    if str(r_call[\"arguments\"][\"msg\"] ?? \"\") != \"hi\" {",
+    "      ret { ok: false, msg: \"tools/call arguments mismatch\" }",
+    "    }",
+    "",
+    "    let r_parse = mcp_route_jsonrpc(\"{bad json\", \"test-srv\", tools)",
+    "    if (r_parse[\"error\"] == none) || (r_parse[\"error\"][\"code\"] != -32700) {",
+    "      ret { ok: false, msg: \"expected -32700 parse error\" }",
+    "    }",
+    "",
+    "    let r_nometh = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":5,\\\"method\\\":\\\"unknown/method\\\"}\", \"test-srv\", tools)",
+    "    if (r_nometh[\"error\"] == none) || (r_nometh[\"error\"][\"code\"] != -32601) {",
+    "      ret { ok: false, msg: \"expected -32601 method not found\" }",
+    "    }",
+    "",
+    "    let r_badp = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":6,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"nope\\\"}}\", \"test-srv\", tools)",
+    "    if (r_badp[\"error\"] == none) || (r_badp[\"error\"][\"code\"] != -32602) {",
+    "      ret { ok: false, msg: \"expected -32602 unknown tool\" }",
+    "    }",
+    "",
+    "    let f_ok = mcp_format_tool_response(4, true, { ans: 42 }, none)",
+    "    if (f_ok[\"result\"][\"isError\"] != false) || (f_ok[\"result\"][\"structuredContent\"][\"ans\"] != 42) {",
+    "      ret { ok: false, msg: \"mcp_format_tool_response ok mismatch\" }",
+    "    }",
+    "    let f_err = mcp_format_tool_response(7, false, none, { ok: false, code: \"IN003\" })",
+    "    if (f_err[\"result\"][\"isError\"] != true) || !txt.contains(text: str(f_err[\"result\"][\"content\"][0][\"text\"] ?? \"\"), sub: \"IN003\") {",
+    "      ret { ok: false, msg: \"mcp_format_tool_response err mismatch\" }",
+    "    }",
+    "",
+    "    { ok: true, msg: \"ok\" }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 12.6 `@mcp` Native Stdio E2E Fixtures
+// ============================================================================
+
+fn src_fv_mcp_e2e_calc() -> str {
+  txt.join(items: [
+    "/// Add two integers",
+    "cell add_nums {",
+    "  in  { a: int, b: int }",
+    "  out { sum: int }",
+    "  run {",
+    "    { sum: a + b }",
+    "  }",
+    "}",
+    "",
+    "cell mul_nums {",
+    "  in  { a: int, b: int }",
+    "  out { prod: int }",
+    "  run {",
+    "    { prod: a * b }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_mcp_e2e_session() -> str {
+  txt.join(items: [
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"fv-test\",\"version\":\"1.0\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"add_nums\",\"arguments\":{\"a\":19,\"b\":23}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"add_nums\",\"arguments\":{\"a\":\"not_an_int\",\"b\":1}}}",
+    "{bad json",
+    ""
+  ], sep: "\n")
+}

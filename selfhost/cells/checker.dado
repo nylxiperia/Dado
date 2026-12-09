@@ -1,4 +1,4 @@
-use "./checker_types.dado" { Span, Diag, RepairReceipt, CheckSummary, CheckOut, is_reserved_field, cap_satisfies, get_span, mk_span_diag, mk_span_diag_hint, canon_sym_key, short_sym_name, make_tparam_set, qualify_ast_ty, ast_to_ty_in_scope, ty_tag, ty_display, ty_contains_handle, ty_contains_cont, check_assignable, check_ast_type_known, type_has_cycle }
+use "./checker_types.dado" { Span, Diag, RepairReceipt, CheckSummary, CheckOut, is_reserved_field, cap_satisfies, get_span, mk_span_diag, mk_span_diag_hint, canon_sym_key, short_sym_name, make_tparam_set, qualify_ast_ty, ast_to_ty_in_scope, ty_tag, ty_display, ty_contains_handle, ty_contains_cont, check_assignable, check_ast_type_known, check_ast_type_known_ext, lookup_project_export_candidates, format_auto_import_hint, ct_is_win_path, ct_path_cmp, type_has_cycle }
 use "./checker_expr.dado" { check_block, check_expr, rewrite_module_std_ops }
 
 fn wire_has_cycle(wname: str, graph: any, visiting0: any) -> bool {
@@ -20,7 +20,55 @@ fn scope_has_callable(sc: any, name: str) -> bool {
   ((sc.fns[name] != none) || (sc.cells[name] != none)) || (sc.wires[name] != none)
 }
 
-fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_repairs: bool, fix_mode: bool) -> CheckOut {
+fn merge_auto_imports_into_uses(uses0: list<any>, items: list<any>, mod_deps: list<any>, ci: bool) -> list<any> {
+  let mut out_uses: list<any> = []
+  for u in uses0 {
+    out_uses.push(u)
+  }
+  let sorted = items |> sort_by(by: it => f"{it.rel_spec}::{it.sym}")
+  for it in sorted {
+    let rel = str(it.rel_spec)
+    let sym = str(it.sym)
+    let tgt_cmp = ct_path_cmp(str(it.target_file), ci)
+    let mut matched_idx = -1
+    let mut ui = 0
+    while ui < out_uses.len {
+      let u = out_uses[ui]
+      let up = str(u.path)
+      let mut same = up == rel
+      if !same && (ui < mod_deps.len) {
+        let dt = str(mod_deps[ui]["target"] ?? "")
+        if (dt != "") && (ct_path_cmp(dt, ci) == tgt_cmp) {
+          same = true
+        }
+      }
+      if same {
+        matched_idx = ui
+        break
+      }
+      ui = ui + 1
+    }
+    if matched_idx >= 0 {
+      let u = out_uses[matched_idx]
+      let mut has_sym = false
+      let mut nms: list<str> = []
+      for nm in (u.names ?? []) {
+        let s = str(nm)
+        if s == sym { has_sym = true }
+        nms.push(s)
+      }
+      if !has_sym {
+        nms.push(sym)
+        out_uses[matched_idx] = { ...u, names: nms }
+      }
+    } else {
+      out_uses.push({ "path": rel, names: [sym], span: { offset: 0, len: 0, line: 0, col: 0 } })
+    }
+  }
+  out_uses
+}
+
+fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_repairs: bool, fix_mode: bool, project_exports: any) -> CheckOut {
   let mod_keys = keys(modules)
   let mut mod_scopes = {}
   let mut raw_type_map = {}
@@ -273,7 +321,7 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
     let m = modules[mk]
     let file = m.file
     let sc = mod_scopes[mk]
-    let base_env = { type_map: type_map, type_params_map: type_params_map, bound_tparams: {}, effect_map: effect_map, allowed_effects: {}, fn_has_effects: false, in_handle_depth: 0, fn_map: fn_map, cell_map: cell_map, wire_map: wire_map, mod_scope: sc, extra_packs: extra_packs, allow_repairs: allow_repairs, fix_mode: fix_mode, file: file, scope: "fn", expected_ret: none, lambda_floor: 0, mut_autofix_floor: 0, in_lambda: false }
+    let base_env = { type_map: type_map, type_params_map: type_params_map, bound_tparams: {}, effect_map: effect_map, allowed_effects: {}, fn_has_effects: false, in_handle_depth: 0, fn_map: fn_map, cell_map: cell_map, wire_map: wire_map, mod_scope: sc, extra_packs: extra_packs, allow_repairs: allow_repairs, fix_mode: fix_mode, project_exports: project_exports, module_deps: module_deps, file: file, scope: "fn", expected_ret: none, lambda_floor: 0, mut_autofix_floor: 0, in_lambda: false }
     let mut file_rw: map<str, any> = {}
     for t in m.types {
       let tsp = get_span(t)
@@ -282,20 +330,32 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       if type_has_cycle(tkey, raw_type_map, type_params_map, {}) {
         diags.push(mk_span_diag("TYP000", file, tsp, f"cyclic type definition '{t.name}'"))
       }
-      for d in check_ast_type_known(t.ty, sc.types, type_params_map, tp_set, file, tsp) {
+      let tk = check_ast_type_known_ext(t.ty, sc.types, type_params_map, tp_set, file, tsp, project_exports, module_deps, fix_mode)
+      for d in tk.diags {
         diags.push(d)
+      }
+      for ai in tk.auto_imports {
+        file_rw[f"auto_import:{ai.sym}"] = { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line }
       }
     }
     for e in m["effects"] ?? [] {
       for op in e["ops"] ?? [] {
         let osp = get_span(op)
         for pair in op.params {
-          for d in check_ast_type_known(pair[1], sc.types, type_params_map, {}, file, osp) {
+          let tk = check_ast_type_known_ext(pair[1], sc.types, type_params_map, {}, file, osp, project_exports, module_deps, fix_mode)
+          for d in tk.diags {
             diags.push(d)
           }
+          for ai in tk.auto_imports {
+            file_rw[f"auto_import:{ai.sym}"] = { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line }
+          }
         }
-        for d in check_ast_type_known(op.ret_ty, sc.types, type_params_map, {}, file, osp) {
+        let tk_r = check_ast_type_known_ext(op.ret_ty, sc.types, type_params_map, {}, file, osp, project_exports, module_deps, fix_mode)
+        for d in tk_r.diags {
           diags.push(d)
+        }
+        for ai in tk_r.auto_imports {
+          file_rw[f"auto_import:{ai.sym}"] = { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line }
         }
       }
     }
@@ -304,15 +364,23 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       let ftp_set = make_tparam_set(f["type_params"])
       let mut fframe = {}
       for pair in f.params {
-        for d in check_ast_type_known(pair[1], sc.types, type_params_map, ftp_set, file, fsp) {
+        let tk = check_ast_type_known_ext(pair[1], sc.types, type_params_map, ftp_set, file, fsp, project_exports, module_deps, fix_mode)
+        for d in tk.diags {
           diags.push(d)
+        }
+        for ai in tk.auto_imports {
+          file_rw[f"auto_import:{ai.sym}"] = { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line }
         }
         fframe[pair[0]] = { ty: ast_to_ty_in_scope(pair[1], sc.types, ftp_set), mutable: false }
       }
       let mut want_ret = none
       if f.ret_ty != none {
-        for d in check_ast_type_known(f.ret_ty, sc.types, type_params_map, ftp_set, file, fsp) {
+        let tk = check_ast_type_known_ext(f.ret_ty, sc.types, type_params_map, ftp_set, file, fsp, project_exports, module_deps, fix_mode)
+        for d in tk.diags {
           diags.push(d)
+        }
+        for ai in tk.auto_imports {
+          file_rw[f"auto_import:{ai.sym}"] = { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line }
         }
         want_ret = ast_to_ty_in_scope(f.ret_ty, sc.types, ftp_set)
       }
@@ -340,7 +408,16 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       for en in fn_eff_list {
         let eck = sc.effects[str(en)]
         if eck == none {
-          diags.push(mk_span_diag("EFF001", file, fsp, f"unknown effect '{en}' in fn '{f.name}' 'with' clause"))
+          let pcands = lookup_project_export_candidates(str(en), ["effect"], file, project_exports, module_deps)
+          if pcands.len > 0 {
+            let ahint = format_auto_import_hint(str(en), pcands)
+            if fix_mode && (pcands.len == 1) {
+              file_rw[f"auto_import:{en}"] = { kind: "auto_import", sym: str(en), target_file: str(pcands[0].file), rel_spec: str(pcands[0].rel_spec), line: fsp.line }
+            }
+            diags.push(mk_span_diag_hint("EFF001", file, fsp, f"unknown effect '{en}' in fn '{f.name}' 'with' clause", ahint))
+          } else {
+            diags.push(mk_span_diag("EFF001", file, fsp, f"unknown effect '{en}' in fn '{f.name}' 'with' clause"))
+          }
         } else {
           fn_allowed_effs[str(eck)] = true
         }
@@ -376,8 +453,12 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       let mut cframe = {}
       for inp in c.inputs {
         let isp = get_span(inp)
-        for d in check_ast_type_known(inp.ty, sc.types, type_params_map, {}, file, isp) {
+        let tk = check_ast_type_known_ext(inp.ty, sc.types, type_params_map, {}, file, isp, project_exports, module_deps, fix_mode)
+        for d in tk.diags {
           diags.push(d)
+        }
+        for ai in tk.auto_imports {
+          file_rw[f"auto_import:{ai.sym}"] = { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line }
         }
         if is_reserved_field(inp.name) {
           diags.push(mk_span_diag("CLI001", file, isp, f"input '{inp.name}' collides with reserved CLI flag"))
@@ -411,8 +492,12 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       let mut out_map = {}
       for o in c.outputs {
         let osp = get_span(o)
-        for d in check_ast_type_known(o.ty, sc.types, type_params_map, {}, file, osp) {
+        let tk = check_ast_type_known_ext(o.ty, sc.types, type_params_map, {}, file, osp, project_exports, module_deps, fix_mode)
+        for d in tk.diags {
           diags.push(d)
+        }
+        for ai in tk.auto_imports {
+          file_rw[f"auto_import:{ai.sym}"] = { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line }
         }
         let oty = ast_to_ty_in_scope(o.ty, sc.types, {})
         if ty_contains_handle(oty, type_map, 0, {}) {
@@ -479,8 +564,12 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       let mut wframe = {}
       for inp in w.inputs {
         let isp = get_span(inp)
-        for d in check_ast_type_known(inp.ty, sc.types, type_params_map, {}, file, isp) {
+        let tk = check_ast_type_known_ext(inp.ty, sc.types, type_params_map, {}, file, isp, project_exports, module_deps, fix_mode)
+        for d in tk.diags {
           diags.push(d)
+        }
+        for ai in tk.auto_imports {
+          file_rw[f"auto_import:{ai.sym}"] = { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line }
         }
         if is_reserved_field(inp.name) {
           diags.push(mk_span_diag("CLI001", file, isp, f"input '{inp.name}' collides with reserved CLI flag"))
@@ -514,8 +603,12 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       let mut out_map = {}
       for o in w.outputs {
         let osp = get_span(o)
-        for d in check_ast_type_known(o.ty, sc.types, type_params_map, {}, file, osp) {
+        let tk = check_ast_type_known_ext(o.ty, sc.types, type_params_map, {}, file, osp, project_exports, module_deps, fix_mode)
+        for d in tk.diags {
           diags.push(d)
+        }
+        for ai in tk.auto_imports {
+          file_rw[f"auto_import:{ai.sym}"] = { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line }
         }
         let oty = ast_to_ty_in_scope(o.ty, sc.types, {})
         if ty_contains_handle(oty, type_map, 0, {}) {
@@ -594,25 +687,117 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       }
     }
   }
+  if fix_mode && (project_exports != none) {
+    let mut mod_cmp_to_key: map<str, str> = {}
+    let mut any_ci = false
+    for mk in mod_keys {
+      if ct_is_win_path(mk) { any_ci = true }
+    }
+    for mk in mod_keys {
+      mod_cmp_to_key[ct_path_cmp(mk, any_ci)] = mk
+    }
+    let mut ai_repairs: list<RepairReceipt> = []
+    let mut injected_any = false
+    let mut all_targets_loaded = true
+    let mut next_deps: map<str, list<any>> = {}
+    if module_deps != none {
+      for dk in keys(module_deps) {
+        next_deps[dk] = module_deps[dk]
+      }
+    }
+    for mk in mod_keys {
+      let m = out_modules[mk]
+      let f_rw = rw_by_file[m.file]
+      if f_rw == none { continue }
+      let mut ai_items: list<any> = []
+      for rk in keys(f_rw) {
+        let rv = f_rw[rk]
+        if (rv != none) && (str(rv["kind"] ?? "") == "auto_import") {
+          ai_items.push(rv)
+        }
+      }
+      if ai_items.len == 0 { continue }
+      let ci = ct_is_win_path(mk) || any_ci
+      let cur_deps: list<any> = next_deps[mk] ?? []
+      let new_uses = merge_auto_imports_into_uses(m.uses ?? [], ai_items, cur_deps, ci)
+      out_modules[mk] = { ...m, uses: new_uses }
+      injected_any = true
+      let sorted_ai = ai_items |> sort_by(by: it => f"{it.rel_spec}::{it.sym}")
+      let mut upd_deps: list<any> = []
+      for cd in cur_deps { upd_deps.push(cd) }
+      for it in sorted_ai {
+        let rel = str(it.rel_spec)
+        let sym = str(it.sym)
+        let tf = str(it.target_file)
+        let hit_mk = mod_cmp_to_key[ct_path_cmp(tf, ci)]
+        if hit_mk == none {
+          all_targets_loaded = false
+        } else {
+          let tgt_key = str(hit_mk)
+          let mut found_d = false
+          let mut di = 0
+          while di < upd_deps.len {
+            let d = upd_deps[di]
+            if ct_path_cmp(str(d["target"] ?? ""), ci) == ct_path_cmp(tgt_key, ci) {
+              let mut nms: list<str> = []
+              let mut has_s = false
+              for nm in (d["names"] ?? []) {
+                let s = str(nm)
+                if s == sym { has_s = true }
+                nms.push(s)
+              }
+              if !has_s { nms.push(sym) }
+              upd_deps[di] = { ...d, names: nms }
+              found_d = true
+              break
+            }
+            di = di + 1
+          }
+          if !found_d {
+            upd_deps.push({ target: tgt_key, spec: rel, names: [sym], line: 1, col: 1, offset: 0, len: 0 })
+          }
+        }
+        ai_repairs.push({
+          kind: "auto_import",
+          file: str(m.file),
+          line: it["line"] ?? 1,
+          from: sym,
+          to: f"use \"{rel}\" {{ {sym} }}",
+          reason: "unique project export"
+        })
+      }
+      next_deps[mk] = upd_deps
+    }
+    if injected_any {
+      if all_targets_loaded {
+        let re = check_modules_map(out_modules, next_deps, extra_packs, allow_repairs, fix_mode, none)
+        let mut merged_repairs: list<RepairReceipt> = []
+        for rp in ai_repairs { merged_repairs.push(rp) }
+        for rp in re.repairs { merged_repairs.push(rp) }
+        ret { ok: re.ok, diags: re.diags, repairs: merged_repairs, modules: re.modules, summary: re.summary }
+      }
+      for rp in ai_repairs { repairs.push(rp) }
+    }
+  }
   let summary = { modules: mod_keys.len, uses: total_uses, types: all_types, fns: all_fns, cells: all_cells, wires: all_wires, caps: keys(all_caps), edges: wire_edges }
   { ok: diags.len == 0, diags: diags, repairs: repairs, modules: out_modules, summary: summary }
 }
 
 cell check_module {
-  in  { module_ast: any, extra_packs: any?, allow_repairs: bool = true, fix_mode: bool = false }
+  in  { module_ast: any, extra_packs: any?, allow_repairs: bool = true, fix_mode: bool = false, project_exports: any? = none }
   out { ok: bool, diags: list<Diag>, repairs: list<RepairReceipt>, module_ast: any, summary: CheckSummary }
   run {
     let mut mods = {}
     mods[module_ast.file] = module_ast
-    let res = check_modules_map(mods, none, extra_packs, allow_repairs, fix_mode)
+    let res = check_modules_map(mods, none, extra_packs, allow_repairs, fix_mode, project_exports)
     { ok: res.ok, diags: res.diags, repairs: res.repairs, module_ast: res.modules[module_ast.file], summary: res.summary }
   }
 }
 
 cell check_program {
-  in  { modules: any, module_deps: any?, extra_packs: any?, allow_repairs: bool = true, fix_mode: bool = false }
+  in  { modules: any, module_deps: any?, extra_packs: any?, allow_repairs: bool = true, fix_mode: bool = false, project_exports: any? = none }
   out { ok: bool, diags: list<Diag>, repairs: list<RepairReceipt>, modules: any, summary: CheckSummary }
   run {
-    check_modules_map(modules, module_deps, extra_packs, allow_repairs, fix_mode)
+    check_modules_map(modules, module_deps, extra_packs, allow_repairs, fix_mode, project_exports)
   }
 }

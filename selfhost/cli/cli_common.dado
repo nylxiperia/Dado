@@ -1007,3 +1007,360 @@ fn compute_unified_diff(file_path: str, old_text: str, new_text: str) -> str {
   }
   txt.join(items: out_lines, sep: "\n") + "\n"
 }
+
+// ============================================================================
+// 4. Numbered Assumption Receipts, Project Export Scanner & Runtime Blame
+// ============================================================================
+
+fn repair_reason_for_kind(kind: str) -> str {
+  match kind {
+    "auto_import" => "auto-imported unique project export",
+    "named_arg_fill" => "filled missing parameter names from signature",
+    "method_reflex" => "rewrote OOP method call to Dado std/pipe",
+    "add_mut" => "added mut to same-frame local binding",
+    "std_synonym" => "rewrote synonym to canonical Dado std/builtin",
+    "std_typo" => "corrected std operation typo to unique match",
+    "comment_reflex" => "rewrote '#' comment to '//'",
+    "drop_semicolon" => "removed trailing semicolon",
+    "single_quote_str" => "rewrote single-quoted string to double-quoted",
+    "eq_reflex" => "rewrote strict equality operator to Dado '=='/'!='",
+    "let_reflex" => "rewrote variable keyword to 'let'",
+    "ret_reflex" => "rewrote 'return' to 'ret'",
+    "implicit_let" => "added 'let' to implicit local binding",
+    "logic_reflex" => "rewrote logical keyword to Dado operator",
+    "elif_reflex" => "rewrote 'elif' to 'else if'",
+    "fat_arrow_reflex" => "rewrote '->' to '=>'",
+    "arrow_reflex" => "rewrote '=>' to '->'",
+    "bool_reflex" => "rewrote capitalized boolean literal",
+    "none_reflex" => "rewrote null/nil/None literal to 'none'",
+    "fn_reflex" => "rewrote function keyword to 'fn'",
+    "kw_typo" => "corrected keyword typo",
+    "wire_unwrap_run" => "unwrapped redundant 'run { ... }' block inside wire",
+    _ => f"auto-repaired ({kind})"
+  }
+}
+
+fn enrich_repairs_with_ids(repairs: list<any>) -> list<any> {
+  let mut out: list<any> = []
+  let mut idx = 1
+  for r in repairs {
+    let kind = str(r["kind"] ?? "repair")
+    let raw_reason = r["reason"]
+    let reason = if (raw_reason != none) && (str(raw_reason) != "") {
+      str(raw_reason)
+    } else {
+      repair_reason_for_kind(kind)
+    }
+    out.push({
+      ...r,
+      id: f"#{idx}",
+      kind: kind,
+      file: str(r["file"] ?? ""),
+      line: r["line"] ?? 1,
+      from: str(r["from"] ?? ""),
+      to: str(r["to"] ?? ""),
+      reason: reason
+    })
+    idx = idx + 1
+  }
+  out
+}
+
+fn has_unresolved_sym_diag(diags: list<any>) -> bool {
+  for d in diags {
+    let code = str(d["code"] ?? "")
+    if ((code == "NAM001") || (code == "CAL001")) || (code == "TYP001") {
+      ret true
+    }
+    if code == "EFF001" {
+      let msg = str(d["msg"] ?? "")
+      if txt.contains(text: msg, sub: "unknown effect") {
+        ret true
+      }
+    }
+  }
+  false
+}
+
+fn is_ident_start_code(c: int) -> bool {
+  (((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122))) || (c == 95)
+}
+
+fn is_ident_cont_code(c: int) -> bool {
+  is_ident_start_code(c) || ((c >= 48) && (c <= 57))
+}
+
+fn strip_leading_extern_attr(line: str) -> str {
+  if !txt.starts_with(text: line, prefix: "@extern") { ret line }
+  let chs = txt.chars(line)
+  let mut i = 7
+  while (i < chs.len) && ((chs[i] == " ") || (chs[i] == "\t")) {
+    i = i + 1
+  }
+  if (i >= chs.len) || (chs[i] != "(") { ret line }
+  let mut depth = 0
+  let mut in_str = false
+  let mut esc = false
+  while i < chs.len {
+    let ch = chs[i]
+    if in_str {
+      if esc {
+        esc = false
+      } else if ch == "\\" {
+        esc = true
+      } else if ch == "\"" {
+        in_str = false
+      }
+    } else {
+      if ch == "\"" {
+        in_str = true
+      } else if ch == "(" {
+        depth = depth + 1
+      } else if ch == ")" {
+        depth = depth - 1
+        if depth == 0 {
+          i = i + 1
+          break
+        }
+      }
+    }
+    i = i + 1
+  }
+  while (i < chs.len) && ((chs[i] == " ") || (chs[i] == "\t")) {
+    i = i + 1
+  }
+  if i >= chs.len { ret "" }
+  txt.slice(text: line, start: i)
+}
+
+fn parse_leading_ident(s: str) -> str {
+  let chs = txt.chars(s)
+  let mut i = 0
+  while (i < chs.len) && ((chs[i] == " ") || (chs[i] == "\t")) {
+    i = i + 1
+  }
+  if i >= chs.len { ret "" }
+  if !is_ident_start_code(txt.char_code(chs[i])) { ret "" }
+  let start = i
+  i = i + 1
+  while (i < chs.len) && is_ident_cont_code(txt.char_code(chs[i])) {
+    i = i + 1
+  }
+  txt.slice(text: s, start: start, end: i)
+}
+
+fn extract_top_level_exports_from_src(src: str) -> list<any> {
+  if src == "" { ret [] }
+  let norm = txt.replace(text: txt.replace(text: src, from: "\r\n", to: "\n"), from: "\r", to: "\n")
+  let lines = txt.split(text: norm, sep: "\n")
+  let mut seen: map<str, bool> = {}
+  let mut out: list<any> = []
+  for raw_line in lines {
+    if raw_line == "" { continue }
+    let chs = txt.chars(raw_line)
+    if chs.len == 0 { continue }
+    let c0 = chs[0]
+    if ((c0 == " ") || (c0 == "\t")) || (c0 == "#") { continue }
+    if txt.starts_with(text: raw_line, prefix: "//") { continue }
+    let line = strip_leading_extern_attr(raw_line)
+    if line == "" { continue }
+    let mut kind = ""
+    let mut rest = ""
+    if txt.starts_with(text: line, prefix: "type ") || txt.starts_with(text: line, prefix: "type\t") {
+      kind = "type"
+      rest = txt.slice(text: line, start: 5)
+    } else if txt.starts_with(text: line, prefix: "effect ") || txt.starts_with(text: line, prefix: "effect\t") {
+      kind = "effect"
+      rest = txt.slice(text: line, start: 7)
+    } else if txt.starts_with(text: line, prefix: "fn ") || txt.starts_with(text: line, prefix: "fn\t") {
+      kind = "fn"
+      rest = txt.slice(text: line, start: 3)
+    } else if txt.starts_with(text: line, prefix: "cell ") || txt.starts_with(text: line, prefix: "cell\t") {
+      kind = "cell"
+      rest = txt.slice(text: line, start: 5)
+    } else if txt.starts_with(text: line, prefix: "wire ") || txt.starts_with(text: line, prefix: "wire\t") {
+      kind = "wire"
+      rest = txt.slice(text: line, start: 5)
+    }
+    if kind == "" { continue }
+    let name = parse_leading_ident(rest)
+    if name == "" { continue }
+    let dedup_k = f"{kind}:{name}"
+    if !(seen[dedup_k] ?? false) {
+      seen[dedup_k] = true
+      out.push({ name: name, kind: kind })
+    }
+  }
+  out
+}
+
+fn truncate_preview_str(s: str, limit: int) -> str {
+  if limit <= 0 { ret "" }
+  let chs = txt.chars(s)
+  if chs.len <= limit { ret s }
+  let cut = if limit > 3 { limit - 3 } else { limit }
+  txt.slice(text: s, start: 0, end: cut) + "..."
+}
+
+fn lookup_unit_decl_meta(prog: any, unit_name: str, prefer_file: str, prefer_kind: str) -> any {
+  if (prog == none) || (unit_name == "") { ret none }
+  let mods = prog["modules"]
+  if mods == none { ret none }
+  let mut search_files: list<str> = []
+  let mut seen_f: map<str, bool> = {}
+  if (prefer_file != "") && (mods[prefer_file] != none) {
+    search_files.push(prefer_file)
+    seen_f[prefer_file] = true
+  }
+  let entry_f = str(prog["entry"] ?? "")
+  if (entry_f != "") && (!(seen_f[entry_f] ?? false) && (mods[entry_f] != none)) {
+    search_files.push(entry_f)
+    seen_f[entry_f] = true
+  }
+  for mk in keys(mods) |> sort_by(by: k => k) {
+    if !(seen_f[mk] ?? false) {
+      search_files.push(mk)
+      seen_f[mk] = true
+    }
+  }
+  for mk in search_files {
+    let m = mods[mk]
+    if m == none { continue }
+    if (prefer_kind == "") || (prefer_kind == "cell") {
+      for c in (m["cells"] ?? []) {
+        if str(c.name) == unit_name {
+          let mut pnames: list<str> = []
+          for inp in (c["inputs"] ?? []) { pnames.push(str(inp.name)) }
+          let sp = c["span"] ?? {}
+          ret { unit_kind: "cell", file: mk, line: sp["line"] ?? 0, param_names: pnames }
+        }
+      }
+    }
+    if (prefer_kind == "") || (prefer_kind == "wire") {
+      for w in (m["wires"] ?? []) {
+        if str(w.name) == unit_name {
+          let mut pnames: list<str> = []
+          for inp in (w["inputs"] ?? []) { pnames.push(str(inp.name)) }
+          let sp = w["span"] ?? {}
+          ret { unit_kind: "wire", file: mk, line: sp["line"] ?? 0, param_names: pnames }
+        }
+      }
+    }
+    if (prefer_kind == "") || (prefer_kind == "fn") {
+      for f in (m["fns"] ?? []) {
+        if str(f.name) == unit_name {
+          let mut pnames: list<str> = []
+          for pair in (f["params"] ?? []) { pnames.push(str(pair[0])) }
+          let sp = f["span"] ?? {}
+          ret { unit_kind: "fn", file: mk, line: sp["line"] ?? 0, param_names: pnames }
+        }
+      }
+    }
+  }
+  none
+}
+
+fn build_runtime_blame(prog: any, state: any, fault: any, entry_inputs: map<str, IVal>, target_name: str, fallback_kind: str, entry_val: any) -> any {
+  let frames: list<any> = if (state != none) && (state["frames"] != none) { state["frames"] } else { [] }
+  let mut active_f: any = none
+  if frames.len > 0 {
+    let mut fi = frames.len - 1
+    while fi >= 0 {
+      if !(frames[fi]["is_closure"] ?? false) {
+        active_f = frames[fi]
+        break
+      }
+      fi = fi - 1
+    }
+    if active_f == none {
+      active_f = frames[frames.len - 1]
+    }
+  }
+
+  let mut unit_kind = if fallback_kind != "" { fallback_kind } else { "cell" }
+  let mut unit = ""
+  let mut file = if prog != none { str(prog["entry"] ?? "") } else { "" }
+  let mut line: int = if fault != none { fault["line"] ?? 0 } else { 0 }
+  let mut preview_iv: any = none
+
+  if active_f != none {
+    let sc = str(active_f["scope"] ?? "")
+    if ((sc == "cell") || (sc == "wire")) || (sc == "fn") {
+      unit_kind = sc
+    }
+    unit = str(active_f["unit_name"] ?? "")
+    let fm = str(active_f["mod"] ?? "")
+    if fm != "" { file = fm }
+    if line <= 0 {
+      line = active_f["last_line"] ?? 0
+    }
+    let fscopes: list<any> = active_f["scopes"] ?? []
+    if (fscopes.len > 0) && (fscopes[0]["vals"] != none) {
+      let fvals: map<str, IVal> = fscopes[0]["vals"]
+      let meta = lookup_unit_decl_meta(prog, unit, file, unit_kind)
+      if meta != none {
+        let pnames: list<str> = meta["param_names"] ?? []
+        if pnames.len > 0 {
+          let mut filtered: map<str, IVal> = {}
+          for pn in pnames {
+            if fvals[pn] != none {
+              filtered[pn] = fvals[pn]
+            }
+          }
+          if keys(filtered).len > 0 {
+            preview_iv = iv_rec(filtered)
+          }
+        }
+      }
+      if (preview_iv == none) && (keys(fvals).len > 0) {
+        preview_iv = iv_rec(fvals)
+      }
+    }
+  } else {
+    unit = if fault != none { str(fault["cell"] ?? "") } else { "" }
+    if (unit == "") && (target_name != "") { unit = target_name }
+    if (unit == "") && (prog != none) { unit = str(prog["default_unit"] ?? "") }
+    let meta = lookup_unit_decl_meta(prog, unit, "", "")
+    if meta != none {
+      unit_kind = str(meta.unit_kind)
+      file = str(meta.file)
+      if line <= 0 { line = meta["line"] ?? 0 }
+    }
+  }
+
+  if preview_iv == none {
+    if entry_val != none {
+      preview_iv = entry_val
+    } else if keys(entry_inputs).len > 0 {
+      preview_iv = iv_rec(entry_inputs)
+    } else {
+      preview_iv = iv_rec({})
+    }
+  }
+
+  let mut preview_str = ""
+  if preview_iv != none {
+    let jr = ival_to_json(preview_iv, false)
+    if jr.ok {
+      preview_str = truncate_preview_str(str(jr.val), 200)
+    }
+  }
+
+  let code = if fault != none { str(fault["code"] ?? "VM001") } else { "VM001" }
+  let msg = if fault != none { str(fault["msg"] ?? "") } else { "" }
+  let mut blame: map<str, any> = {
+    unit_kind: unit_kind,
+    unit: unit,
+    file: file,
+    line: line,
+    code: code,
+    msg: msg
+  }
+  if (fault != none) && ((fault["hint"] != none) && (str(fault["hint"]) != "")) {
+    blame["hint"] = str(fault["hint"])
+  }
+  if preview_str != "" {
+    blame["input_preview"] = preview_str
+  }
+  blame
+}

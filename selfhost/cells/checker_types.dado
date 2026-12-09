@@ -14,7 +14,7 @@ use "./std_registry.dado" {
 
 type Span = { line: int, col: int, offset: int, len: int }
 type Diag = { code: str, file: str, line: int, col: int?, offset: int?, len: int?, msg: str, fix_hint: str? }
-type RepairReceipt = { kind: str, file: str, line: int, from: str, to: str }
+type RepairReceipt = { kind: str, file: str, line: int, from: str, to: str, reason: str? }
 type VarInfo = { ty: any, mutable: bool, is_let: bool?, decl_key: str?, unannotated_none: bool?, orig_ty: any? }
 type ScopeLookup = { info: VarInfo, depth: int }
 type Side = { caps: map<str, bool>, units: list<str>, diags: list<Diag>, repairs: list<RepairReceipt>, rets: list<any>, rewrites: map<str, any> }
@@ -1436,32 +1436,229 @@ fn unify_generic_param(param_ty: any, arg_ty: any, tp_set: any, bindings0: any, 
   bindings
 }
 
-fn check_ast_type_known(t: any, mod_types: any, type_params_map: any, bound_tparams: any, file: str, sp: Span) -> list<Diag> {
+fn ct_is_win_drive(s: str) -> bool {
+  let chs = txt.chars(s)
+  if chs.len < 2 { ret false }
+  if chs[1] != ":" { ret false }
+  let c = txt.char_code(chs[0])
+  ((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122))
+}
+
+fn ct_norm_path(raw: str) -> str {
+  let mut s = txt.replace(text: raw, from: "\\", to: "/")
+  if s.len >= 8 {
+    let head8 = txt.lower(txt.slice(text: s, start: 0, end: 8))
+    if head8 == "//?/unc/" {
+      s = "//" + txt.slice(text: s, start: 8)
+    }
+  }
+  if txt.starts_with(text: s, prefix: "//?/") {
+    s = txt.slice(text: s, start: 4)
+  }
+  let mut prefix = ""
+  let mut body = s
+  if ct_is_win_drive(s) {
+    prefix = txt.upper(txt.slice(text: s, start: 0, end: 2))
+    body = txt.slice(text: s, start: 2)
+    if txt.starts_with(text: body, prefix: "/") {
+      prefix = prefix + "/"
+      body = txt.slice(text: body, start: 1)
+    }
+  } else if txt.starts_with(text: s, prefix: "//") {
+    prefix = "//"
+    body = txt.slice(text: s, start: 2)
+  } else if txt.starts_with(text: s, prefix: "/") {
+    prefix = "/"
+    body = txt.slice(text: s, start: 1)
+  }
+  let segs = txt.split(text: body, sep: "/")
+  let mut stack: list<str> = []
+  for seg in segs {
+    if (seg == "") || (seg == ".") { continue }
+    if seg == ".." {
+      if (stack.len > 0) && (stack[stack.len - 1] != "..") {
+        let _ = stack.pop()
+      } else if prefix == "" {
+        stack.push("..")
+      }
+      continue
+    }
+    stack.push(seg)
+  }
+  let joined = txt.join(items: stack, sep: "/")
+  if prefix != "" { ret prefix + joined }
+  if joined == "" { "." } else { joined }
+}
+
+fn ct_is_win_path(raw: str) -> bool {
+  let s = ct_norm_path(raw)
+  ct_is_win_drive(s) || txt.starts_with(text: s, prefix: "//")
+}
+
+fn ct_path_cmp(raw: str, ci: bool) -> str {
+  let n = ct_norm_path(raw)
+  if ci { txt.lower(n) } else { n }
+}
+
+fn ct_compute_rel_import(from_file: str, to_file: str) -> str {
+  let fn_norm = ct_norm_path(from_file)
+  let tn_norm = ct_norm_path(to_file)
+  let ci = ct_is_win_path(fn_norm) || ct_is_win_path(tn_norm)
+  let fdir = path.dir(fn_norm)
+  let tdir = path.dir(tn_norm)
+  let tname = path.name(tn_norm)
+  let mut fparts: list<str> = []
+  if (fdir != "") && (fdir != ".") {
+    for seg in txt.split(text: fdir, sep: "/") {
+      if seg != "" { fparts.push(seg) }
+    }
+  }
+  let mut tparts: list<str> = []
+  if (tdir != "") && (tdir != ".") {
+    for seg in txt.split(text: tdir, sep: "/") {
+      if seg != "" { tparts.push(seg) }
+    }
+  }
+  let mut k = 0
+  while (k < fparts.len) && (k < tparts.len) {
+    let a = if ci { txt.lower(fparts[k]) } else { fparts[k] }
+    let b = if ci { txt.lower(tparts[k]) } else { tparts[k] }
+    if a != b { break }
+    k = k + 1
+  }
+  let mut rel_parts: list<str> = []
+  let mut up = fparts.len - k
+  while up > 0 {
+    rel_parts.push("..")
+    up = up - 1
+  }
+  let mut ti = k
+  while ti < tparts.len {
+    rel_parts.push(tparts[ti])
+    ti = ti + 1
+  }
+  rel_parts.push(tname)
+  let joined = txt.join(items: rel_parts, sep: "/")
+  if txt.starts_with(text: joined, prefix: "../") || (joined == "..") {
+    joined
+  } else {
+    "./" + joined
+  }
+}
+
+fn ct_can_reach_mod(src_file: str, dst_file: str, module_deps: any, ci: bool) -> bool {
+  if module_deps == none { ret false }
+  let dst_cmp = ct_path_cmp(dst_file, ci)
+  let mut cmp_to_deps: map<str, list<any>> = {}
+  for mk in keys(module_deps) {
+    cmp_to_deps[ct_path_cmp(mk, ci)] = module_deps[mk] ?? []
+  }
+  let mut stack: list<str> = [ct_path_cmp(src_file, ci)]
+  let mut seen: map<str, bool> = {}
+  while stack.len > 0 {
+    let cur = stack.pop() ?? ""
+    if cur == "" { continue }
+    if seen[cur] ?? false { continue }
+    seen[cur] = true
+    for dep in cmp_to_deps[cur] ?? [] {
+      let tc = ct_path_cmp(str(dep["target"] ?? ""), ci)
+      if tc == "" { continue }
+      if tc == dst_cmp { ret true }
+      if !(seen[tc] ?? false) {
+        stack.push(tc)
+      }
+    }
+  }
+  false
+}
+
+fn lookup_project_export_candidates(sym: str, want_kinds: list<str>, cur_file: str, project_exports: any, module_deps: any) -> list<any> {
+  if project_exports == none { ret [] }
+  let raw = project_exports[sym]
+  if raw == none { ret [] }
+  let ci = ct_is_win_path(cur_file)
+  let cur_cmp = ct_path_cmp(cur_file, ci)
+  let mut seen_files: map<str, bool> = {}
+  let mut out: list<any> = []
+  for item in raw {
+    let cf = str(item["file"] ?? "")
+    let ck = str(item["kind"] ?? "")
+    if cf == "" { continue }
+    let cf_cmp = ct_path_cmp(cf, ci)
+    if cf_cmp == cur_cmp { continue }
+    if seen_files[cf_cmp] ?? false { continue }
+    if want_kinds.len > 0 {
+      let mut kind_ok = false
+      for wk in want_kinds {
+        if wk == ck {
+          kind_ok = true
+          break
+        }
+      }
+      if !kind_ok { continue }
+    }
+    if (module_deps != none) && ct_can_reach_mod(cf, cur_file, module_deps, ci) {
+      continue
+    }
+    seen_files[cf_cmp] = true
+    let rel_spec = ct_compute_rel_import(cur_file, cf)
+    out.push({ file: ct_norm_path(cf), kind: ck, rel_spec: rel_spec })
+  }
+  out |> sort_by(by: c => str(c.rel_spec))
+}
+
+fn format_auto_import_hint(sym: str, cands: list<any>) -> str? {
+  if cands.len == 1 {
+    let rel = str(cands[0].rel_spec)
+    ret f"add: use \"{rel}\" {{ {sym} }} (or run 'dado fix')"
+  }
+  if cands.len > 1 {
+    let mut rels: list<str> = []
+    for c in cands {
+      rels.push(str(c.rel_spec))
+    }
+    let joined = txt.join(items: rels, sep: ", ")
+    ret f"ambiguous export '{sym}' found in: {joined} — add explicit use"
+  }
+  none
+}
+
+fn check_ast_type_known_ext(t: any, mod_types: any, type_params_map: any, bound_tparams: any, file: str, sp: Span, project_exports: any, module_deps: any, fix_mode: bool) -> any {
   let mut diags: list<Diag> = []
+  let mut auto_imports: list<any> = []
   if (((((t == none) || (t == "Float")) || (t == "Bool")) || (t == "Bytes")) || (t == "Path")) || (t == "Any") {
-    ret diags
+    ret { diags: diags, auto_imports: auto_imports }
   }
   let ks = keys(t)
   if ks.len == 0 {
-    ret diags
+    ret { diags: diags, auto_imports: auto_imports }
   }
   let tag = ks[0]
   let v = t[tag]
   if tag == "Named" {
     let nm = str(v)
     if (bound_tparams != none) && (bound_tparams[nm] ?? false) {
-      ret diags
+      ret { diags: diags, auto_imports: auto_imports }
     }
     let ck = mod_types[nm]
     if ck == none {
-      let sug = best_suggestion(nm, keys(mod_types))
-      let msg = if sug != none {
-        f"unknown type '{nm}'; did you mean '{sug ?? ""}'?"
+      let pcands = lookup_project_export_candidates(nm, ["type"], file, project_exports, module_deps)
+      if pcands.len > 0 {
+        let ahint = format_auto_import_hint(nm, pcands)
+        if fix_mode && (pcands.len == 1) {
+          auto_imports.push({ sym: nm, target_file: str(pcands[0].file), rel_spec: str(pcands[0].rel_spec), line: sp.line })
+        }
+        diags.push(mk_span_diag_hint("TYP001", file, sp, f"unknown type '{nm}'", ahint))
       } else {
-        f"unknown type '{nm}'"
+        let sug = best_suggestion(nm, keys(mod_types))
+        let msg = if sug != none {
+          f"unknown type '{nm}'; did you mean '{sug ?? ""}'?"
+        } else {
+          f"unknown type '{nm}'"
+        }
+        let hint: str? = if sug != none { f"replace '{nm}' with '{sug ?? ""}'" } else { none }
+        diags.push(mk_span_diag_hint("TYP001", file, sp, msg, hint))
       }
-      let hint: str? = if sug != none { f"replace '{nm}' with '{sug ?? ""}'" } else { none }
-      diags.push(mk_span_diag_hint("TYP001", file, sp, msg, hint))
     } else {
       if type_params_map != none {
         let tps = type_params_map[ck] ?? []
@@ -1470,7 +1667,7 @@ fn check_ast_type_known(t: any, mod_types: any, type_params_map: any, bound_tpar
         }
       }
     }
-    ret diags
+    ret { diags: diags, auto_imports: auto_imports }
   }
   if tag == "App" {
     let nm = str(v[0])
@@ -1480,14 +1677,23 @@ fn check_ast_type_known(t: any, mod_types: any, type_params_map: any, bound_tpar
     } else {
       let ck = mod_types[nm]
       if ck == none {
-        let sug = best_suggestion(nm, keys(mod_types))
-        let msg = if sug != none {
-          f"unknown type '{nm}'; did you mean '{sug ?? ""}'?"
+        let pcands = lookup_project_export_candidates(nm, ["type"], file, project_exports, module_deps)
+        if pcands.len > 0 {
+          let ahint = format_auto_import_hint(nm, pcands)
+          if fix_mode && (pcands.len == 1) {
+            auto_imports.push({ sym: nm, target_file: str(pcands[0].file), rel_spec: str(pcands[0].rel_spec), line: sp.line })
+          }
+          diags.push(mk_span_diag_hint("TYP001", file, sp, f"unknown type '{nm}'", ahint))
         } else {
-          f"unknown type '{nm}'"
+          let sug = best_suggestion(nm, keys(mod_types))
+          let msg = if sug != none {
+            f"unknown type '{nm}'; did you mean '{sug ?? ""}'?"
+          } else {
+            f"unknown type '{nm}'"
+          }
+          let hint: str? = if sug != none { f"replace '{nm}' with '{sug ?? ""}'" } else { none }
+          diags.push(mk_span_diag_hint("TYP001", file, sp, msg, hint))
         }
-        let hint: str? = if sug != none { f"replace '{nm}' with '{sug ?? ""}'" } else { none }
-        diags.push(mk_span_diag_hint("TYP001", file, sp, msg, hint))
       } else {
         if type_params_map != none {
           let tps = type_params_map[ck] ?? []
@@ -1502,41 +1708,45 @@ fn check_ast_type_known(t: any, mod_types: any, type_params_map: any, bound_tpar
       }
     }
     for a in args {
-      for d in check_ast_type_known(a, mod_types, type_params_map, bound_tparams, file, sp) {
-        diags.push(d)
-      }
+      let sub = check_ast_type_known_ext(a, mod_types, type_params_map, bound_tparams, file, sp, project_exports, module_deps, fix_mode)
+      for d in sub.diags { diags.push(d) }
+      for ai in sub.auto_imports { auto_imports.push(ai) }
     }
-    ret diags
+    ret { diags: diags, auto_imports: auto_imports }
   }
   if ((tag == "List") || (tag == "Optional")) || (tag == "Fallible") {
-    ret check_ast_type_known(v, mod_types, type_params_map, bound_tparams, file, sp)
+    ret check_ast_type_known_ext(v, mod_types, type_params_map, bound_tparams, file, sp, project_exports, module_deps, fix_mode)
   }
   if tag == "Map" {
-    for d in check_ast_type_known(v[0], mod_types, type_params_map, bound_tparams, file, sp) {
-      diags.push(d)
-    }
-    for d in check_ast_type_known(v[1], mod_types, type_params_map, bound_tparams, file, sp) {
-      diags.push(d)
-    }
-    ret diags
+    let sub0 = check_ast_type_known_ext(v[0], mod_types, type_params_map, bound_tparams, file, sp, project_exports, module_deps, fix_mode)
+    for d in sub0.diags { diags.push(d) }
+    for ai in sub0.auto_imports { auto_imports.push(ai) }
+    let sub1 = check_ast_type_known_ext(v[1], mod_types, type_params_map, bound_tparams, file, sp, project_exports, module_deps, fix_mode)
+    for d in sub1.diags { diags.push(d) }
+    for ai in sub1.auto_imports { auto_imports.push(ai) }
+    ret { diags: diags, auto_imports: auto_imports }
   }
   if tag == "Record" {
     for pair in v {
-      for d in check_ast_type_known(pair[1], mod_types, type_params_map, bound_tparams, file, sp) {
-        diags.push(d)
-      }
+      let sub = check_ast_type_known_ext(pair[1], mod_types, type_params_map, bound_tparams, file, sp, project_exports, module_deps, fix_mode)
+      for d in sub.diags { diags.push(d) }
+      for ai in sub.auto_imports { auto_imports.push(ai) }
     }
   }
   if tag == "TaggedEnum" {
     for vr in v {
       if vr.payload != none {
-        for d in check_ast_type_known(vr.payload, mod_types, type_params_map, bound_tparams, file, sp) {
-          diags.push(d)
-        }
+        let sub = check_ast_type_known_ext(vr.payload, mod_types, type_params_map, bound_tparams, file, sp, project_exports, module_deps, fix_mode)
+        for d in sub.diags { diags.push(d) }
+        for ai in sub.auto_imports { auto_imports.push(ai) }
       }
     }
   }
-  diags
+  { diags: diags, auto_imports: auto_imports }
+}
+
+fn check_ast_type_known(t: any, mod_types: any, type_params_map: any, bound_tparams: any, file: str, sp: Span) -> list<Diag> {
+  check_ast_type_known_ext(t, mod_types, type_params_map, bound_tparams, file, sp, none, none, false).diags
 }
 
 fn empty_side() -> Side {
@@ -1569,7 +1779,13 @@ fn add_span_diag_hint(side0: Side, code: str, file: str, sp: Span, msg: str, hin
 
 fn add_repair(side0: Side, kind: str, file: str, line: int, from: str, to: str) -> Side {
   let mut s = side0
-  s.repairs.push({ kind: kind, file: file, line: line, from: from, to: to })
+  s.repairs.push({ kind: kind, file: file, line: line, from: from, to: to, reason: none })
+  s
+}
+
+fn add_repair_reason(side0: Side, kind: str, file: str, line: int, from: str, to: str, reason: str?) -> Side {
+  let mut s = side0
+  s.repairs.push({ kind: kind, file: file, line: line, from: from, to: to, reason: reason })
   s
 }
 

@@ -1,0 +1,6 @@
+[project]
+name = "mcp"
+entry = "mod.dado"
+
+[extern]
+c_sources = ["mcp_stdio.c"]

@@ -7,7 +7,7 @@
       2. Rebuilds target/dado.exe from selfhost/cli/main.dado (scripts/bootstrap.ps1 -FromSource).
       3. Unless -SkipSeed: runs `dado bootstrap selfhost/cli/main.dado -o selfhost/bootstrap.c.gz`,
          verifies `fixed_point: true`, and runs cold-start `scripts/bootstrap.ps1` from the new seed.
-      4. Unless -SkipTools: rebuilds target/gate.exe, target/fuzz.exe, target/lens.exe, and target/bench.exe
+      4. Unless -SkipTools: rebuilds target/gate.exe, target/fuzz.exe, target/lens.exe, target/bench.exe, and target/mcp.exe
          using the freshly built target/dado.exe.
       5. If -RunTests: runs `target/dado.exe run tests/mod.dado -- --dado_bin target/dado.exe`
          (from repo root) and verifies all suites pass.
@@ -165,16 +165,17 @@ try {
     }
 
     # -------------------------------------------------------------------------
-    # Stage 4: Rebuild native companion tools (gate, fuzz, lens, bench)
+    # Stage 4: Rebuild native companion tools (gate, fuzz, lens, bench, mcp)
     # -------------------------------------------------------------------------
     if (-not $SkipTools) {
         $swTools = [System.Diagnostics.Stopwatch]::StartNew()
-        Write-Host "[Stage 4] Rebuilding native tools (gate, fuzz, lens, bench)..."
+        Write-Host "[Stage 4] Rebuilding native tools (gate, fuzz, lens, bench, mcp)..."
         $Tools = @(
             @{ Name = "gate";  Entry = "packages/gate/mod.dado";  Out = "target/gate.exe" },
             @{ Name = "fuzz";  Entry = "packages/fuzz/mod.dado";  Out = "target/fuzz.exe" },
             @{ Name = "lens";  Entry = "packages/lens/mod.dado";  Out = "target/lens.exe" },
-            @{ Name = "bench"; Entry = "packages/bench/mod.dado"; Out = "target/bench.exe" }
+            @{ Name = "bench"; Entry = "packages/bench/mod.dado"; Out = "target/bench.exe" },
+            @{ Name = "mcp";   Entry = "packages/mcp/mod.dado";   Out = "target/mcp.exe" }
         )
         foreach ($tool in $Tools) {
             $swOne = [System.Diagnostics.Stopwatch]::StartNew()
@@ -197,7 +198,7 @@ try {
             Write-Host ("  -> {0,-6} OK ({1} ms; {2})" -f $tool.Name, $swOne.ElapsedMilliseconds, $detail)
         }
         $swTools.Stop()
-        Write-Host ("  -> All 4 tools rebuilt ({0} ms total)" -f $swTools.ElapsedMilliseconds)
+        Write-Host ("  -> All $($Tools.Count) tools rebuilt ({0} ms total)" -f $swTools.ElapsedMilliseconds)
     } else {
         Write-Host "[Stage 4] Skipped (-SkipTools)."
     }

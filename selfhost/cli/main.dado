@@ -19,6 +19,7 @@ use "./cli_build.dado" {
   cmd_list_wire, cmd_init_wire, cmd_add_wire, cmd_remove_wire,
   cmd_build_wire, cmd_bootstrap_wire
 }
+use "./cli_fiveview.dado" { cmd_explain_wire, cmd_patch_wire }
 
 // ============================================================================
 // Top-Level Entrypoint `wire dado_cli` (MUST BE FIRST WIRE IN MODULE!)
@@ -106,6 +107,7 @@ wire dado_cli {
       frontend: "selfhost",
       caps: caps,
       repairs: compact_repairs(ld.repairs),
+      receipts: ld.repairs,
       diagnostics: diags
     })
   }
@@ -156,6 +158,7 @@ wire dado_cli {
           changed: pr.result.changed,
           files: pr.result.files,
           repairs: compact_repairs(ld.repairs),
+          receipts: ld.repairs,
           diffs: pr.result.diffs
         })
       }
@@ -164,7 +167,8 @@ wire dado_cli {
         dry_run: true,
         changed: pr.result.changed,
         files: pr.result.files,
-        repairs: compact_repairs(ld.repairs)
+        repairs: compact_repairs(ld.repairs),
+        receipts: ld.repairs
       })
     }
     let wr = cell_edit_cmd(op: "apply_fix", payload: {
@@ -179,7 +183,8 @@ wire dado_cli {
       frontend: "selfhost",
       fixed_files: wr.result.fixed_files,
       skipped_package_files: wr.result.skipped_package_files,
-      repairs: compact_repairs(ld.repairs)
+      repairs: compact_repairs(ld.repairs),
+      receipts: ld.repairs
     })
   }
 
@@ -387,6 +392,12 @@ wire dado_cli {
   }
 
   // --------------------------------------------------------------------------
+  // Five-View Protocol Commands (`cli_fiveview.dado`)
+  // --------------------------------------------------------------------------
+  if cmd == "explain" { ret cmd_explain_wire(rest: rest, cwd: cwd, is_win: is_win)? }
+  if cmd == "patch" { ret cmd_patch_wire(rest: rest, cwd: cwd, is_win: is_win)? }
+
+  // --------------------------------------------------------------------------
   // Execution, AST, Trace & Test Commands (`cli_exec.dado`)
   // --------------------------------------------------------------------------
   if cmd == "ast" { ret cmd_ast_wire(rest: rest, cwd: cwd, is_win: is_win)? }
@@ -408,7 +419,7 @@ wire dado_cli {
     msg: f"unknown subcommand '{cmd}'",
     commands: [
       "run", "ast", "run-ast", "build", "bootstrap", "check", "fix", "init", "add", "remove", "list",
-      "map", "def", "refs", "inspect", "trace", "refactor", "test", "doc"
+      "map", "def", "refs", "inspect", "explain", "patch", "trace", "refactor", "test", "doc"
     ]
   })
 }

@@ -9,7 +9,7 @@ use "./manifest.dado" {
   path_starts_with, build_interp_sidecars_map, clean_fault_obj
 }
 use "./cli_common.dado" {
-  json_line, ival_to_host_json_val, mk_profile_report, bind_scanned_tool_args
+  json_line, ival_to_host_json_val, mk_profile_report, bind_scanned_tool_args, build_runtime_blame
 }
 use "../cells/interp_val.dado" {
   IVal, iv_none, iv_bool, iv_int, iv_str, iv_path, iv_bytes,
@@ -56,7 +56,8 @@ cell cell_interp_cmd {
     exec_ms: int,
     stderr: str,
     captured_ast_json: str,
-    profile_data: any
+    profile_data: any,
+    blame: any
   }
   run {
     let is_win = env.os() == "windows"
@@ -74,7 +75,7 @@ cell cell_interp_cmd {
             ret {
               ok: false, exit_code: 2, code: "IN_ARG", err: f"failed to read stdin: {e.detail}",
               out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
             }
           }
         }
@@ -86,7 +87,7 @@ cell cell_interp_cmd {
             ret {
               ok: false, exit_code: 2, code: "IN_ARG", err: f"failed to read '@{fp}': {e.detail}",
               out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
             }
           }
         }
@@ -103,7 +104,7 @@ cell cell_interp_cmd {
           ret {
             ok: false, exit_code: 2, code: "MOCK_ERR", err: str(e.detail ?? "cannot read mock file"),
             out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
           }
         }
       }
@@ -112,7 +113,7 @@ cell cell_interp_cmd {
         ret {
           ok: false, exit_code: 2, code: "MOCK_ERR", err: mir.msg,
           out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
         }
       }
       let msr = mock_store_from_ival(mir.val)
@@ -120,7 +121,7 @@ cell cell_interp_cmd {
         ret {
           ok: false, exit_code: 2, code: "MOCK_ERR", err: msr.msg,
           out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
         }
       }
       mock_store = msr.val
@@ -140,7 +141,7 @@ cell cell_interp_cmd {
               ret {
                 ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
                 out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
               }
             }
           }
@@ -152,7 +153,7 @@ cell cell_interp_cmd {
               ret {
                 ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '{fp}': {e.detail}",
                 out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
               }
             }
           }
@@ -165,7 +166,7 @@ cell cell_interp_cmd {
                 ret {
                   ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '{ca}': {e.detail}",
                   out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
                 }
               }
             }
@@ -177,7 +178,7 @@ cell cell_interp_cmd {
             ok: false, exit_code: 2, code: "TEST_JSON",
             err: if !cir.ok { cir.msg } else { "--cases must be a JSON array of test case objects" },
             out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
           }
         }
         let items: list<IVal> = cir.val.v
@@ -187,7 +188,7 @@ cell cell_interp_cmd {
             ret {
               ok: false, exit_code: 2, code: "TEST_JSON", err: f"case #{idx} must be a JSON object",
               out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
             }
           }
           let im: map<str, IVal> = it.v
@@ -206,7 +207,7 @@ cell cell_interp_cmd {
               ret {
                 ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
                 out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
               }
             }
           }
@@ -218,7 +219,7 @@ cell cell_interp_cmd {
               ret {
                 ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '@{fp}': {e.detail}",
                 out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
               }
             }
           }
@@ -228,7 +229,7 @@ cell cell_interp_cmd {
           ret {
             ok: false, exit_code: 2, code: "TEST_JSON", err: air.msg,
             out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
           }
         }
         let mut exp_iv: any = none
@@ -242,7 +243,7 @@ cell cell_interp_cmd {
                 ret {
                   ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
                   out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
                 }
               }
             }
@@ -254,7 +255,7 @@ cell cell_interp_cmd {
                 ret {
                   ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '@{fp}': {e.detail}",
                   out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
                 }
               }
             }
@@ -264,7 +265,7 @@ cell cell_interp_cmd {
             ret {
               ok: false, exit_code: 2, code: "TEST_JSON", err: f"invalid --expect JSON: {eir.msg}",
               out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
             }
           }
           exp_iv = eir.val
@@ -287,6 +288,7 @@ cell cell_interp_cmd {
       } else { 20000000 }
       let cfg = { ...(vm_default_config()), max_steps: eff_max_steps_fn, mock_mode: true, sidecars: sidecars_map, profile: want_profile }
       let mut last_pdata: any = none
+      let mut first_blame: any = none
 
       for cs in cases {
         let aiv: IVal = cs.args
@@ -331,8 +333,11 @@ cell cell_interp_cmd {
           }
         } else {
           failed = failed + 1
+          let raw_flt = if step_r.kind == "Fault" { step_r.fault } else { { ok: false, code: "ISO003", msg: "pure fn attempted host I/O", line: 0 } }
           let flt = if step_r.kind == "Fault" { clean_fault_obj(step_r.fault) } else { { ok: false, code: "ISO003", msg: "pure fn attempted host I/O" } }
-          reports.push({ name: cs.name, ok: false, fault: flt })
+          let fn_blame = build_runtime_blame(prog, step_r.state, raw_flt, {}, target_name, "fn", cs.args)
+          if first_blame == none { first_blame = fn_blame }
+          reports.push({ name: cs.name, ok: false, fault: flt, blame: fn_blame })
         }
       }
       let exec_ms = time.unix_ms() - t0
@@ -346,11 +351,12 @@ cell cell_interp_cmd {
         cases: reports
       }
       if !batch_mode && has_single_out { resp["out"] = single_out }
+      if first_blame != none { resp["blame"] = first_blame }
       let serr = if want_profile { json_line({ profile: mk_profile_report(0, exec_ms, total_steps, last_pdata) }) } else { "" }
       ret {
         ok: all_ok, exit_code: if all_ok { 0 } else { 1 }, code: "", err: "",
         out_val: resp, is_err: single_is_err, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-        trace_events: [], trace_truncated: 0, steps: total_steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: "", profile_data: last_pdata
+        trace_events: [], trace_truncated: 0, steps: total_steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: "", profile_data: last_pdata, blame: first_blame
       }
     }
 
@@ -363,7 +369,7 @@ cell cell_interp_cmd {
         ret {
           ok: false, exit_code: 2, code: "IN_ARG", err: br.err,
           out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
         }
       }
       unit_inputs = br.inputs
@@ -376,7 +382,7 @@ cell cell_interp_cmd {
             ret {
               ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
               out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
             }
           }
         }
@@ -388,7 +394,7 @@ cell cell_interp_cmd {
             ret {
               ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '@{fp}': {e.detail}",
               out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
             }
           }
         }
@@ -398,7 +404,7 @@ cell cell_interp_cmd {
         ret {
           ok: false, exit_code: 2, code: "TEST_JSON", err: ir.msg,
           out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
-          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none, blame: none
         }
       }
       if ir.val.t == "rec" {
@@ -771,12 +777,14 @@ cell cell_interp_cmd {
     if step_res.kind == "Fault" {
       let fcode = str(step_res.fault["code"] ?? "VM001")
       let fmsg = str(step_res.fault["msg"] ?? "")
+      let blame_obj = build_runtime_blame(prog, step_res.state, step_res.fault, unit_inputs, target_name, str(prog["default_kind"] ?? "cell"), none)
       ret {
         ok: false, exit_code: 1, code: fcode, err: fmsg,
         out_val: none, is_err: false, out_summary: none, fault: step_res.fault,
         ops_counts: merged_ops, captured_ops: rep.captured_ops,
         trace_events: rep.trace_events, trace_truncated: rep.trace_truncated,
-        steps: rep.steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: captured_ast, profile_data: rep.profile_data
+        steps: rep.steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: captured_ast, profile_data: rep.profile_data,
+        blame: blame_obj
       }
     }
 
@@ -787,7 +795,8 @@ cell cell_interp_cmd {
       out_val: out_hv, is_err: (step_res.value.t == "err"), out_summary: out_sum, fault: none,
       ops_counts: merged_ops, captured_ops: rep.captured_ops,
       trace_events: rep.trace_events, trace_truncated: rep.trace_truncated,
-      steps: rep.steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: captured_ast, profile_data: rep.profile_data
+      steps: rep.steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: captured_ast, profile_data: rep.profile_data,
+      blame: none
     }
   }
 }
