@@ -16,6 +16,7 @@ use "./index.dado" {
   resolves_to_tagged_enum,
   build_program_index
 }
+use "./codegen_types.dado" { count_wire_auto_par_batches }
 
 type IdeAction = enum(
   | Map
@@ -1047,7 +1048,7 @@ fn lookup_std_op_spec(pack: str, op: str) -> any {
   none
 }
 
-fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any) -> any {
+fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modules: any, module_deps: any) -> any {
   // 1. Capability pack op (built-in or sidecar extra_packs)
   let dot_idx = txt.index_of(text: symbol, sub: ".")
   if dot_idx >= 0 {
@@ -1134,12 +1135,14 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any) -> any {
     for f in w.outputs {
       outputs.push({ name: str(f.name), "type": display_compact_ty(f.ty) })
     }
+    let auto_par_batches = count_wire_auto_par_batches(w, str(item.file), entry, modules, module_deps)
     ret {
       ok: true,
       kind: "wire",
       name: str(w.name),
       file: str(item.file),
       line: get_line(w),
+      auto_par_batches: auto_par_batches,
       "in": inputs,
       "out": outputs
     }
@@ -1239,7 +1242,7 @@ cell query_code {
       IdeAction.Map => ide_extract_map(idx),
       IdeAction.Def(sym) => ide_find_defs(idx, sym),
       IdeAction.Refs(sym) => ide_find_refs(idx, sym),
-      IdeAction.Inspect(sym) => ide_inspect_symbol(idx, sym, extra_packs),
+      IdeAction.Inspect(sym) => ide_inspect_symbol(idx, sym, extra_packs, entry, modules, module_deps),
       IdeAction.Unknown(bad) => {
         ok: false,
         code: "IDE_ACTION",

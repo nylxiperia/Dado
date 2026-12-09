@@ -231,6 +231,22 @@ static DadoVal dado_path_normalize(DadoVal p) {
     return res;
 }
 
+/* Thread-safe errno formatting across Windows (strerror_s) and POSIX (strerror_r) */
+static const char* dado_strerror_safe(int err, char* buf, size_t n) {
+    if (!buf || n == 0u) return "unknown error";
+    buf[0] = '\0';
+#ifdef _WIN32
+    if (strerror_s(buf, n, err) == 0 && buf[0] != '\0') return buf;
+#elif defined(__GLIBC__) && defined(_GNU_SOURCE)
+    const char* s = strerror_r(err, buf, n);
+    if (s && s[0] != '\0') return s;
+#else
+    if (strerror_r(err, buf, n) == 0 && buf[0] != '\0') return buf;
+#endif
+    snprintf(buf, n, "errno %d", err);
+    return buf;
+}
+
 /* fs pack (9 canonical ops) */
 static bool dado_fs_read_cstr_raw(const char* path, DadoBuf* out, char* err_buf, size_t err_sz) {
 #ifdef _WIN32
@@ -241,7 +257,9 @@ static bool dado_fs_read_cstr_raw(const char* path, DadoBuf* out, char* err_buf,
     FILE* f = fopen(path, "rb");
 #endif
     if (!f) {
-        if (err_buf) snprintf(err_buf, err_sz, "%s: %s", path, strerror(errno));
+        int err = errno;
+        char sbuf[128];
+        if (err_buf) snprintf(err_buf, err_sz, "%s: %s", path, dado_strerror_safe(err, sbuf, sizeof(sbuf)));
         return false;
     }
     char chunk[8192];
@@ -399,8 +417,10 @@ static DadoVal dado_fs_write_impl(DadoVal path, DadoVal text, bool append) {
     FILE* f = fopen(pstr, append ? "ab" : "wb");
 #endif
     if (!f) {
+        int err = errno;
+        char sbuf[128];
         char ebuf[256];
-        snprintf(ebuf, sizeof(ebuf), "%s: %s", pstr, strerror(errno));
+        snprintf(ebuf, sizeof(ebuf), "%s: %s", pstr, dado_strerror_safe(err, sbuf, sizeof(sbuf)));
         dado_release(path); dado_release(text);
         return dado_val_err_msg(append ? "fs_append_err" : "fs_write_err", ebuf);
     }
@@ -436,8 +456,10 @@ static DadoVal dado_fs_read_bytes(DadoVal path) {
     FILE* f = fopen(pstr, "rb");
 #endif
     if (!f) {
+        int err = errno;
+        char sbuf[128];
         char ebuf[256];
-        snprintf(ebuf, sizeof(ebuf), "%s: %s", pstr, strerror(errno));
+        snprintf(ebuf, sizeof(ebuf), "%s: %s", pstr, dado_strerror_safe(err, sbuf, sizeof(sbuf)));
         dado_release(path);
         return dado_val_err_msg("fs_read_err", ebuf);
     }
@@ -505,8 +527,10 @@ static DadoVal dado_fs_write_bytes(DadoVal path, DadoVal data) {
     FILE* f = fopen(pstr, "wb");
 #endif
     if (!f) {
+        int err = errno;
+        char sbuf[128];
         char ebuf[256];
-        snprintf(ebuf, sizeof(ebuf), "%s: %s", pstr, strerror(errno));
+        snprintf(ebuf, sizeof(ebuf), "%s: %s", pstr, dado_strerror_safe(err, sbuf, sizeof(sbuf)));
         dado_release(path); dado_release(data);
         return dado_val_err_msg("fs_write_err", ebuf);
     }

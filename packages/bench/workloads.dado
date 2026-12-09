@@ -602,8 +602,107 @@ fn src_effects_fiber() -> str {
   ])
 }
 
+fn src_par_multi_core() -> str {
+  join_lines([
+    "type SharedTable = { salt: int, tag: str, weights: list<int> }",
+    "",
+    "fn build_shared_table(n: int, seed: int) -> SharedTable {",
+    "  let mut ws: list<int> = []",
+    "  let mut i = 0",
+    "  while i < n {",
+    "    ws.push((((i * 1103515245) + 12345 + seed) ^ (i * 2654435761)) & 0x7FFFFFFF)",
+    "    i = i + 1",
+    "  }",
+    "  { salt: (seed ^ 0x5A5A5A5A) & 0x7FFFFFFF, tag: \"dado_shared_ro_table_v017\", weights: ws }",
+    "}",
+    "",
+    "fn par_kernel(item: int, tbl: SharedTable, rounds: int) -> int {",
+    "  let ws = tbl.weights",
+    "  let mask = ws.len - 1",
+    "  let mut a = ((item * 2654435761) ^ tbl.salt ^ tbl.tag.len) & 0x7FFFFFFF",
+    "  let mut b = ((a * 1664525) + 1013904223) & 0x7FFFFFFF",
+    "  let mut c = (a ^ 0x13579BDF) & 0x7FFFFFFF",
+    "  let mut d = (b ^ 0x2468ACE1) & 0x7FFFFFFF",
+    "  let mut i = 0",
+    "  while i < rounds {",
+    "    let w0 = ws[(a + i) & mask]",
+    "    let w1 = ws[(b + i) & mask]",
+    "    a = (((a * 1103515245) + 12345) ^ w0) & 0x7FFFFFFF",
+    "    b = (((b * 1664525) + 1013904223) ^ w1) & 0x7FFFFFFF",
+    "    c = ((c + a) ^ (b >> 4) ^ w0) & 0x7FFFFFFF",
+    "    d = ((d + b) ^ (c >> 5) ^ w1) & 0x7FFFFFFF",
+    "    a = ((a ^ (c >> 3)) + (d & 4095)) & 0x7FFFFFFF",
+    "    b = ((b ^ (d >> 6)) + (a & 4095)) & 0x7FFFFFFF",
+    "    c = ((c * 69069) + b) & 0x7FFFFFFF",
+    "    d = ((d * 22695477) + a) & 0x7FFFFFFF",
+    "    a = ((a + c) ^ (b >> 7)) & 0x7FFFFFFF",
+    "    b = ((b + d) ^ (c >> 5)) & 0x7FFFFFFF",
+    "    c = ((c ^ (a >> 4)) + (d & 8191)) & 0x7FFFFFFF",
+    "    d = ((d ^ (b >> 3)) + (c & 8191)) & 0x7FFFFFFF",
+    "    i = i + 1",
+    "  }",
+    "  (a ^ b ^ c ^ d) & 0x7FFFFFFF",
+    "}",
+    "",
+    "cell clock_ms {",
+    "  cap time",
+    "  in  { dep: int }",
+    "  out { ms: int }",
+    "  run {",
+    "    let _ = dep",
+    "    { ms: time.unix_ms() }",
+    "  }",
+    "}",
+    "",
+    "cell stage_par_map {",
+    "  in  { seed: int, items_n: int, rounds: int }",
+    "  out { chk: int, shared: SharedTable }",
+    "  run {",
+    "    let shared = build_shared_table(n: 2048, seed: seed)",
+    "    let mut xs: list<int> = []",
+    "    let mut i = 0",
+    "    while i < items_n {",
+    "      xs.push(i + 1)",
+    "      i = i + 1",
+    "    }",
+    "    let ys = xs |> par_map(x => par_kernel(item: x, tbl: shared, rounds: rounds))",
+    "    let mut acc = 0",
+    "    for y in ys {",
+    "      acc = ((acc * 31) ^ y) & 0x7FFFFFFF",
+    "    }",
+    "    { chk: acc, shared: shared }",
+    "  }",
+    "}",
+    "",
+    "cell dag_worker {",
+    "  in  { lane: int, seed: int, shared: SharedTable, rounds: int }",
+    "  out { chk: int }",
+    "  run {",
+    "    let v = par_kernel(item: (seed ^ (lane * 7919)) & 0x7FFFFFFF, tbl: shared, rounds: rounds)",
+    "    { chk: v }",
+    "  }",
+    "}",
+    "",
+    "wire bench_run {",
+    "  out { ok: bool, checksum: int, elapsed_ms: int }",
+    "  run {",
+    "    let t0 = clock_ms(dep: 0)?",
+    "    let base_seed = (t0.ms & 0) + 42",
+    "    let pm = stage_par_map(seed: base_seed, items_n: 64, rounds: 24000)?",
+    "    let d0 = dag_worker(lane: 1, seed: pm.chk, shared: pm.shared, rounds: 150000)?",
+    "    let d1 = dag_worker(lane: 2, seed: pm.chk, shared: pm.shared, rounds: 150000)?",
+    "    let d2 = dag_worker(lane: 3, seed: pm.chk, shared: pm.shared, rounds: 150000)?",
+    "    let d3 = dag_worker(lane: 4, seed: pm.chk, shared: pm.shared, rounds: 150000)?",
+    "    let chk = (pm.chk ^ d0.chk ^ d1.chk ^ d2.chk ^ d3.chk) & 0x7FFFFFFF",
+    "    let t1 = clock_ms(dep: chk)?",
+    "    { ok: true, checksum: chk, elapsed_ms: t1.ms - t0.ms }",
+    "  }",
+    "}"
+  ])
+}
+
 fn all_workload_names() -> list<str> {
-  ["arith_fib", "bytes_bitwise", "generics_poly", "record_field", "list_map_cow", "string_scan", "extern_handle", "effects_fiber"]
+  ["arith_fib", "bytes_bitwise", "generics_poly", "record_field", "list_map_cow", "string_scan", "extern_handle", "effects_fiber", "par_multi_core"]
 }
 
 fn get_workload(name: str) -> BenchSpec? {
@@ -630,6 +729,9 @@ fn get_workload(name: str) -> BenchSpec? {
   }
   if name == "effects_fiber" {
     ret { name: "effects_fiber", category: "effects", description: "nested algebraic effect handle/resume + cooperative queue scheduling", supports_vm: true, dado_src: src_effects_fiber(), c_src: "", toml_src: "" }
+  }
+  if name == "par_multi_core" {
+    ret { name: "par_multi_core", category: "concurrency", description: "par_map multi-core CPU + mark_shared RO table + wire auto-DAG 4-way parallel", supports_vm: true, dado_src: src_par_multi_core(), c_src: "", toml_src: "" }
   }
   none
 }

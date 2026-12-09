@@ -421,7 +421,7 @@ fn emit_boxed_fn(finfo: any, idx: any, ufns: map<str, any>, gen_specs: map<str, 
   { fwd: f"{sig};\n", def: def, cl_fwds: st.cl_fwds, closures: st.closures, next_cl: st.next_cl, str_pool_map: st.str_pool_map, str_pool_list: st.str_pool_list }
 }
 
-fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, ufns: map<str, any>, gen_specs: map<str, any>, next_cl: int, pool_map: map<str, int>, pool_list: list<str>) -> any {
+fn emit_unit_fn(uinfo: any, body_blk: any, is_wire: bool, idx: any, ufns: map<str, any>, gen_specs: map<str, any>, next_cl: int, pool_map: map<str, int>, pool_list: list<str>) -> any {
   let cur_mod = str(uinfo.mod)
   let mut st = mk_fn_state(next_cl, pool_map, pool_list)
   let mut vars: map<str, str> = {}
@@ -472,7 +472,7 @@ fn emit_unit_fn(uinfo: any, body_blk: any, idx: any, ufns: map<str, any>, gen_sp
       scalar_vars[nm] = str(pt)
     }
   }
-  let ctx = { cur_mod: cur_mod, idx: idx, vars: vars, scalar_vars: scalar_vars, bound_tparams: {}, ufns: ufns, gen_specs: gen_specs, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false }
+  let ctx = { cur_mod: cur_mod, idx: idx, vars: vars, scalar_vars: scalar_vars, bound_tparams: {}, ufns: ufns, gen_specs: gen_specs, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false, is_wire_top: is_wire }
   let br = emit_block(body_blk, ctx, st, true)
   st = br.st
   let mut out_check_c = ""
@@ -686,7 +686,7 @@ cell emit_c_program {
       }
       for c in m.cells {
         let cinfo = sc.cells[str(c.name)]
-        let r = emit_unit_fn(cinfo, c.run, idx, ufns, gen_specs, next_cl, pool_map, pool_list)
+        let r = emit_unit_fn(cinfo, c.run, false, idx, ufns, gen_specs, next_cl, pool_map, pool_list)
         next_cl = r.next_cl
         pool_map = r.str_pool_map
         pool_list = r.str_pool_list
@@ -701,7 +701,7 @@ cell emit_c_program {
       }
       for w in m.wires {
         let winfo = sc.wires[str(w.name)]
-        let r = emit_unit_fn(winfo, w.body, idx, ufns, gen_specs, next_cl, pool_map, pool_list)
+        let r = emit_unit_fn(winfo, w.body, true, idx, ufns, gen_specs, next_cl, pool_map, pool_list)
         next_cl = r.next_cl
         pool_map = r.str_pool_map
         pool_list = r.str_pool_list

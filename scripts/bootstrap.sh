@@ -168,7 +168,7 @@ if [ "$IS_MAC" -eq 1 ]; then
         -DDADO_CLI_RAW_MAIN=1 -DDADO_ENABLE_EXTERN=1 \
         -I "$RUNTIME_DIR" \
         "$FULL_C" "$CLI_HOST_C" "$EMBEDDED_RT_C" \
-        -lm -o "$STAGE_OUT"
+        -lm -pthread -o "$STAGE_OUT"
 elif [ "$IS_WIN" -eq 1 ]; then
     CC_VER="$("$CC_BIN" --version 2>&1 || true)"
     case "$CC_VER" in
@@ -200,7 +200,7 @@ else
         -DDADO_CLI_RAW_MAIN=1 -DDADO_ENABLE_EXTERN=1 \
         -I "$RUNTIME_DIR" \
         "$FULL_C" "$CLI_HOST_C" "$EMBEDDED_RT_C" \
-        -lm -o "$STAGE_OUT"
+        -lm -pthread -o "$STAGE_OUT"
 fi
 
 if [ "$STAGE_OUT" != "$OUT_FILE" ]; then

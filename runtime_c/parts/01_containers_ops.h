@@ -20,11 +20,12 @@ static DadoList* dado_list_clone(const DadoList* src) {
 }
 
 static DadoList* dado_list_make_unique(DadoVal* slot) {
-    DadoList* l = dado_as_list(*slot);
-    if (l->rc == 1u) return l;
+    DadoVal old = *slot;
+    DadoList* l = dado_as_list(old);
+    if (dado_rc_is_unique(&l->rc)) return l;
     DadoList* cloned = dado_list_clone(l);
-    l->rc--;
     *slot = DADO_TAG_LIST | (uint64_t)(uintptr_t)cloned;
+    dado_release(old);
     return cloned;
 }
 
@@ -102,8 +103,8 @@ static DadoVal dado_bytes_set(DadoVal* slot, int64_t idx, DadoVal val) {
     if (n < 0 || n > 255) {
         return dado_hard_err("VM002", "byte value out of range 0..=255");
     }
-    if (b->rc == 1u) {
-        if (b->buf->rc == 1u) {
+    if (dado_rc_is_unique(&b->rc)) {
+        if (dado_rc_is_unique(&b->buf->rc)) {
             b->buf->data[b->offset + (size_t)idx] = (uint8_t)n;
             return DADO_VAL_NONE;
         }
@@ -140,8 +141,8 @@ static DadoVal dado_bytes_push(DadoVal* slot, DadoVal item) {
         return dado_hard_err("VM002", "byte value out of range 0..=255");
     }
     DadoBytes* b = dado_as_bytes(*slot);
-    if (b->rc == 1u) {
-        if (b->buf->rc == 1u && b->offset + b->len == b->buf->len) {
+    if (dado_rc_is_unique(&b->rc)) {
+        if (dado_rc_is_unique(&b->buf->rc) && b->offset + b->len == b->buf->len) {
             size_t need = dado_checked_add_sz(b->buf->len, 1u);
             dado_bytes_buf_grow(b->buf, need);
             b->buf->data[b->buf->len++] = (uint8_t)n;
@@ -177,8 +178,8 @@ static DadoVal dado_bytes_pop(DadoVal* slot) {
     DadoBytes* b = dado_as_bytes(*slot);
     if (b->len == 0u) return DADO_VAL_NONE;
     uint8_t byte = b->buf->data[b->offset + b->len - 1u];
-    if (b->rc == 1u) {
-        bool at_tail = (b->buf->rc == 1u && b->offset + b->len == b->buf->len);
+    if (dado_rc_is_unique(&b->rc)) {
+        bool at_tail = (dado_rc_is_unique(&b->buf->rc) && b->offset + b->len == b->buf->len);
         b->len--;
         if (at_tail) b->buf->len--;
         return dado_sint((int64_t)byte);
@@ -198,7 +199,7 @@ static DadoVal dado_bytes_concat_owned_borrow(DadoVal a, DadoVal b) {
         dado_release(a);
         return out;
     }
-    if (va->rc == 1u && va->buf->rc == 1u && va->offset + va->len == va->buf->len) {
+    if (dado_rc_is_unique(&va->rc) && dado_rc_is_unique(&va->buf->rc) && va->offset + va->len == va->buf->len) {
         bool same_buf = (va->buf == vb->buf);
         size_t b_len = vb->len;
         size_t b_off = vb->offset;
@@ -225,7 +226,7 @@ static DadoVal dado_bytes_concat(DadoVal a, DadoVal b) {
     DadoBytes* vb = dado_as_bytes(b);
     if (vb->len == 0u) { dado_release(b); return a; }
     if (va->len == 0u) { dado_release(a); return b; }
-    if (va->rc == 1u && va->buf->rc == 1u && va->offset + va->len == va->buf->len) {
+    if (dado_rc_is_unique(&va->rc) && dado_rc_is_unique(&va->buf->rc) && va->offset + va->len == va->buf->len) {
         bool same_buf = (va->buf == vb->buf);
         size_t b_len = vb->len;
         size_t b_off = vb->offset;
@@ -265,7 +266,7 @@ static inline DadoVal dado_list_push(DadoVal* slot, DadoVal item) {
     DadoVal sv = *slot;
     if (DADO_LIKELY(dado_is_list(sv) && !dado_is_hard_err(item))) {
         DadoList* l = dado_as_list(sv);
-        if (DADO_LIKELY(l->rc == 1u && l->len < l->cap)) {
+        if (DADO_LIKELY(dado_rc_is_unique(&l->rc) && l->len < l->cap)) {
             l->items[l->len++] = item;
             return DADO_VAL_NONE;
         }
@@ -313,9 +314,9 @@ static DadoVal dado_list_concat(DadoVal a, DadoVal b) {
     if (la->len == 0) { dado_release(a); return b; }
     if (la->len > UINT32_MAX - lb->len) dado_oom_abort();
     uint32_t total = la->len + lb->len;
-    if (la->rc == 1u && la != lb) {
+    if (dado_rc_is_unique(&la->rc) && la != lb) {
         dado_list_grow(la, total);
-        if (lb->rc == 1u) {
+        if (dado_rc_is_unique(&lb->rc)) {
             for (uint32_t i = 0; i < lb->len; i++) {
                 la->items[la->len++] = lb->items[i];
             }
@@ -326,7 +327,7 @@ static DadoVal dado_list_concat(DadoVal a, DadoVal b) {
             for (uint32_t i = 0; i < lb->len; i++) {
                 la->items[la->len++] = dado_retain(lb->items[i]);
             }
-            lb->rc--;
+            dado_release(b);
         }
         return a;
     }
@@ -477,11 +478,12 @@ static DadoRec* dado_rec_clone(const DadoRec* src) {
 }
 
 static DadoRec* dado_rec_make_unique(DadoVal* slot) {
-    DadoRec* r = dado_as_rec(*slot);
-    if (r->rc == 1u) return r;
+    DadoVal old = *slot;
+    DadoRec* r = dado_as_rec(old);
+    if (dado_rc_is_unique(&r->rc)) return r;
     DadoRec* cloned = dado_rec_clone(r);
-    r->rc--;
     *slot = DADO_TAG_REC | (uint64_t)(uintptr_t)cloned;
+    dado_release(old);
     return cloned;
 }
 
@@ -553,7 +555,7 @@ static inline DadoVal dado_rec_set_str_ic(DadoVal* slot, DadoStr* key, DadoVal v
     if (DADO_LIKELY(dado_is_rec(sv) && !dado_is_hard_err(val))) {
         DadoRec* r = dado_as_rec(sv);
         uint32_t h = *ic;
-        if (DADO_LIKELY(r->rc == 1u && h < r->len && r->entries[h].key == key)) {
+        if (DADO_LIKELY(dado_rc_is_unique(&r->rc) && h < r->len && r->entries[h].key == key)) {
             dado_assign(&r->entries[h].val, val);
             return DADO_VAL_NONE;
         }
@@ -633,24 +635,23 @@ static DadoVal dado_rec_spread(DadoVal* dst_slot, DadoVal src) {
         dado_release(src);
         return dado_hard_err("TYP011", "record spread '...expr' expects record");
     }
-    DadoRec* dst0 = dado_as_rec(*dst_slot);
+    DadoVal dst_old = *dst_slot;
+    DadoRec* dst0 = dado_as_rec(dst_old);
     DadoRec* sr = dado_as_rec(src);
     if (DADO_LIKELY(dst0->len == 0u)) {
-        if (sr->rc == 1u) {
-            if (dst0->rc == 1u) dado_rec_free_shell(dst0);
-            else if (dst0->rc != UINT32_MAX) dst0->rc--;
+        if (dado_rc_is_unique(&sr->rc)) {
             *dst_slot = src;
+            dado_release(dst_old);
             return DADO_VAL_NONE;
         }
         DadoRec* cloned = dado_rec_clone(sr);
-        if (sr->rc != UINT32_MAX) sr->rc--;
-        if (dst0->rc == 1u) dado_rec_free_shell(dst0);
-        else if (dst0->rc != UINT32_MAX) dst0->rc--;
         *dst_slot = DADO_TAG_REC | (uint64_t)(uintptr_t)cloned;
+        dado_release(src);
+        dado_release(dst_old);
         return DADO_VAL_NONE;
     }
     DadoRec* dst = dado_rec_make_unique(dst_slot);
-    if (sr->rc == 1u) {
+    if (dado_rc_is_unique(&sr->rc)) {
         for (uint32_t i = 0; i < sr->len; i++) {
             dado_rec_put_owned(dst, sr->entries[i].key, sr->entries[i].val);
         }
@@ -660,7 +661,7 @@ static DadoVal dado_rec_spread(DadoVal* dst_slot, DadoVal src) {
         for (uint32_t i = 0; i < sr->len; i++) {
             dado_rec_put_owned(dst, dado_str_retain(sr->entries[i].key), dado_retain(sr->entries[i].val));
         }
-        if (sr->rc != UINT32_MAX) sr->rc--;
+        dado_release(src);
     }
     return DADO_VAL_NONE;
 }
@@ -702,7 +703,7 @@ static inline DadoVal* dado_mut_field_str_ic(DadoVal* slot, const DadoStr* key, 
     if (DADO_LIKELY(dado_is_rec(sv))) {
         DadoRec* r = dado_as_rec(sv);
         uint32_t h = *ic;
-        if (DADO_LIKELY(r->rc == 1u && h < r->len && r->entries[h].key == key)) {
+        if (DADO_LIKELY(dado_rc_is_unique(&r->rc) && h < r->len && r->entries[h].key == key)) {
             *out_err = DADO_VAL_NONE;
             return &r->entries[h].val;
         }
@@ -784,14 +785,14 @@ static inline DadoVal dado_index_set(DadoVal* slot, DadoVal idx, DadoVal val) {
         int64_t i = dado_as_sint(idx);
         if (DADO_LIKELY(dado_is_list(sv) && !dado_is_hard_err(val))) {
             DadoList* l = dado_as_list(sv);
-            if (DADO_LIKELY(l->rc == 1u && i >= 0 && (uint64_t)i < (uint64_t)l->len)) {
+            if (DADO_LIKELY(dado_rc_is_unique(&l->rc) && i >= 0 && (uint64_t)i < (uint64_t)l->len)) {
                 dado_assign(&l->items[(uint32_t)i], val);
                 return DADO_VAL_NONE;
             }
         } else if (dado_is_bytes(sv) && dado_is_sint(val)) {
             DadoBytes* b = dado_as_bytes(sv);
             int64_t n = dado_as_sint(val);
-            if (DADO_LIKELY(b->rc == 1u && b->buf->rc == 1u &&
+            if (DADO_LIKELY(dado_rc_is_unique(&b->rc) && dado_rc_is_unique(&b->buf->rc) &&
                             i >= 0 && (uint64_t)i < (uint64_t)b->len &&
                             (uint64_t)n <= 255ULL)) {
                 b->buf->data[b->offset + (size_t)i] = (uint8_t)n;
@@ -1173,7 +1174,7 @@ static DadoVal dado_add_slow(DadoVal a, DadoVal b) {
         DadoStr* sb = dado_as_str(b);
         if (sa->len == 0) { dado_release(a); return dado_val_as_str_tag(b); }
         if (sb->len == 0) { dado_release(b); return dado_val_as_str_tag(a); }
-        if (sa->rc == 1u && sa->cap > 0u && sa != sb) {
+        if (dado_rc_is_unique(&sa->rc) && sa->cap > 0u && sa != sb) {
             sa = dado_str_append_inplace(sa, sb->data, sb->len, sb->is_ascii);
             dado_release(b);
             return DADO_TAG_HSTR | (uint64_t)(uintptr_t)sa;
@@ -1222,7 +1223,7 @@ static DadoVal dado_add_owned_borrow_slow(DadoVal a, DadoVal b) {
         const DadoStr* sb = dado_as_str(b);
         if (sa->len == 0) { dado_release(a); return dado_val_as_str_tag(dado_retain(b)); }
         if (sb->len == 0) { return dado_val_as_str_tag(a); }
-        if (sa->rc == 1u && sa->cap > 0u && sa != sb) {
+        if (dado_rc_is_unique(&sa->rc) && sa->cap > 0u && sa != sb) {
             sa = dado_str_append_inplace(sa, sb->data, sb->len, sb->is_ascii);
             return DADO_TAG_HSTR | (uint64_t)(uintptr_t)sa;
         }
@@ -1896,9 +1897,10 @@ static DadoVal dado_str_slice_impl(const DadoStr* s, bool has_start, int64_t sta
     }
     size_t slen = s->len;
     const unsigned char* bytes = (const unsigned char*)s->data;
+    bool cacheable = ((dado_rc_load(&s->rc) & DADO_RC_SHARED_BIT) == 0u);
     size_t pos = 0;
     int64_t ch_idx = 0;
-    if (dado_utf8_slice_cache.str == (const void*)s && s_clamped >= dado_utf8_slice_cache.ch_idx) {
+    if (cacheable && dado_utf8_slice_cache.str == (const void*)s && s_clamped >= dado_utf8_slice_cache.ch_idx) {
         pos = dado_utf8_slice_cache.byte_pos;
         ch_idx = dado_utf8_slice_cache.ch_idx;
     }
@@ -1908,16 +1910,20 @@ static DadoVal dado_str_slice_impl(const DadoStr* s, bool has_start, int64_t sta
         ch_idx++;
     }
     if (pos >= slen) {
-        dado_utf8_slice_cache.str = (const void*)s;
-        dado_utf8_slice_cache.ch_idx = ch_idx;
-        dado_utf8_slice_cache.byte_pos = pos;
+        if (cacheable) {
+            dado_utf8_slice_cache.str = (const void*)s;
+            dado_utf8_slice_cache.ch_idx = ch_idx;
+            dado_utf8_slice_cache.byte_pos = pos;
+        }
         return dado_val_str_static(dado_str_empty());
     }
     size_t start_byte = pos;
     if (!has_end) {
-        dado_utf8_slice_cache.str = (const void*)s;
-        dado_utf8_slice_cache.ch_idx = ch_idx;
-        dado_utf8_slice_cache.byte_pos = pos;
+        if (cacheable) {
+            dado_utf8_slice_cache.str = (const void*)s;
+            dado_utf8_slice_cache.ch_idx = ch_idx;
+            dado_utf8_slice_cache.byte_pos = pos;
+        }
         return dado_val_str_len(s->data + start_byte, slen - start_byte);
     }
     while (pos < slen && ch_idx < end) {
@@ -1925,9 +1931,11 @@ static DadoVal dado_str_slice_impl(const DadoStr* s, bool has_start, int64_t sta
         else (void)dado_utf8_decode_one(s->data, slen, &pos);
         ch_idx++;
     }
-    dado_utf8_slice_cache.str = (const void*)s;
-    dado_utf8_slice_cache.ch_idx = ch_idx;
-    dado_utf8_slice_cache.byte_pos = pos;
+    if (cacheable) {
+        dado_utf8_slice_cache.str = (const void*)s;
+        dado_utf8_slice_cache.ch_idx = ch_idx;
+        dado_utf8_slice_cache.byte_pos = pos;
+    }
     return dado_val_str_len(s->data + start_byte, pos - start_byte);
 }
 
@@ -2240,13 +2248,13 @@ static int dado_match_variant_str(DadoVal v, const DadoStr* tag, bool has_payloa
         DadoVar* vd = dado_as_var(v);
         if (dado_str_eq(vd->tag, tag) && (vd->has_payload != 0u) == has_payload) {
             if (has_payload) {
-                if (vd->rc == 1u) {
+                if (dado_rc_is_unique(&vd->rc)) {
                     *out_payload = vd->payload;
                     dado_str_release(vd->tag);
                     dado_pool_free(vd, sizeof(DadoVar));
                 } else {
                     *out_payload = dado_retain(vd->payload);
-                    vd->rc--;
+                    dado_release(v);
                 }
             } else {
                 *out_payload = DADO_VAL_NONE;
@@ -2286,13 +2294,13 @@ static int dado_match_variant(DadoVal v, const char* tag, bool has_payload, Dado
         DadoVar* vd = dado_as_var(v);
         if (dado_str_eq_cstr(vd->tag, tag, tlen) && (vd->has_payload != 0u) == has_payload) {
             if (has_payload) {
-                if (vd->rc == 1u) {
+                if (dado_rc_is_unique(&vd->rc)) {
                     *out_payload = vd->payload;
                     dado_str_release(vd->tag);
                     dado_pool_free(vd, sizeof(DadoVar));
                 } else {
                     *out_payload = dado_retain(vd->payload);
-                    vd->rc--;
+                    dado_release(v);
                 }
             } else {
                 *out_payload = DADO_VAL_NONE;

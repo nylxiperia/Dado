@@ -172,6 +172,7 @@ fn is_pure_builtin(name: str) -> bool {
     "int" => true,
     "float" => true,
     "map" => true,
+    "par_map" => true,
     "flat_map" => true,
     "filter_map" => true,
     "filter" => true,
@@ -1018,6 +1019,921 @@ fn collect_apps_in_q_ty(qt: any, out0: list<any>) -> list<any> {
   out
 }
 
+fn is_read_only_cap(cap_name: str) -> bool {
+  (cap_name == "fs.read") || ((cap_name == "env.read") || (cap_name == "time"))
+}
+
+fn caps_are_par_safe(caps_map: map<str, bool>) -> bool {
+  for ck in keys(caps_map) {
+    if !is_read_only_cap(ck) {
+      ret false
+    }
+  }
+  true
+}
+
+fn std_pack_op_cap(pack: str, op: str) -> str? {
+  if (((pack == "txt") || (pack == "data")) || (pack == "bytes")) || (pack == "path") {
+    ret none
+  }
+  if pack == "fs" {
+    if ((((op == "find") || (op == "read")) || (op == "exists")) || (op == "stat")) || (op == "read_bytes") {
+      ret "fs.read"
+    }
+    if op == "del" {
+      ret "fs.del"
+    }
+    ret "fs.write"
+  }
+  if pack == "env" {
+    ret "env.read"
+  }
+  if pack == "time" {
+    ret "time"
+  }
+  if pack == "exec" {
+    ret "exec"
+  }
+  "@impure"
+}
+
+fn dag_scan_caps_expr(e: any, cur_mod: str, scopes: map<str, any>, bound: map<str, bool>, acc0: any) -> any {
+  if e == none {
+    ret acc0
+  }
+  let mut acc = acc0
+  let tag = expr_tag(e)
+  if ((((tag == "None") || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || ((tag == "Str") || (tag == "Ident")) {
+    ret acc
+  }
+  if tag == "Unary" {
+    ret dag_scan_caps_expr(e.kind["Unary"].expr, cur_mod, scopes, bound, acc)
+  }
+  if tag == "Try" {
+    ret dag_scan_caps_expr(e.kind["Try"], cur_mod, scopes, bound, acc)
+  }
+  if tag == "Binary" {
+    let b = e.kind["Binary"]
+    acc = dag_scan_caps_expr(b.left, cur_mod, scopes, bound, acc)
+    ret dag_scan_caps_expr(b.right, cur_mod, scopes, bound, acc)
+  }
+  if tag == "Field" {
+    ret dag_scan_caps_expr(e.kind["Field"].target, cur_mod, scopes, bound, acc)
+  }
+  if tag == "Index" {
+    let ix = e.kind["Index"]
+    acc = dag_scan_caps_expr(ix.target, cur_mod, scopes, bound, acc)
+    ret dag_scan_caps_expr(ix.index, cur_mod, scopes, bound, acc)
+  }
+  if tag == "Slice" {
+    let sl = e.kind["Slice"]
+    acc = dag_scan_caps_expr(sl.target, cur_mod, scopes, bound, acc)
+    if sl.start != none {
+      acc = dag_scan_caps_expr(sl.start, cur_mod, scopes, bound, acc)
+    }
+    if sl.end != none {
+      acc = dag_scan_caps_expr(sl.end, cur_mod, scopes, bound, acc)
+    }
+    ret acc
+  }
+  if tag == "List" {
+    for x in e.kind["List"] {
+      acc = dag_scan_caps_expr(x, cur_mod, scopes, bound, acc)
+    }
+    ret acc
+  }
+  if tag == "FStr" {
+    for p in e.kind["FStr"] {
+      if keys(p)[0] == "Expr" {
+        acc = dag_scan_caps_expr(p["Expr"], cur_mod, scopes, bound, acc)
+      }
+    }
+    ret acc
+  }
+  if tag == "Record" {
+    for en in e.kind["Record"] {
+      let ek = keys(en)[0]
+      if ek == "Field" {
+        acc = dag_scan_caps_expr(en["Field"][1], cur_mod, scopes, bound, acc)
+      } else {
+        if ek == "Spread" {
+          acc = dag_scan_caps_expr(en["Spread"], cur_mod, scopes, bound, acc)
+        }
+      }
+    }
+    ret acc
+  }
+  if tag == "Call" {
+    let c = e.kind["Call"]
+    let sc = scopes[cur_mod]
+    let ctag = expr_tag(c.callee)
+    if ctag == "Ident" {
+      let nm = str(c.callee.kind["Ident"])
+      if !(bound[nm] ?? false) && (sc != none) {
+        if sc.cells[nm] != none {
+          let ci = sc.cells[nm]
+          let mut edges: map<str, bool> = acc.edges
+          edges[f"cell::{ci.mod}::{ci.name}"] = true
+          acc = { ...acc, edges: edges }
+        } else {
+          if sc.wires[nm] != none {
+            let wi = sc.wires[nm]
+            let mut edges: map<str, bool> = acc.edges
+            edges[f"wire::{wi.mod}::{wi.name}"] = true
+            acc = { ...acc, edges: edges }
+          } else {
+            if sc.fns[nm] != none {
+              let fi = sc.fns[nm]
+              let mut edges: map<str, bool> = acc.edges
+              edges[f"fn::{fi.mod}::{fi.name}"] = true
+              acc = { ...acc, edges: edges }
+            }
+          }
+        }
+      }
+    } else {
+      if ctag == "Field" {
+        let fv = c.callee.kind["Field"]
+        if expr_tag(fv.target) == "Ident" {
+          let pack = str(fv.target.kind["Ident"])
+          let op = str(fv.field)
+          if !(bound[pack] ?? false) && (sc != none) {
+            if sc.effects[pack] != none {
+              let mut caps: map<str, bool> = acc.caps
+              caps["@effect"] = true
+              acc = { ...acc, caps: caps }
+            } else {
+              if !(sc.tagged_enums[pack] ?? false) {
+                let req = std_pack_op_cap(pack, op)
+                if req != none {
+                  let mut caps: map<str, bool> = acc.caps
+                  caps[str(req)] = true
+                  acc = { ...acc, caps: caps }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    acc = dag_scan_caps_expr(c.callee, cur_mod, scopes, bound, acc)
+    for a in c.args {
+      acc = dag_scan_caps_expr(a.value, cur_mod, scopes, bound, acc)
+    }
+    ret acc
+  }
+  if tag == "ErrVal" {
+    let ev = e.kind["ErrVal"]
+    acc = dag_scan_caps_expr(ev.code, cur_mod, scopes, bound, acc)
+    if ev.detail != none {
+      acc = dag_scan_caps_expr(ev.detail, cur_mod, scopes, bound, acc)
+    }
+    ret acc
+  }
+  if tag == "Pop" {
+    for seg in e.kind["Pop"].path {
+      if keys(seg)[0] == "Index" {
+        acc = dag_scan_caps_expr(seg["Index"], cur_mod, scopes, bound, acc)
+      }
+    }
+    ret acc
+  }
+  if tag == "Remove" {
+    let r = e.kind["Remove"]
+    for seg in r.path {
+      if keys(seg)[0] == "Index" {
+        acc = dag_scan_caps_expr(seg["Index"], cur_mod, scopes, bound, acc)
+      }
+    }
+    ret dag_scan_caps_expr(r.key, cur_mod, scopes, bound, acc)
+  }
+  if tag == "Lambda" {
+    let l = e.kind["Lambda"]
+    let mut nb = bound
+    for p in l.params {
+      nb[str(p)] = true
+    }
+    ret dag_scan_caps_expr(l.body, cur_mod, scopes, nb, acc)
+  }
+  if tag == "If" {
+    let iv = e.kind["If"]
+    acc = dag_scan_caps_expr(iv.cond, cur_mod, scopes, bound, acc)
+    acc = dag_scan_caps_block(iv.then_block, cur_mod, scopes, bound, acc)
+    if iv.else_block != none {
+      acc = dag_scan_caps_block(iv.else_block, cur_mod, scopes, bound, acc)
+    }
+    ret acc
+  }
+  if tag == "Match" {
+    let mv = e.kind["Match"]
+    acc = dag_scan_caps_expr(mv.subject, cur_mod, scopes, bound, acc)
+    for a in mv.arms {
+      let mut nb = bound
+      if (a.pat != "None") && (a.pat != "Wild") {
+        let pk = keys(a.pat)[0]
+        if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
+          let bn = str(a.pat[pk])
+          if (bn != "") && (bn != "_") {
+            nb[bn] = true
+          }
+        } else {
+          if pk == "Variant" {
+            let vb = a.pat["Variant"].bind
+            if (vb != none) && (vb != "_") {
+              nb[str(vb)] = true
+            }
+          }
+        }
+      }
+      acc = dag_scan_caps_expr(a.body, cur_mod, scopes, nb, acc)
+    }
+    ret acc
+  }
+  if tag == "Handle" {
+    let hv = e.kind["Handle"]
+    acc = dag_scan_caps_block(hv.body, cur_mod, scopes, bound, acc)
+    for cl in hv.clauses {
+      let mut nb = bound
+      for p in cl["params"] ?? [] {
+        nb[str(p)] = true
+      }
+      if str(cl.resume) != "_" {
+        nb[str(cl.resume)] = true
+      }
+      acc = dag_scan_caps_expr(cl.body, cur_mod, scopes, nb, acc)
+    }
+    ret acc
+  }
+  if tag == "Block" {
+    ret dag_scan_caps_block(e.kind["Block"], cur_mod, scopes, bound, acc)
+  }
+  acc
+}
+
+fn dag_scan_caps_block(blk: any, cur_mod: str, scopes: map<str, any>, bound0: map<str, bool>, acc0: any) -> any {
+  if blk == none {
+    ret acc0
+  }
+  let mut bound = bound0
+  let mut acc = acc0
+  for s in blk.stmts {
+    let sk = stmt_tag(s)
+    if sk == "Let" {
+      let lv = s["Let"]
+      acc = dag_scan_caps_expr(lv.value, cur_mod, scopes, bound, acc)
+      bound[str(lv.name)] = true
+    } else {
+      if sk == "Assign" {
+        let av = s["Assign"]
+        for seg in av.path {
+          if keys(seg)[0] == "Index" {
+            acc = dag_scan_caps_expr(seg["Index"], cur_mod, scopes, bound, acc)
+          }
+        }
+        acc = dag_scan_caps_expr(av.value, cur_mod, scopes, bound, acc)
+      } else {
+        if sk == "IndexAssign" {
+          let ia = s["IndexAssign"]
+          acc = dag_scan_caps_expr(ia.index, cur_mod, scopes, bound, acc)
+          acc = dag_scan_caps_expr(ia.value, cur_mod, scopes, bound, acc)
+        } else {
+          if sk == "Push" {
+            let pv = s["Push"]
+            for seg in pv.path {
+              if keys(seg)[0] == "Index" {
+                acc = dag_scan_caps_expr(seg["Index"], cur_mod, scopes, bound, acc)
+              }
+            }
+            acc = dag_scan_caps_expr(pv.value, cur_mod, scopes, bound, acc)
+          } else {
+            if sk == "Ret" {
+              acc = dag_scan_caps_expr(s["Ret"].value, cur_mod, scopes, bound, acc)
+            } else {
+              if sk == "For" {
+                let fv = s["For"]
+                acc = dag_scan_caps_expr(fv.iter, cur_mod, scopes, bound, acc)
+                let mut fb = bound
+                fb[str(fv.var)] = true
+                acc = dag_scan_caps_block(fv.body, cur_mod, scopes, fb, acc)
+              } else {
+                if sk == "While" {
+                  let wv = s["While"]
+                  acc = dag_scan_caps_expr(wv.cond, cur_mod, scopes, bound, acc)
+                  acc = dag_scan_caps_block(wv.body, cur_mod, scopes, bound, acc)
+                } else {
+                  if sk == "Expr" {
+                    acc = dag_scan_caps_expr(s["Expr"], cur_mod, scopes, bound, acc)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if blk.tail != none {
+    acc = dag_scan_caps_expr(blk.tail, cur_mod, scopes, bound, acc)
+  }
+  acc
+}
+
+fn compute_unit_caps(modules: any, scopes: map<str, any>, mod_keys: list<str>) -> map<str, map<str, bool>> {
+  let mut unit_caps: map<str, map<str, bool>> = {}
+  let mut unit_edges: map<str, map<str, bool>> = {}
+  let mut all_keys: list<str> = []
+  for mk in mod_keys {
+    let m = modules[mk]
+    for f in m.fns {
+      let uk = f"fn::{mk}::{f.name}"
+      all_keys.push(uk)
+      let mut caps: map<str, bool> = {}
+      let ext = f["extern_spec"]
+      if ext != none {
+        caps["@extern"] = true
+        let ec = str(ext.cap)
+        if ec != "" {
+          caps[ec] = true
+        }
+      }
+      if (f["effects"] ?? []).len > 0 {
+        caps["@effect"] = true
+      }
+      let mut fb: map<str, bool> = {}
+      for p in f.params {
+        fb[str(p[0])] = true
+      }
+      let acc = dag_scan_caps_block(f.body, mk, scopes, fb, { caps: caps, edges: {} })
+      unit_caps[uk] = acc.caps
+      unit_edges[uk] = acc.edges
+    }
+    for c in m.cells {
+      let uk = f"cell::{mk}::{c.name}"
+      all_keys.push(uk)
+      let mut caps: map<str, bool> = {}
+      for pair in c["caps"] ?? [] {
+        caps[str(pair[0])] = true
+      }
+      let mut cb: map<str, bool> = {}
+      let mut acc = { caps: caps, edges: {} }
+      for inp in c.inputs {
+        if inp.default != none {
+          acc = dag_scan_caps_expr(inp.default, mk, scopes, cb, acc)
+        }
+        cb[str(inp.name)] = true
+      }
+      acc = dag_scan_caps_block(c.run, mk, scopes, cb, acc)
+      unit_caps[uk] = acc.caps
+      unit_edges[uk] = acc.edges
+    }
+    for w in m.wires {
+      let uk = f"wire::{mk}::{w.name}"
+      all_keys.push(uk)
+      let mut wb: map<str, bool> = {}
+      let mut acc = { caps: {}, edges: {} }
+      for inp in w.inputs {
+        if inp.default != none {
+          acc = dag_scan_caps_expr(inp.default, mk, scopes, wb, acc)
+        }
+        wb[str(inp.name)] = true
+      }
+      acc = dag_scan_caps_block(w.body, mk, scopes, wb, acc)
+      unit_caps[uk] = acc.caps
+      unit_edges[uk] = acc.edges
+    }
+  }
+  let max_iter = if (all_keys.len + 1) > 64 { all_keys.len + 1 } else { 64 }
+  let mut iter = 0
+  let mut changed = true
+  while changed && (iter < max_iter) {
+    changed = false
+    iter = iter + 1
+    for uk in all_keys {
+      let mut cur_c: map<str, bool> = unit_caps[uk] ?? {}
+      let edges: map<str, bool> = unit_edges[uk] ?? {}
+      for ek in keys(edges) {
+        let tc: map<str, bool> = unit_caps[ek] ?? {}
+        for ck in keys(tc) {
+          if !(cur_c[ck] ?? false) {
+            cur_c[ck] = true
+            changed = true
+          }
+        }
+      }
+      unit_caps[uk] = cur_c
+    }
+  }
+  unit_caps
+}
+
+fn dag_collect_free_idents_expr(e: any, bound: map<str, bool>, out0: map<str, bool>) -> map<str, bool> {
+  if e == none {
+    ret out0
+  }
+  let mut out = out0
+  let tag = expr_tag(e)
+  if tag == "Ident" {
+    let nm = str(e.kind["Ident"])
+    if !(bound[nm] ?? false) {
+      out[nm] = true
+    }
+    ret out
+  }
+  if ((((tag == "None") || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || (tag == "Str") {
+    ret out
+  }
+  if tag == "Unary" {
+    ret dag_collect_free_idents_expr(e.kind["Unary"].expr, bound, out)
+  }
+  if tag == "Try" {
+    ret dag_collect_free_idents_expr(e.kind["Try"], bound, out)
+  }
+  if tag == "Binary" {
+    let b = e.kind["Binary"]
+    out = dag_collect_free_idents_expr(b.left, bound, out)
+    ret dag_collect_free_idents_expr(b.right, bound, out)
+  }
+  if tag == "Field" {
+    ret dag_collect_free_idents_expr(e.kind["Field"].target, bound, out)
+  }
+  if tag == "Index" {
+    let ix = e.kind["Index"]
+    out = dag_collect_free_idents_expr(ix.target, bound, out)
+    ret dag_collect_free_idents_expr(ix.index, bound, out)
+  }
+  if tag == "Slice" {
+    let sl = e.kind["Slice"]
+    out = dag_collect_free_idents_expr(sl.target, bound, out)
+    if sl.start != none {
+      out = dag_collect_free_idents_expr(sl.start, bound, out)
+    }
+    if sl.end != none {
+      out = dag_collect_free_idents_expr(sl.end, bound, out)
+    }
+    ret out
+  }
+  if tag == "List" {
+    for x in e.kind["List"] {
+      out = dag_collect_free_idents_expr(x, bound, out)
+    }
+    ret out
+  }
+  if tag == "FStr" {
+    for p in e.kind["FStr"] {
+      if keys(p)[0] == "Expr" {
+        out = dag_collect_free_idents_expr(p["Expr"], bound, out)
+      }
+    }
+    ret out
+  }
+  if tag == "Record" {
+    for en in e.kind["Record"] {
+      let ek = keys(en)[0]
+      if ek == "Field" {
+        out = dag_collect_free_idents_expr(en["Field"][1], bound, out)
+      } else {
+        if ek == "Spread" {
+          out = dag_collect_free_idents_expr(en["Spread"], bound, out)
+        }
+      }
+    }
+    ret out
+  }
+  if tag == "Call" {
+    let c = e.kind["Call"]
+    out = dag_collect_free_idents_expr(c.callee, bound, out)
+    for a in c.args {
+      out = dag_collect_free_idents_expr(a.value, bound, out)
+    }
+    ret out
+  }
+  if tag == "ErrVal" {
+    let ev = e.kind["ErrVal"]
+    out = dag_collect_free_idents_expr(ev.code, bound, out)
+    if ev.detail != none {
+      out = dag_collect_free_idents_expr(ev.detail, bound, out)
+    }
+    ret out
+  }
+  if tag == "Lambda" {
+    let l = e.kind["Lambda"]
+    let mut nb = bound
+    for p in l.params {
+      nb[str(p)] = true
+    }
+    ret dag_collect_free_idents_expr(l.body, nb, out)
+  }
+  if tag == "If" {
+    let iv = e.kind["If"]
+    out = dag_collect_free_idents_expr(iv.cond, bound, out)
+    out = dag_collect_free_idents_block(iv.then_block, bound, out)
+    if iv.else_block != none {
+      out = dag_collect_free_idents_block(iv.else_block, bound, out)
+    }
+    ret out
+  }
+  if tag == "Match" {
+    let mv = e.kind["Match"]
+    out = dag_collect_free_idents_expr(mv.subject, bound, out)
+    for a in mv.arms {
+      let mut nb = bound
+      if (a.pat != "None") && (a.pat != "Wild") {
+        let pk = keys(a.pat)[0]
+        if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
+          let bn = str(a.pat[pk])
+          if (bn != "") && (bn != "_") {
+            nb[bn] = true
+          }
+        } else {
+          if pk == "Variant" {
+            let vb = a.pat["Variant"].bind
+            if (vb != none) && (vb != "_") {
+              nb[str(vb)] = true
+            }
+          }
+        }
+      }
+      out = dag_collect_free_idents_expr(a.body, nb, out)
+    }
+    ret out
+  }
+  if tag == "Block" {
+    ret dag_collect_free_idents_block(e.kind["Block"], bound, out)
+  }
+  out
+}
+
+fn dag_collect_free_idents_block(blk: any, bound0: map<str, bool>, out0: map<str, bool>) -> map<str, bool> {
+  if blk == none {
+    ret out0
+  }
+  let mut bound = bound0
+  let mut out = out0
+  for s in blk.stmts {
+    let sk = stmt_tag(s)
+    if sk == "Let" {
+      let lv = s["Let"]
+      out = dag_collect_free_idents_expr(lv.value, bound, out)
+      bound[str(lv.name)] = true
+    } else {
+      if sk == "Expr" {
+        out = dag_collect_free_idents_expr(s["Expr"], bound, out)
+      }
+    }
+  }
+  if blk.tail != none {
+    out = dag_collect_free_idents_expr(blk.tail, bound, out)
+  }
+  out
+}
+
+fn dag_expr_is_safe(e: any, cur_mod: str, idx: any, bound: map<str, bool>, avail: map<str, bool>) -> bool {
+  if e == none {
+    ret true
+  }
+  let tag = expr_tag(e)
+  if ((((tag == "None") || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || ((tag == "Str") || (tag == "Ident")) {
+    ret true
+  }
+  if (((tag == "Handle") || (tag == "Try")) || (tag == "Pop")) || (tag == "Remove") {
+    ret false
+  }
+  if tag == "Unary" {
+    ret dag_expr_is_safe(e.kind["Unary"].expr, cur_mod, idx, bound, avail)
+  }
+  if tag == "Binary" {
+    let b = e.kind["Binary"]
+    ret dag_expr_is_safe(b.left, cur_mod, idx, bound, avail) && dag_expr_is_safe(b.right, cur_mod, idx, bound, avail)
+  }
+  if tag == "Field" {
+    ret dag_expr_is_safe(e.kind["Field"].target, cur_mod, idx, bound, avail)
+  }
+  if tag == "Index" {
+    let ix = e.kind["Index"]
+    ret dag_expr_is_safe(ix.target, cur_mod, idx, bound, avail) && dag_expr_is_safe(ix.index, cur_mod, idx, bound, avail)
+  }
+  if tag == "Slice" {
+    let sl = e.kind["Slice"]
+    if !dag_expr_is_safe(sl.target, cur_mod, idx, bound, avail) {
+      ret false
+    }
+    if (sl.start != none) && !dag_expr_is_safe(sl.start, cur_mod, idx, bound, avail) {
+      ret false
+    }
+    if (sl.end != none) && !dag_expr_is_safe(sl.end, cur_mod, idx, bound, avail) {
+      ret false
+    }
+    ret true
+  }
+  if tag == "List" {
+    for x in e.kind["List"] {
+      if !dag_expr_is_safe(x, cur_mod, idx, bound, avail) {
+        ret false
+      }
+    }
+    ret true
+  }
+  if tag == "FStr" {
+    for p in e.kind["FStr"] {
+      if keys(p)[0] == "Expr" {
+        if !dag_expr_is_safe(p["Expr"], cur_mod, idx, bound, avail) {
+          ret false
+        }
+      }
+    }
+    ret true
+  }
+  if tag == "Record" {
+    for en in e.kind["Record"] {
+      let ek = keys(en)[0]
+      if ek == "Field" {
+        if !dag_expr_is_safe(en["Field"][1], cur_mod, idx, bound, avail) {
+          ret false
+        }
+      } else {
+        if ek == "Spread" {
+          if !dag_expr_is_safe(en["Spread"], cur_mod, idx, bound, avail) {
+            ret false
+          }
+        }
+      }
+    }
+    ret true
+  }
+  if tag == "ErrVal" {
+    let ev = e.kind["ErrVal"]
+    if !dag_expr_is_safe(ev.code, cur_mod, idx, bound, avail) {
+      ret false
+    }
+    if (ev.detail != none) && !dag_expr_is_safe(ev.detail, cur_mod, idx, bound, avail) {
+      ret false
+    }
+    ret true
+  }
+  if tag == "Lambda" {
+    let l = e.kind["Lambda"]
+    let mut nb = bound
+    for p in l.params {
+      nb[str(p)] = true
+    }
+    ret dag_expr_is_safe(l.body, cur_mod, idx, nb, avail)
+  }
+  if tag == "If" {
+    let iv = e.kind["If"]
+    if !dag_expr_is_safe(iv.cond, cur_mod, idx, bound, avail) {
+      ret false
+    }
+    if !dag_block_is_safe(iv.then_block, cur_mod, idx, bound, avail) {
+      ret false
+    }
+    if (iv.else_block != none) && !dag_block_is_safe(iv.else_block, cur_mod, idx, bound, avail) {
+      ret false
+    }
+    ret true
+  }
+  if tag == "Match" {
+    let mv = e.kind["Match"]
+    if !dag_expr_is_safe(mv.subject, cur_mod, idx, bound, avail) {
+      ret false
+    }
+    for a in mv.arms {
+      let mut nb = bound
+      if (a.pat != "None") && (a.pat != "Wild") {
+        let pk = keys(a.pat)[0]
+        if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
+          let bn = str(a.pat[pk])
+          if (bn != "") && (bn != "_") {
+            nb[bn] = true
+          }
+        } else {
+          if pk == "Variant" {
+            let vb = a.pat["Variant"].bind
+            if (vb != none) && (vb != "_") {
+              nb[str(vb)] = true
+            }
+          }
+        }
+      }
+      if !dag_expr_is_safe(a.body, cur_mod, idx, nb, avail) {
+        ret false
+      }
+    }
+    ret true
+  }
+  if tag == "Block" {
+    ret dag_block_is_safe(e.kind["Block"], cur_mod, idx, bound, avail)
+  }
+  if tag == "Call" {
+    let c = e.kind["Call"]
+    for a in c.args {
+      if !dag_expr_is_safe(a.value, cur_mod, idx, bound, avail) {
+        ret false
+      }
+    }
+    let sc = idx.scopes[cur_mod]
+    if sc == none {
+      ret false
+    }
+    let uc = idx["unit_caps"] ?? {}
+    let ctag = expr_tag(c.callee)
+    if ctag == "Ident" {
+      let nm = str(c.callee.kind["Ident"])
+      if (bound[nm] ?? false) || (avail[nm] ?? false) {
+        ret false
+      }
+      if is_pure_builtin(nm) {
+        ret true
+      }
+      if sc.cells[nm] != none {
+        let ci = sc.cells[nm]
+        ret caps_are_par_safe(uc[f"cell::{ci.mod}::{ci.name}"] ?? {})
+      }
+      if sc.wires[nm] != none {
+        let wi = sc.wires[nm]
+        ret caps_are_par_safe(uc[f"wire::{wi.mod}::{wi.name}"] ?? {})
+      }
+      if sc.fns[nm] != none {
+        let fi = sc.fns[nm]
+        if fi.decl["extern_spec"] != none {
+          ret false
+        }
+        if (fi.decl["effects"] ?? []).len > 0 {
+          ret false
+        }
+        ret caps_are_par_safe(uc[f"fn::{fi.mod}::{fi.name}"] ?? {})
+      }
+      ret false
+    }
+    if ctag == "Field" {
+      let fv = c.callee.kind["Field"]
+      if expr_tag(fv.target) == "Ident" {
+        let pack = str(fv.target.kind["Ident"])
+        let op = str(fv.field)
+        if (bound[pack] ?? false) || (avail[pack] ?? false) {
+          ret false
+        }
+        if sc.effects[pack] != none {
+          ret false
+        }
+        if sc.tagged_enums[pack] ?? false {
+          ret true
+        }
+        let req = std_pack_op_cap(pack, op)
+        if req == none {
+          ret true
+        }
+        ret is_read_only_cap(str(req))
+      }
+      ret false
+    }
+    ret false
+  }
+  false
+}
+
+fn dag_block_is_safe(blk: any, cur_mod: str, idx: any, bound0: map<str, bool>, avail: map<str, bool>) -> bool {
+  if blk == none {
+    ret true
+  }
+  let mut bound = bound0
+  for s in blk.stmts {
+    let sk = stmt_tag(s)
+    if sk == "Let" {
+      let lv = s["Let"]
+      if lv.mutable ?? false {
+        ret false
+      }
+      if !dag_expr_is_safe(lv.value, cur_mod, idx, bound, avail) {
+        ret false
+      }
+      bound[str(lv.name)] = true
+    } else {
+      if sk == "Expr" {
+        if !dag_expr_is_safe(s["Expr"], cur_mod, idx, bound, avail) {
+          ret false
+        }
+      } else {
+        ret false
+      }
+    }
+  }
+  if blk.tail != none {
+    ret dag_expr_is_safe(blk.tail, cur_mod, idx, bound, avail)
+  }
+  true
+}
+
+fn dag_stmt_candidate(s: any, cur_mod: str, idx: any, avail: map<str, bool>) -> any {
+  if stmt_tag(s) != "Let" {
+    ret { ok: false }
+  }
+  let lv = s["Let"]
+  if lv.mutable ?? false {
+    ret { ok: false }
+  }
+  let raw = lv.value
+  let has_try = expr_tag(raw) == "Try"
+  let inner = if has_try {
+    raw.kind["Try"]
+  } else {
+    raw
+  }
+  if expr_tag(inner) != "Call" {
+    ret { ok: false }
+  }
+  let cv = inner.kind["Call"]
+  if expr_tag(cv.callee) != "Ident" {
+    ret { ok: false }
+  }
+  let cname = str(cv.callee.kind["Ident"])
+  if avail[cname] ?? false {
+    ret { ok: false }
+  }
+  let sc = idx.scopes[cur_mod]
+  if sc == none {
+    ret { ok: false }
+  }
+  let is_known_unit = ((sc.cells[cname] != none) || (sc.wires[cname] != none)) || (sc.fns[cname] != none)
+  if !is_known_unit {
+    ret { ok: false }
+  }
+  if !dag_expr_is_safe(inner, cur_mod, idx, {}, avail) {
+    ret { ok: false }
+  }
+  let free_idents = dag_collect_free_idents_expr(inner, {}, {})
+  { ok: true, name: str(lv.name), has_try: has_try, inner: inner, ty: lv.ty, raw_value: raw, free_idents: free_idents }
+}
+
+fn dag_plan_batch(stmts: list<any>, start_idx: int, cur_mod: str, idx: any, avail0: map<str, bool>, closure_vars: map<str, bool>) -> list<any> {
+  let mut batch: list<any> = []
+  let mut batch_names: map<str, bool> = {}
+  let mut cur_avail: map<str, bool> = avail0
+  let mut i = start_idx
+  while i < stmts.len {
+    let cand = dag_stmt_candidate(stmts[i], cur_mod, idx, cur_avail)
+    if !cand.ok {
+      break
+    }
+    let lnm = str(cand.name)
+    if batch_names[lnm] ?? false {
+      break
+    }
+    let mut dep = false
+    for fk in keys(cand.free_idents) {
+      if (batch_names[fk] ?? false) || (closure_vars[fk] ?? false) {
+        dep = true
+        break
+      }
+    }
+    if dep {
+      break
+    }
+    batch.push(cand)
+    batch_names[lnm] = true
+    cur_avail[lnm] = true
+    i = i + 1
+  }
+  batch
+}
+
+fn count_wire_auto_par_batches(wire_decl: any, mod_key: str, entry: str, modules: any, module_deps: any) -> int {
+  let idx = build_program_index(entry, modules, module_deps)
+  let mut avail: map<str, bool> = {}
+  let mut closure_vars: map<str, bool> = {}
+  for inp in wire_decl.inputs ?? [] {
+    avail[str(inp.name)] = true
+  }
+  let stmts = wire_decl.body.stmts ?? []
+  let mut batches = 0
+  let mut si = 0
+  while si < stmts.len {
+    let b = dag_plan_batch(stmts, si, mod_key, idx, avail, closure_vars)
+    if b.len >= 2 {
+      batches = batches + 1
+      for item in b {
+        let nm = str(item.name)
+        avail[nm] = true
+        closure_vars.remove(nm)
+      }
+      si = si + b.len
+    } else {
+      let s = stmts[si]
+      if stmt_tag(s) == "Let" {
+        let lv = s["Let"]
+        let nm = str(lv.name)
+        avail[nm] = true
+        if expr_tag(lv.value) == "Lambda" {
+          closure_vars[nm] = true
+        } else {
+          closure_vars.remove(nm)
+        }
+      }
+      si = si + 1
+    }
+  }
+  batches
+}
+
 fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
   let mod_keys = keys(modules) |> sort_by(by: k => k)
   let mut mod_ids: map<str, int> = {}
@@ -1267,7 +2183,8 @@ fn build_program_index(entry: str, modules: any, module_deps: any) -> any {
     type_list.push({ mod: str(td.mod), name: app_key, type_params: [], ty: inst_qt, q_ty: inst_qt, id: tid })
     work = collect_apps_in_q_ty(inst_qt, work)
   }
-  { entry: entry, mod_keys: mod_keys, mod_ids: mod_ids, scopes: scopes, canon_types: canon_types, type_ids: type_ids, type_list: type_list }
+  let unit_caps = compute_unit_caps(modules, scopes, mod_keys)
+  { entry: entry, mod_keys: mod_keys, mod_ids: mod_ids, scopes: scopes, canon_types: canon_types, type_ids: type_ids, type_list: type_list, unit_caps: unit_caps }
 }
 
 fn q_resolve_ty(qt: any, idx: any) -> any {

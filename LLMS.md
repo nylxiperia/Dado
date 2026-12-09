@@ -1,4 +1,4 @@
-# Dado v0.16 — LLM & Agent Cheat Sheet
+# Dado v0.17.0-concurrency — LLM & Agent Cheat Sheet
 
 Agent-first, canonical, Lego-modular, **Zero-Rust purely self-hosted** language (`.dado`, CLI `dado`). Every `cell`/`wire` auto-synthesizes CLI flags (`--arg`, `@-` stdin, `@path`), validation, `--schema`, `--max-chars`, and compact JSON output. Full spec: [SPEC.md](SPEC.md).
 
@@ -39,10 +39,11 @@ cell rank {
 - **Local Mutability (COW)**: `let mut` enables `x = v`, `p.a.b = v`, `p.xs[i].k = v`, `m[k1][k2] = v`, `b[i] = v`, `b.push(v)`, `b.pop()`, `.push(v)`, `.pop()`, `.remove(k)` (`bytes` element outside `0..=255` -> `VM002`). Mutating immutable/outer-captured vars -> `MUT001`. Loops: `for` (`list` or `bytes`)/`while`/`break`/`continue` (`CTL001`); guards: 20M steps (`VM005`), 100 depth (`VM004`).
 - **Errors**: `x ?? def`; `x?` (auto-lifted in HOFs); `x !? fb` (soft errors only); `err("CODE", detail?)`; `match r { ok(v) => .., err(e) => .. }` (`e.code`/`e.detail`, patterns `ok`/`err`/`some`/`none`/lits/`Enum.Var(x)`/`_`).
 
-## 4. Built-in Pure Functions (23 ops, zero `cap`)
-- **Collections** (pipe or `items:`): `map(fn:)`, `flat_map(fn:)`, `filter_map(fn:)`, `filter(fn:)`, `fold(init:,fn:)`, `any(fn:)`, `all(fn:)`, `find(fn:)`, `group_by(by:)`, `take(n:)`, `skip(n:)`, `slice(start:,end?:)`, `sort_by(by:,desc?:)`, `sum(by?:)`, `unique()`, `reverse()`.
+## 4. Built-in Pure Functions (24 ops, zero `cap`)
+- **Collections** (pipe or `items:`): `map(fn:)`, `par_map(fn:)` (data-parallel multi-core map, pure callback `EFF001`, deterministic min-index `?`, `mark_shared` RO sharing), `flat_map(fn:)`, `filter_map(fn:)`, `filter(fn:)`, `fold(init:,fn:)`, `any(fn:)`, `all(fn:)`, `find(fn:)`, `group_by(by:)`, `take(n:)`, `skip(n:)`, `slice(start:,end?:)`, `sort_by(by:,desc?:)`, `sum(by?:)`, `unique()`, `reverse()`.
 - **Records** (pipe or `rec:`): `keys()`, `values()`, `entries() -> list<{key,value}>`.
 - **Conversions**: `str(x)`, `int(x) -> int!`, `float(x) -> float!`, `ok(v)`.
+- **Structured Concurrency (`v0.17.0-concurrency`)**: 1-bit biased RC (`DADO_RC_SHARED_BIT` + transactional `mark_shared` enforcing `ISO004`/`ISO005`/`EFF003`) + `DADO_TLS` runtime + Win32/POSIX fork-join pool (`DADO_THREADS=1` forces serial parity, default auto cores <=16, hard cap 64); `wire` auto-DAG batches data-independent pure/read-only (`fs.read`/`env.read`/`time`) calls via `dado_par_run` (`dado inspect` `auto_par_batches`), while `fs.write`/`fs.del`/`exec`/`@extern`/sidecars act as strict write barriers; `@async` (`packages/async/mod.dado`) provides colorless algebraic-effect cooperative & DST simulation scheduling.
 
 ## 5. 8-Pack Runtime Primitives (64 ops)
 Declare caps in `cell` via `cap fs.read, fs.write, exec` (or broad `cap fs`, `cap exec`, `cap env`, `cap time`).
@@ -54,7 +55,7 @@ Declare caps in `cell` via `cap fs.read, fs.write, exec` (or broad `cap fs`, `ca
 - **`env` (3, `env.read`)**: `get(name:) -> str?`, `cwd() -> path`, `os() -> str`.
 - **`time` (2, `time`)**: `now() -> str` (RFC3339), `unix_ms() -> int`.
 - **`exec` (1, `exec`)**: `run(bin:,args:,cwd?:,timeout_ms?:,env?:) -> {code,stdout,stderr}!`.
-- **Official Pure-Dado Suite & Packages**: `tests/mod.dado` (8-suite Zero-Rust regression harness), `@http`, `@fuzz` (3-oracle interp-vs-native/fix/mutation fuzzer), `@gate` (Zero-Rust 6-step release gate), `@lens` (multi-language symbol outline/slice/refs/replace), `@bench` (9-workload native/interp benchmark suite).
+- **Official Pure-Dado Suite & 6 Packages**: `tests/mod.dado` (9-suite / 40-test Zero-Rust regression harness incl. `concurrency`), `@http`, `@fuzz` (3-oracle interp-vs-native/fix/mutation fuzzer), `@gate` (Zero-Rust 6-step release gate, 9 strict targets), `@lens` (multi-language symbol outline/slice/refs/replace), `@bench` (10-workload native/interp benchmark suite incl. `par_multi_core`), `@async` (colorless algebraic-effect pluggable scheduler & DST).
 
 ## 6. Zero-Rust Bootstrap, CLI, IDE & Diagnostic Codes
 - **Cold Bootstrap (0 Rust, C99 compiler only)**: `scripts/bootstrap.ps1` (Windows) or `./scripts/bootstrap.sh` (POSIX) compiles `runtime_c/` + `selfhost/bootstrap.c.gz` -> `target/dado(.exe)`. Use `-FromSource` / `--from-source` to rebuild from `selfhost/cli/main.dado`.

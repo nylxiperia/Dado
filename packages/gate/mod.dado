@@ -1,6 +1,6 @@
 // Official Zero-Rust 6-Step Release Gate (@gate)
 // 1. zero_rust_clean        — verify 0 Cargo.toml / Cargo.lock / crates/ / *.rs files
-// 2. selfhost_check_strict  — strict `dado check` (0 diags, 0 repairs) on all 8 core entrypoints
+// 2. selfhost_check_strict  — strict `dado check` (0 diags, 0 repairs) on all 9 core entrypoints
 // 3. bootstrap_zero_drift   — 2-round `dado bootstrap selfhost/cli/main.dado` fixed_point + seed sync
 // 4. dado_test_suite        — build & run pure-Dado `tests/mod.dado` (--native)
 // 5. spec_mirror_sync       — byte-for-byte BLAKE3 equality between SPEC.md and spec_mirror
@@ -110,6 +110,7 @@ fn strict_check_targets() -> list<str> {
     "packages/gate/mod.dado",
     "packages/lens/mod.dado",
     "packages/http/mod.dado",
+    "packages/async/mod.dado",
     "tests/mod.dado"
   ]
 }

@@ -608,7 +608,7 @@ static DadoVal dado_bi_reverse(DadoVal xs) {
     if (dado_is_err(xs)) return xs;
     if (!dado_is_list(xs)) { dado_release(xs); return dado_hard_err("TYP005", "reverse expects list"); }
     DadoList* l = dado_as_list(xs);
-    if (l->rc == 1u) {
+    if (dado_rc_is_unique(&l->rc)) {
         for (uint32_t i = 0; i < l->len / 2u; i++) {
             DadoVal tmp = l->items[i];
             l->items[i] = l->items[l->len - 1u - i];

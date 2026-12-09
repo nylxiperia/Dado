@@ -30,6 +30,7 @@ fn is_pure_builtin(name: str) -> bool {
     "int" => true,
     "float" => true,
     "map" => true,
+    "par_map" => true,
     "flat_map" => true,
     "filter_map" => true,
     "filter" => true,
@@ -53,7 +54,7 @@ fn is_pure_builtin(name: str) -> bool {
 }
 
 fn all_pure_builtins() -> list<str> {
-  ["ok", "str", "int", "float", "map", "flat_map", "filter_map", "filter", "take", "skip", "slice", "reverse", "unique", "sum", "sort_by", "fold", "any", "all", "find", "group_by", "keys", "values", "entries"]
+  ["ok", "str", "int", "float", "map", "par_map", "flat_map", "filter_map", "filter", "take", "skip", "slice", "reverse", "unique", "sum", "sort_by", "fold", "any", "all", "find", "group_by", "keys", "values", "entries"]
 }
 
 fn is_known_std_pack(pack: str) -> bool {

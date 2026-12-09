@@ -1,4 +1,4 @@
-use "./codegen_types.dado" { c_int_lit, c_float_lit, c_str_lit, expr_tag, stmt_tag, is_pure_builtin, std_pack_op_info, type_to_desc, prim_ty_of_bound, c_prim_type, infer_generic_call_spec, check_unboxed_expr }
+use "./codegen_types.dado" { c_int_lit, c_float_lit, c_str_lit, expr_tag, stmt_tag, is_pure_builtin, std_pack_op_info, type_to_desc, prim_ty_of_bound, c_prim_type, infer_generic_call_spec, check_unboxed_expr, dag_plan_batch }
 
 fn expr_has_try(e: any) -> bool {
   if e == none {
@@ -1188,7 +1188,7 @@ fn emit_slot_decls(st: any) -> str {
       i = i + 1
       j = j + 1
     }
-    parts.push(("  static uint32_t " + txt.join(items: row, sep: ", ")) + ";\n")
+    parts.push(("  static DADO_TLS uint32_t " + txt.join(items: row, sep: ", ")) + ";\n")
   }
   txt.join(items: parts, sep: "")
 }
@@ -1493,7 +1493,7 @@ fn emit_call_impl(callee: any, type_arg: any, type_args: list<any>, args: list<a
         }
         call_c = f"dado_bi_{nm}({a0})"
       } else {
-        if ((((((nm == "map") || (nm == "flat_map")) || (nm == "filter_map")) || (nm == "filter")) || (nm == "any")) || (nm == "all")) || (nm == "find") {
+        if (((((((nm == "map") || (nm == "par_map")) || (nm == "flat_map")) || (nm == "filter_map")) || (nm == "filter")) || (nm == "any")) || (nm == "all")) || (nm == "find") {
           let mut a0 = "dado_none()"
           if primary != none {
             used_ids[str(primary.tid)] = true
@@ -3474,18 +3474,215 @@ fn emit_stmt(s: any, ctx: any, st0: any) -> any {
   { code: "", ctx: ctx, st: st }
 }
 
+fn emit_wire_dag_batch(batch: list<any>, ctx0: any, st0: any) -> any {
+  let k = batch.len
+  let mut st = st0
+  let lb = alloc_lbl(st)
+  st = lb.st
+  let cur_i64: map<str, str> = ctx0["i64_vars"] ?? {}
+  let cur_scalar: map<str, str> = ctx0.scalar_vars ?? {}
+  let mut shared_slots: map<str, bool> = {}
+  let mut shared_slot_list: list<str> = []
+  let mut env_decls: list<str> = []
+  let mut task_inits: list<str> = []
+  let mut ti = 0
+  while ti < k {
+    let item = batch[ti]
+    let fkeys = keys(item.free_idents) |> sort_by(by: x => x)
+    let mut cap_vals: list<str> = []
+    let mut cap_i64s: list<str> = []
+    for fk in fkeys {
+      if ctx0.vars[fk] != none {
+        cap_vals.push(fk)
+        let slot = str(ctx0.vars[fk])
+        if !(shared_slots[slot] ?? false) {
+          shared_slots[slot] = true
+          shared_slot_list.push(slot)
+        }
+      } else {
+        if cur_i64[fk] != none {
+          cap_i64s.push(fk)
+        }
+      }
+    }
+    let tid = st.next_cl
+    let fn_name = f"d_dag_task_{tid}"
+    let env_ty = f"DadoDagEnv_{tid}"
+    let mut tst = mk_fn_state(tid + 1, st.str_pool_map, st.str_pool_list)
+    let mut tvars: map<str, str> = {}
+    let mut tscalar: map<str, str> = {}
+    let mut ti64: map<str, str> = {}
+    let mut t_init: list<str> = []
+    let mut struct_fields: list<str> = []
+    let mut env_vals: list<str> = []
+    let has_env = (cap_vals.len > 0) || (cap_i64s.len > 0)
+    if has_env {
+      t_init.push(f"  const {env_ty}* _env = (const {env_ty}*)_env_p;\n")
+      let mut vi = 0
+      while vi < cap_vals.len {
+        let cn = cap_vals[vi]
+        struct_fields.push(f"  DadoVal v_{vi};\n")
+        env_vals.push(str(ctx0.vars[cn]))
+        let la = alloc_loc(tst, cn)
+        tst = la.st
+        tvars[cn] = la.name
+        if cur_scalar[cn] != none {
+          tscalar[cn] = str(cur_scalar[cn])
+        }
+        t_init.push(f"  dado_assign(&{la.name}, dado_retain(_env->v_{vi}));\n")
+        vi = vi + 1
+      }
+      let mut ii = 0
+      while ii < cap_i64s.len {
+        let cn = cap_i64s[ii]
+        struct_fields.push(f"  int64_t i_{ii};\n")
+        env_vals.push(str(cur_i64[cn]))
+        let ia = alloc_i64(tst)
+        tst = ia.st
+        ti64[cn] = ia.name
+        tscalar[cn] = "int"
+        t_init.push(f"  {ia.name} = _env->i_{ii};\n")
+        ii = ii + 1
+      }
+    } else {
+      t_init.push("  (void)_env_p;\n")
+    }
+    let tctx = { cur_mod: ctx0.cur_mod, idx: ctx0.idx, vars: tvars, scalar_vars: tscalar, i64_vars: ti64, bound_tparams: ctx0.bound_tparams ?? {}, ufns: ctx0.ufns, gen_specs: ctx0.gen_specs, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false, is_wire_top: false }
+    let tr = emit_expr(item.inner, tctx, tst)
+    tst = tr.st
+    let t_sig = f"static DadoVal {fn_name}(void* _env_p)"
+    let t_decls = emit_slot_decls(tst)
+    let t_rels = emit_slot_releases(tst, [])
+    let t_cleanup = if txt.contains(text: tr.code, sub: "goto cleanup;") {
+      "cleanup: ;\n"
+    } else {
+      ""
+    }
+    let t_def = (f"{t_sig} {{\n{t_decls}" + txt.join(items: t_init, sep: "")) + f"{tr.code}  d_ret = dado_move(&{tr.tmp_name});\n{t_cleanup}{t_rels}  return d_ret;\n}}\n"
+    let mut all_fwds: list<str> = st.cl_fwds
+    for f in tst.cl_fwds {
+      all_fwds.push(f)
+    }
+    if has_env {
+      all_fwds.push(("typedef struct {\n" + txt.join(items: struct_fields, sep: "")) + f"}} {env_ty};\n")
+    }
+    all_fwds.push(f"{t_sig};\n")
+    let mut all_cls: list<str> = st.closures
+    for d in tst.closures {
+      all_cls.push(d)
+    }
+    all_cls.push(t_def)
+    st = { ...st, next_cl: tst.next_cl, cl_fwds: all_fwds, closures: all_cls, str_pool_map: tst.str_pool_map, str_pool_list: tst.str_pool_list }
+    let fose = if item.has_try { "true" } else { "false" }
+    if has_env {
+      let ev_name = f"d_dag_e_{lb.id}_{ti}"
+      env_decls.push((f"    {env_ty} {ev_name} = {{ " + txt.join(items: env_vals, sep: ", ")) + " };\n")
+      task_inits.push(f"{{ {fn_name}, &{ev_name}, {fose} }}")
+    } else {
+      task_inits.push(f"{{ {fn_name}, NULL, {fose} }}")
+    }
+    ti = ti + 1
+  }
+  let mut parts: list<str> = []
+  parts.push(f"  /* dado-auto-dag-par: {k} tasks */\n  {{\n")
+  if shared_slot_list.len > 0 {
+    parts.push(f"    DadoVal d_par_merr_{lb.id} = DADO_VAL_NONE;\n")
+    for slot in shared_slot_list {
+      parts.push(f"    d_par_merr_{lb.id} = dado_mark_shared({slot}, true);\n")
+      parts.push(f"    if (!dado_is_none(d_par_merr_{lb.id})) {{ d_ret = d_par_merr_{lb.id}; goto cleanup; }}\n")
+    }
+  }
+  for ed in env_decls {
+    parts.push(ed)
+  }
+  parts.push((f"    DadoParTask d_par_tasks_{lb.id}[{k}] = {{ " + txt.join(items: task_inits, sep: ", ")) + " };\n")
+  parts.push(f"    DadoVal d_par_res_{lb.id}[{k}];\n")
+  parts.push(f"    DadoVal d_par_err_{lb.id} = dado_par_run({k}, d_par_tasks_{lb.id}, d_par_res_{lb.id});\n")
+  parts.push(f"    if (!dado_is_none(d_par_err_{lb.id})) {{\n")
+  parts.push(f"      for (int _pi = 0; _pi < {k}; _pi++) {{ dado_release(d_par_res_{lb.id}[_pi]); }}\n")
+  parts.push(f"      d_ret = d_par_err_{lb.id};\n      goto cleanup;\n    }}\n")
+  let mut nvars = ctx0.vars
+  let mut nsvars: map<str, str> = cur_scalar
+  let mut ni64: map<str, str> = cur_i64
+  let empty_sub: map<str, str> = {}
+  let mut ci = 0
+  while ci < k {
+    let item = batch[ci]
+    let lnm = str(item.name)
+    let la = alloc_loc(st, lnm)
+    st = la.st
+    nvars[lnm] = la.name
+    ni64.remove(lnm)
+    let spt = if item.ty != none {
+      prim_ty_of_bound(item.ty, ctx0.cur_mod, ctx0.idx, ctx0.bound_tparams ?? {})
+    } else {
+      check_unboxed_expr(item.raw_value, ctx0.cur_mod, ctx0.idx, nsvars, ctx0.ufns ?? {}, ctx0.gen_specs ?? {}, empty_sub)
+    }
+    if spt != none {
+      nsvars[lnm] = str(spt)
+    } else {
+      nsvars.remove(lnm)
+    }
+    if item.has_try {
+      parts.push(f"    if (dado_is_err(d_par_res_{lb.id}[{ci}])) {{\n")
+      parts.push(f"      d_ret = dado_move(&d_par_res_{lb.id}[{ci}]);\n")
+      if (ci + 1) < k {
+        parts.push(f"      for (int _pj = {ci + 1}; _pj < {k}; _pj++) {{ dado_release(d_par_res_{lb.id}[_pj]); }}\n")
+      }
+      parts.push("      goto cleanup;\n    }\n")
+      parts.push(f"    dado_assign(&{la.name}, dado_unwrap_ok(dado_move(&d_par_res_{lb.id}[{ci}])));\n")
+    } else {
+      parts.push(f"    dado_assign(&{la.name}, dado_move(&d_par_res_{lb.id}[{ci}]));\n")
+    }
+    ci = ci + 1
+  }
+  parts.push("  }\n")
+  { code: txt.join(items: parts, sep: ""), ctx: { ...ctx0, vars: nvars, scalar_vars: nsvars, i64_vars: ni64 }, st: st }
+}
+
 fn emit_block(blk: any, ctx0: any, st0: any, want_val: bool) -> any {
   let saved_loc = st0.next_loc
-  let mut ctx = ctx0
+  let wire_dag_ok = ctx0["is_wire_top"] ?? false
+  let mut ctx = { ...ctx0, is_wire_top: false }
   let mut st = st0
   let mut parts: list<str> = []
+  let mut closure_vars: map<str, bool> = {}
   let mut si = 0
   while si < blk.stmts.len {
+    if wire_dag_ok {
+      let mut avail_names: map<str, bool> = {}
+      for vk in keys(ctx.vars) {
+        avail_names[vk] = true
+      }
+      let ci64: map<str, str> = ctx["i64_vars"] ?? {}
+      for ik in keys(ci64) {
+        avail_names[ik] = true
+      }
+      let dag_batch = dag_plan_batch(blk.stmts, si, ctx.cur_mod, ctx.idx, avail_names, closure_vars)
+      if dag_batch.len >= 2 {
+        let dr = emit_wire_dag_batch(dag_batch, ctx, st)
+        ctx = dr.ctx
+        st = dr.st
+        parts.push(dr.code)
+        for bi in dag_batch {
+          closure_vars.remove(str(bi.name))
+        }
+        si = si + dag_batch.len
+        continue
+      }
+    }
     let s = blk.stmts[si]
     let mut handled_i64 = false
     if stmt_tag(s) == "Let" {
       let lv = s["Let"]
       let lnm = str(lv.name)
+      if wire_dag_ok {
+        if expr_tag(lv.value) == "Lambda" {
+          closure_vars[lnm] = true
+        } else {
+          closure_vars.remove(lnm)
+        }
+      }
       let ty_ok = if lv.ty == none {
         true
       } else {

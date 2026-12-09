@@ -1039,6 +1039,7 @@ fn make_fault(st: any, code: str, line: int, msg: str, detail: any, hint: any) -
 fn is_hof_builtin(name: str) -> bool {
   match name {
     "map" => true,
+    "par_map" => true,
     "flat_map" => true,
     "filter_map" => true,
     "filter" => true,
@@ -1680,6 +1681,9 @@ fn do_perform_effect(st0: any, eff_canon: str, eff_name: str, op_name: str, arg_
   while ci >= 0 {
     let k = ctrl[ci]
     let kk = str(k.k)
+    if (kk == "KHof") && (str(k.kind) == "par_map") {
+      break
+    }
     if kk == "KHandle" {
       for cl in k.clauses {
         if (str(cl.eff_canon) == eff_canon) && (str(cl.op) == op_name) {
@@ -1917,6 +1921,23 @@ fn dispatch_call(st0: any, kf: any) -> any {
     if (cl_v == none) || (cl_v.t != "closure") {
       let ecode = if bname == "fold" { "TYP009" } else if (bname == "group_by") || (bname == "sort_by") { "TYP008" } else { "TYP005" }
       ret make_fault(st, ecode, line, f"{bname} expects closure", none, none)
+    }
+    if bname == "par_map" {
+      if ival_contains_handle(lv) {
+        ret make_fault(st, "ISO005", line, "opaque handle cannot cross thread boundary", none, none)
+      }
+      if ival_contains_cont(lv) {
+        ret make_fault(st, "EFF003", line, "effect continuation cannot cross thread boundary", none, none)
+      }
+      if ival_contains_closure(lv) {
+        ret make_fault(st, "ISO004", line, "closure cannot cross isolation or thread boundary", none, none)
+      }
+      if ival_contains_handle(cl_v) {
+        ret make_fault(st, "ISO005", line, "opaque handle cannot cross thread boundary", none, none)
+      }
+      if ival_contains_cont(cl_v) {
+        ret make_fault(st, "EFF003", line, "effect continuation cannot cross thread boundary", none, none)
+      }
     }
     let cd = cl_v.v
     let init_fallible: bool = cd.has_try ?? false
@@ -3308,7 +3329,7 @@ fn step_deliver(st0: any) -> any {
       rval = rval.v
     }
 
-    if hkind == "map" {
+    if (hkind == "map") || (hkind == "par_map") {
       let mut out_l: list<IVal> = acc
       out_l.push(rval)
       acc = out_l

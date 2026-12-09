@@ -1,0 +1,79 @@
+// Deterministic 64-bit xorshift64 PRNG and canonical trace hashing for @async DST.
+
+type RngOut = { state: int, val: int }
+
+fn ushr64(x: int, n: int) -> int {
+  if (n < 0) || (n >= 64) {
+    ret 0
+  }
+  if n != 0 {
+    let mask = 9223372036854775807 >> (n - 1)
+    ret (x >> n) & mask
+  }
+  x
+}
+
+fn xorshift64_step(state: int) -> int {
+  let mut x = if state != 0 {
+    state
+  } else {
+    5871781006564002453
+  }
+  x = x ^ (x << 13)
+  x = x ^ ushr64(x: x, n: 7)
+  x = x ^ (x << 17)
+  if x != 0 {
+    x
+  } else {
+    5871781006564002453
+  }
+}
+
+fn rng_seed(seed: int) -> int {
+  let mixed = (seed ^ 7046029254386353131)
+  let base = if mixed != 0 {
+    mixed
+  } else {
+    5871781006564002453
+  }
+  xorshift64_step(xorshift64_step(base))
+}
+
+fn rng_next(state: int) -> RngOut {
+  let next = xorshift64_step(state)
+  let non_neg = next & 9223372036854775807
+  { state: next, val: non_neg }
+}
+
+fn rng_bound(state: int, bound: int) -> RngOut {
+  let r = rng_next(state)
+  if bound <= 1 {
+    ret { state: r.state, val: 0 }
+  }
+  { state: r.state, val: r.val % bound }
+}
+
+fn rng_pct(state: int) -> RngOut {
+  rng_bound(state: state, bound: 100)
+}
+
+fn canonical_trace_hash(
+  mode: str,
+  seed: int,
+  status: str,
+  vtime_ms: int,
+  trace: list<any>,
+  results: map<str, any>
+) -> str {
+  let mut parts: list<str> = [f"hdr|{mode}|{seed}|{status}|{vtime_ms}"]
+  for ev in trace {
+    parts.push(f"ev|{ev.step}|{ev.vtime_ms}|{ev.task}|{ev.event}|{ev.detail}")
+  }
+  let rkeys = keys(results) |> sort_by(by: k => k)
+  for k in rkeys {
+    let encoded = data.to_json(value: results[k]) !? str(results[k])
+    parts.push(f"res|{k}={encoded}")
+  }
+  let payload = txt.join(items: parts, sep: "\n")
+  data.hash(text: payload)
+}

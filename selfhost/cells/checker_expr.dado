@@ -2047,7 +2047,12 @@ fn check_builtin_call(name: str, args: list<any>, scopes: list<any>, env: any, l
     if (ck != "None") && (keys(ck)[0] == "Lambda") {
       let lam = ck["Lambda"]
       cb_fall = expr_contains_try(lam.body)
-      let lr = check_lambda_with_params(lam.params, lam.body, [elem], scopes, env)
+      let cb_env = if name == "par_map" {
+        { ...env, allowed_effects: {} }
+      } else {
+        env
+      }
+      let lr = check_lambda_with_params(lam.params, lam.body, [elem], scopes, cb_env)
       side = merge_side(side, lr)
       let lrt = resolve_ty(lr.ty, env.type_map)
       if (name == "sum") || (name == "sort_by") {
@@ -2064,7 +2069,7 @@ fn check_builtin_call(name: str, args: list<any>, scopes: list<any>, env: any, l
       side = merge_side(side, check_expr(ca.value, scopes, env, loop_depth, none))
     }
   }
-  if name == "map" {
+  if (name == "map") || (name == "par_map") {
     let t = { List: cb_ret ?? "Any" }
     ret make_res(if cb_fall {
       { Fallible: t }

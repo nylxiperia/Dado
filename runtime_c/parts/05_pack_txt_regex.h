@@ -350,7 +350,7 @@ static DadoVal dado_txt_chars(DadoVal text) {
     if (dado_str_is_ascii(s)) {
         DadoVal out = dado_val_list(s->len);
         DadoList* ol = dado_as_list(out);
-        if (!dado_str_ascii_inited) dado_str_init_ascii_table();
+        dado_str_ensure_ascii_table();
         for (uint32_t i = 0; i < s->len; i++) {
             ol->items[i] = dado_val_str_static(&dado_str_ascii_table[(uint8_t)s->data[i]]);
         }

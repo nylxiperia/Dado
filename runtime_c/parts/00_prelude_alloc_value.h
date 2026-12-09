@@ -116,6 +116,9 @@
 #include <direct.h>
 #include <fcntl.h>
 #include <io.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 #include <sys/stat.h>
 #include <windows.h>
 #else
@@ -124,6 +127,7 @@
 #endif
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -147,6 +151,169 @@
 #define DADO_UNLIKELY(x) (x)
 #define DADO_COLD
 #endif
+
+/* Portable Thread-Local Storage (0 warnings under -std=c99 -Wall -Wextra -Werror) */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define DADO_TLS __declspec(thread)
+#elif defined(__GNUC__) || defined(__clang__)
+#define DADO_TLS __thread
+#else
+#define DADO_TLS _Thread_local
+#endif
+
+/* Portable lock-free atomics (zero C11 <stdatomic.h> dependency) */
+#if defined(__GNUC__) || defined(__clang__)
+static inline uint32_t dado_atomic_load_u32(const uint32_t* p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static inline uint32_t dado_atomic_load_u32_relaxed(const uint32_t* p) {
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+static inline void dado_atomic_store_u32(uint32_t* p, uint32_t v) {
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+static inline uint32_t dado_atomic_inc_u32_relaxed(uint32_t* p) {
+    return __atomic_add_fetch(p, 1u, __ATOMIC_RELAXED);
+}
+static inline uint32_t dado_atomic_dec_u32_acq_rel(uint32_t* p) {
+    return __atomic_sub_fetch(p, 1u, __ATOMIC_ACQ_REL);
+}
+static inline uint32_t dado_atomic_fetch_add_u32(uint32_t* p, uint32_t d) {
+    return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL);
+}
+static inline bool dado_atomic_cas_u32(uint32_t* p, uint32_t* expected, uint32_t desired) {
+    return __atomic_compare_exchange_n(p, expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static inline uint64_t dado_atomic_fetch_add_u64(uint64_t* p, uint64_t d) {
+    return __atomic_fetch_add(p, d, __ATOMIC_RELAXED);
+}
+static inline size_t dado_atomic_load_sz(const size_t* p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static inline void dado_atomic_store_sz(size_t* p, size_t v) {
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+static inline size_t dado_atomic_fetch_add_sz(size_t* p, size_t d) {
+    return __atomic_fetch_add(p, d, __ATOMIC_RELAXED);
+}
+static inline size_t dado_atomic_fetch_sub_sz(size_t* p, size_t d) {
+    return __atomic_fetch_sub(p, d, __ATOMIC_ACQ_REL);
+}
+#else
+static inline uint32_t dado_atomic_load_u32(const uint32_t* p) {
+    uint32_t v = *(const volatile uint32_t*)p;
+    MemoryBarrier();
+    return v;
+}
+static inline uint32_t dado_atomic_load_u32_relaxed(const uint32_t* p) {
+    return *(const volatile uint32_t*)p;
+}
+static inline void dado_atomic_store_u32(uint32_t* p, uint32_t v) {
+    MemoryBarrier();
+    *(volatile uint32_t*)p = v;
+}
+static inline uint32_t dado_atomic_inc_u32_relaxed(uint32_t* p) {
+    return (uint32_t)_InterlockedIncrement((volatile long*)p);
+}
+static inline uint32_t dado_atomic_dec_u32_acq_rel(uint32_t* p) {
+    return (uint32_t)_InterlockedDecrement((volatile long*)p);
+}
+static inline uint32_t dado_atomic_fetch_add_u32(uint32_t* p, uint32_t d) {
+    return (uint32_t)_InterlockedExchangeAdd((volatile long*)p, (long)d);
+}
+static inline bool dado_atomic_cas_u32(uint32_t* p, uint32_t* expected, uint32_t desired) {
+    uint32_t exp = *expected;
+    uint32_t prev = (uint32_t)_InterlockedCompareExchange((volatile long*)p, (long)desired, (long)exp);
+    if (prev == exp) return true;
+    *expected = prev;
+    return false;
+}
+static inline uint64_t dado_atomic_fetch_add_u64(uint64_t* p, uint64_t d) {
+    return (uint64_t)_InterlockedExchangeAdd64((volatile long long*)p, (long long)d);
+}
+static inline size_t dado_atomic_load_sz(const size_t* p) {
+    size_t v = *(const volatile size_t*)p;
+    MemoryBarrier();
+    return v;
+}
+static inline void dado_atomic_store_sz(size_t* p, size_t v) {
+    MemoryBarrier();
+    *(volatile size_t*)p = v;
+}
+static inline size_t dado_atomic_fetch_add_sz(size_t* p, size_t d) {
+    return (size_t)_InterlockedExchangeAdd64((volatile long long*)p, (long long)d);
+}
+static inline size_t dado_atomic_fetch_sub_sz(size_t* p, size_t d) {
+    return (size_t)_InterlockedExchangeAdd64((volatile long long*)p, -(long long)d);
+}
+#endif
+
+static inline void dado_atomic_sat_dec_u32(uint32_t* p) {
+    uint32_t cur = dado_atomic_load_u32_relaxed(p);
+    while (cur > 0u) {
+        if (dado_atomic_cas_u32(p, &cur, cur - 1u)) return;
+    }
+}
+
+/* Portable lightweight mutex & condition variable (static-initializable) */
+#ifdef _WIN32
+typedef SRWLOCK DadoMutex;
+typedef CONDITION_VARIABLE DadoCond;
+#define DADO_MUTEX_INIT SRWLOCK_INIT
+#define DADO_COND_INIT  CONDITION_VARIABLE_INIT
+static inline void dado_mutex_lock(DadoMutex* m) { AcquireSRWLockExclusive(m); }
+static inline void dado_mutex_unlock(DadoMutex* m) { ReleaseSRWLockExclusive(m); }
+static inline void dado_cond_wait(DadoCond* c, DadoMutex* m) {
+    (void)SleepConditionVariableSRW(c, m, INFINITE, 0);
+}
+static inline void dado_cond_signal(DadoCond* c) { WakeConditionVariable(c); }
+static inline void dado_cond_broadcast(DadoCond* c) { WakeAllConditionVariable(c); }
+#else
+typedef pthread_mutex_t DadoMutex;
+typedef pthread_cond_t DadoCond;
+#define DADO_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define DADO_COND_INIT  PTHREAD_COND_INITIALIZER
+static inline void dado_mutex_lock(DadoMutex* m) { (void)pthread_mutex_lock(m); }
+static inline void dado_mutex_unlock(DadoMutex* m) { (void)pthread_mutex_unlock(m); }
+static inline void dado_cond_wait(DadoCond* c, DadoMutex* m) { (void)pthread_cond_wait(c, m); }
+static inline void dado_cond_signal(DadoCond* c) { (void)pthread_cond_signal(c); }
+static inline void dado_cond_broadcast(DadoCond* c) { (void)pthread_cond_broadcast(c); }
+#endif
+
+/* Lean 4-style 1-bit biased reference counting:
+ *   bit 31 == 0           : single-thread private RC (zero-atomic ++/--, COW iff rc == 1u)
+ *   bit 31 == 1, != MAX   : cross-thread shared RC (atomic inc/dec, always COW on mutation)
+ *   UINT32_MAX (0xFFFFFFFF): static immortal constant (no-op retain/release) */
+#define DADO_RC_SHARED_BIT 0x80000000u
+#define DADO_RC_COUNT_MASK 0x7FFFFFFFu
+
+static inline uint32_t dado_rc_load(const uint32_t* rcp) {
+    return dado_atomic_load_u32_relaxed(rcp);
+}
+
+static inline bool dado_rc_is_unique(const uint32_t* rcp) {
+    return dado_rc_load(rcp) == 1u;
+}
+
+static inline void dado_rc_inc(uint32_t* rcp) {
+    uint32_t cur = dado_rc_load(rcp);
+    if (DADO_LIKELY((cur & DADO_RC_SHARED_BIT) == 0u)) {
+        *rcp = cur + 1u;
+    } else if (cur != UINT32_MAX) {
+        (void)dado_atomic_inc_u32_relaxed(rcp);
+    }
+}
+
+static inline bool dado_rc_dec(uint32_t* rcp) {
+    uint32_t cur = dado_rc_load(rcp);
+    if (DADO_LIKELY((cur & DADO_RC_SHARED_BIT) == 0u)) {
+        *rcp = cur - 1u;
+        return cur == 1u;
+    }
+    if (cur == UINT32_MAX) return false;
+    uint32_t nv = dado_atomic_dec_u32_acq_rel(rcp);
+    return (nv & DADO_RC_COUNT_MASK) == 0u;
+}
 
 #ifdef DADO_RT_DEBUG_ALLOC
 static size_t dado_debug_live_allocs = 0;
@@ -178,7 +345,7 @@ static void* dado_malloc(size_t n) {
     if (!p) dado_oom_abort();
     dado_check_ptr(p);
 #ifdef DADO_RT_DEBUG_ALLOC
-    dado_debug_live_allocs++;
+    (void)dado_atomic_fetch_add_sz(&dado_debug_live_allocs, 1u);
 #endif
     return p;
 }
@@ -190,7 +357,7 @@ static void* dado_calloc(size_t nmemb, size_t sz) {
     if (!p) dado_oom_abort();
     dado_check_ptr(p);
 #ifdef DADO_RT_DEBUG_ALLOC
-    dado_debug_live_allocs++;
+    (void)dado_atomic_fetch_add_sz(&dado_debug_live_allocs, 1u);
 #endif
     return p;
 }
@@ -207,18 +374,19 @@ static void* dado_realloc(void* p, size_t n) {
 static void dado_free(void* p) {
     if (!p) return;
 #ifdef DADO_RT_DEBUG_ALLOC
-    if (dado_debug_live_allocs == 0) {
+    size_t prev = dado_atomic_fetch_sub_sz(&dado_debug_live_allocs, 1u);
+    if (prev == 0u) {
         fputs("DADO_RT_DOUBLE_FREE: dado_free called with live_allocs == 0\n", stderr);
         abort();
     }
-    dado_debug_live_allocs--;
 #endif
     free(p);
 }
 
-/* Single-threaded slab-backed small-object freelist pool (32B / 64B / 128B / 160B / 256B).
+/* Lock-free TLS slab-backed small-object freelist pool (32B / 64B / 128B / 160B / 256B).
  * 160B exactly matches sizeof(DadoRec) (32B header + 8 * 16B inline entries) with zero waste.
- * Slabs are allocated in 64KB chunks via raw malloc and reclaimed in bulk by dado_rt_shutdown_pools(). */
+ * 64KB slabs are registered under dado_pool_slab_lock only on cold refill and reclaimed in bulk
+ * by dado_rt_shutdown_pools() AFTER all worker threads are joined (zero UAF across threads). */
 typedef struct DadoPoolNode {
     struct DadoPoolNode* next;
 } DadoPoolNode;
@@ -234,8 +402,9 @@ enum {
 };
 
 static const size_t dado_pool_class_sizes[DADO_POOL_CLASSES] = { 32u, 64u, 128u, 160u, 256u };
-static DadoPoolNode* dado_pool_heads[DADO_POOL_CLASSES] = { NULL, NULL, NULL, NULL, NULL };
+static DADO_TLS DadoPoolNode* dado_pool_heads[DADO_POOL_CLASSES] = { NULL, NULL, NULL, NULL, NULL };
 static DadoPoolSlab* dado_pool_slabs = NULL;
+static DadoMutex dado_pool_slab_lock = DADO_MUTEX_INIT;
 
 static inline int dado_pool_class_of(size_t n) {
     if (n <= 32u) return 0;
@@ -262,8 +431,10 @@ static void* dado_pool_refill(int cls) {
     size_t total = sizeof(DadoPoolSlab) + count * sz;
     DadoPoolSlab* slab = (DadoPoolSlab*)malloc(total);
     if (!slab) dado_oom_abort();
+    dado_mutex_lock(&dado_pool_slab_lock);
     slab->next = dado_pool_slabs;
     dado_pool_slabs = slab;
+    dado_mutex_unlock(&dado_pool_slab_lock);
     char* base = (char*)(slab + 1);
     dado_check_ptr(base);
     dado_check_ptr(base + (count - 1u) * sz);
@@ -275,7 +446,7 @@ static void* dado_pool_refill(int cls) {
     }
     dado_pool_heads[cls] = head;
 #ifdef DADO_RT_DEBUG_ALLOC
-    dado_debug_live_allocs++;
+    (void)dado_atomic_fetch_add_sz(&dado_debug_live_allocs, 1u);
 #endif
     return (void*)base;
 }
@@ -287,7 +458,7 @@ static inline void* dado_pool_alloc(size_t n) {
         if (head) {
             dado_pool_heads[cls] = head->next;
 #ifdef DADO_RT_DEBUG_ALLOC
-            dado_debug_live_allocs++;
+            (void)dado_atomic_fetch_add_sz(&dado_debug_live_allocs, 1u);
 #endif
             return (void*)head;
         }
@@ -304,11 +475,11 @@ static inline void dado_pool_free(void* p, size_t n) {
         node->next = dado_pool_heads[cls];
         dado_pool_heads[cls] = node;
 #ifdef DADO_RT_DEBUG_ALLOC
-        if (dado_debug_live_allocs == 0) {
+        size_t prev = dado_atomic_fetch_sub_sz(&dado_debug_live_allocs, 1u);
+        if (prev == 0u) {
             fputs("DADO_RT_DOUBLE_FREE: dado_pool_free called with live_allocs == 0\n", stderr);
             abort();
         }
-        dado_debug_live_allocs--;
 #endif
         return;
     }
@@ -338,7 +509,7 @@ typedef struct DadoUtf8SliceCache {
     size_t byte_pos;
 } DadoUtf8SliceCache;
 
-static DadoUtf8SliceCache dado_utf8_slice_cache = { NULL, 0, 0 };
+static DADO_TLS DadoUtf8SliceCache dado_utf8_slice_cache = { NULL, 0, 0 };
 
 static inline void dado_utf8_slice_cache_invalidate(const void* s) {
     if (dado_utf8_slice_cache.str == s) {
@@ -346,18 +517,25 @@ static inline void dado_utf8_slice_cache_invalidate(const void* s) {
     }
 }
 
+static void dado_par_pool_shutdown(void);
 static void dado_fiber_pool_shutdown(void);
 
 static void dado_rt_shutdown_pools(void) {
+    /* 1. Join all worker threads (each calls dado_rt_thread_cleanup()) BEFORE freeing slabs */
+    dado_par_pool_shutdown();
+    /* 2. Clean up main thread's fiber pool and UTF-8 slice cache */
     dado_fiber_pool_shutdown();
     dado_utf8_slice_cache.str = NULL;
+    /* 3. Reclaim all 64KB slabs allocated by main + worker threads */
+    dado_mutex_lock(&dado_pool_slab_lock);
     DadoPoolSlab* slab = dado_pool_slabs;
+    dado_pool_slabs = NULL;
+    dado_mutex_unlock(&dado_pool_slab_lock);
     while (slab) {
         DadoPoolSlab* next = slab->next;
         free(slab);
         slab = next;
     }
-    dado_pool_slabs = NULL;
     for (int cls = 0; cls < DADO_POOL_CLASSES; cls++) {
         dado_pool_heads[cls] = NULL;
     }
@@ -820,23 +998,34 @@ static DadoStr dado_str_empty_obj = {
 
 static char dado_str_ascii_chars[128][2];
 static DadoStr dado_str_ascii_table[128];
-static bool dado_str_ascii_inited = false;
+static uint32_t dado_str_ascii_inited = 0u;
+static DadoMutex dado_str_ascii_lock = DADO_MUTEX_INIT;
 
 static void dado_str_init_ascii_table(void) {
-    if (dado_str_ascii_inited) return;
-    for (uint32_t c = 0; c < 128; c++) {
-        uint32_t h = (2166136261u ^ c) * 16777619u;
-        if (h == 0u) h = 1u;
-        dado_str_ascii_chars[c][0] = (char)c;
-        dado_str_ascii_chars[c][1] = '\0';
-        dado_str_ascii_table[c].rc = UINT32_MAX;
-        dado_str_ascii_table[c].len = 1u;
-        dado_str_ascii_table[c].cap = 0u;
-        dado_str_ascii_table[c].hash = h;
-        dado_str_ascii_table[c].is_ascii = 1u;
-        dado_str_ascii_table[c].data = dado_str_ascii_chars[c];
+    if (DADO_LIKELY(dado_atomic_load_u32(&dado_str_ascii_inited) != 0u)) return;
+    dado_mutex_lock(&dado_str_ascii_lock);
+    if (dado_atomic_load_u32_relaxed(&dado_str_ascii_inited) == 0u) {
+        for (uint32_t c = 0; c < 128; c++) {
+            uint32_t h = (2166136261u ^ c) * 16777619u;
+            if (h == 0u) h = 1u;
+            dado_str_ascii_chars[c][0] = (char)c;
+            dado_str_ascii_chars[c][1] = '\0';
+            dado_str_ascii_table[c].rc = UINT32_MAX;
+            dado_str_ascii_table[c].len = 1u;
+            dado_str_ascii_table[c].cap = 0u;
+            dado_str_ascii_table[c].hash = h;
+            dado_str_ascii_table[c].is_ascii = 1u;
+            dado_str_ascii_table[c].data = dado_str_ascii_chars[c];
+        }
+        dado_atomic_store_u32(&dado_str_ascii_inited, 1u);
     }
-    dado_str_ascii_inited = true;
+    dado_mutex_unlock(&dado_str_ascii_lock);
+}
+
+static inline void dado_str_ensure_ascii_table(void) {
+    if (DADO_UNLIKELY(dado_atomic_load_u32(&dado_str_ascii_inited) == 0u)) {
+        dado_str_init_ascii_table();
+    }
 }
 
 static inline DadoStr* dado_str_empty(void) {
@@ -844,7 +1033,7 @@ static inline DadoStr* dado_str_empty(void) {
 }
 
 static inline DadoStr* dado_str_ascii_char(uint8_t b) {
-    if (!dado_str_ascii_inited) dado_str_init_ascii_table();
+    dado_str_ensure_ascii_table();
     return &dado_str_ascii_table[b & 0x7Fu];
 }
 
@@ -866,8 +1055,11 @@ static uint32_t dado_str_compute_hash(const DadoStr* s_const) {
     DadoStr* s = (DadoStr*)s_const;
     uint8_t asc = 1u;
     uint32_t h = dado_fnv1a(s->data, (size_t)s->len, &asc);
-    s->hash = h;
-    if (s->is_ascii == 2u) s->is_ascii = asc;
+    /* Never mutate shared/immortal DadoStr in read paths (shared strings are materialized upfront) */
+    if (DADO_LIKELY((dado_rc_load(&s->rc) & DADO_RC_SHARED_BIT) == 0u)) {
+        s->hash = h;
+        if (s->is_ascii == 2u) s->is_ascii = asc;
+    }
     return h;
 }
 
@@ -884,7 +1076,9 @@ static bool dado_str_compute_ascii(const DadoStr* s_const) {
     for (uint32_t i = 0; i < len; i++) {
         if (p[i] >= 0x80u) { asc = 0u; break; }
     }
-    s->is_ascii = asc;
+    if (DADO_LIKELY((dado_rc_load(&s->rc) & DADO_RC_SHARED_BIT) == 0u)) {
+        s->is_ascii = asc;
+    }
     return asc != 0u;
 }
 
@@ -971,13 +1165,12 @@ static void dado_str_free_obj(DadoStr* s) {
 }
 
 static inline DadoStr* dado_str_retain(DadoStr* s) {
-    if (s && s->rc != UINT32_MAX) s->rc++;
+    if (s) dado_rc_inc(&s->rc);
     return s;
 }
 
 static inline void dado_str_release(DadoStr* s) {
-    if (!s || s->rc == UINT32_MAX) return;
-    if (DADO_UNLIKELY(--s->rc == 0u)) dado_str_free_obj(s);
+    if (s && DADO_UNLIKELY(dado_rc_dec(&s->rc))) dado_str_free_obj(s);
 }
 
 static inline bool dado_str_eq(const DadoStr* a, const DadoStr* b) {
@@ -1128,7 +1321,7 @@ static inline DadoVal dado_float(double f) {
 }
 
 static inline DadoVal dado_val_from_str(DadoStr* ds) {
-    return (ds->rc == UINT32_MAX ? DADO_TAG_ISTR : DADO_TAG_HSTR) | (uint64_t)(uintptr_t)ds;
+    return (dado_rc_load(&ds->rc) == UINT32_MAX ? DADO_TAG_ISTR : DADO_TAG_HSTR) | (uint64_t)(uintptr_t)ds;
 }
 
 static inline DadoVal dado_val_from_path_str(DadoStr* ds) {
@@ -1168,13 +1361,12 @@ static DadoVal dado_val_path(const char* s) {
 static DadoBytesBuf dado_bytes_empty_buf_obj = { UINT32_MAX, 0u, 0u, 0u, NULL };
 
 static inline DadoBytesBuf* dado_bytes_buf_retain(DadoBytesBuf* b) {
-    if (b && b->rc != UINT32_MAX) b->rc++;
+    if (b) dado_rc_inc(&b->rc);
     return b;
 }
 
 static inline void dado_bytes_buf_release(DadoBytesBuf* b) {
-    if (!b || b->rc == UINT32_MAX) return;
-    if (--b->rc == 0u) {
+    if (b && DADO_UNLIKELY(dado_rc_dec(&b->rc))) {
         if (b->data) dado_free(b->data);
         dado_pool_free(b, sizeof(DadoBytesBuf));
     }
@@ -1337,7 +1529,7 @@ static DADO_COLD DadoVal dado_hard_err(const char* code, const char* msg) {
 }
 
 static DadoVal dado_val_closure(DadoClosureFn fn, uint32_t env_len, const DadoVal* env_vals, bool has_try) {
-    dado_rt_live_closures++;
+    (void)dado_atomic_inc_u32_relaxed(&dado_rt_live_closures);
     DadoClosure* cl = (DadoClosure*)dado_pool_alloc(sizeof(DadoClosure));
     cl->rc = 1u;
     cl->fn = fn;
@@ -1362,11 +1554,11 @@ static DadoVal dado_val_handle(const char* tag, void* ptr, DadoHandleDestructor 
     DadoHandle* h = (DadoHandle*)dado_pool_alloc(sizeof(DadoHandle));
     h->rc = 1u;
     h->closed = 0u;
-    h->id = dado_next_handle_id++;
+    h->id = dado_atomic_fetch_add_u64(&dado_next_handle_id, 1ULL);
     h->ptr = ptr;
     h->tag = tcopy;
     h->dtor = dtor;
-    dado_rt_live_handles++;
+    (void)dado_atomic_inc_u32_relaxed(&dado_rt_live_handles);
     return DADO_TAG_OTHER | (uint64_t)(uintptr_t)h | DADO_SUB_HANDLE;
 }
 
@@ -1385,11 +1577,11 @@ static bool dado_handle_close(DadoVal v, const char* expected_tag) {
     return true;
 }
 
-/* Ultra-lean single-threaded Perceus RC primitives (2-4 instructions on fast path!) */
+/* Ultra-lean biased Perceus RC primitives (zero-atomic private fast path, atomic shared path) */
 static inline DadoVal dado_retain(DadoVal v) {
     if (v >= DADO_RC_MIN) {
         uint32_t* rcp = (uint32_t*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED);
-        if (*rcp != UINT32_MAX) (*rcp)++;
+        dado_rc_inc(rcp);
     }
     return v;
 }
@@ -1455,7 +1647,7 @@ static DADO_COLD void dado_destroy_heap(DadoVal v) {
                 }
                 case DADO_SUB_CLOSURE: {
                     DadoClosure* cl = dado_as_closure(v);
-                    if (dado_rt_live_closures > 0u) dado_rt_live_closures--;
+                    dado_atomic_sat_dec_u32(&dado_rt_live_closures);
                     for (uint32_t i = 0; i < cl->env_len; i++) {
                         dado_release(cl->env[i]);
                     }
@@ -1476,7 +1668,7 @@ static DADO_COLD void dado_destroy_heap(DadoVal v) {
                 }
                 case DADO_SUB_HANDLE: {
                     DadoHandle* h = dado_as_handle(v);
-                    if (dado_rt_live_handles > 0u) dado_rt_live_handles--;
+                    dado_atomic_sat_dec_u32(&dado_rt_live_handles);
                     if (!h->closed) {
                         /* Mark closed BEFORE invoking dtor to guard against re-entrant double-free */
                         h->closed = 1u;
@@ -1492,7 +1684,7 @@ static DADO_COLD void dado_destroy_heap(DadoVal v) {
                 }
                 case DADO_SUB_CONT: {
                     DadoCont* ct = dado_as_cont(v);
-                    if (dado_rt_live_conts > 0u) dado_rt_live_conts--;
+                    dado_atomic_sat_dec_u32(&dado_rt_live_conts);
                     dado_cont_destroy(ct);
                     break;
                 }
@@ -1507,7 +1699,7 @@ static DADO_COLD void dado_destroy_heap(DadoVal v) {
 static inline void dado_release(DadoVal v) {
     if (v >= DADO_RC_MIN) {
         uint32_t* rcp = (uint32_t*)(uintptr_t)(v & DADO_PTR_MASK_ALIGNED);
-        if (*rcp != UINT32_MAX && DADO_UNLIKELY(--(*rcp) == 0u)) {
+        if (DADO_UNLIKELY(dado_rc_dec(rcp))) {
             dado_destroy_heap(v);
         }
     }
@@ -1603,7 +1795,7 @@ static bool dado_contains_closure_iter(DadoVal root) {
 }
 
 static inline bool dado_contains_closure(const DadoVal* v) {
-    if (!v || dado_rt_live_closures == 0u) return false;
+    if (!v || dado_atomic_load_u32_relaxed(&dado_rt_live_closures) == 0u) return false;
     return dado_contains_closure_iter(*v);
 }
 
@@ -1653,7 +1845,7 @@ static bool dado_contains_handle_iter(DadoVal root) {
 }
 
 static inline bool dado_contains_handle(DadoVal v) {
-    if (dado_rt_live_handles == 0u) return false;
+    if (dado_atomic_load_u32_relaxed(&dado_rt_live_handles) == 0u) return false;
     return dado_contains_handle_iter(v);
 }
 
@@ -1703,7 +1895,7 @@ static bool dado_contains_cont_iter(DadoVal root) {
 }
 
 static inline bool dado_contains_cont(DadoVal v) {
-    if (dado_rt_live_conts == 0u) return false;
+    if (dado_atomic_load_u32_relaxed(&dado_rt_live_conts) == 0u) return false;
     return dado_contains_cont_iter(v);
 }
 
@@ -1757,7 +1949,7 @@ static const char* dado_find_closed_handle_iter(DadoVal root) {
 }
 
 static inline bool dado_contains_closed_handle(DadoVal v) {
-    if (dado_rt_live_handles == 0u) return false;
+    if (dado_atomic_load_u32_relaxed(&dado_rt_live_handles) == 0u) return false;
     return dado_find_closed_handle_iter(v) != NULL;
 }
 
@@ -1790,18 +1982,18 @@ static const char* dado_type_name(DadoTag tag) {
 #define DADO_DEFAULT_MAX_STEPS 20000000ULL
 #endif
 
-static uint32_t dado_rt_depth = 0u;
+static DADO_TLS uint32_t dado_rt_depth = 0u;
 static uint32_t dado_rt_max_depth = DADO_DEFAULT_MAX_DEPTH;
 static uint64_t dado_rt_max_steps = DADO_DEFAULT_MAX_STEPS;
-static uint64_t dado_rt_steps_rem = DADO_DEFAULT_MAX_STEPS;
-static bool dado_prop_err_active = false;
+static DADO_TLS uint64_t dado_rt_steps_rem = DADO_DEFAULT_MAX_STEPS;
+static DADO_TLS bool dado_prop_err_active = false;
 static inline void dado_set_prop_err(bool v) { dado_prop_err_active = v; }
 static inline bool dado_take_prop_err(void) {
     bool v = dado_prop_err_active;
     dado_prop_err_active = false;
     return v;
 }
-static uint32_t dado_hof_depth = 0u;
+static DADO_TLS uint32_t dado_hof_depth = 0u;
 static inline void dado_enter_isolation(void) { dado_hof_depth++; }
 static inline void dado_leave_isolation(void) { if (dado_hof_depth > 0u) dado_hof_depth--; }
 static size_t dado_rt_committed_ops = 0;
@@ -1814,10 +2006,10 @@ static struct {
 };
 
 static void dado_rt_record_op(const char* op_name) {
-    dado_rt_committed_ops++;
+    (void)dado_atomic_fetch_add_sz(&dado_rt_committed_ops, 1u);
     for (size_t i = 0; i < 7; i++) {
         if (strcmp(dado_rt_ops_table[i].name, op_name) == 0) {
-            dado_rt_ops_table[i].count++;
+            (void)dado_atomic_fetch_add_sz(&dado_rt_ops_table[i].count, 1u);
             return;
         }
     }
@@ -1827,12 +2019,12 @@ static void dado_rt_reset_guards(void) {
     dado_rt_depth = 0u;
     dado_prop_err_active = false;
     dado_hof_depth = 0u;
-    dado_rt_live_closures = 0u;
-    dado_rt_live_handles = 0u;
-    dado_rt_live_conts = 0u;
+    dado_atomic_store_u32(&dado_rt_live_closures, 0u);
+    dado_atomic_store_u32(&dado_rt_live_handles, 0u);
+    dado_atomic_store_u32(&dado_rt_live_conts, 0u);
     dado_next_handle_id = 1ULL;
-    dado_rt_committed_ops = 0;
-    for (size_t i = 0; i < 7; i++) dado_rt_ops_table[i].count = 0;
+    dado_atomic_store_sz(&dado_rt_committed_ops, 0u);
+    for (size_t i = 0; i < 7; i++) dado_atomic_store_sz(&dado_rt_ops_table[i].count, 0u);
     dado_rt_steps_rem = dado_rt_max_steps;
 }
 
@@ -1900,13 +2092,13 @@ static inline bool dado_is_soft_err(DadoVal v) {
 static DadoVal dado_unwrap_ok(DadoVal v) {
     if (!dado_is_ok(v)) return v;
     DadoBox* b = dado_as_ok(v);
-    if (b->rc == 1u) {
+    if (dado_rc_is_unique(&b->rc)) {
         DadoVal inner = b->val;
         dado_pool_free(b, sizeof(DadoBox));
         return inner;
     }
     DadoVal inner = dado_retain(b->val);
-    b->rc--;
+    dado_release(v);
     return inner;
 }
 
@@ -1985,7 +2177,7 @@ static DadoVal dado_cell_boundary_err(DadoVal v) {
         return v;
     }
     if (e->is_hard == 0u) return v;
-    if (e->rc == 1u) {
+    if (dado_rc_is_unique(&e->rc)) {
         e->is_hard = 0u;
         return v;
     }

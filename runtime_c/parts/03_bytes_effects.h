@@ -570,24 +570,24 @@ typedef struct DadoEffActiveNode {
     struct DadoEffActiveNode* prev;
 } DadoEffActiveNode;
 
-static DadoFiber* dado_cur_fiber = NULL;
-static DadoFiber* dado_fiber_pool_head = NULL;
-static uint32_t dado_fiber_pool_count = 0u;
-static DadoEffActiveNode* dado_eff_handler_top = NULL;
+static DADO_TLS DadoFiber* dado_cur_fiber = NULL;
+static DADO_TLS DadoFiber* dado_fiber_pool_head = NULL;
+static DADO_TLS uint32_t dado_fiber_pool_count = 0u;
+static DADO_TLS DadoEffActiveNode* dado_eff_handler_top = NULL;
 static uint64_t dado_next_handler_id = 1ULL;
 
 static inline void dado_eff_handler_retain(DadoEffHandler* h) {
-    if (h) h->rc++;
+    if (h) dado_rc_inc(&h->rc);
 }
 
 static inline void dado_eff_handler_release(DadoEffHandler* h) {
-    if (h && --h->rc == 0u) {
+    if (h && dado_rc_dec(&h->rc)) {
         dado_pool_free(h, sizeof(DadoEffHandler));
     }
 }
 
 #ifdef _WIN32
-static void* dado_main_os_fiber = NULL;
+static DADO_TLS void* dado_main_os_fiber = NULL;
 
 static void* dado_ensure_thread_fiber(void) {
     if (DADO_LIKELY(dado_main_os_fiber != NULL)) {
@@ -620,7 +620,7 @@ static VOID WINAPI dado_win32_fiber_trampoline(LPVOID param) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #endif
-static DadoFiber* dado_posix_starting_fiber = NULL;
+static DADO_TLS DadoFiber* dado_posix_starting_fiber = NULL;
 
 static void dado_posix_fiber_trampoline(void) {
     DadoFiber* f = dado_posix_starting_fiber;
@@ -779,7 +779,7 @@ static DadoVal dado_val_cont(DadoFiber* fiber, DadoEffHandler* h) {
     c->owns_fiber = 1u;
     c->_pad = 0u;
     dado_eff_handler_retain(h);
-    dado_rt_live_conts++;
+    (void)dado_atomic_inc_u32_relaxed(&dado_rt_live_conts);
     return DADO_TAG_OTHER | (uint64_t)(uintptr_t)c | DADO_SUB_CONT;
 }
 
@@ -937,7 +937,7 @@ static DadoVal dado_handle_run(
     DadoEffHandler* h = (DadoEffHandler*)dado_pool_alloc(sizeof(DadoEffHandler));
     h->rc = 1u;
     h->live = 1u;
-    h->id = dado_next_handler_id++;
+    h->id = dado_atomic_fetch_add_u64(&dado_next_handler_id, 1ULL);
     h->clause_fn = clause_fn;
     h->clause_env = clause_env;
     h->ops = ops;

@@ -1,5 +1,5 @@
 // Official Pure-Dado Comprehensive Regression Test Suite (Zero-Rust)
-// Covers all 8 thematic suites:
+// Covers all 9 thematic suites:
 //   1. core_lang
 //   2. ide_and_pkg
 //   3. bytes_bitwise
@@ -8,6 +8,7 @@
 //   6. effects
 //   7. native_aot
 //   8. manifest_and_cli_units
+//   9. concurrency
 
 use "./cases_core.dado" {
   src_core_syntax_cow_adt, src_core_autofix, src_core_mat002, src_core_hard_faults,
@@ -23,7 +24,12 @@ use "./cases_features.dado" {
   src_extern_bridge_c, src_extern_toml, src_extern_main, src_extern_ext003,
   src_extern_iso005, src_extern_mock_cell,
   src_effects_parity, src_effects_raii_abort, src_effects_eff001,
-  src_effects_eff002, src_effects_eff003
+  src_effects_eff002, src_effects_eff003,
+  src_concurrency_par_map, src_concurrency_par_map_eff001,
+  src_concurrency_wire_auto_dag, src_concurrency_wire_write_barrier,
+  src_concurrency_p0_utf8_aba, src_concurrency_p0_shared_closure_iso004,
+  src_concurrency_p0_wire_closure_rec, src_concurrency_p0_wire_soft_vs_hard,
+  src_concurrency_p0_par_map_handle_eff001
 }
 use "./cases_security.dado" {
   src_aot_nanbox_and_leak, src_aot_pch_smoke
@@ -94,6 +100,7 @@ fn build_debug_cc_args(c_path: str, exe_path: str, is_win: bool) -> list<str> {
   args.push(exe_path)
   if !is_win {
     args.push("-lm")
+    args.push("-lpthread")
   }
   args
 }
@@ -1773,6 +1780,624 @@ cell run_tests {
               let j = parse_json_obj(ex.stdout)
               if (ex.code == 0) || !diag_has_code(obj: j, code: "ISO004") {
                 fail_msg = f"expected ISO004 on non-serializable sidecar arg, got exit={ex.code} out={clip(s: ex.stdout, max_len: 200)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      total_passed = total_passed + sp
+      total_failed = total_failed + sf
+      suites_out.push({ name: s_name, passed: sp, failed: sf, total: sp + sf, elapsed_ms: time.unix_ms() - ts0 })
+    }
+
+    // =========================================================================
+    // Suite 9: concurrency
+    // =========================================================================
+    if should_run_suite(req: suite, name: "concurrency") {
+      let s_name = "concurrency"
+      let ts0 = time.unix_ms()
+      let mut sp = 0
+      let mut sf = 0
+      let d9 = path.join(base: root_dir, child: "s9_concurrency")
+      let _ = fs.mkdir(d9)
+
+      // 9.1 par_map dual-engine parity, multi-core vs DADO_THREADS=1, deterministic ? min-index, and EFF001 guard
+      {
+        let c_name = "concurrency_par_map_parity_err_and_eff001"
+        let p_src = path.join(base: d9, child: "par_map_demo.dado")
+        let p_bin = path.join(base: d9, child: exe_file(base: "par_map_demo", is_win: is_win))
+        let p_eff = path.join(base: d9, child: "par_map_eff001.dado")
+        let _ = fs.write(path: p_src, text: src_concurrency_par_map())
+        let _ = fs.write(path: p_eff, text: src_concurrency_par_map_eff001())
+        let mut fail_msg = ""
+        let mut vm_norm: any = none
+        match exec.run(bin: dado, args: ["run", str(p_src)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"interp exec: {e.detail}" },
+          ok(ex) => {
+            if ex.code != 0 {
+              fail_msg = f"interp exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+            } else {
+              vm_norm = normalize_run_json(ex.stdout)
+              let o = if vm_norm != none { vm_norm["out"] ?? {} } else { {} }
+              if (o["count"] != 64) || ((str(o["err_code"] ?? "") != "BAD_IDX") || (str(o["err_detail"] ?? "") != "idx=17")) {
+                fail_msg = f"unexpected interp par_map out: {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--native", "-o", str(p_bin)], timeout_ms: 60000) {
+            err(e) => { fail_msg = f"native build exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"native build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"native multi-core run exec: {e.detail}" },
+            ok(ex) => {
+              let nat_norm = normalize_run_json(ex.stdout)
+              if (ex.code != 0) || (nat_norm != vm_norm) {
+                fail_msg = f"native multi-core parity mismatch (exit={ex.code}): {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000, env: { DADO_THREADS: "1" }) {
+            err(e) => { fail_msg = f"native DADO_THREADS=1 exec: {e.detail}" },
+            ok(ex) => {
+              let t1_norm = normalize_run_json(ex.stdout)
+              if (ex.code != 0) || (t1_norm != vm_norm) {
+                fail_msg = f"DADO_THREADS=1 parity mismatch (exit={ex.code}): {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["check", str(p_eff)], timeout_ms: 15000) {
+            err(e) => { fail_msg = f"check EFF001 exec: {e.detail}" },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              if (ex.code == 0) || !diag_has_code(obj: j, code: "EFF001") {
+                fail_msg = f"expected static EFF001 on outer effect inside par_map, got exit={ex.code} out={clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 9.2 wire auto-DAG parallel: inspect auto_par_batches >= 1, --emit-c markers, -Werror -DDADO_RT_DEBUG_ALLOC 0-leak & deterministic ? order
+      {
+        let c_name = "concurrency_wire_auto_dag_inspect_werror_leak_and_err_order"
+        let p_src = path.join(base: d9, child: "wire_dag.dado")
+        let p_c = path.join(base: d9, child: "wire_dag.c")
+        let p_exe = path.join(base: d9, child: exe_file(base: "wire_dag_dbg", is_win: is_win))
+        let _ = fs.write(path: p_src, text: src_concurrency_wire_auto_dag())
+        let mut fail_msg = ""
+        let mut vm_ok_norm: any = none
+        match exec.run(bin: dado, args: ["inspect", str(p_src), "dag_main"], timeout_ms: 15000) {
+          err(e) => { fail_msg = f"inspect exec: {e.detail}" },
+          ok(ex) => {
+            let j = parse_json_obj(ex.stdout)
+            let batches = if j != none { int(j["auto_par_batches"] ?? 0) !? 0 } else { 0 }
+            if (ex.code != 0) || ((j == none) || ((j["ok"] != true) || (batches < 1))) {
+              fail_msg = f"expected auto_par_batches >= 1 from dado inspect, got exit={ex.code} out={clip(s: ex.stdout, max_len: 220)}"
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--emit-c", str(p_c)], timeout_ms: 30000) {
+            err(e) => { fail_msg = f"emit-c exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"emit-c exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              } else {
+                let c_src = fs.read(p_c) !? ""
+                let gen_idx = txt.index_of(text: c_src, sub: "/* === Generated by Dado")
+                let prog_c = if gen_idx >= 0 { c_src[gen_idx..] } else { c_src }
+                let has_comment = txt.contains(text: prog_c, sub: "dado-auto-dag-par:")
+                let has_run = txt.contains(text: prog_c, sub: "dado_par_run(")
+                let has_tls = txt.contains(text: c_src, sub: "DADO_TLS")
+                if (!has_comment || !has_run) || !has_tls {
+                  fail_msg = f"missing emitted C concurrency markers (comment={has_comment}, par_run={has_run}, tls={has_tls})"
+                }
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          let cc_args = build_debug_cc_args(c_path: str(p_c), exe_path: str(p_exe), is_win: is_win)
+          let mut cc_ok = false
+          let mut cc_err = ""
+          for cc_bin in ["clang", "gcc", "cc"] {
+            if cc_ok { break }
+            match exec.run(bin: cc_bin, args: cc_args, timeout_ms: 60000) {
+              ok(ex) => {
+                if ex.code == 0 { cc_ok = true }
+                else {
+                  cc_err = f"{cc_bin} -Werror failed (code={ex.code}): {clip(s: ex.stderr, max_len: 260)}"
+                  break
+                }
+              },
+              err(e) => { cc_err = f"{cc_bin}: {e.detail}" }
+            }
+          }
+          if !cc_ok { fail_msg = cc_err }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["run", str(p_src)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"interp ok-path exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 { fail_msg = f"interp ok-path exit {ex.code}: {clip(s: ex.stdout, max_len: 200)}" }
+              else { vm_ok_norm = normalize_run_json(ex.stdout) }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_exe), args: [], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"debug native ok-path exec: {e.detail}" },
+            ok(ex) => {
+              let has_leak = txt.contains(text: ex.stderr, sub: "DADO_RT_LEAK") || txt.contains(text: ex.stderr, sub: "DADO_RT_DOUBLE_FREE")
+              let nat_norm = normalize_run_json(ex.stdout)
+              if (ex.code == 99) || has_leak {
+                fail_msg = f"memory leak in auto-DAG ok-path (exit={ex.code}): {clip(s: ex.stderr, max_len: 220)}"
+              } else if (ex.code != 0) || (nat_norm != vm_ok_norm) {
+                fail_msg = f"auto-DAG ok-path parity mismatch (exit={ex.code}): {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_exe), args: ["--fail_mode", "true"], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"debug native fail-order exec: {e.detail}" },
+            ok(ex) => {
+              let has_leak = txt.contains(text: ex.stderr, sub: "DADO_RT_LEAK") || txt.contains(text: ex.stderr, sub: "DADO_RT_DOUBLE_FREE")
+              let j = parse_json_obj(ex.stdout)
+              let ec = err_code_of(j)
+              if (ex.code == 99) || has_leak {
+                fail_msg = f"memory leak in auto-DAG err-path (exit={ex.code}): {clip(s: ex.stderr, max_len: 220)}"
+              } else if (ex.code == 0) || (ec != "DAG_ERR_B") {
+                fail_msg = f"expected deterministic earliest error DAG_ERR_B, got exit={ex.code} code={ec} out={clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 9.3 wire write-barrier safety: fs.write cells stay strictly serial (auto_par_batches == 0, no dado_par_run)
+      {
+        let c_name = "concurrency_wire_write_barrier_safety"
+        let p_src = path.join(base: d9, child: "wire_write_barrier.dado")
+        let p_c = path.join(base: d9, child: "wire_write_barrier.c")
+        let _ = fs.write(path: p_src, text: src_concurrency_wire_write_barrier())
+        let mut fail_msg = ""
+        match exec.run(bin: dado, args: ["inspect", str(p_src), "write_wire"], timeout_ms: 15000) {
+          err(e) => { fail_msg = f"inspect exec: {e.detail}" },
+          ok(ex) => {
+            let j = parse_json_obj(ex.stdout)
+            let batches = if j != none { int(j["auto_par_batches"] ?? -1) !? -1 } else { -1 }
+            if (ex.code != 0) || ((j == none) || ((j["ok"] != true) || (batches != 0))) {
+              fail_msg = f"expected auto_par_batches == 0 for fs.write wire, got exit={ex.code} out={clip(s: ex.stdout, max_len: 220)}"
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--emit-c", str(p_c)], timeout_ms: 30000) {
+            err(e) => { fail_msg = f"emit-c exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"emit-c exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              } else {
+                let c_src = fs.read(p_c) !? ""
+                let gen_idx = txt.index_of(text: c_src, sub: "/* === Generated by Dado")
+                let prog_c = if gen_idx >= 0 { c_src[gen_idx..] } else { c_src }
+                if txt.contains(text: prog_c, sub: "dado-auto-dag-par:") || txt.contains(text: prog_c, sub: "dado_par_run(") {
+                  fail_msg = "write-barrier violated: emitted C calls dado_par_run or dado-auto-dag-par"
+                }
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 9.4 @async official package end-to-end: dual-engine parity, 60s virtual fast-forward, race replay byte-exact
+      {
+        let c_name = "concurrency_async_pkg_dual_engine_dst"
+        let async_entry = "packages/async/mod.dado"
+        let p_bin = path.join(base: d9, child: exe_file(base: "async_pkg_bin", is_win: is_win))
+        let mut fail_msg = ""
+        let mut vm_norm: any = none
+        if !fs.exists(async_entry) {
+          fail_msg = f"missing {async_entry}"
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["run", async_entry, "--mode", "all", "--seed", "42"], timeout_ms: 30000) {
+            err(e) => { fail_msg = f"interp @async exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"interp @async exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              } else {
+                vm_norm = normalize_run_json(ex.stdout)
+                let o = if vm_norm != none { vm_norm["out"] ?? {} } else { {} }
+                let dst_to = (o["dst"] ?? {})["timeout_60s"] ?? {}
+                let exp_o = o["explore"] ?? {}
+                let vt = dst_to["vtime_ms"]
+                let rbe = exp_o["replay_byte_exact"]
+                if (vm_norm == none) || ((vm_norm["ok"] != true) || (o["ok"] != true)) {
+                  fail_msg = f"interp @async ok!=true: {clip(s: ex.stdout, max_len: 220)}"
+                } else if vt != 60000 {
+                  fail_msg = f"expected dst.timeout_60s.vtime_ms == 60000, got {str(vt)}"
+                } else if rbe != true {
+                  fail_msg = f"expected explore.replay_byte_exact == true, got {str(rbe)}"
+                }
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", async_entry, "--native", "-o", str(p_bin)], timeout_ms: 60000) {
+            err(e) => { fail_msg = f"native build @async exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"native build @async exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: ["--mode", "all", "--seed", "42"], timeout_ms: 30000) {
+            err(e) => { fail_msg = f"native run @async exec: {e.detail}" },
+            ok(ex) => {
+              let nat_norm = normalize_run_json(ex.stdout)
+              if (ex.code != 0) || (nat_norm != vm_norm) {
+                fail_msg = f"native vs interp @async parity mismatch (exit={ex.code}): {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 9.5 P0-1 regression: multi-byte UTF-8 slicing across 2 par_map batches (no ABA slice-cache poisoning)
+      {
+        let c_name = "concurrency_p0_utf8_slice_aba"
+        let p_src = path.join(base: d9, child: "p0_utf8_aba.dado")
+        let p_bin = path.join(base: d9, child: exe_file(base: "p0_utf8_aba", is_win: is_win))
+        let _ = fs.write(path: p_src, text: src_concurrency_p0_utf8_aba())
+        let mut fail_msg = ""
+        let mut vm_norm: any = none
+        match exec.run(bin: dado, args: ["run", str(p_src)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"interp exec: {e.detail}" },
+          ok(ex) => {
+            if ex.code != 0 {
+              fail_msg = f"interp exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+            } else {
+              vm_norm = normalize_run_json(ex.stdout)
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--native", "-o", str(p_bin)], timeout_ms: 60000) {
+            err(e) => { fail_msg = f"native build exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"native build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"native multi-core exec: {e.detail}" },
+            ok(ex) => {
+              let nat_norm = normalize_run_json(ex.stdout)
+              if (ex.code != 0) || (nat_norm != vm_norm) {
+                fail_msg = f"native multi-core utf8 slice mismatch (exit={ex.code}): {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000, env: { DADO_THREADS: "1" }) {
+            err(e) => { fail_msg = f"native DADO_THREADS=1 exec: {e.detail}" },
+            ok(ex) => {
+              let t1_norm = normalize_run_json(ex.stdout)
+              if (ex.code != 0) || (t1_norm != vm_norm) {
+                fail_msg = f"DADO_THREADS=1 utf8 slice mismatch (exit={ex.code}): {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 9.6 P0-2 regression: list with closures marked shared via capture must still trigger ISO004 when passed to par_map
+      {
+        let c_name = "concurrency_p0_shared_closure_iso004"
+        let p_src = path.join(base: d9, child: "p0_shared_iso004.dado")
+        let p_bin = path.join(base: d9, child: exe_file(base: "p0_shared_iso004", is_win: is_win))
+        let _ = fs.write(path: p_src, text: src_concurrency_p0_shared_closure_iso004())
+        let mut fail_msg = ""
+        match exec.run(bin: dado, args: ["run", str(p_src)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"interp exec: {e.detail}" },
+          ok(ex) => {
+            let ec = err_code_of(parse_json_obj(ex.stdout))
+            if (ex.code == 0) || (ec != "ISO004") {
+              fail_msg = f"interp expected ISO004, got exit={ex.code} code={ec} out={clip(s: ex.stdout, max_len: 220)}"
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--native", "-o", str(p_bin)], timeout_ms: 60000) {
+            err(e) => { fail_msg = f"native build exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"native build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"native multi-core exec: {e.detail}" },
+            ok(ex) => {
+              let ec = err_code_of(parse_json_obj(ex.stdout))
+              if (ex.code == 0) || (ec != "ISO004") {
+                fail_msg = f"native multi-core expected ISO004, got exit={ex.code} code={ec} out={clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000, env: { DADO_THREADS: "1" }) {
+            err(e) => { fail_msg = f"native DADO_THREADS=1 exec: {e.detail}" },
+            ok(ex) => {
+              let ec = err_code_of(parse_json_obj(ex.stdout))
+              if (ex.code == 0) || (ec != "ISO004") {
+                fail_msg = f"native DADO_THREADS=1 expected ISO004, got exit={ex.code} code={ec} out={clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 9.7 P0-3 regression: wire auto-DAG passing closure-bearing Record to consecutive pure fns succeeds without false ISO004
+      {
+        let c_name = "concurrency_p0_wire_closure_rec"
+        let p_src = path.join(base: d9, child: "p0_wire_closure_rec.dado")
+        let p_bin = path.join(base: d9, child: exe_file(base: "p0_wire_closure_rec", is_win: is_win))
+        let _ = fs.write(path: p_src, text: src_concurrency_p0_wire_closure_rec())
+        let mut fail_msg = ""
+        let mut vm_norm: any = none
+        match exec.run(bin: dado, args: ["inspect", str(p_src), "p0_wire_closure_rec"], timeout_ms: 15000) {
+          err(e) => { fail_msg = f"inspect exec: {e.detail}" },
+          ok(ex) => {
+            let j = parse_json_obj(ex.stdout)
+            let batches = if j != none { int(j["auto_par_batches"] ?? 0) !? 0 } else { 0 }
+            if (ex.code != 0) || ((j == none) || ((j["ok"] != true) || (batches < 1))) {
+              fail_msg = f"expected auto_par_batches >= 1, got exit={ex.code} out={clip(s: ex.stdout, max_len: 220)}"
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["run", str(p_src)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"interp exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"interp exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              } else {
+                vm_norm = normalize_run_json(ex.stdout)
+                let o = if vm_norm != none { vm_norm["out"] ?? {} } else { {} }
+                if (o["a"] != 43) || (o["b"] != 28) {
+                  fail_msg = f"unexpected interp out: {clip(s: ex.stdout, max_len: 220)}"
+                }
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--native", "-o", str(p_bin)], timeout_ms: 60000) {
+            err(e) => { fail_msg = f"native build exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"native build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"native multi-core exec: {e.detail}" },
+            ok(ex) => {
+              let nat_norm = normalize_run_json(ex.stdout)
+              if (ex.code != 0) || (nat_norm != vm_norm) {
+                fail_msg = f"native multi-core mismatch (exit={ex.code}): {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000, env: { DADO_THREADS: "1" }) {
+            err(e) => { fail_msg = f"native DADO_THREADS=1 exec: {e.detail}" },
+            ok(ex) => {
+              let t1_norm = normalize_run_json(ex.stdout)
+              if (ex.code != 0) || (t1_norm != vm_norm) {
+                fail_msg = f"DADO_THREADS=1 mismatch (exit={ex.code}): {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 9.8 P0-4 regression: wire auto-DAG Task 0 ? soft error bad_x must beat Task 1 hard error DIV001
+      {
+        let c_name = "concurrency_p0_wire_soft_vs_hard"
+        let p_src = path.join(base: d9, child: "p0_wire_soft_vs_hard.dado")
+        let p_bin = path.join(base: d9, child: exe_file(base: "p0_wire_soft_vs_hard", is_win: is_win))
+        let _ = fs.write(path: p_src, text: src_concurrency_p0_wire_soft_vs_hard())
+        let mut fail_msg = ""
+        let mut vm_norm: any = none
+        match exec.run(bin: dado, args: ["inspect", str(p_src), "dag_soft_vs_hard"], timeout_ms: 15000) {
+          err(e) => { fail_msg = f"inspect exec: {e.detail}" },
+          ok(ex) => {
+            let j = parse_json_obj(ex.stdout)
+            let batches = if j != none { int(j["auto_par_batches"] ?? 0) !? 0 } else { 0 }
+            if (ex.code != 0) || ((j == none) || ((j["ok"] != true) || (batches < 1))) {
+              fail_msg = f"expected auto_par_batches >= 1, got exit={ex.code} out={clip(s: ex.stdout, max_len: 220)}"
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["run", str(p_src)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"interp exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"interp exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              } else {
+                vm_norm = normalize_run_json(ex.stdout)
+                let o = if vm_norm != none { vm_norm["out"] ?? {} } else { {} }
+                if (o["caught"] != true) || (str(o["code"] ?? "") != "bad_x") {
+                  fail_msg = f"unexpected interp soft-vs-hard out: {clip(s: ex.stdout, max_len: 220)}"
+                }
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--native", "-o", str(p_bin)], timeout_ms: 60000) {
+            err(e) => { fail_msg = f"native build exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"native build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"native multi-core exec: {e.detail}" },
+            ok(ex) => {
+              let nat_norm = normalize_run_json(ex.stdout)
+              if (ex.code != 0) || (nat_norm != vm_norm) {
+                fail_msg = f"native multi-core soft-vs-hard mismatch (exit={ex.code}): {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000, env: { DADO_THREADS: "1" }) {
+            err(e) => { fail_msg = f"native DADO_THREADS=1 exec: {e.detail}" },
+            ok(ex) => {
+              let t1_norm = normalize_run_json(ex.stdout)
+              if (ex.code != 0) || (t1_norm != vm_norm) {
+                fail_msg = f"DADO_THREADS=1 soft-vs-hard mismatch (exit={ex.code}): {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 9.9 P0-5 regression: par_map inside handle with effectful closure variable deterministically raises EFF001
+      {
+        let c_name = "concurrency_p0_par_map_handle_eff001"
+        let p_src = path.join(base: d9, child: "p0_par_map_handle_eff001.dado")
+        let p_bin = path.join(base: d9, child: exe_file(base: "p0_par_map_handle_eff001", is_win: is_win))
+        let _ = fs.write(path: p_src, text: src_concurrency_p0_par_map_handle_eff001())
+        let mut fail_msg = ""
+        match exec.run(bin: dado, args: ["run", str(p_src)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"interp exec: {e.detail}" },
+          ok(ex) => {
+            let ec = err_code_of(parse_json_obj(ex.stdout))
+            if (ex.code == 0) || (ec != "EFF001") {
+              fail_msg = f"interp expected EFF001, got exit={ex.code} code={ec} out={clip(s: ex.stdout, max_len: 220)}"
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--native", "-o", str(p_bin)], timeout_ms: 60000) {
+            err(e) => { fail_msg = f"native build exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"native build exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"native multi-core exec: {e.detail}" },
+            ok(ex) => {
+              let ec = err_code_of(parse_json_obj(ex.stdout))
+              if (ex.code == 0) || (ec != "EFF001") {
+                fail_msg = f"native multi-core expected EFF001, got exit={ex.code} code={ec} out={clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000, env: { DADO_THREADS: "1" }) {
+            err(e) => { fail_msg = f"native DADO_THREADS=1 exec: {e.detail}" },
+            ok(ex) => {
+              let ec = err_code_of(parse_json_obj(ex.stdout))
+              if (ex.code == 0) || (ec != "EFF001") {
+                fail_msg = f"native DADO_THREADS=1 expected EFF001, got exit={ex.code} code={ec} out={clip(s: ex.stdout, max_len: 220)}"
               }
             }
           }

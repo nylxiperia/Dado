@@ -250,8 +250,9 @@ fn build_native_linker_args(compiler: any, link_libs: list<str>, is_win: bool) -
     }
   } else {
     out.push("-lm")
+    out.push("-pthread")
     for lib in link_libs {
-      if lib != "m" {
+      if (lib != "m") && (lib != "pthread") {
         out.push(f"-l{lib}")
       }
     }

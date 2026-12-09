@@ -1500,8 +1500,9 @@ static int dado_cli_run(int argc, char** argv, const DadoEntrySpec* spec) {
     dado_buf_free(&out);
     dado_rt_shutdown_pools();
 #ifdef DADO_RT_DEBUG_ALLOC
-    if (dado_debug_live_allocs != 0) {
-        fprintf(stderr, "DADO_RT_LEAK: %zu live allocations\n", dado_debug_live_allocs);
+    size_t leaked_allocs = dado_atomic_load_sz(&dado_debug_live_allocs);
+    if (leaked_allocs != 0) {
+        fprintf(stderr, "DADO_RT_LEAK: %zu live allocations\n", leaked_allocs);
         return 99;
     }
 #endif
@@ -1689,8 +1690,9 @@ static int dado_cli_raw_main(int argc, char** argv, DadoEntryFn entry_fn) {
     }
     dado_rt_shutdown_pools();
 #ifdef DADO_RT_DEBUG_ALLOC
-    if (dado_debug_live_allocs != 0) {
-        fprintf(stderr, "DADO_RT_LEAK: %zu live allocations\n", dado_debug_live_allocs);
+    size_t leaked_allocs = dado_atomic_load_sz(&dado_debug_live_allocs);
+    if (leaked_allocs != 0) {
+        fprintf(stderr, "DADO_RT_LEAK: %zu live allocations\n", leaked_allocs);
         return 99;
     }
 #endif
@@ -1880,5 +1882,3 @@ bool dado_ext_handle_close(DadoVal h, const char* expected_tag) {
     return dado_handle_close(h, expected_tag);
 }
 #endif /* DADO_ENABLE_EXTERN */
-
-#endif /* DADO_RT_H */

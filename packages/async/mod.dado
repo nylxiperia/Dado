@@ -1,0 +1,1027 @@
+// @async — Pure-Dado Algebraic Effects Pluggable Scheduler & Deterministic Simulation Testing (DST)
+// Zero external dependencies, zero async/await coloring, 100% CEK-interpreter & C99-Native Fiber parity.
+
+use "./rng.dado" { rng_seed, rng_bound, rng_pct, canonical_trace_hash }
+
+// ============================================================================
+// 1. Colorless Concurrency Effect Interface & Public Types
+// ============================================================================
+
+effect Async {
+  yield_now() -> bool
+  sleep_ms(ms: int) -> bool
+  send(chan: str, msg: any) -> bool
+  recv(chan: str) -> any
+  now_ms() -> int
+  rand_int(bound: int) -> int
+}
+
+// Private bootstrap effect used internally to mount N task fibers inside live handle scopes
+// on the main stack (owner_fiber == NULL) before entering the O(1)-depth scheduler loop.
+effect TaskBoot {
+  mounted() -> bool
+}
+
+type TaskSpec = {
+  name: str,
+  entry: any
+}
+
+type TraceEvent = {
+  step: int,
+  task: str,
+  event: str,
+  detail: str,
+  vtime_ms: int
+}
+
+type DstOpts = {
+  max_ticks: int,
+  drop_pct: int,
+  jitter_ms: int,
+  record_trace: bool
+}
+
+type SchedReport = {
+  mode: str,
+  seed: int,
+  status: str,
+  ticks: int,
+  vtime_ms: int,
+  completed: int,
+  total: int,
+  deadlocked: bool,
+  timed_out: bool,
+  dropped_msgs: int,
+  pending_tasks: list<str>,
+  results: map<str, any>,
+  trace: list<TraceEvent>,
+  trace_hash: str
+}
+
+type InvariantCheck = {
+  ok: bool,
+  reason: str
+}
+
+type ExploreReport = {
+  scenario: str,
+  seed_start: int,
+  seeds_tested: int,
+  passed_count: int,
+  failed_count: int,
+  failing_seed: int?,
+  failure_reason: str,
+  failing_trace_hash: str,
+  failing_trace: list<TraceEvent>,
+  replay_verified: bool,
+  replay_hash: str,
+  replay_byte_exact: bool
+}
+
+type Step = enum(
+  | Done(any)
+  | Yield(any)
+  | Sleep({ ms: int, k: any })
+  | Send({ chan: str, msg: any, k: any })
+  | Recv({ chan: str, k: any })
+  | Now(any)
+  | Rand({ bound: int, k: any })
+)
+
+// ============================================================================
+// 2. Public Constructors
+// ============================================================================
+
+fn task(name: str, entry: any) -> TaskSpec {
+  { name: name, entry: entry }
+}
+
+fn default_dst_opts() -> DstOpts {
+  {
+    max_ticks: 2000,
+    drop_pct: 0,
+    jitter_ms: 0,
+    record_trace: true
+  }
+}
+
+// ============================================================================
+// 3. Flat O(1)-Depth Trampoline Scheduler Core (Cooperative & DST)
+// ============================================================================
+
+fn collect_pending_names(
+  tasks: list<TaskSpec>,
+  done_flags: map<str, bool>
+) -> list<str> {
+  let mut pending: list<str> = []
+  let mut i = 0
+  while i < tasks.len {
+    if !(done_flags[str(i)] ?? false) {
+      pending.push(tasks[i].name)
+    }
+    i = i + 1
+  }
+  pending
+}
+
+fn drive_scheduler(
+  tasks: list<TaskSpec>,
+  init_ks: list<any>,
+  mode: str,
+  seed: int,
+  max_ticks: int,
+  drop_pct: int,
+  jitter_ms: int,
+  record_trace: bool
+) -> SchedReport {
+  let is_dst = mode == "dst"
+  let mut rng_state = rng_seed(seed)
+  let mut vtime_ms = 0
+  let mut ticks = 0
+  let mut sleep_seq = 0
+  let mut dropped_msgs = 0
+  let mut done_count = 0
+  let mut done_flags: map<str, bool> = {}
+  let mut results: map<str, any> = {}
+  let mut trace: list<TraceEvent> = []
+
+  // Ready queue items: { tid: int, k: any, arg: any }
+  let mut ready: list<any> = []
+  // Sleepers: { wake_ms: int, seq: int, tid: int, k: any }
+  let mut sleepers: list<any> = []
+  // Named channel message FIFO buffers: map<chan, list<any>>
+  let mut chans: map<str, list<any>> = {}
+  // Named channel waiting receiver continuations: map<chan, list<{ tid: int, k: any }>>
+  let mut waiters: map<str, list<any>> = {}
+
+  let mut init_i = 0
+  while init_i < init_ks.len {
+    ready.push({ tid: init_i, k: init_ks[init_i], arg: true })
+    init_i = init_i + 1
+  }
+
+  let mut status = "completed"
+  let mut deadlocked = false
+  let mut timed_out = false
+  let mut running = tasks.len > 0
+
+  while running {
+    // 1. Wake any timers already due at current virtual time
+    if sleepers.len > 0 {
+      let mut still_sleeping: list<any> = []
+      let mut si = 0
+      while si < sleepers.len {
+        let sl = sleepers[si]
+        if sl.wake_ms <= vtime_ms {
+          ready.push({ tid: sl.tid, k: sl.k, arg: true })
+          if record_trace {
+            trace.push({
+              step: ticks,
+              task: tasks[sl.tid].name,
+              event: "wake",
+              detail: f"due@{sl.wake_ms}ms",
+              vtime_ms: vtime_ms
+            })
+          }
+        } else {
+          still_sleeping.push(sl)
+        }
+        si = si + 1
+      }
+      sleepers = still_sleeping
+    }
+
+    // 2. Check completion / virtual clock fast-forward / deadlock / tick budget
+    if done_count >= tasks.len {
+      status = "completed"
+      break
+    }
+    if ticks >= max_ticks {
+      status = "max_ticks"
+      timed_out = true
+      if record_trace {
+        trace.push({
+          step: ticks,
+          task: "scheduler",
+          event: "max_ticks",
+          detail: f"budget={max_ticks}",
+          vtime_ms: vtime_ms
+        })
+      }
+      break
+    }
+    if ready.len == 0 {
+      if sleepers.len > 0 {
+        // Virtual clock instant fast-forward to earliest sleeper!
+        let mut min_wake: int = sleepers[0].wake_ms
+        let mut wi = 1
+        while wi < sleepers.len {
+          if sleepers[wi].wake_ms < min_wake {
+            min_wake = sleepers[wi].wake_ms
+          }
+          wi = wi + 1
+        }
+        if min_wake > vtime_ms {
+          let prev_vtime = vtime_ms
+          vtime_ms = min_wake
+          if record_trace {
+            trace.push({
+              step: ticks,
+              task: "scheduler",
+              event: "clock_jump",
+              detail: f"{prev_vtime}ms->{vtime_ms}ms",
+              vtime_ms: vtime_ms
+            })
+          }
+        }
+        continue
+      }
+      // No ready tasks, no sleepers, yet unfinished tasks remain -> channel deadlock!
+      status = "deadlock"
+      deadlocked = true
+      if record_trace {
+        trace.push({
+          step: ticks,
+          task: "scheduler",
+          event: "deadlock",
+          detail: f"completed={done_count}/{tasks.len}",
+          vtime_ms: vtime_ms
+        })
+      }
+      break
+    }
+
+    // 3. Pick next ready task: FIFO in cooperative mode, xorshift64(seed) in DST mode
+    let mut pick_idx = 0
+    if is_dst && (ready.len > 1) {
+      let rp = rng_bound(state: rng_state, bound: ready.len)
+      rng_state = rp.state
+      pick_idx = rp.val
+    }
+    let picked = ready[pick_idx]
+    if pick_idx == 0 {
+      ready = ready[1..]
+    } else if pick_idx == (ready.len - 1) {
+      ready = ready[0..pick_idx]
+    } else {
+      ready = ready[0..pick_idx] + ready[(pick_idx + 1)..]
+    }
+
+    let tid: int = picked.tid
+    let tname = tasks[tid].name
+    let mut cur_k = picked.k
+    let mut cur_arg = picked.arg
+    let mut stepping = true
+
+    // 4. Step task synchronously across zero-switch queries (now_ms, rand_int) at O(1) stack depth
+    while stepping {
+      ticks = ticks + 1
+      let step_res: Step = cur_k(cur_arg)
+      cur_k = none
+      cur_arg = none
+      match step_res {
+        Step.Now(k2) => {
+          if ticks >= max_ticks {
+            // Re-park and let outer loop abort cleanly on max_ticks
+            ready.push({ tid: tid, k: k2, arg: vtime_ms })
+            stepping = false
+          } else {
+            cur_k = k2
+            cur_arg = vtime_ms
+          }
+        },
+        Step.Rand(r) => {
+          let rr = rng_bound(state: rng_state, bound: r.bound)
+          rng_state = rr.state
+          if record_trace {
+            trace.push({
+              step: ticks,
+              task: tname,
+              event: "rand",
+              detail: f"bound={r.bound}->val={rr.val}",
+              vtime_ms: vtime_ms
+            })
+          }
+          if ticks >= max_ticks {
+            ready.push({ tid: tid, k: r.k, arg: rr.val })
+            stepping = false
+          } else {
+            cur_k = r.k
+            cur_arg = rr.val
+          }
+        },
+        Step.Yield(k2) => {
+          ready.push({ tid: tid, k: k2, arg: true })
+          if record_trace {
+            trace.push({
+              step: ticks,
+              task: tname,
+              event: "yield",
+              detail: "requeue",
+              vtime_ms: vtime_ms
+            })
+          }
+          stepping = false
+        },
+        Step.Sleep(s) => {
+          let base_ms = if s.ms < 0 { 0 } else { s.ms }
+          let mut extra = 0
+          if is_dst && (jitter_ms > 0) {
+            let rj = rng_bound(state: rng_state, bound: jitter_ms + 1)
+            rng_state = rj.state
+            extra = rj.val
+          }
+          let total_ms = base_ms + extra
+          let wake_at = vtime_ms + total_ms
+          sleep_seq = sleep_seq + 1
+          sleepers.push({ wake_ms: wake_at, seq: sleep_seq, tid: tid, k: s.k })
+          if record_trace {
+            trace.push({
+              step: ticks,
+              task: tname,
+              event: "sleep",
+              detail: f"ms={total_ms}@wake={wake_at}ms",
+              vtime_ms: vtime_ms
+            })
+          }
+          stepping = false
+        },
+        Step.Send(s) => {
+          let mut dropped = false
+          if is_dst && (drop_pct > 0) {
+            let rd = rng_pct(rng_state)
+            rng_state = rd.state
+            if rd.val < drop_pct {
+              dropped = true
+              dropped_msgs = dropped_msgs + 1
+            }
+          }
+          if dropped {
+            ready.push({ tid: tid, k: s.k, arg: false })
+            if record_trace {
+              trace.push({
+                step: ticks,
+                task: tname,
+                event: "send_drop",
+                detail: f"chan={s.chan}",
+                vtime_ms: vtime_ms
+              })
+            }
+          } else {
+            let wq = waiters[s.chan] ?? []
+            if wq.len > 0 {
+              let w = wq[0]
+              let rem_w = wq[1..]
+              if rem_w.len == 0 {
+                let _ = waiters.remove(s.chan)
+              } else {
+                waiters[s.chan] = rem_w
+              }
+              ready.push({ tid: w.tid, k: w.k, arg: s.msg })
+              ready.push({ tid: tid, k: s.k, arg: true })
+              if record_trace {
+                trace.push({
+                  step: ticks,
+                  task: tname,
+                  event: "send_wake",
+                  detail: f"chan={s.chan}->wake={tasks[w.tid].name}",
+                  vtime_ms: vtime_ms
+                })
+              }
+            } else {
+              let mut buf = chans[s.chan] ?? []
+              buf.push(s.msg)
+              chans[s.chan] = buf
+              ready.push({ tid: tid, k: s.k, arg: true })
+              if record_trace {
+                trace.push({
+                  step: ticks,
+                  task: tname,
+                  event: "send",
+                  detail: f"chan={s.chan}(buf={buf.len})",
+                  vtime_ms: vtime_ms
+                })
+              }
+            }
+          }
+          stepping = false
+        },
+        Step.Recv(r) => {
+          let buf = chans[r.chan] ?? []
+          if buf.len > 0 {
+            let msg = buf[0]
+            let rem_b = buf[1..]
+            if rem_b.len == 0 {
+              let _ = chans.remove(r.chan)
+            } else {
+              chans[r.chan] = rem_b
+            }
+            ready.push({ tid: tid, k: r.k, arg: msg })
+            if record_trace {
+              trace.push({
+                step: ticks,
+                task: tname,
+                event: "recv_hit",
+                detail: f"chan={r.chan}(rem={rem_b.len})",
+                vtime_ms: vtime_ms
+              })
+            }
+          } else {
+            let mut wq = waiters[r.chan] ?? []
+            wq.push({ tid: tid, k: r.k })
+            waiters[r.chan] = wq
+            if record_trace {
+              trace.push({
+                step: ticks,
+                task: tname,
+                event: "recv_wait",
+                detail: f"chan={r.chan}",
+                vtime_ms: vtime_ms
+              })
+            }
+          }
+          stepping = false
+        },
+        Step.Done(val) => {
+          results[tname] = val
+          done_flags[str(tid)] = true
+          done_count = done_count + 1
+          if record_trace {
+            trace.push({
+              step: ticks,
+              task: tname,
+              event: "done",
+              detail: f"completed={done_count}/{tasks.len}",
+              vtime_ms: vtime_ms
+            })
+          }
+          stepping = false
+        }
+      }
+    }
+  }
+
+  // Deterministic Unwind-on-Drop cleanup: drop every unresumed continuation
+  // BEFORE leaving drive_scheduler while every task's owning handle is still live!
+  ready = []
+  sleepers = []
+  waiters = {}
+  chans = {}
+
+  let pending_tasks = collect_pending_names(tasks: tasks, done_flags: done_flags)
+  let thash = canonical_trace_hash(
+    mode: mode,
+    seed: seed,
+    status: status,
+    vtime_ms: vtime_ms,
+    trace: trace,
+    results: results
+  )
+
+  {
+    mode: mode,
+    seed: seed,
+    status: status,
+    ticks: ticks,
+    vtime_ms: vtime_ms,
+    completed: done_count,
+    total: tasks.len,
+    deadlocked: deadlocked,
+    timed_out: timed_out,
+    dropped_msgs: dropped_msgs,
+    pending_tasks: pending_tasks,
+    results: results,
+    trace: trace,
+    trace_hash: thash
+  }
+}
+
+fn mount_and_run(
+  idx: int,
+  tasks: list<TaskSpec>,
+  mounted_ks: list<any>,
+  mode: str,
+  seed: int,
+  max_ticks: int,
+  drop_pct: int,
+  jitter_ms: int,
+  record_trace: bool
+) -> SchedReport {
+  if idx >= tasks.len {
+    ret drive_scheduler(
+      tasks: tasks,
+      init_ks: mounted_ks,
+      mode: mode,
+      seed: seed,
+      max_ticks: max_ticks,
+      drop_pct: drop_pct,
+      jitter_ms: jitter_ms,
+      record_trace: record_trace
+    )
+  }
+  let t = tasks[idx]
+  let entry = t.entry
+  let mut report_out: any = none
+  let _ = handle {
+    let _ = TaskBoot.mounted()
+    let val = entry()
+    Step.Done(val)
+  } with {
+    TaskBoot.mounted(resume) => {
+      let mut next_ks = mounted_ks
+      next_ks.push(resume)
+      report_out = mount_and_run(
+        idx: idx + 1,
+        tasks: tasks,
+        mounted_ks: next_ks,
+        mode: mode,
+        seed: seed,
+        max_ticks: max_ticks,
+        drop_pct: drop_pct,
+        jitter_ms: jitter_ms,
+        record_trace: record_trace
+      )
+      next_ks = []
+      Step.Done(none)
+    },
+    Async.yield_now(resume) => Step.Yield(resume),
+    Async.sleep_ms(ms, resume) => Step.Sleep({ ms: ms, k: resume }),
+    Async.send(chan, msg, resume) => Step.Send({ chan: chan, msg: msg, k: resume }),
+    Async.recv(chan, resume) => Step.Recv({ chan: chan, k: resume }),
+    Async.now_ms(resume) => Step.Now(resume),
+    Async.rand_int(bound, resume) => Step.Rand({ bound: bound, k: resume })
+  }
+  report_out
+}
+
+// ============================================================================
+// 4. Public Pluggable Scheduler APIs & Race Explorer
+// ============================================================================
+
+fn run_cooperative(tasks: list<TaskSpec>, max_ticks: int) -> SchedReport {
+  let budget = if max_ticks <= 0 { 1000 } else { max_ticks }
+  mount_and_run(
+    idx: 0,
+    tasks: tasks,
+    mounted_ks: [],
+    mode: "cooperative",
+    seed: 0,
+    max_ticks: budget,
+    drop_pct: 0,
+    jitter_ms: 0,
+    record_trace: true
+  )
+}
+
+fn run_deterministic(seed: int, tasks: list<TaskSpec>, opts: DstOpts) -> SchedReport {
+  let budget = if opts.max_ticks <= 0 { 2000 } else { opts.max_ticks }
+  let dp = if opts.drop_pct < 0 {
+    0
+  } else if opts.drop_pct > 100 {
+    100
+  } else {
+    opts.drop_pct
+  }
+  let jm = if opts.jitter_ms < 0 { 0 } else { opts.jitter_ms }
+  mount_and_run(
+    idx: 0,
+    tasks: tasks,
+    mounted_ks: [],
+    mode: "dst",
+    seed: seed,
+    max_ticks: budget,
+    drop_pct: dp,
+    jitter_ms: jm,
+    record_trace: opts.record_trace
+  )
+}
+
+fn explore_seeds(
+  seed_start: int,
+  count: int,
+  scenario: str,
+  tasks: list<TaskSpec>,
+  check_invariant: any,
+  opts: DstOpts
+) -> ExploreReport {
+  let n = if count < 1 { 1 } else { count }
+  let mut passed_count = 0
+  let mut failed_count = 0
+  let mut failing_seed: int? = none
+  let mut failure_reason = ""
+  let mut failing_trace_hash = ""
+  let mut failing_trace: list<TraceEvent> = []
+  let mut i = 0
+  while i < n {
+    let cur_seed = seed_start + i
+    let rep = run_deterministic(seed: cur_seed, tasks: tasks, opts: opts)
+    let inv: InvariantCheck = check_invariant(rep)
+    if inv.ok {
+      passed_count = passed_count + 1
+    } else {
+      failed_count = failed_count + 1
+      if failing_seed == none {
+        failing_seed = cur_seed
+        failure_reason = inv.reason
+        failing_trace_hash = rep.trace_hash
+        failing_trace = rep.trace
+      }
+    }
+    i = i + 1
+  }
+
+  let mut replay_verified = false
+  let mut replay_hash = ""
+  let mut replay_byte_exact = false
+
+  match failing_seed {
+    some(fs) => {
+      let replay = run_deterministic(seed: fs, tasks: tasks, opts: opts)
+      let replay_inv: InvariantCheck = check_invariant(replay)
+      replay_hash = replay.trace_hash
+      let orig_json = data.to_json(value: failing_trace) !? ""
+      let repl_json = data.to_json(value: replay.trace) !? ""
+      replay_byte_exact = (replay_hash == failing_trace_hash) && ((orig_json == repl_json) && (orig_json.len > 0))
+      replay_verified = (!replay_inv.ok) && replay_byte_exact
+    },
+    none => {}
+  }
+
+  {
+    scenario: scenario,
+    seed_start: seed_start,
+    seeds_tested: n,
+    passed_count: passed_count,
+    failed_count: failed_count,
+    failing_seed: failing_seed,
+    failure_reason: failure_reason,
+    failing_trace_hash: failing_trace_hash,
+    failing_trace: failing_trace,
+    replay_verified: replay_verified,
+    replay_hash: replay_hash,
+    replay_byte_exact: replay_byte_exact
+  }
+}
+
+// ============================================================================
+// 5. Colorless Business Scenarios (Shared Verbatim Across Both Engines!)
+// ============================================================================
+
+// --- Scenario 1: Multi-Channel Producer -> Worker -> Collector Pipeline ---
+
+fn pipeline_producer(batches: list<int>) -> any with Async {
+  let mut sent = 0
+  for item in batches {
+    let _ = Async.send(chan: "raw", msg: item)
+    sent = sent + 1
+    let _ = Async.yield_now()
+  }
+  let _ = Async.send(chan: "raw", msg: "EOF")
+  { sent: sent }
+}
+
+fn pipeline_worker() -> any with Async {
+  let mut processed = 0
+  while true {
+    let msg = Async.recv("raw")
+    if msg == "EOF" {
+      let _ = Async.send(chan: "processed", msg: "EOF")
+      break
+    }
+    let v = int(msg) !? 0
+    let out_v = (v * 10) + 1
+    let _ = Async.yield_now()
+    let _ = Async.send(chan: "processed", msg: out_v)
+    processed = processed + 1
+  }
+  { processed: processed }
+}
+
+fn pipeline_collector() -> any with Async {
+  let mut items: list<int> = []
+  let mut total = 0
+  while true {
+    let msg = Async.recv("processed")
+    if msg == "EOF" {
+      break
+    }
+    let v = int(msg) !? 0
+    items.push(v)
+    total = total + v
+  }
+  { count: items.len, sum: total, items: items }
+}
+
+fn make_pipeline_tasks() -> list<TaskSpec> with Async {
+  let payload: list<int> = [3, 7, 11, 19, 23]
+  [
+    task(name: "producer", entry: () => pipeline_producer(payload)),
+    task(name: "worker", entry: () => pipeline_worker()),
+    task(name: "collector", entry: () => pipeline_collector())
+  ]
+}
+
+// --- Scenario 2: 60-Second Virtual Timeout Fast-Forward ---
+
+fn timeout_poller() -> any with Async {
+  let t0 = Async.now_ms()
+  let _ = Async.sleep_ms(30000)
+  let mid = Async.now_ms()
+  let _ = Async.sleep_ms(30000)
+  let t1 = Async.now_ms()
+  let _ = Async.send(chan: "timeout_done", msg: t1)
+  { start_ms: t0, mid_ms: mid, end_ms: t1, elapsed_virtual_ms: t1 - t0 }
+}
+
+fn timeout_heartbeat() -> any with Async {
+  let mut beats: list<int> = []
+  let mut i = 0
+  while i < 4 {
+    let _ = Async.sleep_ms(15000)
+    beats.push(Async.now_ms())
+    i = i + 1
+  }
+  let done_at = Async.recv("timeout_done")
+  { beats: beats, poller_done_at: done_at }
+}
+
+fn make_timeout_tasks() -> list<TaskSpec> with Async {
+  [
+    task(name: "poller", entry: () => timeout_poller()),
+    task(name: "heartbeat", entry: () => timeout_heartbeat())
+  ]
+}
+
+// --- Scenario 3: Concurrent Lost-Update Ledger Race ---
+
+fn ledger_server(initial_balance: int) -> any with Async {
+  let mut balance = initial_balance
+  let mut reads = 0
+  let mut writes = 0
+  while true {
+    let req = Async.recv("ledger_req")
+    let op = str(req.op)
+    if op == "close" {
+      break
+    } else if op == "read" {
+      reads = reads + 1
+      let _ = Async.send(chan: str(req.reply), msg: balance)
+    } else if op == "write" {
+      writes = writes + 1
+      balance = int(req.amount) !? balance
+      let _ = Async.send(chan: str(req.reply), msg: balance)
+    }
+  }
+  { initial_balance: initial_balance, final_balance: balance, reads: reads, writes: writes }
+}
+
+fn ledger_debit_actor(actor_name: str, delta: int, reply_chan: str) -> any with Async {
+  let stagger = Async.rand_int(3)
+  if stagger > 0 {
+    let _ = Async.sleep_ms(stagger)
+  }
+  let _ = Async.send(chan: "ledger_req", msg: { op: "read", reply: reply_chan })
+  let bal = int(Async.recv(reply_chan)) !? 0
+  // Non-atomic read-modify-write window: another actor may read stale balance before write!
+  let _ = Async.yield_now()
+  let think = Async.rand_int(2)
+  if think > 0 {
+    let _ = Async.sleep_ms(think)
+  }
+  let next_bal = bal - delta
+  let _ = Async.send(chan: "ledger_req", msg: { op: "write", amount: next_bal, reply: reply_chan })
+  let ack = int(Async.recv(reply_chan)) !? 0
+  let _ = Async.send(chan: "ledger_done", msg: actor_name)
+  { actor: actor_name, read_balance: bal, wrote_balance: next_bal, ack: ack }
+}
+
+fn ledger_coordinator() -> any with Async {
+  let first = str(Async.recv("ledger_done"))
+  let second = str(Async.recv("ledger_done"))
+  let _ = Async.send(chan: "ledger_req", msg: { op: "close" })
+  { completion_order: [first, second] }
+}
+
+fn make_race_tasks() -> list<TaskSpec> with Async {
+  [
+    task(name: "ledger_server", entry: () => ledger_server(100)),
+    task(name: "debit_a", entry: () => ledger_debit_actor(actor_name: "debit_a", delta: 40, reply_chan: "rep_a")),
+    task(name: "debit_b", entry: () => ledger_debit_actor(actor_name: "debit_b", delta: 30, reply_chan: "rep_b")),
+    task(name: "coordinator", entry: () => ledger_coordinator())
+  ]
+}
+
+fn check_ledger_invariant(rep: SchedReport) -> InvariantCheck {
+  if rep.status != "completed" {
+    ret { ok: false, reason: f"scheduler ended with status={rep.status}" }
+  }
+  let srv = rep.results["ledger_server"]
+  if srv == none {
+    ret { ok: false, reason: "missing ledger_server result" }
+  }
+  let final_bal = int(srv.final_balance) !? -1
+  if final_bal != 30 {
+    ret { ok: false, reason: f"lost-update race: expected final_balance=30 (100-40-30), got {final_bal}" }
+  }
+  { ok: true, reason: "invariant_ok" }
+}
+
+// --- Scenario 4: Mutual Channel Deadlock (Unwind-on-Drop Safety Check) ---
+
+fn deadlock_peer(wait_chan: str, send_chan: str) -> any with Async {
+  let msg = Async.recv(wait_chan)
+  let _ = Async.send(chan: send_chan, msg: msg)
+  { received: msg }
+}
+
+fn make_deadlock_tasks() -> list<TaskSpec> with Async {
+  [
+    task(name: "peer_a", entry: () => deadlock_peer(wait_chan: "from_b", send_chan: "from_a")),
+    task(name: "peer_b", entry: () => deadlock_peer(wait_chan: "from_a", send_chan: "from_b"))
+  ]
+}
+
+// ============================================================================
+// 6. Built-in CLI Entrypoint (`cell async_demo`)
+// ============================================================================
+
+cell async_demo {
+  cap Async, time
+  in {
+    mode: enum("cooperative"|"dst"|"explore"|"all") = "all",
+    seed: int = 42,
+    seeds_count: int(1..200) = 32
+  }
+  out {
+    ok: bool,
+    mode: str,
+    seed: int,
+    cooperative: any,
+    dst: any,
+    explore: any,
+    deadlock_check: any
+  }
+  run {
+    let run_coop = (mode == "cooperative") || (mode == "all")
+    let run_dst = (mode == "dst") || (mode == "all")
+    let run_explore = (mode == "explore") || (mode == "all")
+
+    let pipe_tasks = make_pipeline_tasks()
+    let timeout_tasks = make_timeout_tasks()
+    let race_tasks = make_race_tasks()
+    let dl_tasks = make_deadlock_tasks()
+    let opts = default_dst_opts()
+
+    let mut coop_out: any = none
+    let mut dst_out: any = none
+    let mut explore_out: any = none
+    let mut dl_out: any = none
+    let mut all_ok = true
+
+    if run_coop {
+      let pipe_rep = run_cooperative(tasks: pipe_tasks, max_ticks: 500)
+      let to_rep = run_cooperative(tasks: timeout_tasks, max_ticks: 500)
+      let col = pipe_rep.results["collector"]
+      let pipe_ok = (pipe_rep.status == "completed") && ((col != none) && ((col.count == 5) && (col.sum == 635)))
+      let to_ok = (to_rep.status == "completed") && (to_rep.vtime_ms == 60000)
+      if !pipe_ok || !to_ok {
+        all_ok = false
+      }
+      coop_out = {
+        pipeline: {
+          status: pipe_rep.status,
+          ticks: pipe_rep.ticks,
+          collector: col,
+          zero_loss: pipe_ok,
+          trace_len: pipe_rep.trace.len,
+          trace_hash: pipe_rep.trace_hash
+        },
+        timeout_60s: {
+          status: to_rep.status,
+          ticks: to_rep.ticks,
+          vtime_ms: to_rep.vtime_ms,
+          poller: to_rep.results["poller"],
+          heartbeat: to_rep.results["heartbeat"],
+          ok: to_ok
+        }
+      }
+    }
+
+    if run_dst {
+      // Same exact task lists, zero code changes — switched to DST deterministic engine!
+      let pipe_a = run_deterministic(seed: seed, tasks: pipe_tasks, opts: opts)
+      let pipe_b = run_deterministic(seed: seed, tasks: pipe_tasks, opts: opts)
+      let col_a = pipe_a.results["collector"]
+      let pipe_ok = (pipe_a.status == "completed") && ((col_a != none) && ((col_a.count == 5) && (col_a.sum == 635)))
+      let pipe_det = (pipe_a.trace_hash == pipe_b.trace_hash) && ((data.to_json(value: pipe_a.trace) !? "") == (data.to_json(value: pipe_b.trace) !? ""))
+
+      // 60-second virtual sleep fast-forward benchmarked against real wall clock
+      let t0 = time.unix_ms()
+      let to_a = run_deterministic(seed: seed, tasks: timeout_tasks, opts: opts)
+      let wall_ms = time.unix_ms() - t0
+      let to_b = run_deterministic(seed: seed, tasks: timeout_tasks, opts: opts)
+      let to_det = to_a.trace_hash == to_b.trace_hash
+      let fast_forward_ok = (to_a.status == "completed") && ((to_a.vtime_ms == 60000) && (wall_ms < 5000))
+
+      if ((!pipe_ok || !pipe_det) || !to_det) || !fast_forward_ok {
+        all_ok = false
+      }
+      dst_out = {
+        pipeline: {
+          seed: seed,
+          status: pipe_a.status,
+          ticks: pipe_a.ticks,
+          collector: col_a,
+          zero_loss: pipe_ok,
+          deterministic_replay: pipe_det,
+          trace_len: pipe_a.trace.len,
+          trace_hash: pipe_a.trace_hash
+        },
+        timeout_60s: {
+          seed: seed,
+          status: to_a.status,
+          ticks: to_a.ticks,
+          vtime_ms: to_a.vtime_ms,
+          fast_forward_ok: fast_forward_ok,
+          deterministic_replay: to_det,
+          poller: to_a.results["poller"],
+          heartbeat: to_a.results["heartbeat"],
+          trace_hash: to_a.trace_hash
+        }
+      }
+    }
+
+    if run_explore {
+      let exp = explore_seeds(
+        seed_start: seed,
+        count: seeds_count,
+        scenario: "ledger_lost_update_race",
+        tasks: race_tasks,
+        check_invariant: rep => check_ledger_invariant(rep),
+        opts: opts
+      )
+      let found_and_replayed = (exp.failing_seed != none) && (exp.replay_verified && exp.replay_byte_exact)
+      if !found_and_replayed {
+        all_ok = false
+      }
+      explore_out = {
+        scenario: exp.scenario,
+        seed_start: exp.seed_start,
+        seeds_tested: exp.seeds_tested,
+        passed_count: exp.passed_count,
+        failed_count: exp.failed_count,
+        failing_seed: exp.failing_seed,
+        failure_reason: exp.failure_reason,
+        failing_trace_len: exp.failing_trace.len,
+        failing_trace_hash: exp.failing_trace_hash,
+        failing_trace_preview: exp.failing_trace |> take(12),
+        replay_verified: exp.replay_verified,
+        replay_hash: exp.replay_hash,
+        replay_byte_exact: exp.replay_byte_exact
+      }
+    }
+
+    if mode == "all" {
+      let dl_coop = run_cooperative(tasks: dl_tasks, max_ticks: 100)
+      let dl_dst = run_deterministic(seed: seed, tasks: dl_tasks, opts: opts)
+      let abort_rep = run_cooperative(tasks: pipe_tasks, max_ticks: 5)
+      let dl_ok = ((dl_coop.deadlocked && (dl_coop.pending_tasks.len == 2)) && (dl_dst.deadlocked && (dl_dst.pending_tasks.len == 2))) && (abort_rep.timed_out && (abort_rep.pending_tasks.len > 0))
+      if !dl_ok {
+        all_ok = false
+      }
+      dl_out = {
+        ok: dl_ok,
+        cooperative: {
+          status: dl_coop.status,
+          deadlocked: dl_coop.deadlocked,
+          pending_tasks: dl_coop.pending_tasks,
+          ticks: dl_coop.ticks
+        },
+        dst: {
+          status: dl_dst.status,
+          deadlocked: dl_dst.deadlocked,
+          pending_tasks: dl_dst.pending_tasks,
+          ticks: dl_dst.ticks,
+          trace_hash: dl_dst.trace_hash
+        },
+        early_abort_max_ticks: {
+          status: abort_rep.status,
+          timed_out: abort_rep.timed_out,
+          ticks: abort_rep.ticks,
+          pending_tasks: abort_rep.pending_tasks
+        }
+      }
+    }
+
+    {
+      ok: all_ok,
+      mode: mode,
+      seed: seed,
+      cooperative: coop_out,
+      dst: dst_out,
+      explore: explore_out,
+      deadlock_check: dl_out
+    }
+  }
+}
