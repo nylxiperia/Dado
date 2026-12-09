@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define MCP_STDIO_MAX_LINE ((size_t)(16u * 1024u * 1024u))
+#define MCP_MAX_LINE_BYTES ((size_t)(16u * 1024u * 1024u))
 
 DadoVal mcp_stdio_read_line(void);
 DadoVal mcp_stdio_write_line(DadoVal line);
@@ -33,15 +33,30 @@ DadoVal mcp_stdio_read_line(void) {
         if (ch == '\n') {
             break;
         }
-        if (len >= MCP_STDIO_MAX_LINE) {
+        if (ch == 0) {
+            free(buf);
+            while ((ch = fgetc(stdin)) != EOF && ch != '\n') {
+                /* drain remainder of line containing embedded NUL */
+            }
+            if (ferror(stdin)) {
+                clearerr(stdin);
+                return dado_ext_err("MCP_IO_ERR", "stdin read error");
+            }
+            return dado_ext_err("MCP_NUL_BYTE", "embedded NUL byte in JSON-RPC line");
+        }
+        if (len >= MCP_MAX_LINE_BYTES) {
             free(buf);
             while ((ch = fgetc(stdin)) != EOF && ch != '\n') {
                 /* drain overlong line */
             }
-            return dado_ext_hard_err("MCP_LINE_TOO_LONG", "stdin line exceeds 16 MB limit");
+            if (ferror(stdin)) {
+                clearerr(stdin);
+                return dado_ext_err("MCP_IO_ERR", "stdin read error");
+            }
+            return dado_ext_err("MCP_LINE_TOO_LONG", "JSON-RPC line exceeds 16 MB limit");
         }
         if (len == cap) {
-            size_t next_cap = (cap <= MCP_STDIO_MAX_LINE / 2u) ? (cap * 2u) : MCP_STDIO_MAX_LINE;
+            size_t next_cap = (cap <= MCP_MAX_LINE_BYTES / 2u) ? (cap * 2u) : MCP_MAX_LINE_BYTES;
             char* next_buf = (char*)realloc(buf, next_cap);
             if (!next_buf) {
                 free(buf);
@@ -53,9 +68,15 @@ DadoVal mcp_stdio_read_line(void) {
         buf[len++] = (char)ch;
     }
 
+    if (ferror(stdin)) {
+        free(buf);
+        clearerr(stdin);
+        return dado_ext_err("MCP_IO_ERR", "stdin read error");
+    }
+
     if (len == 0u && ch == EOF) {
         free(buf);
-        return dado_ext_none();
+        return dado_ext_ok(dado_ext_none());
     }
     if (len > 0u && buf[len - 1u] == '\r') {
         len--;
@@ -63,7 +84,7 @@ DadoVal mcp_stdio_read_line(void) {
 
     DadoVal res = dado_ext_str(buf, len);
     free(buf);
-    return res;
+    return dado_ext_ok(res);
 }
 
 DadoVal mcp_stdio_write_line(DadoVal line) {

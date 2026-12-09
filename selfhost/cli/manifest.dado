@@ -817,7 +817,7 @@ fn build_doc_response(filter: str?, sidecars: list<any>) -> any {
 fn top_level_usage_json() -> str {
   let help = {
     sdk: "dado",
-    version: "0.19.0-ergonomics",
+    version: "0.20.0-five-view",
     frontend: "selfhost",
     selfhost_engine: "native",
     architecture: {
@@ -833,6 +833,8 @@ fn top_level_usage_json() -> str {
       bootstrap: "dado bootstrap [entry_file] [-o <out.c.gz>] [--runtime-dir <dir>] [--cc <compiler>]",
       check: "dado check <file.dado>",
       fix: "dado fix <file.dado> [--dry-run] [--diff]",
+      explain: "dado explain <file.dado> [--cell <name|file:name>] [--format compact|json]",
+      patch: "dado patch <file.dado> --ops <json|@path|@-> [--dry-run] [--diff] [--apply]",
       init: "dado init [project_name]",
       add: "dado add <path> [--name <alias>] [--sidecar] [--timeout-ms <ms>] [--entry <file>] [--arg <val>...]",
       remove: "dado remove <alias>",

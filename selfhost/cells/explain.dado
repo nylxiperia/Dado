@@ -17,6 +17,9 @@ use "./query.dado" {
   get_end_line,
   slice_source_lines
 }
+use "./desugar.dado" {
+  desugar_program
+}
 
 // ============================================================================
 // 1. Path, Risk Tier, Comment & Compact Signature Helpers
@@ -142,20 +145,40 @@ fn extract_leading_comment(orig_sources: any, file: str, start_line: int) -> str
   if (orig_sources == none) || (start_line <= 1) { ret none }
   let src_v = orig_sources[file]
   if src_v == none { ret none }
-  let norm = txt.replace(text: str(src_v), from: "\r\n", to: "\n")
+  let norm = txt.replace(text: txt.replace(text: str(src_v), from: "\r\n", to: "\n"), from: "\r", to: "\n")
   let lines = txt.split(text: norm, sep: "\n")
   let mut idx = start_line - 2
   let mut collected: list<str> = []
-  let mut blank_skipped = 0
   while idx >= 0 && idx < lines.len {
     let raw = txt.trim(lines[idx])
     if raw == "" {
-      if (collected.len == 0) && (blank_skipped < 1) {
-        blank_skipped = blank_skipped + 1
+      break
+    }
+    if collected.len == 0 {
+      if txt.starts_with(text: raw, prefix: "@extern") {
         idx = idx - 1
         continue
       }
-      break
+      if !txt.starts_with(text: raw, prefix: "//") && txt.ends_with(text: raw, suffix: ")") {
+        let mut scan = idx
+        let mut found_ext_line = -1
+        while scan >= 0 {
+          let sr = txt.trim(lines[scan])
+          if sr == "" { break }
+          if txt.starts_with(text: sr, prefix: "@extern") {
+            found_ext_line = scan
+            break
+          }
+          if (((txt.starts_with(text: sr, prefix: "fn ") || txt.starts_with(text: sr, prefix: "cell ")) || txt.starts_with(text: sr, prefix: "wire ")) || txt.starts_with(text: sr, prefix: "type ")) || txt.starts_with(text: sr, prefix: "effect ") {
+            break
+          }
+          scan = scan - 1
+        }
+        if found_ext_line >= 0 {
+          idx = found_ext_line - 1
+          continue
+        }
+      }
     }
     if txt.starts_with(text: raw, prefix: "///") {
       let body = txt.trim(txt.slice(text: raw, start: 3))
@@ -285,6 +308,33 @@ fn resolve_callable_in_scope(sc: any, nm: str) -> any {
     ret { kind: "fn", mod: str(fi.mod), name: str(fi.name), key: f"fn::{fi.mod}::{fi.name}" }
   }
   none
+}
+
+fn collect_pat_bound_names_ex(p: any, nb0: map<str, bool>) -> map<str, bool> {
+  let mut nb = nb0
+  if (p == none) || ((p == "None") || (p == "Wild")) { ret nb }
+  let pks = keys(p)
+  if pks.len == 0 { ret nb }
+  let pk = pks[0]
+  let pv = p[pk]
+  if pk == "Or" {
+    for sub in (pv ?? []) {
+      nb = collect_pat_bound_names_ex(sub, nb)
+    }
+    ret nb
+  }
+  if (((pk == "Ok") || (pk == "Err")) || (pk == "Some")) || (pk == "Bind") {
+    let bn = str(pv)
+    if (bn != "") && (bn != "_") { nb[bn] = true }
+    ret nb
+  }
+  if pk == "Variant" {
+    let vb = pv["bind"]
+    if (vb != none) && ((str(vb) != "") && (str(vb) != "_")) {
+      nb[str(vb)] = true
+    }
+  }
+  nb
 }
 
 fn scan_calls_expr(
@@ -425,17 +475,7 @@ fn scan_calls_expr(
     out = scan_calls_expr(mv.subject, cur_mod, scopes, bound, branch, out)
     let mbr = if branch != none { branch } else { "match" }
     for a in mv.arms {
-      let mut nb = bound
-      if (a.pat != "None") && (a.pat != "Wild") {
-        let pk = keys(a.pat)[0]
-        if (((pk == "Ok") || (pk == "Err")) || (pk == "Some")) || (pk == "Bind") {
-          let bn = str(a.pat[pk])
-          if (bn != "") && (bn != "_") { nb[bn] = true }
-        } else if pk == "Variant" {
-          let vb = a.pat["Variant"].bind
-          if (vb != none) && (vb != "_") { nb[str(vb)] = true }
-        }
-      }
+      let nb = collect_pat_bound_names_ex(a.pat, bound)
       if a["guard"] != none {
         out = scan_calls_expr(a["guard"], cur_mod, scopes, nb, mbr, out)
       }
@@ -477,6 +517,12 @@ fn scan_calls_block(
       let lv = s["Let"]
       out = scan_calls_expr(lv.value, cur_mod, scopes, bound, branch, out)
       bound[str(lv.name)] = true
+    } else if sk == "LetDestr" {
+      let ld = s["LetDestr"]
+      out = scan_calls_expr(ld.value, cur_mod, scopes, bound, branch, out)
+      for df in (ld.fields ?? []) {
+        bound[str(df.bind)] = true
+      }
     } else if sk == "Assign" {
       let av = s["Assign"]
       for seg in av.path {
@@ -503,9 +549,18 @@ fn scan_calls_block(
       let fv = s["For"]
       out = scan_calls_expr(fv.iter, cur_mod, scopes, bound, branch, out)
       let mut fb = bound
+      if fv["index_var"] != none { fb[str(fv["index_var"])] = true }
       fb[str(fv.var)] = true
       let lbr = if branch != none { branch } else { "loop" }
       out = scan_calls_block(fv.body, cur_mod, scopes, fb, lbr, out)
+    } else if sk == "ForRange" {
+      let fr = s["ForRange"]
+      out = scan_calls_expr(fr.start, cur_mod, scopes, bound, branch, out)
+      out = scan_calls_expr(fr.end, cur_mod, scopes, bound, branch, out)
+      let mut fb = bound
+      fb[str(fr.var)] = true
+      let lbr = if branch != none { branch } else { "loop" }
+      out = scan_calls_block(fr.body, cur_mod, scopes, fb, lbr, out)
     } else if sk == "While" {
       let wv = s["While"]
       out = scan_calls_expr(wv.cond, cur_mod, scopes, bound, branch, out)
@@ -709,8 +764,28 @@ fn extract_stmt_unit_calls(s: any, cur_mod: str, scopes: map<str, any>, bound: m
   let mut raw: list<any> = []
   if sk == "Let" {
     raw = scan_calls_expr(s["Let"].value, cur_mod, scopes, bound, none, [])
+  } else if sk == "LetDestr" {
+    raw = scan_calls_expr(s["LetDestr"].value, cur_mod, scopes, bound, none, [])
   } else if sk == "Assign" {
-    raw = scan_calls_expr(s["Assign"].value, cur_mod, scopes, bound, none, [])
+    let av = s["Assign"]
+    for seg in (av["path"] ?? []) {
+      if keys(seg)[0] == "Index" {
+        raw = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, none, raw)
+      }
+    }
+    raw = scan_calls_expr(av.value, cur_mod, scopes, bound, none, raw)
+  } else if sk == "Push" {
+    let pv = s["Push"]
+    for seg in (pv["path"] ?? []) {
+      if keys(seg)[0] == "Index" {
+        raw = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, none, raw)
+      }
+    }
+    raw = scan_calls_expr(pv.value, cur_mod, scopes, bound, none, raw)
+  } else if sk == "IndexAssign" {
+    let ia = s["IndexAssign"]
+    raw = scan_calls_expr(ia.index, cur_mod, scopes, bound, none, raw)
+    raw = scan_calls_expr(ia.value, cur_mod, scopes, bound, none, raw)
   } else if sk == "Ret" {
     raw = scan_calls_expr(s["Ret"].value, cur_mod, scopes, bound, none, [])
   } else if sk == "Expr" {
@@ -719,8 +794,16 @@ fn extract_stmt_unit_calls(s: any, cur_mod: str, scopes: map<str, any>, bound: m
     let fv = s["For"]
     raw = scan_calls_expr(fv.iter, cur_mod, scopes, bound, none, [])
     let mut fb = bound
+    if fv["index_var"] != none { fb[str(fv["index_var"])] = true }
     fb[str(fv.var)] = true
     raw = scan_calls_block(fv.body, cur_mod, scopes, fb, "loop", raw)
+  } else if sk == "ForRange" {
+    let fr = s["ForRange"]
+    raw = scan_calls_expr(fr.start, cur_mod, scopes, bound, none, [])
+    raw = scan_calls_expr(fr.end, cur_mod, scopes, bound, none, raw)
+    let mut fb = bound
+    fb[str(fr.var)] = true
+    raw = scan_calls_block(fr.body, cur_mod, scopes, fb, "loop", raw)
   } else if sk == "While" {
     let wv = s["While"]
     raw = scan_calls_expr(wv.cond, cur_mod, scopes, bound, none, [])
@@ -778,6 +861,8 @@ fn analyze_wire_flow(wire_decl: any, mk: str, cg_idx: any) -> any {
       let mut direct_hit: any = none
       if sk == "Let" {
         direct_hit = direct_call_hit_from_expr(s["Let"].value, mk, scopes, avail)
+      } else if sk == "LetDestr" {
+        direct_hit = direct_call_hit_from_expr(s["LetDestr"].value, mk, scopes, avail)
       } else if sk == "Expr" {
         direct_hit = direct_call_hit_from_expr(s["Expr"], mk, scopes, avail)
       } else if sk == "Ret" {
@@ -833,6 +918,13 @@ fn analyze_wire_flow(wire_decl: any, mk: str, cg_idx: any) -> any {
           closure_vars[nm] = true
         } else {
           closure_vars.remove(nm)
+        }
+      } else if sk == "LetDestr" {
+        let ld = s["LetDestr"]
+        for df in (ld.fields ?? []) {
+          let bn = str(df.bind)
+          avail[bn] = true
+          closure_vars.remove(bn)
         }
       }
       si = si + 1
@@ -933,12 +1025,20 @@ fn build_cell_card(c: any, mk: str, entry: str, orig_sources: any, cg_idx: any, 
   }
 }
 
-fn build_wire_card(w: any, mk: str, entry: str, orig_sources: any, cg_idx: any) -> any {
+fn find_desugared_wire(dmods: any, mk: str, wname: str, fallback: any) -> any {
+  if (dmods == none) || (dmods[mk] == none) { ret fallback }
+  for dw in (dmods[mk].wires ?? []) {
+    if str(dw.name) == wname { ret dw }
+  }
+  fallback
+}
+
+fn build_wire_card(w: any, d_w: any, mk: str, entry: str, orig_sources: any, cg_idx: any) -> any {
   let line = get_line(w)
   let end_line = get_end_line(w)
   let dfile = display_file(mk, entry)
   let uk = f"wire::{mk}::{w.name}"
-  let flow = analyze_wire_flow(w, mk, cg_idx)
+  let flow = analyze_wire_flow(d_w, mk, cg_idx)
   let trans_caps = unit_real_caps(cg_idx.unit_caps[uk])
   let out_names = fmt_field_names(w.outputs, 5)
   let tcaps_csv = txt.join(items: trans_caps, sep: ", ")
@@ -1014,11 +1114,41 @@ fn build_receipts(repairs: list<any>, entry: str) -> list<any> {
       file: display_file(str(r["file"] ?? ""), entry),
       line: r["line"] ?? 1,
       from: str(r["from"] ?? ""),
-      to: str(r["to"] ?? "")
+      to: str(r["to"] ?? ""),
+      reason: str(r["reason"] ?? "")
     })
     idx = idx + 1
   }
   out
+}
+
+fn last_colon_idx(s: str) -> int {
+  let chs = txt.chars(s)
+  let mut i = chs.len - 1
+  while i >= 0 {
+    if chs[i] == ":" { ret i }
+    i = i - 1
+  }
+  -1
+}
+
+fn focus_file_matches(mk: str, entry: str, file_filter: str, ci: bool) -> bool {
+  let mut ff = norm_slashes(txt.trim(file_filter))
+  while txt.starts_with(text: ff, prefix: "./") {
+    ff = txt.slice(text: ff, start: 2)
+  }
+  if ff == "" { ret false }
+  let nmk = norm_slashes(mk)
+  let df = norm_slashes(display_file(mk, entry))
+  let bn = short_file(nmk)
+  if !ci {
+    if ((nmk == ff) || (df == ff)) || (bn == ff) { ret true }
+    ret txt.ends_with(text: nmk, suffix: "/" + ff)
+  }
+  let lff = txt.lower(ff)
+  let lnmk = txt.lower(nmk)
+  if ((lnmk == lff) || (txt.lower(df) == lff)) || (txt.lower(bn) == lff) { ret true }
+  txt.ends_with(text: lnmk, suffix: "/" + lff)
 }
 
 fn order_mod_keys_entry_first(mod_keys: list<str>, entry: str) -> list<str> {
@@ -1036,81 +1166,101 @@ fn build_focus_report(
   sym: str,
   entry: str,
   modules: any,
+  dmods: any,
   orig_sources: any,
   cg_idx: any,
   graph: any,
   receipts: list<any>
 ) -> any {
-  // Search entry module scope first, then all modules deterministically
-  let mut found_kind = ""
-  let mut found_mod = ""
-  let mut found_decl: any = none
-
-  let esc = cg_idx.scopes[entry]
-  if esc != none {
-    if esc.cells[sym] != none {
-      let ci = esc.cells[sym]
-      found_kind = "cell"
-      found_mod = str(ci.mod)
-      found_decl = ci.decl
-    } else if esc.wires[sym] != none {
-      let wi = esc.wires[sym]
-      found_kind = "wire"
-      found_mod = str(wi.mod)
-      found_decl = wi.decl
-    } else if esc.fns[sym] != none {
-      let fi = esc.fns[sym]
-      found_kind = "fn"
-      found_mod = str(fi.mod)
-      found_decl = fi.decl
-    }
+  let target = txt.trim(sym)
+  let cpos = last_colon_idx(target)
+  let tchs = txt.chars(target)
+  let mut file_filter = ""
+  let mut sym_name = target
+  if (cpos > 0) && ((cpos + 1) < tchs.len) {
+    file_filter = txt.slice(text: target, start: 0, end: cpos)
+    sym_name = txt.slice(text: target, start: cpos + 1)
   }
 
-  if found_decl == none {
-    let ordered_mods = order_mod_keys_entry_first(cg_idx.mod_keys, entry)
+  let ordered_mods = order_mod_keys_entry_first(cg_idx.mod_keys, entry)
+  let mut cand_mods: list<str> = []
+  if file_filter != "" {
     for mk in ordered_mods {
-      let m = modules[mk]
-      for c in m.cells {
-        if str(c.name) == sym {
-          found_kind = "cell"
-          found_mod = mk
-          found_decl = c
-          break
+      if focus_file_matches(mk, entry, file_filter, false) {
+        cand_mods.push(mk)
+      }
+    }
+    if cand_mods.len == 0 {
+      for mk in ordered_mods {
+        if focus_file_matches(mk, entry, file_filter, true) {
+          cand_mods.push(mk)
         }
       }
-      if found_decl != none { break }
-      for w in m.wires {
-        if str(w.name) == sym {
-          found_kind = "wire"
-          found_mod = mk
-          found_decl = w
-          break
-        }
+    }
+  } else {
+    cand_mods = ordered_mods
+  }
+
+  let mut matches: list<any> = []
+  for mk in cand_mods {
+    let m = modules[mk]
+    if m == none { continue }
+    for c in (m.cells ?? []) {
+      if str(c.name) == sym_name {
+        matches.push({ kind: "cell", mod: mk, decl: c })
       }
-      if found_decl != none { break }
-      for f in m.fns {
-        if str(f.name) == sym {
-          found_kind = "fn"
-          found_mod = mk
-          found_decl = f
-          break
-        }
+    }
+    for w in (m.wires ?? []) {
+      if str(w.name) == sym_name {
+        matches.push({ kind: "wire", mod: mk, decl: w })
       }
-      if found_decl != none { break }
+    }
+    for f in (m.fns ?? []) {
+      if str(f.name) == sym_name {
+        matches.push({ kind: "fn", mod: mk, decl: f })
+      }
     }
   }
 
-  if found_decl == none {
+  if matches.len == 0 {
     ret {
       ok: false,
       mode: "focus",
       code: "EXPLAIN_NOT_FOUND",
-      symbol: sym,
-      msg: f"unit '{sym}' (cell, wire, or fn) not found in loaded program"
+      symbol: target,
+      msg: f"unit '{target}' (cell, wire, or fn) not found in loaded program"
     }
   }
 
-  let uk = f"{found_kind}::{found_mod}::{sym}"
+  if matches.len > 1 {
+    let mut cands: list<str> = []
+    let mut seen_cand: map<str, bool> = {}
+    for mt in matches {
+      let label = f"{display_file(str(mt.mod), entry)}:{sym_name}"
+      if !(seen_cand[label] ?? false) {
+        seen_cand[label] = true
+        cands.push(label)
+      } else {
+        cands.push(f"{norm_slashes(str(mt.mod))}:{sym_name}")
+      }
+    }
+    let cands_csv = txt.join(items: cands, sep: ", ")
+    ret {
+      ok: false,
+      mode: "focus",
+      code: "EXP002",
+      symbol: target,
+      msg: f"ambiguous unit '{target}': matched in {cands_csv}; specify <file>:<symbol>",
+      candidates: cands
+    }
+  }
+
+  let hit_m = matches[0]
+  let found_kind = str(hit_m.kind)
+  let found_mod = str(hit_m.mod)
+  let found_decl = hit_m.decl
+
+  let uk = f"{found_kind}::{found_mod}::{sym_name}"
   let line = get_line(found_decl)
   let end_line = get_end_line(found_decl)
   let body = slice_source_lines(orig_sources, found_mod, line, end_line) ?? ""
@@ -1118,7 +1268,8 @@ fn build_focus_report(
   let unit_card = if found_kind == "cell" {
     { ...build_cell_card(found_decl, found_mod, entry, orig_sources, cg_idx, graph), kind: "cell" }
   } else if found_kind == "wire" {
-    { ...build_wire_card(found_decl, found_mod, entry, orig_sources, cg_idx), kind: "wire" }
+    let d_w = find_desugared_wire(dmods, found_mod, sym_name, found_decl)
+    { ...build_wire_card(found_decl, d_w, found_mod, entry, orig_sources, cg_idx), kind: "wire" }
   } else {
     { ...build_fn_card(found_decl, found_mod, entry, orig_sources), kind: "fn" }
   }
@@ -1155,7 +1306,7 @@ fn build_focus_report(
   {
     ok: true,
     mode: "focus",
-    symbol: sym,
+    symbol: sym_name,
     kind: found_kind,
     unit: unit_card,
     body: body,
@@ -1176,13 +1327,14 @@ fn build_explain_report(
   effective_caps_in: list<str>,
   focus_symbol: str?
 ) -> any {
-  let cg_idx = build_program_index(entry, modules, module_deps)
+  let dmods = desugar_program(modules)
+  let cg_idx = build_program_index(entry, dmods, module_deps)
   let ordered_mods = order_mod_keys_entry_first(cg_idx.mod_keys, entry)
   let graph = compute_unit_graph(modules, cg_idx.scopes, ordered_mods, entry)
   let receipts = build_receipts(repairs, entry)
 
   if (focus_symbol != none) && (str(focus_symbol ?? "") != "") {
-    ret build_focus_report(str(focus_symbol), entry, modules, orig_sources, cg_idx, graph, receipts)
+    ret build_focus_report(str(focus_symbol), entry, modules, dmods, orig_sources, cg_idx, graph, receipts)
   }
 
   // Entry unit detection
@@ -1274,7 +1426,8 @@ fn build_explain_report(
     }
 
     for w in m.wires {
-      let wc = build_wire_card(w, mk, entry, orig_sources, cg_idx)
+      let d_w = find_desugared_wire(dmods, mk, str(w.name), w)
+      let wc = build_wire_card(w, d_w, mk, entry, orig_sources, cg_idx)
       for tc in wc.transitive_caps { all_caps_raw.push(tc) }
       wires_out.push(wc)
     }

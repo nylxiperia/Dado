@@ -12,7 +12,6 @@ use "./index.dado" {
 }
 use "./query.dado" { ide_find_refs, get_end_line }
 use "./refactor.dado" {
-  neutralize_decl_spans,
   add_use_symbols,
   mod_declares_symbol,
   resolve_use_target_for_mod,
@@ -378,12 +377,411 @@ fn merge_snippet_uses(target_uses: list<any>, snippet_uses: list<any>) -> list<a
   out
 }
 
-fn replace_decl_in_mod(m: any, old_kind: str, old_idx: int, old_node: any, new_kind: str, new_node: any, snippet_uses: list<any>) -> any {
+fn shift_line_if(ln: int, after_line: int, delta: int) -> int {
+  if (ln > 0) && (ln > after_line) { ln + delta } else { ln }
+}
+
+fn shift_span_if(sp: any, after_line: int, delta: int) -> any {
+  if sp == none { ret none }
+  let ln: int = sp["line"] ?? 0
+  if (ln > 0) && (ln > after_line) {
+    ret { ...sp, line: ln + delta }
+  }
+  sp
+}
+
+fn shift_path_lines(segs: any, after_line: int, delta: int) -> any {
+  if segs == none { ret none }
+  let mut out: list<any> = []
+  for seg in segs {
+    let ks = keys(seg)
+    if (ks.len > 0) && (ks[0] == "Index") {
+      out.push({ Index: shift_expr_lines(seg["Index"], after_line, delta) })
+    } else {
+      out.push(seg)
+    }
+  }
+  out
+}
+
+fn shift_expr_lines(e: any, after_line: int, delta: int) -> any {
+  if e == none { ret none }
+  let nsp = shift_span_if(e["span"], after_line, delta)
+  let nel = shift_line_if(e["end_line"] ?? 0, after_line, delta)
+  if e.kind == "None" {
+    ret { ...e, span: nsp, end_line: nel }
+  }
+  let tag = expr_tag(e)
+  if tag == "" {
+    ret { ...e, span: nsp, end_line: nel }
+  }
+  let v = e.kind[tag]
+  if tag == "FStr" {
+    let mut parts: list<any> = []
+    for p in v {
+      if keys(p)[0] == "Expr" {
+        parts.push({ Expr: shift_expr_lines(p["Expr"], after_line, delta) })
+      } else {
+        parts.push(p)
+      }
+    }
+    ret { ...e, kind: { FStr: parts }, span: nsp, end_line: nel }
+  }
+  if tag == "List" {
+    let mut xs: list<any> = []
+    for x in v { xs.push(shift_expr_lines(x, after_line, delta)) }
+    ret { ...e, kind: { List: xs }, span: nsp, end_line: nel }
+  }
+  if tag == "Record" {
+    let mut ents: list<any> = []
+    for en in v {
+      let ek = keys(en)[0]
+      if ek == "Spread" {
+        ents.push({ Spread: shift_expr_lines(en["Spread"], after_line, delta) })
+      } else {
+        let pair = en["Field"]
+        ents.push({ Field: [pair[0], shift_expr_lines(pair[1], after_line, delta)] })
+      }
+    }
+    ret { ...e, kind: { Record: ents }, span: nsp, end_line: nel }
+  }
+  if tag == "Unary" {
+    ret { ...e, kind: { Unary: { ...v, expr: shift_expr_lines(v.expr, after_line, delta) } }, span: nsp, end_line: nel }
+  }
+  if tag == "Binary" {
+    ret { ...e, kind: { Binary: { ...v, left: shift_expr_lines(v.left, after_line, delta), right: shift_expr_lines(v.right, after_line, delta) } }, span: nsp, end_line: nel }
+  }
+  if tag == "Field" {
+    ret { ...e, kind: { Field: { ...v, target: shift_expr_lines(v.target, after_line, delta) } }, span: nsp, end_line: nel }
+  }
+  if tag == "Index" {
+    ret { ...e, kind: { Index: { ...v, target: shift_expr_lines(v.target, after_line, delta), index: shift_expr_lines(v.index, after_line, delta) } }, span: nsp, end_line: nel }
+  }
+  if tag == "Slice" {
+    let ns = if v.start != none { shift_expr_lines(v.start, after_line, delta) } else { none }
+    let ne = if v.end != none { shift_expr_lines(v.end, after_line, delta) } else { none }
+    ret { ...e, kind: { Slice: { ...v, target: shift_expr_lines(v.target, after_line, delta), start: ns, end: ne } }, span: nsp, end_line: nel }
+  }
+  if tag == "Pop" {
+    ret { ...e, kind: { Pop: { ...v, path: shift_path_lines(v["path"], after_line, delta) } }, span: nsp, end_line: nel }
+  }
+  if tag == "Remove" {
+    ret { ...e, kind: { Remove: { ...v, path: shift_path_lines(v["path"], after_line, delta), key: shift_expr_lines(v.key, after_line, delta) } }, span: nsp, end_line: nel }
+  }
+  if tag == "Call" {
+    let mut nargs: list<any> = []
+    for a in (v.args ?? []) {
+      nargs.push({ ...a, value: shift_expr_lines(a.value, after_line, delta), span: shift_span_if(a["span"], after_line, delta) })
+    }
+    ret { ...e, kind: { Call: { ...v, callee: shift_expr_lines(v.callee, after_line, delta), args: nargs } }, span: nsp, end_line: nel }
+  }
+  if tag == "Try" {
+    ret { ...e, kind: { Try: shift_expr_lines(v, after_line, delta) }, span: nsp, end_line: nel }
+  }
+  if tag == "ErrVal" {
+    let nd = if v.detail != none { shift_expr_lines(v.detail, after_line, delta) } else { none }
+    ret { ...e, kind: { ErrVal: { ...v, code: shift_expr_lines(v.code, after_line, delta), detail: nd } }, span: nsp, end_line: nel }
+  }
+  if tag == "Lambda" {
+    ret { ...e, kind: { Lambda: { ...v, body: shift_expr_lines(v.body, after_line, delta) } }, span: nsp, end_line: nel }
+  }
+  if tag == "If" {
+    let neb = if v.else_block != none { shift_block_lines(v.else_block, after_line, delta) } else { none }
+    ret { ...e, kind: { If: { ...v, cond: shift_expr_lines(v.cond, after_line, delta), then_block: shift_block_lines(v.then_block, after_line, delta), else_block: neb } }, span: nsp, end_line: nel }
+  }
+  if tag == "Match" {
+    let mut narms: list<any> = []
+    for a in (v.arms ?? []) {
+      let ng = if a["guard"] != none { shift_expr_lines(a["guard"], after_line, delta) } else { none }
+      narms.push({
+        ...a,
+        guard: ng,
+        body: shift_expr_lines(a.body, after_line, delta),
+        span: shift_span_if(a["span"], after_line, delta),
+        end_line: shift_line_if(a["end_line"] ?? 0, after_line, delta)
+      })
+    }
+    ret { ...e, kind: { Match: { ...v, subject: shift_expr_lines(v.subject, after_line, delta), arms: narms, end_line: shift_line_if(v["end_line"] ?? 0, after_line, delta) } }, span: nsp, end_line: nel }
+  }
+  if tag == "Handle" {
+    let mut ncls: list<any> = []
+    for cl in (v.clauses ?? []) {
+      ncls.push({
+        ...cl,
+        body: shift_expr_lines(cl.body, after_line, delta),
+        span: shift_span_if(cl["span"], after_line, delta),
+        end_line: shift_line_if(cl["end_line"] ?? 0, after_line, delta)
+      })
+    }
+    ret { ...e, kind: { Handle: { ...v, body: shift_block_lines(v.body, after_line, delta), clauses: ncls, end_line: shift_line_if(v["end_line"] ?? 0, after_line, delta) } }, span: nsp, end_line: nel }
+  }
+  if tag == "Block" {
+    ret { ...e, kind: { Block: shift_block_lines(v, after_line, delta) }, span: nsp, end_line: nel }
+  }
+  { ...e, span: nsp, end_line: nel }
+}
+
+fn shift_block_lines(b: any, after_line: int, delta: int) -> any {
+  if b == none { ret none }
+  let mut stmts: list<any> = []
+  for st in (b.stmts ?? []) {
+    let ks = keys(st)
+    if ks.len == 0 {
+      stmts.push(st)
+      continue
+    }
+    let sk = ks[0]
+    let p = st[sk]
+    if sk == "Expr" {
+      stmts.push({ Expr: shift_expr_lines(p, after_line, delta) })
+      continue
+    }
+    let nsp = shift_span_if(p["span"], after_line, delta)
+    let nel = shift_line_if(p["end_line"] ?? 0, after_line, delta)
+    if sk == "Let" {
+      stmts.push({ Let: { ...p, value: shift_expr_lines(p.value, after_line, delta), span: nsp, end_line: nel } })
+    } else if sk == "LetDestr" {
+      stmts.push({ LetDestr: { ...p, value: shift_expr_lines(p.value, after_line, delta), span: nsp, end_line: nel } })
+    } else if sk == "Assign" {
+      stmts.push({ Assign: { ...p, path: shift_path_lines(p["path"], after_line, delta), value: shift_expr_lines(p.value, after_line, delta), span: nsp, end_line: nel } })
+    } else if sk == "Push" {
+      stmts.push({ Push: { ...p, path: shift_path_lines(p["path"], after_line, delta), value: shift_expr_lines(p.value, after_line, delta), span: nsp, end_line: nel } })
+    } else if sk == "IndexAssign" {
+      stmts.push({ IndexAssign: { ...p, index: shift_expr_lines(p.index, after_line, delta), value: shift_expr_lines(p.value, after_line, delta), span: nsp, end_line: nel } })
+    } else if sk == "Ret" {
+      stmts.push({ Ret: { ...p, value: shift_expr_lines(p.value, after_line, delta), span: nsp, end_line: nel } })
+    } else if sk == "Break" {
+      stmts.push({ Break: { ...p, span: nsp, end_line: nel } })
+    } else if sk == "Continue" {
+      stmts.push({ Continue: { ...p, span: nsp, end_line: nel } })
+    } else if sk == "For" {
+      stmts.push({ For: { ...p, iter: shift_expr_lines(p.iter, after_line, delta), body: shift_block_lines(p.body, after_line, delta), span: nsp, end_line: nel } })
+    } else if sk == "ForRange" {
+      stmts.push({ ForRange: { ...p, start: shift_expr_lines(p.start, after_line, delta), end: shift_expr_lines(p.end, after_line, delta), body: shift_block_lines(p.body, after_line, delta), span: nsp, end_line: nel } })
+    } else if sk == "While" {
+      stmts.push({ While: { ...p, cond: shift_expr_lines(p.cond, after_line, delta), body: shift_block_lines(p.body, after_line, delta), span: nsp, end_line: nel } })
+    } else {
+      stmts.push(st)
+    }
+  }
+  let ntail = if b.tail != none { shift_expr_lines(b.tail, after_line, delta) } else { none }
+  {
+    ...b,
+    stmts: stmts,
+    tail: ntail,
+    span: shift_span_if(b["span"], after_line, delta),
+    end_line: shift_line_if(b["end_line"] ?? 0, after_line, delta)
+  }
+}
+
+fn shift_fields_lines(fields: any, after_line: int, delta: int) -> any {
+  if fields == none { ret none }
+  let mut out: list<any> = []
+  for f in fields {
+    let nd = if f["default"] != none { shift_expr_lines(f["default"], after_line, delta) } else { none }
+    out.push({
+      ...f,
+      default: nd,
+      span: shift_span_if(f["span"], after_line, delta),
+      end_line: shift_line_if(f["end_line"] ?? 0, after_line, delta)
+    })
+  }
+  out
+}
+
+fn shift_decl_lines(kind: str, decl: any, after_line: int, delta: int) -> any {
+  let nsp = shift_span_if(decl["span"], after_line, delta)
+  let nel = shift_line_if(decl["end_line"] ?? 0, after_line, delta)
+  if kind == "fn" {
+    let nb = if decl["body"] != none { shift_block_lines(decl.body, after_line, delta) } else { decl["body"] }
+    ret { ...decl, body: nb, span: nsp, end_line: nel }
+  }
+  if kind == "effect" {
+    let mut nops: list<any> = []
+    for op in (decl["ops"] ?? []) {
+      nops.push({
+        ...op,
+        span: shift_span_if(op["span"], after_line, delta),
+        end_line: shift_line_if(op["end_line"] ?? 0, after_line, delta)
+      })
+    }
+    ret { ...decl, ops: nops, span: nsp, end_line: nel }
+  }
+  if kind == "cell" {
+    let nr = if decl["run"] != none { shift_block_lines(decl.run, after_line, delta) } else { decl["run"] }
+    let mut ncaps: list<any> = []
+    for pair in (decl["caps"] ?? []) {
+      ncaps.push([pair[0], shift_span_if(pair[1], after_line, delta)])
+    }
+    ret {
+      ...decl,
+      caps: ncaps,
+      inputs: shift_fields_lines(decl["inputs"], after_line, delta),
+      outputs: shift_fields_lines(decl["outputs"], after_line, delta),
+      run: nr,
+      span: nsp,
+      end_line: nel,
+      cap_line: shift_line_if(decl["cap_line"] ?? 0, after_line, delta),
+      in_line: shift_line_if(decl["in_line"] ?? 0, after_line, delta),
+      in_end_line: shift_line_if(decl["in_end_line"] ?? 0, after_line, delta),
+      out_line: shift_line_if(decl["out_line"] ?? 0, after_line, delta),
+      out_end_line: shift_line_if(decl["out_end_line"] ?? 0, after_line, delta),
+      run_line: shift_line_if(decl["run_line"] ?? 0, after_line, delta)
+    }
+  }
+  if kind == "wire" {
+    let nb = if decl["body"] != none { shift_block_lines(decl.body, after_line, delta) } else { decl["body"] }
+    ret {
+      ...decl,
+      inputs: shift_fields_lines(decl["inputs"], after_line, delta),
+      outputs: shift_fields_lines(decl["outputs"], after_line, delta),
+      body: nb,
+      span: nsp,
+      end_line: nel,
+      in_line: shift_line_if(decl["in_line"] ?? 0, after_line, delta),
+      in_end_line: shift_line_if(decl["in_end_line"] ?? 0, after_line, delta),
+      out_line: shift_line_if(decl["out_line"] ?? 0, after_line, delta),
+      out_end_line: shift_line_if(decl["out_end_line"] ?? 0, after_line, delta)
+    }
+  }
+  { ...decl, span: nsp, end_line: nel }
+}
+
+fn shift_use_lines(u: any, after_line: int, delta: int) -> any {
+  {
+    ...u,
+    span: shift_span_if(u["span"], after_line, delta),
+    end_line: shift_line_if(u["end_line"] ?? 0, after_line, delta)
+  }
+}
+
+fn shift_comments_lines(comments: any, after_line: int, delta: int) -> list<any> {
+  let mut out: list<any> = []
+  for cm in (comments ?? []) {
+    let ln: int = cm["line"] ?? 0
+    if (ln > 0) && (ln > after_line) {
+      out.push({ ...cm, line: ln + delta })
+    } else {
+      out.push(cm)
+    }
+  }
+  out
+}
+
+fn max_line_of_decl_and_comments(decl: any, comments: any) -> int {
+  let mut best = 1
+  let ds = get_line(decl)
+  let de = get_end_line(decl)
+  if ds > best { best = ds }
+  if de > best { best = de }
+  for cm in (comments ?? []) {
+    let ln: int = cm["line"] ?? 0
+    if ln > best { best = ln }
+  }
+  best
+}
+
+fn max_line_of_mod(m: any) -> int {
+  let mut best = 0
+  for u in (m.uses ?? []) {
+    let s = get_line(u)
+    let e = get_end_line(u)
+    if s > best { best = s }
+    if e > best { best = e }
+  }
+  for t in (m.types ?? []) {
+    let s = get_line(t)
+    let e = get_end_line(t)
+    if s > best { best = s }
+    if e > best { best = e }
+  }
+  for ef in (m["effects"] ?? []) {
+    let s = get_line(ef)
+    let e = get_end_line(ef)
+    if s > best { best = s }
+    if e > best { best = e }
+  }
+  for f in (m.fns ?? []) {
+    let s = get_line(f)
+    let e = get_end_line(f)
+    if s > best { best = s }
+    if e > best { best = e }
+  }
+  for c in (m.cells ?? []) {
+    let s = get_line(c)
+    let e = get_end_line(c)
+    if s > best { best = s }
+    if e > best { best = e }
+  }
+  for w in (m.wires ?? []) {
+    let s = get_line(w)
+    let e = get_end_line(w)
+    if s > best { best = s }
+    if e > best { best = e }
+  }
+  for cm in (m["comments"] ?? []) {
+    let ln: int = cm["line"] ?? 0
+    if ln > best { best = ln }
+  }
+  best
+}
+
+fn replace_decl_in_mod(
+  m: any,
+  old_kind: str,
+  old_idx: int,
+  old_node: any,
+  new_kind: str,
+  new_node: any,
+  snippet_uses: list<any>,
+  snippet_comments: list<any>
+) -> any {
   let old_start = get_line(old_node)
   let old_end = get_end_line(old_node)
-  let new_comments = filter_comments_outside_range(m["comments"], old_start, old_end)
-  let merged_uses = merge_snippet_uses(m.uses ?? [], snippet_uses)
-  let clean_node = neutralize_decl_spans(new_kind, new_node)
+  let eff_old_end = if old_end >= old_start { old_end } else { old_start }
+
+  let mut shift_after = 0
+  let mut shift_delta = 0
+  let mut new_offset = 0
+  let mut new_comments: list<any> = []
+
+  if old_start > 0 {
+    let snip_max = max_line_of_decl_and_comments(new_node, snippet_comments)
+    shift_after = eff_old_end
+    shift_delta = snip_max + 10
+    new_offset = old_start
+
+    let mut before_cs: list<any> = []
+    let mut after_cs: list<any> = []
+    for cm in (m["comments"] ?? []) {
+      let ln: int = cm["line"] ?? 0
+      if ln < old_start {
+        before_cs.push(cm)
+      } else if ln > eff_old_end {
+        after_cs.push({ ...cm, line: ln + shift_delta })
+      }
+    }
+    let snip_cs = shift_comments_lines(snippet_comments, 0, new_offset)
+    for cm in before_cs { new_comments.push(cm) }
+    for cm in snip_cs { new_comments.push(cm) }
+    for cm in after_cs { new_comments.push(cm) }
+  } else {
+    let max_l = max_line_of_mod(m)
+    new_offset = max_l + 10
+    for cm in (m["comments"] ?? []) { new_comments.push(cm) }
+    for cm in shift_comments_lines(snippet_comments, 0, new_offset) { new_comments.push(cm) }
+  }
+
+  let mut shifted_uses: list<any> = []
+  for u in (m.uses ?? []) {
+    if shift_delta > 0 {
+      shifted_uses.push(shift_use_lines(u, shift_after, shift_delta))
+    } else {
+      shifted_uses.push(u)
+    }
+  }
+  let merged_uses = merge_snippet_uses(shifted_uses, snippet_uses)
+  let placed_node = shift_decl_lines(new_kind, new_node, 0, new_offset)
 
   let mut types_l: list<any> = []
   let mut effects_l: list<any> = []
@@ -394,55 +792,55 @@ fn replace_decl_in_mod(m: any, old_kind: str, old_idx: int, old_node: any, new_k
   let mut i = 0
   for t in (m.types ?? []) {
     if (old_kind == "type") && (i == old_idx) {
-      if new_kind == "type" { types_l.push(clean_node) }
+      if new_kind == "type" { types_l.push(placed_node) }
     } else {
-      types_l.push(t)
+      types_l.push(if shift_delta > 0 { shift_decl_lines("type", t, shift_after, shift_delta) } else { t })
     }
     i = i + 1
   }
   i = 0
   for e in (m["effects"] ?? []) {
     if (old_kind == "effect") && (i == old_idx) {
-      if new_kind == "effect" { effects_l.push(clean_node) }
+      if new_kind == "effect" { effects_l.push(placed_node) }
     } else {
-      effects_l.push(e)
+      effects_l.push(if shift_delta > 0 { shift_decl_lines("effect", e, shift_after, shift_delta) } else { e })
     }
     i = i + 1
   }
   i = 0
   for f in (m.fns ?? []) {
     if (old_kind == "fn") && (i == old_idx) {
-      if new_kind == "fn" { fns_l.push(clean_node) }
+      if new_kind == "fn" { fns_l.push(placed_node) }
     } else {
-      fns_l.push(f)
+      fns_l.push(if shift_delta > 0 { shift_decl_lines("fn", f, shift_after, shift_delta) } else { f })
     }
     i = i + 1
   }
   i = 0
   for c in (m.cells ?? []) {
     if (old_kind == "cell") && (i == old_idx) {
-      if new_kind == "cell" { cells_l.push(clean_node) }
+      if new_kind == "cell" { cells_l.push(placed_node) }
     } else {
-      cells_l.push(c)
+      cells_l.push(if shift_delta > 0 { shift_decl_lines("cell", c, shift_after, shift_delta) } else { c })
     }
     i = i + 1
   }
   i = 0
   for w in (m.wires ?? []) {
     if (old_kind == "wire") && (i == old_idx) {
-      if new_kind == "wire" { wires_l.push(clean_node) }
+      if new_kind == "wire" { wires_l.push(placed_node) }
     } else {
-      wires_l.push(w)
+      wires_l.push(if shift_delta > 0 { shift_decl_lines("wire", w, shift_after, shift_delta) } else { w })
     }
     i = i + 1
   }
 
   if old_kind != new_kind {
-    if new_kind == "type" { types_l.push(clean_node) }
-    else if new_kind == "effect" { effects_l.push(clean_node) }
-    else if new_kind == "fn" { fns_l.push(clean_node) }
-    else if new_kind == "cell" { cells_l.push(clean_node) }
-    else if new_kind == "wire" { wires_l.push(clean_node) }
+    if new_kind == "type" { types_l.push(placed_node) }
+    else if new_kind == "effect" { effects_l.push(placed_node) }
+    else if new_kind == "fn" { fns_l.push(placed_node) }
+    else if new_kind == "cell" { cells_l.push(placed_node) }
+    else if new_kind == "wire" { wires_l.push(placed_node) }
   }
 
   {
@@ -457,9 +855,13 @@ fn replace_decl_in_mod(m: any, old_kind: str, old_idx: int, old_node: any, new_k
   }
 }
 
-fn add_decl_to_mod(m: any, new_kind: str, new_node: any, snippet_uses: list<any>) -> any {
+fn add_decl_to_mod(m: any, new_kind: str, new_node: any, snippet_uses: list<any>, snippet_comments: list<any>) -> any {
   let merged_uses = merge_snippet_uses(m.uses ?? [], snippet_uses)
-  let clean_node = neutralize_decl_spans(new_kind, new_node)
+  let offset = max_line_of_mod(m) + 10
+  let placed_node = shift_decl_lines(new_kind, new_node, 0, offset)
+  let mut new_comments: list<any> = []
+  for cm in (m["comments"] ?? []) { new_comments.push(cm) }
+  for cm in shift_comments_lines(snippet_comments, 0, offset) { new_comments.push(cm) }
 
   let mut types_l: list<any> = []
   for t in (m.types ?? []) { types_l.push(t) }
@@ -472,11 +874,11 @@ fn add_decl_to_mod(m: any, new_kind: str, new_node: any, snippet_uses: list<any>
   let mut wires_l: list<any> = []
   for w in (m.wires ?? []) { wires_l.push(w) }
 
-  if new_kind == "type" { types_l.push(clean_node) }
-  else if new_kind == "effect" { effects_l.push(clean_node) }
-  else if new_kind == "fn" { fns_l.push(clean_node) }
-  else if new_kind == "cell" { cells_l.push(clean_node) }
-  else if new_kind == "wire" { wires_l.push(clean_node) }
+  if new_kind == "type" { types_l.push(placed_node) }
+  else if new_kind == "effect" { effects_l.push(placed_node) }
+  else if new_kind == "fn" { fns_l.push(placed_node) }
+  else if new_kind == "cell" { cells_l.push(placed_node) }
+  else if new_kind == "wire" { wires_l.push(placed_node) }
 
   {
     ...m,
@@ -485,7 +887,8 @@ fn add_decl_to_mod(m: any, new_kind: str, new_node: any, snippet_uses: list<any>
     effects: effects_l,
     fns: fns_l,
     cells: cells_l,
-    wires: wires_l
+    wires: wires_l,
+    comments: new_comments
   }
 }
 
@@ -896,12 +1299,21 @@ fn apply_rewire_call_ast(m: any, wire_name: str, from_sym: str, to_sym: str) -> 
     if str(w.name) == wire_name {
       found = true
       let mut shadowed: map<str, bool> = {}
+      let mut out_inputs: list<any> = []
+      let mut inp_edits = 0
       for inp in (w.inputs ?? []) {
+        if inp["default"] != none {
+          let rd = rewire_calls_in_expr(inp["default"], from_sym, to_sym, shadowed)
+          inp_edits = inp_edits + rd.count
+          out_inputs.push({ ...inp, default: rd.node })
+        } else {
+          out_inputs.push(inp)
+        }
         shadowed[str(inp.name)] = true
       }
       let rw = rewire_calls_in_block(w.body, from_sym, to_sym, shadowed)
-      total_edits = rw.count
-      out_wires.push({ ...w, body: rw.node })
+      total_edits = inp_edits + rw.count
+      out_wires.push({ ...w, inputs: out_inputs, body: rw.node })
     } else {
       out_wires.push(w)
     }
@@ -1306,7 +1718,62 @@ fn dedup_sorted(xs: list<str>) -> list<str> {
   out |> sort_by(by: s => s)
 }
 
-fn compute_semantic_diff(pre_modules: any, post_modules: any, tracked_files: map<str, bool>) -> any {
+fn lookup_local_callable_canon(mk: str, m: any, cname: str) -> str? {
+  if m == none { ret none }
+  for c in (m.cells ?? []) {
+    if str(c.name) == cname { ret f"{mk}::cell::{cname}" }
+  }
+  for w in (m.wires ?? []) {
+    if str(w.name) == cname { ret f"{mk}::wire::{cname}" }
+  }
+  for f in (m.fns ?? []) {
+    if str(f.name) == cname { ret f"{mk}::fn::{cname}" }
+  }
+  none
+}
+
+fn resolve_callable_canon_key(
+  mk: str,
+  cname: str,
+  post_modules: any,
+  pre_modules: any,
+  eff_deps: any
+) -> str? {
+  let pm = if post_modules != none { post_modules[mk] } else { none }
+  let local_post = lookup_local_callable_canon(mk, pm, cname)
+  if local_post != none { ret local_post }
+
+  if (eff_deps != none) && (eff_deps[mk] != none) {
+    for dep in (eff_deps[mk] ?? []) {
+      let tgt = str(dep["target"] ?? "")
+      if tgt == "" { continue }
+      let mut imported = false
+      for nm in (dep["names"] ?? []) {
+        if str(nm) == cname {
+          imported = true
+          break
+        }
+      }
+      if !imported { continue }
+      let t_post = if post_modules != none { post_modules[tgt] } else { none }
+      let hit_post = lookup_local_callable_canon(tgt, t_post, cname)
+      if hit_post != none { ret hit_post }
+      let t_pre = if pre_modules != none { pre_modules[tgt] } else { none }
+      let hit_pre = lookup_local_callable_canon(tgt, t_pre, cname)
+      if hit_pre != none { ret hit_pre }
+    }
+  }
+
+  let prem = if pre_modules != none { pre_modules[mk] } else { none }
+  lookup_local_callable_canon(mk, prem, cname)
+}
+
+fn compute_semantic_diff(
+  pre_modules: any,
+  post_modules: any,
+  tracked_files: map<str, bool>,
+  post_module_deps: any
+) -> any {
   let mut compare_files_set: map<str, bool> = {}
   if pre_modules != none {
     for mk in keys(pre_modules) { compare_files_set[mk] = true }
@@ -1322,7 +1789,7 @@ fn compute_semantic_diff(pre_modules: any, post_modules: any, tracked_files: map
   let mut units_added_raw: list<str> = []
   let mut units_removed_raw: list<str> = []
   let mut units_modified_raw: list<str> = []
-  let mut impact_names: map<str, bool> = {}
+  let mut impact_keys: map<str, bool> = {}
 
   for mk in compare_files {
     let pre_m = if pre_modules != none { pre_modules[mk] } else { none }
@@ -1335,6 +1802,7 @@ fn compute_semantic_diff(pre_modules: any, post_modules: any, tracked_files: map
       let pu = post_u[uk]
       let kind = str(pu.kind)
       let uname = str(pu.name)
+      let canon_k = f"{mk}::{kind}::{uname}"
       let before_u = pre_u[uk]
       if before_u == none {
         units_added_raw.push(uname)
@@ -1348,13 +1816,13 @@ fn compute_semantic_diff(pre_modules: any, post_modules: any, tracked_files: map
         let post_sig = fmt_decl_contract(kind, pu.node)
         if pre_sig != post_sig {
           contracts_changed.push({ unit: uname, kind: kind, before: pre_sig, after: post_sig })
-          impact_names[uname] = true
+          impact_keys[canon_k] = true
         }
         let pre_canon = canonical_decl_str(kind, before_u.node)
         let post_canon = canonical_decl_str(kind, pu.node)
         if pre_canon != post_canon {
           units_modified_raw.push(uname)
-          impact_names[uname] = true
+          impact_keys[canon_k] = true
         }
         if kind == "cell" {
           let mut pre_cset: map<str, bool> = {}
@@ -1395,8 +1863,9 @@ fn compute_semantic_diff(pre_modules: any, post_modules: any, tracked_files: map
         let bu = pre_u[uk]
         let kind = str(bu.kind)
         let uname = str(bu.name)
+        let canon_k = f"{mk}::{kind}::{uname}"
         units_removed_raw.push(uname)
-        impact_names[uname] = true
+        impact_keys[canon_k] = true
         if kind == "cell" {
           for pair in (bu.node.caps ?? []) {
             caps_removed.push({ cell: uname, cap: str(pair[0]) })
@@ -1406,44 +1875,99 @@ fn compute_semantic_diff(pre_modules: any, post_modules: any, tracked_files: map
     }
   }
 
-  // Affected wires: any wire in post_modules calling a modified / contract-changed / removed unit (fixed-point)
-  let mut wire_callees: list<any> = []
+  // Canonical-keyed (file::kind::name) call graph covering wire, cell, AND fn (cross-module via module_deps)
+  let eff_deps: any = if post_module_deps != none {
+    post_module_deps
+  } else if post_modules != none {
+    rebuild_cur_module_deps(post_modules, none, false)
+  } else {
+    {}
+  }
+
+  let mut graph_nodes: list<any> = []
   if post_modules != none {
     for mk in keys(post_modules) |> sort_by(by: k => k) {
       let pm = post_modules[mk]
+      if pm == none { continue }
+
+      for f in (pm.fns ?? []) {
+        let mut sh: map<str, bool> = {}
+        for pair in (f.params ?? []) { sh[str(pair[0])] = true }
+        let raw_called = collect_called_in_block(f.body, sh, {})
+        let mut callees: list<str> = []
+        for cname in keys(raw_called) {
+          let ck = resolve_callable_canon_key(mk, cname, post_modules, pre_modules, eff_deps)
+          if ck != none { callees.push(str(ck)) }
+        }
+        graph_nodes.push({ key: f"{mk}::fn::{f.name}", kind: "fn", name: str(f.name), callees: callees })
+      }
+
+      for c in (pm.cells ?? []) {
+        let mut sh: map<str, bool> = {}
+        let mut raw_called: map<str, bool> = {}
+        for inp in (c.inputs ?? []) {
+          if inp["default"] != none {
+            raw_called = collect_called_in_expr(inp["default"], sh, raw_called)
+          }
+          sh[str(inp.name)] = true
+        }
+        raw_called = collect_called_in_block(c.run, sh, raw_called)
+        let mut callees: list<str> = []
+        for cname in keys(raw_called) {
+          let ck = resolve_callable_canon_key(mk, cname, post_modules, pre_modules, eff_deps)
+          if ck != none { callees.push(str(ck)) }
+        }
+        graph_nodes.push({ key: f"{mk}::cell::{c.name}", kind: "cell", name: str(c.name), callees: callees })
+      }
+
       for w in (pm.wires ?? []) {
         let mut sh: map<str, bool> = {}
-        for inp in (w.inputs ?? []) { sh[str(inp.name)] = true }
-        let called = collect_called_in_block(w.body, sh, {})
-        wire_callees.push({ name: str(w.name), called: called })
+        let mut raw_called: map<str, bool> = {}
+        for inp in (w.inputs ?? []) {
+          if inp["default"] != none {
+            raw_called = collect_called_in_expr(inp["default"], sh, raw_called)
+          }
+          sh[str(inp.name)] = true
+        }
+        raw_called = collect_called_in_block(w.body, sh, raw_called)
+        let mut callees: list<str> = []
+        for cname in keys(raw_called) {
+          let ck = resolve_callable_canon_key(mk, cname, post_modules, pre_modules, eff_deps)
+          if ck != none { callees.push(str(ck)) }
+        }
+        graph_nodes.push({ key: f"{mk}::wire::{w.name}", kind: "wire", name: str(w.name), callees: callees })
       }
     }
   }
 
-  let mut affected_set: map<str, bool> = {}
+  // Reverse transitive closure over wire -> cell -> fn call graph
   let mut changed_loop = true
   while changed_loop {
     changed_loop = false
-    for wc in wire_callees {
-      let wname = str(wc.name)
-      if affected_set[wname] ?? false { continue }
-      let cset: map<str, bool> = wc.called
+    for gn in graph_nodes {
+      let gkey = str(gn.key)
+      if impact_keys[gkey] ?? false { continue }
       let mut hit = false
-      for cname in keys(cset) {
-        if impact_names[cname] ?? false {
+      for ck in (gn.callees ?? []) {
+        if impact_keys[str(ck)] ?? false {
           hit = true
           break
         }
       }
       if hit {
-        affected_set[wname] = true
-        impact_names[wname] = true
+        impact_keys[gkey] = true
         changed_loop = true
       }
     }
   }
 
-  let affected_wires = keys(affected_set) |> sort_by(by: k => k)
+  let mut affected_raw: list<str> = []
+  for gn in graph_nodes {
+    if (str(gn.kind) == "wire") && (impact_keys[str(gn.key)] ?? false) {
+      affected_raw.push(str(gn.name))
+    }
+  }
+  let affected_wires = dedup_sorted(affected_raw)
 
   {
     caps_added: caps_added,
@@ -1544,7 +2068,7 @@ wire apply_patch_ops_wire {
       }
       cur_modules[target_file] = replace_decl_in_mod(
         target_mod, str(existing.kind), existing.index, existing.node,
-        str(su.kind), su.node, pr.module_ast.uses ?? []
+        str(su.kind), su.node, pr.module_ast.uses ?? [], pr.module_ast["comments"] ?? []
       )
       modified_files[target_file] = true
       dirty_ast[target_file] = true
@@ -1578,7 +2102,7 @@ wire apply_patch_ops_wire {
           refs: [], diagnostics: [], modules: cur_modules, modified_files: modified_files, repairs: repairs
         }
       }
-      cur_modules[target_file] = add_decl_to_mod(target_mod, str(su.kind), su.node, pr.module_ast.uses ?? [])
+      cur_modules[target_file] = add_decl_to_mod(target_mod, str(su.kind), su.node, pr.module_ast.uses ?? [], pr.module_ast["comments"] ?? [])
       modified_files[target_file] = true
       dirty_ast[target_file] = true
     } else if op_kind == "delete_unit" {

@@ -547,7 +547,7 @@ wire cmd_patch_wire {
   }
 
   if load_diags.len > 0 {
-    let sem_early = compute_semantic_diff(ld.modules, cur_modules, touched_files)
+    let sem_early = compute_semantic_diff(ld.modules, cur_modules, touched_files, cur_module_deps)
     ret cli_json(1, {
       ok: false,
       applied: false,
@@ -824,8 +824,8 @@ wire cmd_patch_wire {
             module_deps: cur_module_deps,
             extra_packs: extra_packs,
             allow_repairs: true,
-            fix_mode: false,
-            project_exports: proj_exports
+            fix_mode: true,
+            project_exports: none
           )?
         }
       }
@@ -843,7 +843,7 @@ wire cmd_patch_wire {
   let receipts = enrich_repairs_with_ids(all_repairs)
 
   // 6. Compute `semantic_diff` comparing pre-patch vs post-patch modules
-  let sem_diff = compute_semantic_diff(ld.modules, ck.modules, touched_files)
+  let sem_diff = compute_semantic_diff(ld.modules, ck.modules, touched_files, cur_module_deps)
 
   // 7. Format modified non-@pkg modules and compute unified diffs
   let mut changed_files: list<str> = []

@@ -276,6 +276,48 @@ fn src_fv_mcp_pure_unit() -> str {
     "      ret { ok: false, msg: \"expected -32602 unknown tool\" }",
     "    }",
     "",
+    "    // JSON-RPC 2.0 compliance edge cases (P0-1 / P1-6)",
+    "    let r_arr = mcp_route_jsonrpc(\"[]\", \"test-srv\", tools)",
+    "    if (r_arr[\"error\"] == none) || (r_arr[\"error\"][\"code\"] != -32600) {",
+    "      ret { ok: false, msg: \"expected -32600 for [] request\" }",
+    "    }",
+    "    let r_num = mcp_route_jsonrpc(\"123\", \"test-srv\", tools)",
+    "    if (r_num[\"error\"] == none) || (r_num[\"error\"][\"code\"] != -32600) {",
+    "      ret { ok: false, msg: \"expected -32600 for 123 request\" }",
+    "    }",
+    "    let r_no_ver = mcp_route_jsonrpc(\"{\\\"id\\\":10,\\\"method\\\":\\\"ping\\\"}\", \"test-srv\", tools)",
+    "    if (r_no_ver[\"error\"] == none) || (r_no_ver[\"error\"][\"code\"] != -32600) {",
+    "      ret { ok: false, msg: \"expected -32600 for missing jsonrpc\" }",
+    "    }",
+    "    let r_bad_ver = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"1.0\\\",\\\"id\\\":11,\\\"method\\\":\\\"ping\\\"}\", \"test-srv\", tools)",
+    "    if (r_bad_ver[\"error\"] == none) || (r_bad_ver[\"error\"][\"code\"] != -32600) {",
+    "      ret { ok: false, msg: \"expected -32600 for wrong jsonrpc version\" }",
+    "    }",
+    "    let r_id_bool = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":true,\\\"method\\\":\\\"ping\\\"}\", \"test-srv\", tools)",
+    "    if (r_id_bool[\"error\"] == none) || (r_id_bool[\"error\"][\"code\"] != -32600) {",
+    "      ret { ok: false, msg: \"expected -32600 for id: true\" }",
+    "    }",
+    "    let r_id_arr = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":[1],\\\"method\\\":\\\"ping\\\"}\", \"test-srv\", tools)",
+    "    if (r_id_arr[\"error\"] == none) || (r_id_arr[\"error\"][\"code\"] != -32600) {",
+    "      ret { ok: false, msg: \"expected -32600 for id: [1]\" }",
+    "    }",
+    "    let r_id_zero = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":0,\\\"method\\\":\\\"ping\\\"}\", \"test-srv\", tools)",
+    "    if (r_id_zero[\"error\"] != none) || ((r_id_zero[\"id\"] != 0) || (r_id_zero[\"result\"] == none)) {",
+    "      ret { ok: false, msg: \"expected id: 0 ping to succeed\" }",
+    "    }",
+    "    let r_id_empty = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":\\\"\\\",\\\"method\\\":\\\"ping\\\"}\", \"test-srv\", tools)",
+    "    if (r_id_empty[\"error\"] != none) || ((str(r_id_empty[\"id\"] ?? \"x\") != \"\") || (r_id_empty[\"result\"] == none)) {",
+    "      ret { ok: false, msg: \"expected id: empty string ping to succeed\" }",
+    "    }",
+    "    let r_id_null = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":null,\\\"method\\\":\\\"ping\\\"}\", \"test-srv\", tools)",
+    "    if (r_id_null[\"error\"] != none) || ((r_id_null[\"action\"] != none) || ((r_id_null[\"id\"] != none) || (r_id_null[\"result\"] == none))) {",
+    "      ret { ok: false, msg: \"expected id: null ping to succeed\" }",
+    "    }",
+    "    let r_bad_args = mcp_route_jsonrpc(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":12,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"echo\\\",\\\"arguments\\\":[1,2]}}\", \"test-srv\", tools)",
+    "    if (r_bad_args[\"error\"] == none) || (r_bad_args[\"error\"][\"code\"] != -32602) {",
+    "      ret { ok: false, msg: \"expected -32602 for non-object arguments\" }",
+    "    }",
+    "",
     "    let f_ok = mcp_format_tool_response(4, true, { ans: 42 }, none)",
     "    if (f_ok[\"result\"][\"isError\"] != false) || (f_ok[\"result\"][\"structuredContent\"][\"ans\"] != 42) {",
     "      ret { ok: false, msg: \"mcp_format_tool_response ok mismatch\" }",
@@ -326,6 +368,491 @@ fn src_fv_mcp_e2e_session() -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"add_nums\",\"arguments\":{\"a\":19,\"b\":23}}}",
     "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"add_nums\",\"arguments\":{\"a\":\"not_an_int\",\"b\":1}}}",
     "{bad json",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 12.7 Auto-Import Security & 3-Node Cycle Rollback Fixtures (P1-1, P1-2)
+// ============================================================================
+
+fn src_fv_ai_decoy() -> str {
+  txt.join(items: [
+    "fn decoy_doc() -> str {",
+    "  \"decoy header",
+    "fn fake_export() -> int",
+    "fn real_helper(n: int) -> int",
+    "decoy footer\"",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_real_lib() -> str {
+  txt.join(items: [
+    "fn real_helper(n: int) -> int {",
+    "  n + 10",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_app_fake() -> str {
+  txt.join(items: [
+    "cell fake_c {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run { { v: fake_export() } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_app_real() -> str {
+  txt.join(items: [
+    "cell real_c {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run { { v: real_helper(5) } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_pkg_mod() -> str {
+  txt.join(items: [
+    "fn pkg_only_fn() -> int {",
+    "  77",
+    "}",
+    "",
+    "fn real_helper(n: int) -> int {",
+    "  n + 999",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_app_pkg_only() -> str {
+  txt.join(items: [
+    "cell pkg_only_c {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run { { v: pkg_only_fn() } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_pkg_broken() -> str {
+  txt.join(items: [
+    "fn pkg_broken_fn() -> int {",
+    "  real_helper(1)",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_app_uses_pkg_ro() -> str {
+  txt.join(items: [
+    "use \"@pkg_ro\" { pkg_broken_fn }",
+    "",
+    "cell pkg_ro_c {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run { { v: pkg_broken_fn() } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_cycle_a() -> str {
+  txt.join(items: [
+    "fn from_a() -> int {",
+    "  10",
+    "}",
+    "",
+    "cell main_a {",
+    "  in  {}",
+    "  out { v: int, s: str }",
+    "  run {",
+    "    let x = 1",
+    "    x = x + 1",
+    "    let s = txt.replace(\"hi\", \"h\", \"H\")",
+    "    { v: x + from_b(), s: s }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_cycle_b() -> str {
+  txt.join(items: [
+    "use \"./c.dado\" { from_c }",
+    "",
+    "fn from_b() -> int {",
+    "  from_c() + 1",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_cycle_c() -> str {
+  txt.join(items: [
+    "use \"./a.dado\" { from_a }",
+    "",
+    "fn from_c() -> int {",
+    "  from_a() + 2",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_loaded_cycle_a() -> str {
+  txt.join(items: [
+    "use \"./b.dado\" { from_b }",
+    "",
+    "fn from_a() -> int {",
+    "  10",
+    "}",
+    "",
+    "cell main_lc {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run { { v: from_b() } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_ai_loaded_cycle_c() -> str {
+  txt.join(items: [
+    "fn from_c() -> int {",
+    "  from_a() + 2",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 12.8 Runtime Blame Deep & Preview Bounds Fixtures (P2-1)
+// ============================================================================
+
+fn src_fv_blame_nested() -> str {
+  txt.join(items: [
+    "fn fnD(x: int) -> int {",
+    "  100 / x",
+    "}",
+    "",
+    "cell cellC {",
+    "  in  { x: int }",
+    "  out { v: int }",
+    "  run {",
+    "    { v: fnD(x) }",
+    "  }",
+    "}",
+    "",
+    "wire wireA {",
+    "  in  { x: int = 0 }",
+    "  out { v: int }",
+    "  let r = wireB(x: x)?",
+    "  { v: r.v }",
+    "}",
+    "",
+    "wire wireB {",
+    "  in  { x: int }",
+    "  out { v: int }",
+    "  let r = cellC(x: x)?",
+    "  { v: r.v }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_blame_preview() -> str {
+  txt.join(items: [
+    "fn make_long_note() -> str {",
+    "  let mut out = \"\"",
+    "  for _i in 0..30 {",
+    "    out = out + \"0123456789\"",
+    "  }",
+    "  out",
+    "}",
+    "",
+    "cell bytes_boom {",
+    "  in  { a_bytes: bytes, b_opt: str? = none, z_long: str = \"\" }",
+    "  out { v: int }",
+    "  run {",
+    "    { v: 1 / 0 }",
+    "  }",
+    "}",
+    "",
+    "wire preview_w {",
+    "  in  {}",
+    "  out { v: int }",
+    "  let buf = bytes.alloc(512) !? bytes.empty()",
+    "  let r = bytes_boom(a_bytes: buf, b_opt: none, z_long: make_long_note())?",
+    "  { v: r.v }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 12.9 `dado explain` Deep Flow, Headers, Receipts & EXP002 Fixtures (P1-4, P1-7)
+// ============================================================================
+
+fn src_fv_explain_deep_a() -> str {
+  txt.join(items: [
+    "// File header separated by blank line - must not be absorbed",
+    "",
+    "cell worker {",
+    "  in  { text: str }",
+    "  out { text: str }",
+    "  run {",
+    "    const s = text.trim()",
+    "    { text: s }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_explain_deep_b() -> str {
+  txt.join(items: [
+    "/// Worker in module B",
+    "cell worker {",
+    "  in  { n: int }",
+    "  out { v: int }",
+    "  run {",
+    "    { v: n + 1 }",
+    "  }",
+    "}",
+    "",
+    "cell branch_step {",
+    "  in  { s: str }",
+    "  out { s: str }",
+    "  run {",
+    "    { s: s + \"!\" }",
+    "  }",
+    "}",
+    "",
+    "wire sub_w {",
+    "  in  { s: str }",
+    "  out { s: str }",
+    "  let r = branch_step(s: s)?",
+    "  { s: r.s }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_explain_deep_main() -> str {
+  txt.join(items: [
+    "// Main file banner separated by blank line - must not be absorbed",
+    "",
+    "use \"./a.dado\" { worker }",
+    "use \"./b.dado\" { sub_w, branch_step }",
+    "",
+    "wire top_w {",
+    "  in  { raw: str = \" hi \", flag: bool = true }",
+    "  out { text: str, count: int }",
+    "  let { text } = worker(text: raw)?",
+    "  let mut acc = 0",
+    "  for _i in 0..2 {",
+    "    let step_r = branch_step(s: text)?",
+    "    acc = acc + step_r.s.len",
+    "  }",
+    "  let final_s = if flag {",
+    "    let w_r = sub_w(s: text)?",
+    "    w_r.s",
+    "  } else {",
+    "    text",
+    "  }",
+    "  { text: final_s, count: acc }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 12.10 `dado patch` Deep Invariants Fixtures (P0-2, P1-5, P1-7)
+// ============================================================================
+
+fn src_fv_patch_pkg_mod() -> str {
+  txt.join(items: [
+    "fn pkg_val() -> int {",
+    "  1",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_patch_pkg_main() -> str {
+  txt.join(items: [
+    "use \"@ro\" { pkg_val }",
+    "",
+    "cell use_ro {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run {",
+    "    { v: pkg_val() }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_patch_rewire_deep() -> str {
+  txt.join(items: [
+    "fn old_fn(x: int) -> int {",
+    "  x + 1",
+    "}",
+    "",
+    "fn new_fn(x: int) -> int {",
+    "  x + 100",
+    "}",
+    "",
+    "wire rw_w {",
+    "  in  { seed: int = old_fn(1) }",
+    "  out { piped: int, guarded: int, shadowed: int }",
+    "  let piped = seed |> old_fn()",
+    "  let guarded = match seed {",
+    "    n if old_fn(n) > 50 => 1,",
+    "    _ => 0",
+    "  }",
+    "  let shadowed = {",
+    "    let old_fn = k => k + 7",
+    "    old_fn(5)",
+    "  }",
+    "  { piped: piped, guarded: guarded, shadowed: shadowed }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_patch_impact_core() -> str {
+  txt.join(items: [
+    "fn leaf_fn(x: int) -> int {",
+    "  x + 1",
+    "}",
+    "",
+    "cell shared_name {",
+    "  in  { x: int }",
+    "  out { v: int }",
+    "  run {",
+    "    { v: leaf_fn(x) }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_patch_impact_other() -> str {
+  txt.join(items: [
+    "fn ping_other() -> int {",
+    "  0",
+    "}",
+    "",
+    "cell shared_name {",
+    "  in  { x: int }",
+    "  out { v: int }",
+    "  run {",
+    "    { v: x * 10 }",
+    "  }",
+    "}",
+    "",
+    "wire unrelated_w {",
+    "  in  { x: int = 1 }",
+    "  out { v: int }",
+    "  let r = shared_name(x: x)?",
+    "  { v: r.v }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_patch_impact_main() -> str {
+  txt.join(items: [
+    "use \"./core_mod.dado\" { shared_name }",
+    "use \"./other_mod.dado\" { ping_other }",
+    "",
+    "wire chain_w {",
+    "  in  { x: int = 1 }",
+    "  out { v: int }",
+    "  let r = shared_name(x: x)?",
+    "  { v: r.v }",
+    "}",
+    "",
+    "wire direct_w {",
+    "  in  { x: int = 1 }",
+    "  out { v: int }",
+    "  { v: x + ping_other() }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 12.11 `@mcp` Native Stdio E2E Security & Scoped Type Fixtures (P0-1, P0-3, P2-2)
+// ============================================================================
+
+fn src_fv_mcp_e2e_wire_echo() -> str {
+  txt.join(items: [
+    "cell echo_impl {",
+    "  in  { msg: str = \"\", verbose: bool = false }",
+    "  out { echoed: str, flag: bool }",
+    "  run {",
+    "    { echoed: msg, flag: verbose }",
+    "  }",
+    "}",
+    "",
+    "/// Entry wire echoing literal inputs",
+    "wire echo_entry {",
+    "  in  { msg: str = \"\", verbose: bool = false }",
+    "  out { echoed: str, flag: bool }",
+    "  let r = echo_impl(msg: msg, verbose: verbose)?",
+    "  { echoed: r.echoed, flag: r.flag }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_mcp_e2e_type_helper() -> str {
+  txt.join(items: [
+    "type SecretInput = { count: int }",
+    "",
+    "cell helper_tool {",
+    "  in  { payload: SecretInput }",
+    "  out { doubled: int }",
+    "  run {",
+    "    { doubled: payload.count * 2 }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv_mcp_e2e_type_entry() -> str {
+  txt.join(items: [
+    "use \"./helper.dado\" { helper_tool }",
+    "",
+    "type SecretInput = { label: str }",
+    "",
+    "cell entry_tool {",
+    "  in  { payload: SecretInput }",
+    "  out { echoed: str }",
+    "  run {",
+    "    { echoed: payload.label }",
+    "  }",
+    "}",
+    "",
+    "wire main_entry {",
+    "  in  { payload: SecretInput }",
+    "  out { echoed: str }",
+    "  let a = entry_tool(payload: payload)?",
+    "  let _b = helper_tool(payload: { count: 1 })?",
+    "  { echoed: a.echoed }",
+    "}",
     ""
   ], sep: "\n")
 }

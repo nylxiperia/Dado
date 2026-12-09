@@ -59,7 +59,7 @@ wire dado_cli {
     ret { exit_code: 0, stdout: top_level_usage_json() + "\n", stderr: "" }
   }
   if (argv[0] == "--version") || (argv[0] == "-V") {
-    ret { exit_code: 0, stdout: "dado 0.19.0-ergonomics (Zero-Rust pure self-hosted)\n", stderr: "" }
+    ret { exit_code: 0, stdout: "dado 0.20.0-five-view (Zero-Rust pure self-hosted)\n", stderr: "" }
   }
 
   let cmd = argv[0]

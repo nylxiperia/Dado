@@ -412,35 +412,360 @@ fn mcp_build_input_types_map(inputs: list<any>, type_map: map<str, any>) -> map<
   out
 }
 
-fn mcp_collect_type_map(ast_json: any) -> map<str, any> {
+fn mcp_norm_path(raw: str) -> str {
+  let mut s = txt.replace(text: raw, from: "\\", to: "/")
+  if txt.starts_with(text: s, prefix: "//?/") {
+    let rest = txt.slice(text: s, start: 4)
+    if txt.starts_with(text: txt.lower(txt.slice(text: rest, start: 0, end: 4)), prefix: "unc/") {
+      s = "//" + txt.slice(text: rest, start: 4)
+    } else {
+      s = rest
+    }
+  }
+  let mut prefix = ""
+  let mut body = s
+  let chs = txt.chars(s)
+  if (chs.len >= 2) && (chs[1] == ":") {
+    prefix = txt.upper(txt.slice(text: s, start: 0, end: 2))
+    body = txt.slice(text: s, start: 2)
+    if txt.starts_with(text: body, prefix: "/") {
+      prefix = prefix + "/"
+      body = txt.slice(text: body, start: 1)
+    }
+  } else if txt.starts_with(text: s, prefix: "//") {
+    prefix = "//"
+    body = txt.slice(text: s, start: 2)
+  } else if txt.starts_with(text: s, prefix: "/") {
+    prefix = "/"
+    body = txt.slice(text: s, start: 1)
+  }
+  let segs = txt.split(text: body, sep: "/")
+  let mut stack: list<str> = []
+  for seg in segs {
+    if (seg == "") || (seg == ".") {
+      continue
+    }
+    if seg == ".." {
+      if (stack.len > 0) && (stack[stack.len - 1] != "..") {
+        let _ = stack.pop()
+      } else if prefix == "" {
+        stack.push("..")
+      }
+    } else {
+      stack.push(seg)
+    }
+  }
+  if stack.len == 0 {
+    ret if prefix != "" { prefix } else { "." }
+  }
+  prefix + txt.join(items: stack, sep: "/")
+}
+
+fn mcp_list_has_str(items: list<any>, target: str) -> bool {
+  for it in items {
+    if str(it) == target {
+      ret true
+    }
+  }
+  false
+}
+
+fn mcp_collect_type_refs_into(t: any, out: list<str>) -> list<str> {
+  let mut res = out
+  let tag = mcp_ty_tag(t)
+  if tag == "Named" {
+    res.push(str(t["Named"]))
+    ret res
+  }
+  if tag == "App" {
+    res.push(str(t["App"][0]))
+    for a in (t["App"][1] ?? []) {
+      res = mcp_collect_type_refs_into(a, res)
+    }
+    ret res
+  }
+  if tag == "List" {
+    ret mcp_collect_type_refs_into(t["List"], res)
+  }
+  if tag == "Map" {
+    let pair: list<any> = t["Map"]
+    res = mcp_collect_type_refs_into(pair[0], res)
+    ret mcp_collect_type_refs_into(pair[1], res)
+  }
+  if tag == "Record" {
+    for f in (t["Record"] ?? []) {
+      res = mcp_collect_type_refs_into(f[1], res)
+    }
+    ret res
+  }
+  if tag == "Optional" {
+    ret mcp_collect_type_refs_into(t["Optional"], res)
+  }
+  if tag == "Fallible" {
+    ret mcp_collect_type_refs_into(t["Fallible"], res)
+  }
+  if tag == "TaggedEnum" {
+    for v in (t["TaggedEnum"] ?? []) {
+      if v["payload"] != none {
+        res = mcp_collect_type_refs_into(v.payload, res)
+      }
+    }
+    ret res
+  }
+  res
+}
+
+fn mcp_lookup_mod_key(
+  cand: str,
+  mods: any,
+  norm_exact: map<str, str>,
+  norm_lower: map<str, str>
+) -> str {
+  if cand == "" {
+    ret ""
+  }
+  if mods[cand] != none {
+    ret cand
+  }
+  let np = mcp_norm_path(cand)
+  if norm_exact[np] != none {
+    ret str(norm_exact[np])
+  }
+  let nl = txt.lower(np)
+  if norm_lower[nl] != none {
+    ret str(norm_lower[nl])
+  }
+  ""
+}
+
+fn mcp_resolve_use_target(
+  mk: str,
+  up: str,
+  mods: any,
+  norm_exact: map<str, str>,
+  norm_lower: map<str, str>
+) -> str {
+  if up == "" {
+    ret ""
+  }
+  if txt.starts_with(text: up, prefix: "@") {
+    let exact = mcp_lookup_mod_key(up, mods, norm_exact, norm_lower)
+    if exact != "" {
+      ret exact
+    }
+    let pkg_low = txt.lower(mcp_norm_path(txt.slice(text: up, start: 1)))
+    let suf_mod = f"/{pkg_low}/mod.dado"
+    let suf_file = f"/{pkg_low}.dado"
+    let suf_raw = f"/{pkg_low}"
+    for k in keys(mods) {
+      let kl = txt.lower(mcp_norm_path(k))
+      if ((txt.ends_with(text: kl, suffix: suf_mod) || txt.ends_with(text: kl, suffix: suf_file)) || txt.ends_with(text: kl, suffix: suf_raw)) || ((kl == f"{pkg_low}/mod.dado") || (kl == f"{pkg_low}.dado")) {
+        ret k
+      }
+    }
+    ret ""
+  }
+  if txt.starts_with(text: up, prefix: "./m") {
+    let bun = txt.slice(text: up, start: 1)
+    if mods[bun] != none {
+      ret bun
+    }
+  }
+  let mdir = path.dir(mcp_norm_path(mk))
+  let joined = if (mdir == "") || (mdir == ".") { up } else { f"{mdir}/{up}" }
+  let mut cands: list<str> = [joined, f"{joined}.dado", f"{joined}/mod.dado", up, f"{up}.dado", f"{up}/mod.dado"]
+  if txt.starts_with(text: up, prefix: "./") {
+    let sub = txt.slice(text: up, start: 2)
+    cands.push(sub)
+    cands.push(f"{sub}.dado")
+    cands.push(f"{sub}/mod.dado")
+  }
+  for c in cands {
+    let hit = mcp_lookup_mod_key(c, mods, norm_exact, norm_lower)
+    if hit != "" {
+      ret hit
+    }
+  }
+  ""
+}
+
+fn mcp_resolve_all_module_deps(ast_json: any) -> map<str, list<any>> {
+  let mut out: map<str, list<any>> = {}
+  let mods = ast_json["modules"]
+  if mods == none {
+    ret out
+  }
+  let mut norm_exact: map<str, str> = {}
+  let mut norm_lower: map<str, str> = {}
+  for mk in keys(mods) {
+    let np = mcp_norm_path(mk)
+    norm_exact[np] = mk
+    norm_lower[txt.lower(np)] = mk
+  }
+  let raw_mdeps = ast_json["module_deps"]
+  for mk in keys(mods) {
+    if (raw_mdeps != none) && (raw_mdeps[mk] != none) {
+      let mut resolved: list<any> = []
+      for d in (raw_mdeps[mk] ?? []) {
+        let tgt_raw = str(d["target"] ?? "")
+        let tgt = mcp_lookup_mod_key(tgt_raw, mods, norm_exact, norm_lower)
+        if tgt != "" {
+          resolved.push({ target: tgt, names: d["names"] ?? [] })
+        }
+      }
+      out[mk] = resolved
+      continue
+    }
+    let m = mods[mk]
+    let mut deps: list<any> = []
+    for u in (m["uses"] ?? []) {
+      let up = str(u["path"] ?? "")
+      let tgt = mcp_resolve_use_target(mk, up, mods, norm_exact, norm_lower)
+      if tgt != "" {
+        deps.push({ target: tgt, names: u["names"] ?? [] })
+      }
+    }
+    out[mk] = deps
+  }
+  out
+}
+
+fn mcp_collect_module_type_map(ast_json: any, mod_key: str) -> map<str, any> {
   let mut tm: map<str, any> = {}
   if ast_json == none {
     ret tm
   }
-  if ast_json["modules"] != none {
-    let mods = ast_json["modules"]
-    let entry_key = str(ast_json["entry"] ?? "")
-    for mk in keys(mods) {
-      if mk == entry_key {
-        continue
-      }
-      let m = mods[mk]
-      for td in (m["types"] ?? []) {
-        tm[str(td.name)] = { ty: td.ty, type_params: td["type_params"] ?? [] }
-      }
-    }
-    let em = mods[entry_key]
-    if em != none {
-      for td in (em["types"] ?? []) {
-        tm[str(td.name)] = { ty: td.ty, type_params: td["type_params"] ?? [] }
-      }
+  let mods = ast_json["modules"]
+  if mods == none {
+    for td in (ast_json["types"] ?? []) {
+      tm[str(td.name)] = { ty: td.ty, type_params: td["type_params"] ?? [] }
     }
     ret tm
   }
-  for td in (ast_json["types"] ?? []) {
-    tm[str(td.name)] = { ty: td.ty, type_params: td["type_params"] ?? [] }
+  let cur_mod = mods[mod_key]
+  if cur_mod == none {
+    ret tm
+  }
+
+  let deps_map = mcp_resolve_all_module_deps(ast_json)
+  let mut work: list<any> = []
+  let mut seen_work: map<str, bool> = {}
+
+  // 1. Declaring module's own types (highest priority)
+  for td in (cur_mod["types"] ?? []) {
+    let tname = str(td.name)
+    let tparams: list<any> = td["type_params"] ?? []
+    tm[tname] = { ty: td.ty, type_params: tparams }
+    for r in mcp_collect_type_refs_into(td.ty, []) {
+      if !mcp_list_has_str(tparams, r) {
+        let wk = f"{mod_key}\n{r}"
+        if !(seen_work[wk] ?? false) {
+          seen_work[wk] = true
+          work.push({ mk: mod_key, name: r })
+        }
+      }
+    }
+  }
+
+  // 2. Direct `use` imports of the declaring module
+  for dep in (deps_map[mod_key] ?? []) {
+    let tgt = str(dep["target"] ?? "")
+    let tmod = mods[tgt]
+    if tmod == none {
+      continue
+    }
+    let dnames: list<any> = dep["names"] ?? []
+    for td in (tmod["types"] ?? []) {
+      let tname = str(td.name)
+      let want = if dnames.len == 0 {
+        true
+      } else {
+        mcp_list_has_str(dnames, tname)
+      }
+      if want && (tm[tname] == none) {
+        let tparams: list<any> = td["type_params"] ?? []
+        tm[tname] = { ty: td.ty, type_params: tparams }
+        for r in mcp_collect_type_refs_into(td.ty, []) {
+          if !mcp_list_has_str(tparams, r) {
+            let wk = f"{tgt}\n{r}"
+            if !(seen_work[wk] ?? false) {
+              seen_work[wk] = true
+              work.push({ mk: tgt, name: r })
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Transitive type references resolved strictly within each declaring module's scope
+  let mut wi = 0
+  while wi < work.len {
+    let item = work[wi]
+    wi = wi + 1
+    let rname = str(item.name)
+    if tm[rname] != none {
+      continue
+    }
+    let smk = str(item.mk)
+    let smod = mods[smk]
+    if smod == none {
+      continue
+    }
+    let mut found_td: any = none
+    let mut found_mk = ""
+    for td in (smod["types"] ?? []) {
+      if str(td.name) == rname {
+        found_td = td
+        found_mk = smk
+        break
+      }
+    }
+    if found_td == none {
+      for dep in (deps_map[smk] ?? []) {
+        let tgt = str(dep["target"] ?? "")
+        let tmod = mods[tgt]
+        if tmod == none {
+          continue
+        }
+        let dnames: list<any> = dep["names"] ?? []
+        if (dnames.len == 0) || mcp_list_has_str(dnames, rname) {
+          for td in (tmod["types"] ?? []) {
+            if str(td.name) == rname {
+              found_td = td
+              found_mk = tgt
+              break
+            }
+          }
+        }
+        if found_td != none {
+          break
+        }
+      }
+    }
+    if found_td != none {
+      let tparams: list<any> = found_td["type_params"] ?? []
+      tm[rname] = { ty: found_td.ty, type_params: tparams }
+      for r in mcp_collect_type_refs_into(found_td.ty, []) {
+        if !mcp_list_has_str(tparams, r) {
+          let wk = f"{found_mk}\n{r}"
+          if !(seen_work[wk] ?? false) {
+            seen_work[wk] = true
+            work.push({ mk: found_mk, name: r })
+          }
+        }
+      }
+    }
   }
   tm
+}
+
+fn mcp_collect_type_map(ast_json: any) -> map<str, any> {
+  if ast_json == none {
+    ret {}
+  }
+  let entry_key = str(ast_json["entry"] ?? "")
+  mcp_collect_module_type_map(ast_json, entry_key)
 }
 
 fn mcp_index_explain_units(items: list<any>, entry_file: str) -> map<str, any> {
@@ -510,13 +835,13 @@ fn mcp_build_tools_from_meta(
   if ast_json == none {
     ret []
   }
-  let type_map = mcp_collect_type_map(ast_json)
   let mods = ast_json["modules"]
   let entry_key = str(ast_json["entry"] ?? "")
   let entry_mod = if mods != none { mods[entry_key] } else { ast_json }
   if entry_mod == none {
     ret []
   }
+  let entry_type_map = mcp_collect_module_type_map(ast_json, entry_key)
 
   let entry_info = if explain_json != none { explain_json["entry"] } else { none }
   let entry_file = if entry_info != none { str(entry_info["file"] ?? "") } else { "" }
@@ -549,13 +874,13 @@ fn mcp_build_tools_from_meta(
     for w in entry_wires {
       if str(w.name) == want_filter {
         let is_ent = (primary_kind == "wire") && (primary_name == want_filter)
-        ret [mcp_make_tool_entry(w, "wire", is_ent, wire_meta_map[want_filter], type_map)]
+        ret [mcp_make_tool_entry(w, "wire", is_ent, wire_meta_map[want_filter], entry_type_map)]
       }
     }
     for c in entry_cells {
       if str(c.name) == want_filter {
         let is_ent = (primary_kind == "cell") && (primary_name == want_filter)
-        ret [mcp_make_tool_entry(c, "cell", is_ent, cell_meta_map[want_filter], type_map)]
+        ret [mcp_make_tool_entry(c, "cell", is_ent, cell_meta_map[want_filter], entry_type_map)]
       }
     }
     if mods != none {
@@ -566,12 +891,14 @@ fn mcp_build_tools_from_meta(
         let m = mods[mk]
         for w in (m["wires"] ?? []) {
           if str(w.name) == want_filter {
-            ret [mcp_make_tool_entry(w, "wire", false, wire_meta_map[want_filter], type_map)]
+            let mod_tm = mcp_collect_module_type_map(ast_json, mk)
+            ret [mcp_make_tool_entry(w, "wire", false, wire_meta_map[want_filter], mod_tm)]
           }
         }
         for c in (m["cells"] ?? []) {
           if str(c.name) == want_filter {
-            ret [mcp_make_tool_entry(c, "cell", false, cell_meta_map[want_filter], type_map)]
+            let mod_tm = mcp_collect_module_type_map(ast_json, mk)
+            ret [mcp_make_tool_entry(c, "cell", false, cell_meta_map[want_filter], mod_tm)]
           }
         }
       }
@@ -582,11 +909,11 @@ fn mcp_build_tools_from_meta(
   if expose == "entry" {
     if entry_wires.len > 0 {
       let w0 = entry_wires[0]
-      ret [mcp_make_tool_entry(w0, "wire", true, wire_meta_map[str(w0.name)], type_map)]
+      ret [mcp_make_tool_entry(w0, "wire", true, wire_meta_map[str(w0.name)], entry_type_map)]
     }
     if entry_cells.len > 0 {
       let c0 = entry_cells[0]
-      ret [mcp_make_tool_entry(c0, "cell", true, cell_meta_map[str(c0.name)], type_map)]
+      ret [mcp_make_tool_entry(c0, "cell", true, cell_meta_map[str(c0.name)], entry_type_map)]
     }
     ret []
   }
@@ -598,14 +925,14 @@ fn mcp_build_tools_from_meta(
     let w0 = entry_wires[0]
     let wn = str(w0.name)
     seen[wn] = true
-    tools.push(mcp_make_tool_entry(w0, "wire", true, wire_meta_map[wn], type_map))
+    tools.push(mcp_make_tool_entry(w0, "wire", true, wire_meta_map[wn], entry_type_map))
   }
   for c in entry_cells {
     let cn = str(c.name)
     if !(seen[cn] ?? false) {
       seen[cn] = true
       let is_ent = (primary_kind == "cell") && (primary_name == cn)
-      tools.push(mcp_make_tool_entry(c, "cell", is_ent, cell_meta_map[cn], type_map))
+      tools.push(mcp_make_tool_entry(c, "cell", is_ent, cell_meta_map[cn], entry_type_map))
     }
   }
   tools
@@ -643,22 +970,39 @@ fn mcp_route_jsonrpc(line: str, server_name: str, tools: list<any>) -> any {
     ret {
       jsonrpc: "2.0",
       id: none,
-      error: { code: -32700, message: "Parse error" }
+      error: { code: -32600, message: "Invalid Request" }
     }
   }
 
   let has_id = mcp_has_key(req, "id")
   let id = req["id"]
-  let method_v = req["method"]
-
-  if mcp_json_kind(method_v) != "string" {
-    if !has_id {
-      ret { action: "noop" }
+  if has_id {
+    let id_kind = mcp_json_kind(id)
+    if ((id_kind != "null") && (id_kind != "string")) && (id_kind != "number") {
+      ret {
+        jsonrpc: "2.0",
+        id: none,
+        error: { code: -32600, message: "Invalid Request: 'id' must be a string, number, or null" }
+      }
     }
+  }
+
+  let resp_id = if has_id { id } else { none }
+  let jrpc_v = req["jsonrpc"]
+  if (mcp_json_kind(jrpc_v) != "string") || (str(jrpc_v) != "2.0") {
     ret {
       jsonrpc: "2.0",
-      id: id,
-      error: { code: -32600, message: "Invalid Request: missing string 'method'" }
+      id: resp_id,
+      error: { code: -32600, message: "Invalid Request: missing or invalid 'jsonrpc' version" }
+    }
+  }
+
+  let method_v = req["method"]
+  if (mcp_json_kind(method_v) != "string") || (str(method_v) == "") {
+    ret {
+      jsonrpc: "2.0",
+      id: resp_id,
+      error: { code: -32600, message: "Invalid Request: missing or empty string 'method'" }
     }
   }
 
@@ -781,53 +1125,6 @@ fn mcp_format_tool_response(id: any, exec_ok: bool, out_val: any, err_obj: any) 
   }
 }
 
-fn mcp_wire_args_need_test_dispatch(arguments: any, input_types: map<str, str>) -> bool {
-  if mcp_json_kind(arguments) != "object" {
-    ret false
-  }
-  for k in keys(arguments) {
-    let v = arguments[k]
-    if mcp_json_kind(v) == "string" {
-      let s = str(v)
-      let ik = input_types[k] ?? "str"
-      if (ik != "path") && txt.starts_with(text: s, prefix: "@") {
-        ret true
-      }
-    }
-  }
-  false
-}
-
-fn mcp_build_wire_cli_args(arguments: any, input_types: map<str, str>) -> list<str> {
-  let mut out: list<str> = []
-  if mcp_json_kind(arguments) != "object" {
-    ret out
-  }
-  let ks = keys(arguments) |> sort_by(by: k => k)
-  for k in ks {
-    let v = arguments[k]
-    let vk = mcp_json_kind(v)
-    let ik = input_types[k] ?? "str"
-    out.push("--" + k)
-    if vk == "null" {
-      out.push("none")
-    } else if vk == "bool" {
-      out.push(if v == true { "true" } else { "false" })
-    } else if vk == "number" {
-      out.push(str(v))
-    } else if vk == "string" {
-      if ik == "any" {
-        out.push(data.to_json(value: v, pretty: false) !? str(v))
-      } else {
-        out.push(str(v))
-      }
-    } else {
-      out.push(data.to_json(value: v, pretty: false) !? "{}")
-    }
-  }
-  out
-}
-
 fn mcp_parse_dado_tool_output(
   exec_ok: bool,
   exit_code: int,
@@ -878,7 +1175,7 @@ fn mcp_parse_dado_tool_output(
 // ============================================================================
 
 @extern(abi: "c", symbol: "mcp_stdio_read_line", cap: "mcp.stdio")
-fn ext_stdio_read_line() -> str?
+fn mcp_stdio_read_line() -> str?!
 
 @extern(abi: "c", symbol: "mcp_stdio_write_line", cap: "mcp.stdio")
 fn ext_stdio_write_line(line: str) -> bool
@@ -886,11 +1183,18 @@ fn ext_stdio_write_line(line: str) -> bool
 cell mcp_stdio_read {
   cap mcp.stdio
   in  {}
-  out { eof: bool, line: str }
+  out { eof: bool, ok: bool, line: str, err_code: str, err_msg: str }
   run {
-    match ext_stdio_read_line() {
-      some(s) => { eof: false, line: s },
-      none => { eof: true, line: "" }
+    match mcp_stdio_read_line() {
+      ok(opt) => match opt {
+        some(s) => { eof: false, ok: true, line: s, err_code: "", err_msg: "" },
+        none => { eof: true, ok: true, line: "", err_code: "", err_msg: "" }
+      },
+      err(e) => {
+        let code = str(e.code)
+        let detail = str(e.detail ?? e.code)
+        { eof: (code == "MCP_IO_ERR"), ok: false, line: "", err_code: code, err_msg: detail }
+      }
     }
   }
 }
@@ -1007,8 +1311,24 @@ wire mcp_server {
 
   // Step 2: Stream newline-delimited JSON-RPC 2.0 messages until stdin EOF
   let mut requests = 0
+  let mut io_err = ""
   while true {
     let rd = mcp_stdio_read()?
+    if !rd.ok {
+      if rd.eof {
+        io_err = f"{rd.err_code}: {rd.err_msg}"
+        break
+      }
+      requests = requests + 1
+      let err_resp = {
+        jsonrpc: "2.0",
+        id: none,
+        error: { code: -32700, message: f"{rd.err_code}: {rd.err_msg}" }
+      }
+      let err_line = data.to_json(value: err_resp, pretty: false) !? "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+      let _w = mcp_stdio_write(line: err_line)?
+      continue
+    }
     if rd.eof {
       break
     }
@@ -1026,30 +1346,54 @@ wire mcp_server {
       let tool = routed["tool"]
       let arguments = routed["arguments"]
       let tool_name = str(tool.name)
-      let tool_kind = str(tool.kind)
-      let is_entry: bool = tool.is_entry ?? false
-      let itypes: map<str, str> = tool.input_types ?? {}
 
-      let mut cmd_args: list<str> = []
-      if ((tool_kind == "wire") && is_entry) && ((mock_s == "") && !mcp_wire_args_need_test_dispatch(arguments, itypes)) {
-        cmd_args.push("run")
-        cmd_args.push(file_s)
-        cmd_args.push("--")
-        for a in mcp_build_wire_cli_args(arguments, itypes) {
-          cmd_args.push(a)
+      if mcp_json_kind(arguments) != "object" {
+        let bad_resp = {
+          jsonrpc: "2.0",
+          id: routed["id"],
+          error: { code: -32602, message: "Invalid params: 'arguments' must be an object" }
         }
-      } else {
-        let args_json = data.to_json(value: arguments, pretty: false) !? "{}"
-        cmd_args.push("test")
-        cmd_args.push(file_s)
-        cmd_args.push("--cell")
-        cmd_args.push(tool_name)
-        cmd_args.push("--in")
-        cmd_args.push(args_json)
-        if mock_s != "" {
-          cmd_args.push("--mock-cap")
-          cmd_args.push(mock_s)
+        let bad_line = data.to_json(value: bad_resp, pretty: false) !? "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}"
+        let _w = mcp_stdio_write(line: bad_line)?
+        continue
+      }
+
+      // Reject unknown argument keys strictly against the tool's declared inputs
+      let itypes: map<str, str> = tool["input_types"] ?? {}
+      let mut unknown_key = ""
+      for ak in keys(arguments) {
+        if itypes[ak] == none {
+          unknown_key = ak
+          break
         }
+      }
+      if unknown_key != "" {
+        let unk_resp = mcp_format_tool_response(
+          routed["id"],
+          false,
+          none,
+          { ok: false, code: "IN002", msg: f"unknown input field '{unknown_key}' for tool '{tool_name}'" }
+        )
+        let unk_line = data.to_json(value: unk_resp, pretty: false) !? "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}"
+        let _w = mcp_stdio_write(line: unk_line)?
+        continue
+      }
+
+      // Uniformly dispatch BOTH `cell` and `wire` via `dado test --cell --in <args_json>`
+      // so `<args_json>` is always a JSON object string starting with `{` and never
+      // undergoes CLI flag parsing or `@file` expansion.
+      let args_json = data.to_json(value: arguments, pretty: false) !? "{}"
+      let mut cmd_args: list<str> = [
+        "test",
+        file_s,
+        "--cell",
+        tool_name,
+        "--in",
+        args_json
+      ]
+      if mock_s != "" {
+        cmd_args.push("--mock-cap")
+        cmd_args.push(mock_s)
       }
 
       let exec_r = mcp_exec_dado(dado_bin: dado_bin, args: cmd_args, timeout_ms: 60000)?
@@ -1064,5 +1408,8 @@ wire mcp_server {
     let _w = mcp_stdio_write(line: reply_line)?
   }
 
+  if io_err != "" {
+    ret { ok: false, requests: requests, tool_count: tools.len, msg: io_err }
+  }
   { ok: true, requests: requests, tool_count: tools.len, msg: "eof" }
 }

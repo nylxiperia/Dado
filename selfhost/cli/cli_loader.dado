@@ -585,8 +585,8 @@ wire load_project_wire {
               module_deps: module_deps,
               extra_packs: extra_packs,
               allow_repairs: allow_repairs,
-              fix_mode: false,
-              project_exports: proj_exports
+              fix_mode: true,
+              project_exports: none
             )?
           }
         }
