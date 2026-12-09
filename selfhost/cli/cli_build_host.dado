@@ -1,0 +1,771 @@
+// Native C99 / JS / Standalone Bundle / Bootstrap Host Build Cell (`cell_build_cmd`)
+
+use "./host_extern.dado" {
+  dcli_realpath, dcli_temp_dir, dcli_pch_cache_dir, dcli_pid,
+  dcli_atomic_write, dcli_hard_link, dcli_embedded_rt_h, dcli_embedded_extern_h,
+  dcli_gzip_compress
+}
+use "./manifest.dado" {
+  strip_win_verbatim_prefix, norm_path, path_cmp_key, path_starts_with
+}
+use "./builder.dado" {
+  native_cc_base_flags, parse_cc_info, compute_pch_cache_key,
+  build_full_c, build_native_linker_args, encode_bundle_trailer,
+  has_bundle_magic, format_embedded_rt_c
+}
+
+cell cell_build_cmd {
+  cap fs.read, fs.write, fs.del, env.read, time, exec, cli.host
+  in  { op: str, payload: any }
+  out { ok: bool, code: str, err: str, result: any }
+  run {
+    if op == "now_ms" {
+      ret { ok: true, code: "", err: "", result: { ms: time.unix_ms() } }
+    }
+
+    if op == "write_stage_files" {
+      let p_ast = str(payload.out_ast ?? "")
+      let p_c = str(payload.out_c ?? "")
+      let p_cc = str(payload.out_canon_c ?? "")
+      if p_ast != "" {
+        match fs.write(path: p_ast, text: str(payload.ast_json ?? "")) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BOOT_IO", err: f"cannot write stage AST '{p_ast}': {e.detail}", result: none } }
+        }
+      }
+      if p_c != "" {
+        match fs.write(path: p_c, text: str(payload.raw_c ?? "")) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BOOT_IO", err: f"cannot write stage C '{p_c}': {e.detail}", result: none } }
+        }
+      }
+      if p_cc != "" {
+        match fs.write(path: p_cc, text: str(payload.canon_c ?? "")) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BOOT_IO", err: f"cannot write stage canonical C '{p_cc}': {e.detail}", result: none } }
+        }
+      }
+      ret { ok: true, code: "", err: "", result: {} }
+    }
+
+    if op == "run_native_bootstrap_stage" {
+      let rt_h = dcli_embedded_rt_h()
+      let c_body = str(payload.c_body)
+      let clean_entry = str(payload.clean_entry)
+      let cwd_str = str(payload.cwd ?? "")
+      let is_win: bool = payload.is_win ?? false
+      let is_cli_entry: bool = payload.is_cli_entry ?? false
+      let base_prefix = str(payload.base_prefix ?? "")
+      let explicit_rt_dir: str? = payload["runtime_dir"]
+      let cc_override: str? = payload["cc_override"]
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+
+      let mut compiler: any = none
+      if cc_override != none {
+        let cc = str(cc_override)
+        match exec.run(bin: cc, args: ["--version"], timeout_ms: 15000) {
+          ok(o) => {
+            if o.code == 0 { compiler = parse_cc_info(cc, o.stdout, o.stderr) }
+          },
+          err(_) => {}
+        }
+        if compiler == none {
+          ret { ok: false, code: "BOOT_CC", err: f"specified C compiler '{cc}' is not available or failed '--version'", result: none }
+        }
+      } else {
+        for cand in ["clang", "gcc", "cc"] {
+          match exec.run(bin: cand, args: ["--version"], timeout_ms: 15000) {
+            ok(o) => {
+              if o.code == 0 {
+                compiler = parse_cc_info(cand, o.stdout, o.stderr)
+                break
+              }
+            },
+            err(_) => {}
+          }
+        }
+        if compiler == none {
+          ret { ok: false, code: "BOOT_CC", err: "no C99 compiler found for native bootstrap stage", result: none }
+        }
+      }
+
+      let mut runtime_dir = ""
+      if is_cli_entry {
+        if explicit_rt_dir != none {
+          let rd = norm_path(str(explicit_rt_dir))
+          if fs.exists(path: norm_path(path.join(base: rd, child: "cli_host.c"))) {
+            runtime_dir = rd
+          } else {
+            ret { ok: false, code: "BOOT_RT", err: f"runtime_c/cli_host.c not found in specified runtime dir '{rd}'", result: none }
+          }
+        } else {
+          let search_starts = [path.dir(clean_entry), cwd_str]
+          for st in search_starts {
+            if runtime_dir != "" { break }
+            let mut cur = norm_path(st)
+            let mut depth = 0
+            while (cur != "") && (depth < 8) {
+              let cand_rt = norm_path(path.join(base: cur, child: "runtime_c"))
+              if fs.exists(path: norm_path(path.join(base: cand_rt, child: "cli_host.c"))) {
+                runtime_dir = cand_rt
+                break
+              }
+              let par = path.dir(cur)
+              if (par == "") || (par == cur) { break }
+              cur = par
+              depth = depth + 1
+            }
+          }
+          if runtime_dir == "" {
+            ret { ok: false, code: "BOOT_RT", err: "cannot locate repository runtime_c/cli_host.c for CLI bootstrap (pass --runtime-dir <dir>)", result: none }
+          }
+        }
+      }
+
+      let tmp_root = strip_win_verbatim_prefix(dcli_temp_dir())
+      let pid = dcli_pid()
+      let ts = time.unix_ms()
+      let tmp_dir = norm_path(path.join(base: tmp_root, child: f"dado_boot_{pid}_{ts}"))
+      match fs.mkdir(path: tmp_dir) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BOOT_IO", err: f"cannot create temp bootstrap dir: {e.detail}", result: none } }
+      }
+      let stage_bin = norm_path(path.join(base: tmp_dir, child: if is_win { "stage_cc.exe" } else { "stage_cc" }))
+      let ast_out = norm_path(path.join(base: tmp_dir, child: "stage_out.ast.json"))
+      let raw_c_out = norm_path(path.join(base: tmp_dir, child: "stage_out.raw.c"))
+      let canon_c_out = norm_path(path.join(base: tmp_dir, child: "stage_out.canon.c"))
+      let common_flags = native_cc_base_flags()
+      let link_args = build_native_linker_args(compiler, [], is_win)
+
+      let mut cc_out: any = none
+      if is_cli_entry {
+        let tmp_c = norm_path(path.join(base: tmp_dir, child: "stage_cli.c"))
+        let emb_c = norm_path(path.join(base: tmp_dir, child: "embedded_rt.c"))
+        let cli_host_c = norm_path(path.join(base: runtime_dir, child: "cli_host.c"))
+        let extern_h = dcli_embedded_extern_h()
+        match fs.write(path: tmp_c, text: build_full_c(rt_h, c_body, true)) {
+          ok(_) => {},
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BOOT_IO", err: f"cannot write temp stage CLI C source: {e.detail}", result: none }
+          }
+        }
+        match fs.write(path: emb_c, text: format_embedded_rt_c(rt_h, extern_h)) {
+          ok(_) => {},
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BOOT_IO", err: f"cannot write temp embedded_rt.c: {e.detail}", result: none }
+          }
+        }
+        let mut cargs: list<str> = []
+        for fl in common_flags { cargs.push(fl) }
+        cargs.push("-DDADO_CLI_RAW_MAIN=1")
+        cargs.push("-DDADO_ENABLE_EXTERN=1")
+        cargs.push("-I")
+        cargs.push(runtime_dir)
+        cargs.push("-o")
+        cargs.push(stage_bin)
+        cargs.push(tmp_c)
+        cargs.push(cli_host_c)
+        cargs.push(emb_c)
+        for la in link_args { cargs.push(la) }
+        cc_out = match exec.run(bin: str(compiler.path), args: cargs, timeout_ms: 180000) {
+          ok(o) => o,
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BOOT_CC", err: f"failed to compile stage CLI binary: {e.detail}", result: none }
+          }
+        }
+      } else {
+        if compiler.is_clang {
+          let mut env_vars: map<str, str> = {}
+          for en in ["CPATH", "C_INCLUDE_PATH", "INCLUDE", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
+            let ev = env.get(en)
+            if ev != none { env_vars[en] = str(ev) }
+          }
+          let pch_key = compute_pch_cache_key(compiler, common_flags, env_vars, rt_h)
+          let cache_dir = strip_win_verbatim_prefix(dcli_pch_cache_dir())
+          let hdr_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.h"))
+          let pch_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.pch"))
+          if fs.exists(path: pch_path) && fs.exists(path: hdr_path) {
+            let tmp_body = norm_path(path.join(base: tmp_dir, child: "stage_body.c"))
+            let wr_ok = match fs.write(path: tmp_body, text: c_body) { ok(_) => true, err(_) => false }
+            if wr_ok {
+              let mut pargs: list<str> = []
+              for fl in common_flags { pargs.push(fl) }
+              pargs.push("-include-pch")
+              pargs.push(pch_path)
+              pargs.push("-o")
+              pargs.push(stage_bin)
+              pargs.push(tmp_body)
+              for la in link_args { pargs.push(la) }
+              match exec.run(bin: str(compiler.path), args: pargs, timeout_ms: 180000) {
+                ok(o) => { if o.code == 0 { cc_out = o } },
+                err(_) => {}
+              }
+            }
+          }
+        }
+        if cc_out == none {
+          let tmp_c = norm_path(path.join(base: tmp_dir, child: "stage.c"))
+          match fs.write(path: tmp_c, text: build_full_c(rt_h, c_body, false)) {
+            ok(_) => {},
+            err(e) => {
+              let _ = fs.del(path: tmp_dir)
+              ret { ok: false, code: "BOOT_IO", err: f"cannot write temp stage C source: {e.detail}", result: none }
+            }
+          }
+          let mut cargs: list<str> = []
+          for fl in common_flags { cargs.push(fl) }
+          cargs.push("-o")
+          cargs.push(stage_bin)
+          cargs.push(tmp_c)
+          for la in link_args { cargs.push(la) }
+          cc_out = match exec.run(bin: str(compiler.path), args: cargs, timeout_ms: 180000) {
+            ok(o) => o,
+            err(e) => {
+              let _ = fs.del(path: tmp_dir)
+              ret { ok: false, code: "BOOT_CC", err: f"failed to compile stage binary: {e.detail}", result: none }
+            }
+          }
+        }
+      }
+      if cc_out.code != 0 {
+        let _ = fs.del(path: tmp_dir)
+        ret { ok: false, code: "BOOT_CC", err: f"stage C compiler failed: {cc_out.stderr}", result: none }
+      }
+
+      let run_args: list<str> = if is_cli_entry {
+        [
+          "bootstrap", "--stage-emit", clean_entry,
+          "--out-ast", ast_out,
+          "--out-c", raw_c_out,
+          "--out-canon-c", canon_c_out,
+          "--base-prefix", base_prefix
+        ]
+      } else {
+        [
+          "--file", clean_entry,
+          "--out_ast", ast_out,
+          "--single_file", "false",
+          "--format_out", "false",
+          "--allow_repairs", "false",
+          "--case_insensitive", if is_win { "true" } else { "false" },
+          "--emit_c", "true"
+        ]
+      }
+      let ro = match exec.run(bin: stage_bin, args: run_args, timeout_ms: 180000) {
+        ok(o) => o,
+        err(e) => {
+          let _ = fs.del(path: tmp_dir)
+          ret { ok: false, code: "BOOT_RUN", err: f"stage binary execution failed: {e.detail}", result: none }
+        }
+      }
+      let ast_str = if fs.exists(path: ast_out) {
+        fs.read(path: ast_out) !? ""
+      } else {
+        ""
+      }
+      let raw_c_str = if is_cli_entry && fs.exists(path: raw_c_out) {
+        fs.read(path: raw_c_out) !? ""
+      } else {
+        ""
+      }
+      let canon_c_str = if is_cli_entry && fs.exists(path: canon_c_out) {
+        fs.read(path: canon_c_out) !? ""
+      } else {
+        ""
+      }
+      let _ = fs.del(path: tmp_dir)
+      if ro.code != 0 {
+        ret { ok: false, code: "BOOT_RUN", err: f"stage binary exited {ro.code}: {ro.stdout} {ro.stderr}", result: none }
+      }
+      let parsed_out = match data.from_json(ro.stdout) {
+        ok(v) => v,
+        err(e) => { ret { ok: false, code: "BOOT_JSON", err: f"invalid stage output JSON: {e.detail}", result: none } }
+      }
+      let out_val = if parsed_out["out"] != none { parsed_out["out"] } else { parsed_out }
+      for lf in out_val["loaded_files"] ?? [] {
+        let p = str(lf)
+        for alias in keys(c_roots) {
+          let rc = c_roots[alias]
+          if path_starts_with(p, rc, is_win) && fs.exists(path: p) {
+            match dcli_realpath(p) {
+              ok(rp) => {
+                if !path_starts_with(rp, rc, is_win) {
+                  ret { ok: false, code: "MOD004", err: f"package import '{p}' escapes package root via symlink", result: none }
+                }
+              },
+              err(e) => { ret { ok: false, code: "MOD004", err: f"cannot resolve package path '{p}': {e.detail}", result: none } }
+            }
+          }
+        }
+      }
+      ret { ok: true, code: "", err: "", result: { out_val: out_val, ast_json: ast_str, raw_c: raw_c_str, canon_c: canon_c_str } }
+    }
+
+    if op == "write_bootstrap_gz" {
+      let c_bytes = bytes.from_str(str(payload.c_source))
+      let gz_c = match dcli_gzip_compress(c_bytes) {
+        ok(b) => b,
+        err(e) => { ret { ok: false, code: "BOOT_IO", err: f"gzip compression failed for bootstrap C: {e.detail}", result: none } }
+      }
+      let c_out_p = str(payload.c_out_path)
+      let p2 = path.dir(c_out_p)
+      if p2 != "" { let _ = fs.mkdir(path: p2) }
+      match dcli_atomic_write(c_out_p, gz_c, false) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BOOT_IO", err: str(e.detail ?? "atomic write failed"), result: none } }
+      }
+      ret { ok: true, code: "", err: "", result: { c_gz_bytes: gz_c.len } }
+    }
+
+    if op == "build_js" {
+      let out_path = str(payload.out_path)
+      let started_ms: int = payload.started_ms ?? time.unix_ms()
+      let codegen_ms: int = payload.codegen_ms ?? 0
+      let js_bytes = bytes.from_str(str(payload.js_source))
+      let opar = path.dir(out_path)
+      if opar != "" {
+        match fs.mkdir(path: opar) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot create output directory '{opar}': {e.detail}", result: none } }
+        }
+      }
+      match dcli_atomic_write(out_path, js_bytes, false) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BLD_IO", err: str(e.detail ?? "atomic write failed"), result: none } }
+      }
+      let mut resp: map<str, any> = {
+        ok: true,
+        op: "build",
+        mode: "js",
+        target: "js",
+        frontend: "selfhost",
+        tool: payload.sig_name,
+        kind: payload.sig_kind,
+        output: out_path,
+        modules: payload.module_count,
+        size_bytes: js_bytes.len,
+        caps: payload.caps,
+        codegen_ms: codegen_ms,
+        build_ms: time.unix_ms() - started_ms
+      }
+      if (payload.repairs ?? []).len > 0 { resp["repairs"] = payload.repairs }
+      ret { ok: true, code: "", err: "", result: resp }
+    }
+
+    if op == "build_bundle" {
+      let exe_path = str(payload.exe_path)
+      let out_path = str(payload.out_path)
+      let is_win: bool = payload.is_win ?? false
+      let started_ms: int = payload.started_ms ?? time.unix_ms()
+
+      let canon_exe = match dcli_realpath(exe_path) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(exe_path) }
+      let out_parent = path.dir(out_path)
+      if out_parent != "" {
+        match fs.mkdir(path: out_parent) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot create output directory '{out_parent}': {e.detail}", result: none } }
+        }
+      }
+      let canon_out = match dcli_realpath(out_path) {
+        ok(r) => strip_win_verbatim_prefix(r),
+        err(_) => {
+          let par = if out_parent == "" { "." } else { out_parent }
+          let cp = match dcli_realpath(par) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(par) }
+          norm_path(path.join(base: cp, child: path.name(out_path)))
+        }
+      }
+      if path_cmp_key(canon_out, is_win) == path_cmp_key(canon_exe, is_win) {
+        ret { ok: false, code: "BLD_IO", err: "refusing to overwrite the running dado binary itself; choose a different -o path", result: none }
+      }
+
+      let stub_bytes = match fs.read_bytes(path: exe_path) {
+        ok(b) => b,
+        err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot read dado binary: {e.detail}", result: none } }
+      }
+      if has_bundle_magic(stub_bytes) {
+        ret { ok: false, code: "BLD_IO", err: "cannot invoke 'dado build' from an already-bundled standalone binary", result: none }
+      }
+
+      let json_str = match data.to_json(value: payload.payload, pretty: false) {
+        ok(s) => s,
+        err(e) => { ret { ok: false, code: "BLD_IO", err: f"failed to serialize bundle: {e.detail}", result: none } }
+      }
+      let json_bytes = bytes.from_str(json_str)
+      if json_bytes.len > 67108864 {
+        ret { ok: false, code: "BLD_IO", err: f"bundle AST JSON exceeds uncompressed size limit ({json_bytes.len} > 67108864 bytes)", result: none }
+      }
+      let gz_bytes = match dcli_gzip_compress(json_bytes) {
+        ok(b) => b,
+        err(e) => { ret { ok: false, code: "BLD_IO", err: f"failed to compress bundle: {e.detail}", result: none } }
+      }
+      let tr = encode_bundle_trailer(gz_bytes)
+      if !tr.ok { ret { ok: false, code: "BLD_IO", err: tr.err, result: none } }
+      let full_bin = bytes.concat([stub_bytes, gz_bytes, tr.trailer])
+      match dcli_atomic_write(out_path, full_bin, true) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BLD_IO", err: str(e.detail ?? "atomic write failed"), result: none } }
+      }
+      let mut resp: map<str, any> = {
+        ok: true,
+        op: "build",
+        frontend: "selfhost",
+        tool: payload.sig_name,
+        kind: payload.sig_kind,
+        output: out_path,
+        modules: keys(payload.payload.modules).len,
+        size_bytes: full_bin.len,
+        caps: payload.caps,
+        build_ms: time.unix_ms() - started_ms
+      }
+      if (payload.repairs ?? []).len > 0 { resp["repairs"] = payload.repairs }
+      ret { ok: true, code: "", err: "", result: resp }
+    }
+
+    if op == "build_native_or_emit_c" {
+      let rt_h = dcli_embedded_rt_h()
+      let c_body = str(payload.c_body)
+      let has_ext: bool = payload.has_extern_units ?? false
+      let native_mode: bool = payload.native_mode ?? false
+      let emit_c_path: str? = payload["emit_c_path"]
+      let started_ms: int = payload.started_ms ?? time.unix_ms()
+      let codegen_ms: int = payload.codegen_ms ?? 0
+      let is_win: bool = payload.is_win ?? false
+
+      if emit_c_path != none {
+        let ep = str(emit_c_path)
+        let full_c = build_full_c(rt_h, c_body, has_ext)
+        let full_b = bytes.from_str(full_c)
+        let epar = path.dir(ep)
+        if epar != "" { let _ = fs.mkdir(path: epar) }
+        match dcli_atomic_write(ep, full_b, false) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: str(e.detail ?? "emit-c write failed"), result: none } }
+        }
+        if !native_mode {
+          let mut resp: map<str, any> = {
+            ok: true,
+            op: "build",
+            mode: "emit-c",
+            frontend: "selfhost",
+            tool: payload.sig_name,
+            kind: payload.sig_kind,
+            c_output: ep,
+            modules: payload.module_count,
+            c_bytes: full_b.len,
+            caps: payload.caps,
+            codegen_ms: codegen_ms,
+            build_ms: time.unix_ms() - started_ms
+          }
+          if (payload.repairs ?? []).len > 0 { resp["repairs"] = payload.repairs }
+          ret { ok: true, code: "", err: "", result: resp }
+        }
+      }
+
+      // Detect C compiler (single probe per candidate)
+      let cc_override: str? = payload["cc_override"]
+      let mut compiler: any = none
+      if cc_override != none {
+        let cc = str(cc_override)
+        match exec.run(bin: cc, args: ["--version"], timeout_ms: 15000) {
+          ok(o) => {
+            if o.code == 0 { compiler = parse_cc_info(cc, o.stdout, o.stderr) }
+          },
+          err(_) => {}
+        }
+        if compiler == none {
+          ret { ok: false, code: "BLD003", err: f"specified C compiler '{cc}' is not available or failed '--version'", result: none }
+        }
+      } else {
+        for cand in ["clang", "gcc", "cc"] {
+          match exec.run(bin: cand, args: ["--version"], timeout_ms: 15000) {
+            ok(o) => {
+              if o.code == 0 {
+                compiler = parse_cc_info(cand, o.stdout, o.stderr)
+                break
+              }
+            },
+            err(_) => {}
+          }
+        }
+        if compiler == none {
+          ret { ok: false, code: "BLD003", err: "no C99 compiler found (tried clang, gcc, cc); install clang or gcc, or pass --cc <compiler>", result: none }
+        }
+      }
+
+      let target_path = if payload["out_path"] != none {
+        str(payload.out_path)
+      } else if is_win {
+        f"{payload.sig_name}.exe"
+      } else {
+        str(payload.sig_name)
+      }
+      let tpar = path.dir(target_path)
+      if tpar != "" {
+        match fs.mkdir(path: tpar) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot create output directory '{tpar}': {e.detail}", result: none } }
+        }
+      }
+
+      let tmp_root = strip_win_verbatim_prefix(dcli_temp_dir())
+      let pid = dcli_pid()
+      let ts = time.unix_ms()
+      let tmp_dir = norm_path(path.join(base: tmp_root, child: f"dado_native_{pid}_{ts}"))
+      match fs.mkdir(path: tmp_dir) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot create temp build dir: {e.detail}", result: none } }
+      }
+
+      if has_ext {
+        let ext_h_p = norm_path(path.join(base: tmp_dir, child: "dado_extern.h"))
+        match fs.write(path: ext_h_p, text: dcli_embedded_extern_h()) {
+          ok(_) => {},
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BLD_IO", err: f"cannot write temp dado_extern.h: {e.detail}", result: none }
+          }
+        }
+      }
+
+      let tmp_bin = norm_path(path.join(base: tmp_dir, child: if is_win { "prog.exe" } else { "prog" }))
+      let cc_t0 = time.unix_ms()
+      let mut common_flags = native_cc_base_flags()
+      if has_ext { common_flags.push("-DDADO_ENABLE_EXTERN=1") }
+
+      let ext_build = payload.extern_build ?? { c_sources: [], include_dirs: [], link_libs: [] }
+      let ext_srcs: list<str> = ext_build.c_sources ?? []
+      let ext_incs: list<str> = ext_build.include_dirs ?? []
+      let ext_libs: list<str> = ext_build.link_libs ?? []
+      let link_args = build_native_linker_args(compiler, ext_libs, is_win)
+
+      // Clang PCH fast path with atomic hard-link publish & fallback self-heal
+      let mut pch_used: str? = none
+      let mut cc_out: any = none
+      if compiler.is_clang {
+        let mut env_vars: map<str, str> = {}
+        for en in ["CPATH", "C_INCLUDE_PATH", "INCLUDE", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
+          let ev = env.get(en)
+          if ev != none { env_vars[en] = str(ev) }
+        }
+        let pch_key = compute_pch_cache_key(compiler, common_flags, env_vars, rt_h)
+        let cache_dir = strip_win_verbatim_prefix(dcli_pch_cache_dir())
+        let hdr_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.h"))
+        let pch_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.pch"))
+        let mut pch_ready = fs.exists(path: pch_path) && fs.exists(path: hdr_path)
+        if !fs.exists(path: hdr_path) && fs.exists(path: pch_path) {
+          let _ = fs.del(path: pch_path)
+        }
+        if !pch_ready {
+          if !fs.exists(path: hdr_path) {
+            let hdr_tmp = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}_{pid}_{ts}.h.tmp"))
+            match fs.write(path: hdr_tmp, text: rt_h) {
+              ok(_) => {
+                let hl = dcli_hard_link(hdr_tmp, hdr_path)
+                match hl {
+                  ok(_) => { let _ = fs.del(path: hdr_tmp) },
+                  err(_) => {
+                    if !fs.exists(path: hdr_path) { let _ = fs.move(from: hdr_tmp, to: hdr_path) }
+                    else { let _ = fs.del(path: hdr_tmp) }
+                  }
+                }
+              },
+              err(_) => { let _ = fs.del(path: hdr_tmp) }
+            }
+          }
+          if fs.exists(path: hdr_path) {
+            let pch_tmp = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}_{pid}_{ts}.pch.tmp"))
+            let mut pargs: list<str> = []
+            for fl in common_flags { pargs.push(fl) }
+            pargs.push("-x")
+            pargs.push("c-header")
+            pargs.push(hdr_path)
+            pargs.push("-o")
+            pargs.push(pch_tmp)
+            match exec.run(bin: str(compiler.path), args: pargs, timeout_ms: 120000) {
+              ok(po) => {
+                if po.code == 0 {
+                  let hl = dcli_hard_link(pch_tmp, pch_path)
+                  match hl {
+                    ok(_) => { let _ = fs.del(path: pch_tmp) },
+                    err(_) => {
+                      if !fs.exists(path: pch_path) { let _ = fs.move(from: pch_tmp, to: pch_path) }
+                      else { let _ = fs.del(path: pch_tmp) }
+                    }
+                  }
+                  pch_ready = fs.exists(path: pch_path)
+                } else {
+                  let _ = fs.del(path: pch_tmp)
+                }
+              },
+              err(_) => { let _ = fs.del(path: pch_tmp) }
+            }
+          }
+        }
+
+        if pch_ready {
+          let tmp_body = norm_path(path.join(base: tmp_dir, child: "prog_body.c"))
+          let wr_ok = match fs.write(path: tmp_body, text: c_body) { ok(_) => true, err(_) => false }
+          if wr_ok {
+            if ext_srcs.len == 0 {
+              let mut args1: list<str> = []
+              for fl in common_flags { args1.push(fl) }
+              args1.push("-include-pch")
+              args1.push(pch_path)
+              if has_ext {
+                args1.push("-I")
+                args1.push(tmp_dir)
+              }
+              for inc in ext_incs {
+                args1.push("-I")
+                args1.push(inc)
+              }
+              args1.push("-o")
+              args1.push(tmp_bin)
+              args1.push(tmp_body)
+              for la in link_args { args1.push(la) }
+              match exec.run(bin: str(compiler.path), args: args1, timeout_ms: 180000) {
+                ok(o) => {
+                  if o.code == 0 { cc_out = o }
+                  else { pch_used = pch_path }
+                },
+                err(_) => { pch_used = pch_path }
+              }
+            } else {
+              let tmp_obj = norm_path(path.join(base: tmp_dir, child: if compiler.is_msvc_target { "prog.obj" } else { "prog.o" }))
+              let mut oargs: list<str> = []
+              for fl in common_flags { oargs.push(fl) }
+              oargs.push("-include-pch")
+              oargs.push(pch_path)
+              oargs.push("-c")
+              oargs.push("-o")
+              oargs.push(tmp_obj)
+              oargs.push(tmp_body)
+              match exec.run(bin: str(compiler.path), args: oargs, timeout_ms: 180000) {
+                ok(oo) => {
+                  if oo.code == 0 {
+                    let mut largs = native_cc_base_flags()
+                    if has_ext {
+                      largs.push("-I")
+                      largs.push(tmp_dir)
+                    }
+                    for inc in ext_incs {
+                      largs.push("-I")
+                      largs.push(inc)
+                    }
+                    largs.push("-o")
+                    largs.push(tmp_bin)
+                    largs.push(tmp_obj)
+                    for cs in ext_srcs { largs.push(cs) }
+                    for la in link_args { largs.push(la) }
+                    match exec.run(bin: str(compiler.path), args: largs, timeout_ms: 180000) {
+                      ok(lo) => {
+                        if lo.code == 0 { cc_out = lo }
+                        else { pch_used = pch_path }
+                      },
+                      err(_) => { pch_used = pch_path }
+                    }
+                  } else {
+                    pch_used = pch_path
+                  }
+                },
+                err(_) => { pch_used = pch_path }
+              }
+            }
+          }
+        }
+      }
+
+      // Non-PCH fallback (also heals stale PCH on success)
+      if cc_out == none {
+        let full_c_fb = build_full_c(rt_h, c_body, has_ext)
+        let tmp_c = norm_path(path.join(base: tmp_dir, child: "prog.c"))
+        match fs.write(path: tmp_c, text: full_c_fb) {
+          ok(_) => {},
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BLD_IO", err: f"cannot write temp C source: {e.detail}", result: none }
+          }
+        }
+        let mut args2: list<str> = []
+        for fl in common_flags { args2.push(fl) }
+        if has_ext {
+          args2.push("-I")
+          args2.push(tmp_dir)
+        }
+        for inc in ext_incs {
+          args2.push("-I")
+          args2.push(inc)
+        }
+        args2.push("-o")
+        args2.push(tmp_bin)
+        args2.push(tmp_c)
+        for cs in ext_srcs { args2.push(cs) }
+        for la in link_args { args2.push(la) }
+        cc_out = match exec.run(bin: str(compiler.path), args: args2, timeout_ms: 180000) {
+          ok(o) => o,
+          err(e) => {
+            let _ = fs.del(path: tmp_dir)
+            ret { ok: false, code: "BLD003", err: f"failed to invoke C compiler '{compiler.path}': {e.detail}", result: none }
+          }
+        }
+        if (cc_out.code == 0) && (pch_used != none) {
+          let _ = fs.del(path: str(pch_used))
+        }
+      }
+
+      let cc_ms = time.unix_ms() - cc_t0
+      if cc_out.code != 0 {
+        let _ = fs.del(path: tmp_dir)
+        ret {
+          ok: false, code: "BLD004", err: "C compiler failed to build native binary",
+          result: {
+            ok: false,
+            code: "BLD004",
+            compiler: compiler.path,
+            msg: "C compiler failed to build native binary",
+            stderr: cc_out.stderr,
+            stdout: cc_out.stdout
+          }
+        }
+      }
+
+      let bin_bytes = match fs.read_bytes(path: tmp_bin) {
+        ok(b) => b,
+        err(e) => {
+          let _ = fs.del(path: tmp_dir)
+          ret { ok: false, code: "BLD_IO", err: f"cannot read compiled native binary: {e.detail}", result: none }
+        }
+      }
+      let _ = fs.del(path: tmp_dir)
+      match dcli_atomic_write(target_path, bin_bytes, true) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "BLD_IO", err: str(e.detail ?? "atomic write failed"), result: none } }
+      }
+
+      let mut resp: map<str, any> = {
+        ok: true,
+        op: "build",
+        mode: "native",
+        frontend: "selfhost",
+        compiler: compiler.path,
+        tool: payload.sig_name,
+        kind: payload.sig_kind,
+        output: target_path,
+        modules: payload.module_count,
+        size_bytes: bin_bytes.len,
+        caps: payload.caps,
+        codegen_ms: codegen_ms,
+        cc_ms: cc_ms,
+        build_ms: time.unix_ms() - started_ms
+      }
+      if emit_c_path != none { resp["c_output"] = str(emit_c_path) }
+      if (payload.repairs ?? []).len > 0 { resp["repairs"] = payload.repairs }
+      ret { ok: true, code: "", err: "", result: resp }
+    }
+
+    { ok: false, code: "CLI_INTERNAL", err: f"unknown build op '{op}'", result: none }
+  }
+}

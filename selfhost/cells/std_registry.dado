@@ -1,0 +1,735 @@
+// Single Source of Truth for Dado Standard Capability Packs (8 packs / 64 ops)
+// and Built-in Pure Operations (24 ops). Pure zero-cap metadata registry.
+
+fn mk_op_spec(
+  kind: str,
+  name: str,
+  req_cap: str?,
+  effect: str,
+  params: list<str>,
+  optional_params: list<str>,
+  pipe_param: str?,
+  fallible: bool,
+  sig: str
+) -> any {
+  {
+    ok: true,
+    kind:,
+    name:,
+    "cap": req_cap,
+    effect:,
+    params:,
+    optional_params:,
+    pipe_param:,
+    fallible:,
+    sig:
+  }
+}
+
+fn cap_effect_kind(req_cap: str?) -> str {
+  if req_cap == none { ret "pure" }
+  match req_cap ?? "" {
+    "fs.read" => "read",
+    "fs.write" => "write",
+    "fs.del" => "destructive",
+    "env.read" => "read",
+    "time" => "read",
+    "exec" => "exec",
+    _ => "exec"
+  }
+}
+
+fn is_fallible_ty_desc(t: any) -> bool {
+  if t == none { ret false }
+  if (((((((((t == "Never") || (t == "NoneLit")) || (t == "Any")) || (t == "Int")) || (t == "Float")) || (t == "Bool")) || (t == "Str")) || (t == "Bytes")) || (t == "Path")) || (t == "ErrObj") {
+    ret false
+  }
+  let ks = keys(t)
+  ks.len > 0 && ks[0] == "Fallible"
+}
+
+fn mk_std_entry(
+  req_cap: str?,
+  p_defs: list<any>,
+  pipe: str?,
+  ret_ty: any,
+  sig: str
+) -> any {
+  {
+    "cap": req_cap,
+    p_defs:,
+    pipe:,
+    ret_ty:,
+    sig:
+  }
+}
+
+// ---------------- 24 Pure Built-ins ----------------
+
+fn lookup_builtin_spec(name: str) -> any {
+  match name {
+    "map" => mk_op_spec("builtin", "map", none, "pure", ["items", "fn"], [], "items", false, "map(items: list<T>, fn: (T) -> U) -> list<U>"),
+    "par_map" => mk_op_spec("builtin", "par_map", none, "pure", ["items", "fn"], [], "items", false, "par_map(items: list<T>, fn: (T) -> U) -> list<U>"),
+    "flat_map" => mk_op_spec("builtin", "flat_map", none, "pure", ["items", "fn"], [], "items", false, "flat_map(items: list<T>, fn: (T) -> list<U>) -> list<U>"),
+    "filter_map" => mk_op_spec("builtin", "filter_map", none, "pure", ["items", "fn"], [], "items", false, "filter_map(items: list<T>, fn: (T) -> U?) -> list<U>"),
+    "filter" => mk_op_spec("builtin", "filter", none, "pure", ["items", "fn"], [], "items", false, "filter(items: list<T>, fn: (T) -> bool) -> list<T>"),
+    "fold" => mk_op_spec("builtin", "fold", none, "pure", ["items", "init", "fn"], [], "items", false, "fold(items: list<T>, init: A, fn: (A, T) -> A) -> A"),
+    "any" => mk_op_spec("builtin", "any", none, "pure", ["items", "fn"], [], "items", false, "any(items: list<T>, fn: (T) -> bool) -> bool"),
+    "all" => mk_op_spec("builtin", "all", none, "pure", ["items", "fn"], [], "items", false, "all(items: list<T>, fn: (T) -> bool) -> bool"),
+    "find" => mk_op_spec("builtin", "find", none, "pure", ["items", "fn"], [], "items", false, "find(items: list<T>, fn: (T) -> bool) -> T?"),
+    "group_by" => mk_op_spec("builtin", "group_by", none, "pure", ["items", "by"], [], "items", false, "group_by(items: list<T>, by: (T) -> str) -> map<str, list<T>>"),
+    "take" => mk_op_spec("builtin", "take", none, "pure", ["items", "n"], [], "items", false, "take(items: list<T>, n: int) -> list<T>"),
+    "skip" => mk_op_spec("builtin", "skip", none, "pure", ["items", "n"], [], "items", false, "skip(items: list<T>, n: int) -> list<T>"),
+    "slice" => mk_op_spec("builtin", "slice", none, "pure", ["items", "start"], ["end"], "items", false, "slice(items: list<T>|str|bytes, start: int, end?: int) -> list<T>|str|bytes"),
+    "sort_by" => mk_op_spec("builtin", "sort_by", none, "pure", ["items", "by"], ["desc"], "items", false, "sort_by(items: list<T>, by: (T) -> any, desc?: bool) -> list<T>"),
+    "sum" => mk_op_spec("builtin", "sum", none, "pure", ["items"], ["by"], "items", false, "sum(items: list<T>, by?: (T) -> int|float) -> int|float"),
+    "unique" => mk_op_spec("builtin", "unique", none, "pure", ["items"], [], "items", false, "unique(items: list<T>) -> list<T>"),
+    "reverse" => mk_op_spec("builtin", "reverse", none, "pure", ["items"], [], "items", false, "reverse(items: list<T>) -> list<T>"),
+    "keys" => mk_op_spec("builtin", "keys", none, "pure", ["rec"], [], "rec", false, "keys(rec: record|map<str, V>) -> list<str>"),
+    "values" => mk_op_spec("builtin", "values", none, "pure", ["rec"], [], "rec", false, "values(rec: record|map<str, V>) -> list<V>"),
+    "entries" => mk_op_spec("builtin", "entries", none, "pure", ["rec"], [], "rec", false, "entries(rec: record|map<str, V>) -> list<{key: str, value: V}>"),
+    "str" => mk_op_spec("builtin", "str", none, "pure", ["x"], [], "x", false, "str(x: any) -> str"),
+    "int" => mk_op_spec("builtin", "int", none, "pure", ["x"], [], "x", true, "int(x: any) -> int!"),
+    "float" => mk_op_spec("builtin", "float", none, "pure", ["x"], [], "x", true, "float(x: any) -> float!"),
+    "ok" => mk_op_spec("builtin", "ok", none, "pure", ["v"], [], "v", true, "ok(v: T) -> T!"),
+    _ => none
+  }
+}
+
+fn is_pure_builtin(name: str) -> bool {
+  lookup_builtin_spec(name) != none
+}
+
+fn all_pure_builtins() -> list<str> {
+  [
+    "ok", "str", "int", "float",
+    "map", "par_map", "flat_map", "filter_map", "filter",
+    "take", "skip", "slice", "reverse", "unique", "sum",
+    "sort_by", "fold", "any", "all", "find", "group_by",
+    "keys", "values", "entries"
+  ]
+}
+
+// ---------------- 8 Standard Packs / 64 Operations ----------------
+
+fn is_known_std_pack(pack: str) -> bool {
+  match pack {
+    "fs" => true,
+    "txt" => true,
+    "data" => true,
+    "bytes" => true,
+    "path" => true,
+    "env" => true,
+    "time" => true,
+    "exec" => true,
+    _ => false
+  }
+}
+
+fn known_std_ops_for_pack(pack: str) -> list<str> {
+  match pack {
+    "fs" => ["find", "read", "exists", "stat", "write", "append", "mkdir", "move", "del", "read_bytes", "write_bytes"],
+    "txt" => ["contains", "count", "replace", "split", "join", "trim", "lower", "upper", "lines", "words", "starts_with", "ends_with", "regex_find", "regex_replace", "chars", "slice", "index_of", "char_code", "from_char_code"],
+    "data" => ["from_json", "to_json", "from_toml", "to_toml", "from_csv", "to_csv", "hash"],
+    "bytes" => ["empty", "alloc", "from_str", "to_str", "from_list", "to_list", "from_hex", "to_hex", "from_base64", "to_base64", "slice", "concat", "index_of", "hash", "read_int", "from_int"],
+    "path" => ["join", "dir", "name", "stem", "ext"],
+    "env" => ["get", "cwd", "os"],
+    "time" => ["now", "unix_ms"],
+    "exec" => ["run"],
+    _ => []
+  }
+}
+
+fn std_op_entry(pack: str, op: str) -> any {
+  if pack == "fs" {
+    if op == "find" {
+      ret mk_std_entry("fs.read", [["dir", "Path", false], ["glob", "Str", false], ["exclude_dirs", { List: "Str" }, true]], "dir", { Fallible: { List: "Path" } }, "fs.find(dir: path, glob: str, exclude_dirs?: list<str>) -> list<path>!")
+    }
+    if op == "read" {
+      ret mk_std_entry("fs.read", [["path", "Path", false]], "path", { Fallible: "Str" }, "fs.read(path: path) -> str!")
+    }
+    if op == "exists" {
+      ret mk_std_entry("fs.read", [["path", "Path", false]], "path", "Bool", "fs.exists(path: path) -> bool")
+    }
+    if op == "stat" {
+      ret mk_std_entry("fs.read", [["path", "Path", false]], "path", { Fallible: { Record: { size: "Int", is_dir: "Bool", exists: "Bool" } } }, "fs.stat(path: path) -> {size: int, is_dir: bool, exists: bool}!")
+    }
+    if op == "write" {
+      ret mk_std_entry("fs.write", [["path", "Path", false], ["text", "Str", false]], none, { Fallible: { Record: { path: "Path", bytes: "Int" } } }, "fs.write(path: path, text: str) -> {path: path, bytes: int}!")
+    }
+    if op == "append" {
+      ret mk_std_entry("fs.write", [["path", "Path", false], ["text", "Str", false]], none, { Fallible: { Record: { path: "Path", bytes: "Int" } } }, "fs.append(path: path, text: str) -> {path: path, bytes: int}!")
+    }
+    if op == "mkdir" {
+      ret mk_std_entry("fs.write", [["path", "Path", false]], "path", { Fallible: "Bool" }, "fs.mkdir(path: path) -> bool!")
+    }
+    if op == "move" {
+      ret mk_std_entry("fs.write", [["from", "Path", false], ["to", "Path", false]], none, { Fallible: "Bool" }, "fs.move(from: path, to: path) -> bool!")
+    }
+    if op == "del" {
+      ret mk_std_entry("fs.del", [["path", "Path", false]], "path", { Fallible: "Bool" }, "fs.del(path: path) -> bool!")
+    }
+    if op == "read_bytes" {
+      ret mk_std_entry("fs.read", [["path", "Path", false]], "path", { Fallible: "Bytes" }, "fs.read_bytes(path: path) -> bytes!")
+    }
+    if op == "write_bytes" {
+      ret mk_std_entry("fs.write", [["path", "Path", false], ["data", "Bytes", false]], none, { Fallible: { Record: { path: "Path", bytes: "Int" } } }, "fs.write_bytes(path: path, data: bytes) -> {path: path, bytes: int}!")
+    }
+    ret none
+  }
+
+  if pack == "txt" {
+    if op == "contains" {
+      ret mk_std_entry(none, [["text", "Str", false], ["sub", "Str", false]], "text", "Bool", "txt.contains(text: str, sub: str) -> bool")
+    }
+    if op == "count" {
+      ret mk_std_entry(none, [["text", "Str", false], ["sub", "Str", false]], "text", "Int", "txt.count(text: str, sub: str) -> int")
+    }
+    if op == "replace" {
+      ret mk_std_entry(none, [["text", "Str", false], ["from", "Str", false], ["to", "Str", false]], "text", "Str", "txt.replace(text: str, from: str, to: str) -> str")
+    }
+    if op == "split" {
+      ret mk_std_entry(none, [["text", "Str", false], ["sep", "Str", false]], "text", { List: "Str" }, "txt.split(text: str, sep: str) -> list<str>")
+    }
+    if op == "join" {
+      ret mk_std_entry(none, [["items", { List: "Str" }, false], ["sep", "Str", false]], "items", "Str", "txt.join(items: list<str>, sep: str) -> str")
+    }
+    if op == "trim" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", "Str", "txt.trim(text: str) -> str")
+    }
+    if op == "lower" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", "Str", "txt.lower(text: str) -> str")
+    }
+    if op == "upper" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", "Str", "txt.upper(text: str) -> str")
+    }
+    if op == "lines" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", { List: "Str" }, "txt.lines(text: str) -> list<str>")
+    }
+    if op == "words" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", { List: "Str" }, "txt.words(text: str) -> list<str>")
+    }
+    if op == "starts_with" {
+      ret mk_std_entry(none, [["text", "Str", false], ["prefix", "Str", false]], "text", "Bool", "txt.starts_with(text: str, prefix: str) -> bool")
+    }
+    if op == "ends_with" {
+      ret mk_std_entry(none, [["text", "Str", false], ["suffix", "Str", false]], "text", "Bool", "txt.ends_with(text: str, suffix: str) -> bool")
+    }
+    if op == "regex_find" {
+      ret mk_std_entry(none, [["text", "Str", false], ["pattern", "Str", false]], "text", { Fallible: { List: "Str" } }, "txt.regex_find(text: str, pattern: str) -> list<str>!")
+    }
+    if op == "regex_replace" {
+      ret mk_std_entry(none, [["text", "Str", false], ["pattern", "Str", false], ["to", "Str", false]], "text", { Fallible: "Str" }, "txt.regex_replace(text: str, pattern: str, to: str) -> str!")
+    }
+    if op == "chars" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", { List: "Str" }, "txt.chars(text: str) -> list<str>")
+    }
+    if op == "slice" {
+      ret mk_std_entry(none, [["text", "Str", false], ["start", "Int", false], ["end", "Int", true]], "text", "Str", "txt.slice(text: str, start: int, end?: int) -> str")
+    }
+    if op == "index_of" {
+      ret mk_std_entry(none, [["text", "Str", false], ["sub", "Str", false]], "text", "Int", "txt.index_of(text: str, sub: str) -> int")
+    }
+    if op == "char_code" {
+      ret mk_std_entry(none, [["ch", "Str", false]], "ch", "Int", "txt.char_code(ch: str) -> int")
+    }
+    if op == "from_char_code" {
+      ret mk_std_entry(none, [["code", "Int", false]], "code", { Fallible: "Str" }, "txt.from_char_code(code: int) -> str!")
+    }
+    ret none
+  }
+
+  if pack == "data" {
+    if op == "from_json" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", { Fallible: "Any" }, "data.from_json<T>(text: str) -> T!")
+    }
+    if op == "to_json" {
+      ret mk_std_entry(none, [["value", "Any", false], ["pretty", "Bool", true]], "value", { Fallible: "Str" }, "data.to_json(value: any, pretty?: bool) -> str!")
+    }
+    if op == "from_toml" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", { Fallible: "Any" }, "data.from_toml(text: str) -> any!")
+    }
+    if op == "to_toml" {
+      ret mk_std_entry(none, [["value", "Any", false]], "value", { Fallible: "Str" }, "data.to_toml(value: any) -> str!")
+    }
+    if op == "from_csv" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", { Fallible: { List: { Map: ["Str", "Any"] } } }, "data.from_csv(text: str) -> list<record>!")
+    }
+    if op == "to_csv" {
+      ret mk_std_entry(none, [["rows", { List: { Map: ["Str", "Any"] } }, false]], "rows", { Fallible: "Str" }, "data.to_csv(rows: list<record>) -> str!")
+    }
+    if op == "hash" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", "Str", "data.hash(text: str) -> str")
+    }
+    ret none
+  }
+
+  if pack == "bytes" {
+    if op == "empty" {
+      ret mk_std_entry(none, [], none, "Bytes", "bytes.empty() -> bytes")
+    }
+    if op == "alloc" {
+      ret mk_std_entry(none, [["len", "Int", false]], "len", { Fallible: "Bytes" }, "bytes.alloc(len: int) -> bytes!")
+    }
+    if op == "from_str" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", "Bytes", "bytes.from_str(text: str) -> bytes")
+    }
+    if op == "to_str" {
+      ret mk_std_entry(none, [["data", "Bytes", false]], "data", { Fallible: "Str" }, "bytes.to_str(data: bytes) -> str!")
+    }
+    if op == "from_list" {
+      ret mk_std_entry(none, [["items", { List: "Int" }, false]], "items", { Fallible: "Bytes" }, "bytes.from_list(items: list<int>) -> bytes!")
+    }
+    if op == "to_list" {
+      ret mk_std_entry(none, [["data", "Bytes", false]], "data", { List: "Int" }, "bytes.to_list(data: bytes) -> list<int>")
+    }
+    if op == "from_hex" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", { Fallible: "Bytes" }, "bytes.from_hex(text: str) -> bytes!")
+    }
+    if op == "to_hex" {
+      ret mk_std_entry(none, [["data", "Bytes", false]], "data", "Str", "bytes.to_hex(data: bytes) -> str")
+    }
+    if op == "from_base64" {
+      ret mk_std_entry(none, [["text", "Str", false]], "text", { Fallible: "Bytes" }, "bytes.from_base64(text: str) -> bytes!")
+    }
+    if op == "to_base64" {
+      ret mk_std_entry(none, [["data", "Bytes", false]], "data", "Str", "bytes.to_base64(data: bytes) -> str")
+    }
+    if op == "slice" {
+      ret mk_std_entry(none, [["data", "Bytes", false], ["start", "Int", false], ["end", "Int", true]], "data", "Bytes", "bytes.slice(data: bytes, start: int, end?: int) -> bytes")
+    }
+    if op == "concat" {
+      ret mk_std_entry(none, [["items", { List: "Bytes" }, false]], "items", "Bytes", "bytes.concat(items: list<bytes>) -> bytes")
+    }
+    if op == "index_of" {
+      ret mk_std_entry(none, [["data", "Bytes", false], ["sub", "Bytes", false]], "data", "Int", "bytes.index_of(data: bytes, sub: bytes) -> int")
+    }
+    if op == "hash" {
+      ret mk_std_entry(none, [["data", "Bytes", false]], "data", "Str", "bytes.hash(data: bytes) -> str")
+    }
+    if op == "read_int" {
+      ret mk_std_entry(none, [["data", "Bytes", false], ["offset", "Int", false], ["width", "Int", false], ["signed", "Bool", true], ["endian", "Str", true]], "data", { Fallible: "Int" }, "bytes.read_int(data: bytes, offset: int, width: int, signed?: bool, endian?: str) -> int!")
+    }
+    if op == "from_int" {
+      ret mk_std_entry(none, [["value", "Int", false], ["width", "Int", false], ["endian", "Str", true]], "value", { Fallible: "Bytes" }, "bytes.from_int(value: int, width: int, endian?: str) -> bytes!")
+    }
+    ret none
+  }
+
+  if pack == "path" {
+    if op == "join" {
+      ret mk_std_entry(none, [["base", "Path", false], ["child", "Str", false]], "base", "Path", "path.join(base: path, child: str) -> path")
+    }
+    if op == "dir" {
+      ret mk_std_entry(none, [["path", "Path", false]], "path", "Path", "path.dir(path: path) -> path")
+    }
+    if op == "name" {
+      ret mk_std_entry(none, [["path", "Path", false]], "path", "Str", "path.name(path: path) -> str")
+    }
+    if op == "stem" {
+      ret mk_std_entry(none, [["path", "Path", false]], "path", "Str", "path.stem(path: path) -> str")
+    }
+    if op == "ext" {
+      ret mk_std_entry(none, [["path", "Path", false]], "path", "Str", "path.ext(path: path) -> str")
+    }
+    ret none
+  }
+
+  if pack == "env" {
+    if op == "get" {
+      ret mk_std_entry("env.read", [["name", "Str", false]], "name", { Optional: "Str" }, "env.get(name: str) -> str?")
+    }
+    if op == "cwd" {
+      ret mk_std_entry("env.read", [], none, "Path", "env.cwd() -> path")
+    }
+    if op == "os" {
+      ret mk_std_entry("env.read", [], none, "Str", "env.os() -> str")
+    }
+    ret none
+  }
+
+  if pack == "time" {
+    if op == "now" {
+      ret mk_std_entry("time", [], none, "Str", "time.now() -> str")
+    }
+    if op == "unix_ms" {
+      ret mk_std_entry("time", [], none, "Int", "time.unix_ms() -> int")
+    }
+    ret none
+  }
+
+  if (pack == "exec") && (op == "run") {
+    ret mk_std_entry("exec", [["bin", "Str", false], ["args", { List: "Str" }, false], ["cwd", "Path", true], ["timeout_ms", "Int", true], ["env", { Map: ["Str", "Str"] }, true]], none, { Fallible: { Record: { code: "Int", stdout: "Str", stderr: "Str" } } }, "exec.run(bin: str, args: list<str>, cwd?: path, timeout_ms?: int, env?: map<str,str>) -> {code: int, stdout: str, stderr: str}!")
+  }
+
+  none
+}
+
+fn is_known_std_op(pack: str, op: str) -> bool {
+  std_op_entry(pack, op) != none
+}
+
+fn cap_required_for(pack: str, op: str) -> str? {
+  let e = std_op_entry(pack, op)
+  if e == none { ret none }
+  e["cap"]
+}
+
+fn std_op_sig(pack: str, op: str, type_arg: any) -> any {
+  let e = std_op_entry(pack, op)
+  if e == none { ret none }
+  let mut pmap: map<str, any> = {}
+  let mut req: list<str> = []
+  let mut param_order: list<str> = []
+  for pd in e.p_defs {
+    let pname = str(pd[0])
+    let pty = pd[1]
+    let is_opt: bool = pd[2]
+    param_order.push(pname)
+    if is_opt {
+      pmap[pname] = { Optional: pty }
+    } else {
+      pmap[pname] = pty
+      req.push(pname)
+    }
+  }
+  let rty = if ((pack == "data") && (op == "from_json")) && (type_arg != none) {
+    { Fallible: type_arg }
+  } else {
+    e.ret_ty
+  }
+  { params: pmap, req:, param_order:, pipe: e.pipe, ret_ty: rty }
+}
+
+fn lookup_std_op_spec(pack: str, op: str) -> any {
+  let e = std_op_entry(pack, op)
+  if e == none { ret none }
+  let mut req: list<str> = []
+  let mut opt: list<str> = []
+  for pd in e.p_defs {
+    let pname = str(pd[0])
+    let is_opt: bool = pd[2]
+    if is_opt {
+      opt.push(pname)
+    } else {
+      req.push(pname)
+    }
+  }
+  let req_cap: str? = e["cap"]
+  mk_op_spec(
+    "cap_op",
+    f"{pack}.{op}",
+    req_cap,
+    cap_effect_kind(req_cap),
+    req,
+    opt,
+    e.pipe,
+    is_fallible_ty_desc(e.ret_ty),
+    str(e.sig)
+  )
+}
+
+// ---------------- Same-Pack & Cross-Pack Synonyms ----------------
+
+fn lookup_std_synonym(pack: str, op: str) -> str? {
+  if pack == "fs" {
+    ret match op {
+      "remove" => "del",
+      "rm" => "del",
+      "unlink" => "del",
+      "delete" => "del",
+      "ls" => "find",
+      "glob" => "find",
+      "list" => "find",
+      "mv" => "move",
+      "rename" => "move",
+      "read_text" => "read",
+      "read_file" => "read",
+      "write_text" => "write",
+      "write_file" => "write",
+      _ => none
+    }
+  }
+  if pack == "txt" {
+    ret match op {
+      "includes" => "contains",
+      "replace_all" => "replace",
+      "replaceAll" => "replace",
+      "to_lower" => "lower",
+      "toLowerCase" => "lower",
+      "lowercase" => "lower",
+      "to_upper" => "upper",
+      "toUpperCase" => "upper",
+      "uppercase" => "upper",
+      "strip" => "trim",
+      "substring" => "slice",
+      "substr" => "slice",
+      "find" => "index_of",
+      "indexOf" => "index_of",
+      "startswith" => "starts_with",
+      "startsWith" => "starts_with",
+      "endswith" => "ends_with",
+      "endsWith" => "ends_with",
+      "charCodeAt" => "char_code",
+      "fromCharCode" => "from_char_code",
+      _ => none
+    }
+  }
+  if pack == "data" {
+    ret match op {
+      "parse_json" => "from_json",
+      "json_parse" => "from_json",
+      "loads" => "from_json",
+      "decode_json" => "from_json",
+      "json_decode" => "from_json",
+      "stringify" => "to_json",
+      "json_stringify" => "to_json",
+      "dumps" => "to_json",
+      "encode_json" => "to_json",
+      "json_encode" => "to_json",
+      "parse_toml" => "from_toml",
+      "parse_csv" => "from_csv",
+      _ => none
+    }
+  }
+  if pack == "bytes" {
+    ret match op {
+      "decode" => "to_str",
+      "to_utf8" => "to_str",
+      "encode" => "from_str",
+      "from_utf8" => "from_str",
+      "encode_hex" => "to_hex",
+      "hex" => "to_hex",
+      "decode_hex" => "from_hex",
+      "encode_base64" => "to_base64",
+      "b64" => "to_base64",
+      "decode_base64" => "from_base64",
+      "join" => "concat",
+      "find" => "index_of",
+      "zeros" => "alloc",
+      _ => none
+    }
+  }
+  if pack == "path" {
+    ret match op {
+      "dirname" => "dir",
+      "parent" => "dir",
+      "basename" => "name",
+      "filename" => "name",
+      _ => none
+    }
+  }
+  if pack == "env" {
+    ret match op {
+      "getenv" => "get",
+      "var" => "get",
+      "getcwd" => "cwd",
+      "pwd" => "cwd",
+      "platform" => "os",
+      _ => none
+    }
+  }
+  if pack == "time" {
+    ret match op {
+      "timestamp" => "unix_ms",
+      "now_ms" => "unix_ms",
+      "millis" => "unix_ms",
+      "epoch_ms" => "unix_ms",
+      "iso" => "now",
+      "utc" => "now",
+      _ => none
+    }
+  }
+  if pack == "exec" {
+    ret match op {
+      "spawn" => "run",
+      "cmd" => "run",
+      "shell" => "run",
+      _ => none
+    }
+  }
+  none
+}
+
+fn lookup_builtin_synonym(name: str) -> str? {
+  match name {
+    "reduce" => "fold",
+    "flatMap" => "flat_map",
+    "filterMap" => "filter_map",
+    "sortBy" => "sort_by",
+    "groupBy" => "group_by",
+    "parMap" => "par_map",
+    "uniq" => "unique",
+    _ => none
+  }
+}
+
+fn lookup_cross_pack_synonym(pack: str, op: str) -> { pack: str, op: str }? {
+  if pack == "json" {
+    ret match op {
+      "parse" => { pack: "data", op: "from_json" },
+      "loads" => { pack: "data", op: "from_json" },
+      "decode" => { pack: "data", op: "from_json" },
+      "from_str" => { pack: "data", op: "from_json" },
+      "stringify" => { pack: "data", op: "to_json" },
+      "dumps" => { pack: "data", op: "to_json" },
+      "encode" => { pack: "data", op: "to_json" },
+      "to_str" => { pack: "data", op: "to_json" },
+      _ => none
+    }
+  }
+  if pack == "toml" {
+    ret match op {
+      "parse" => { pack: "data", op: "from_toml" },
+      "loads" => { pack: "data", op: "from_toml" },
+      "decode" => { pack: "data", op: "from_toml" },
+      "stringify" => { pack: "data", op: "to_toml" },
+      "dumps" => { pack: "data", op: "to_toml" },
+      "encode" => { pack: "data", op: "to_toml" },
+      _ => none
+    }
+  }
+  if pack == "csv" {
+    ret match op {
+      "parse" => { pack: "data", op: "from_csv" },
+      "loads" => { pack: "data", op: "from_csv" },
+      "decode" => { pack: "data", op: "from_csv" },
+      "stringify" => { pack: "data", op: "to_csv" },
+      "dumps" => { pack: "data", op: "to_csv" },
+      "encode" => { pack: "data", op: "to_csv" },
+      _ => none
+    }
+  }
+  if ((pack == "str") || (pack == "string")) || (pack == "text") {
+    if is_known_std_op("txt", op) {
+      ret { pack: "txt", op: op }
+    }
+    let syn = lookup_std_synonym("txt", op)
+    if syn != none {
+      ret { pack: "txt", op: syn ?? "" }
+    }
+    ret none
+  }
+  if pack == "file" {
+    if is_known_std_op("fs", op) {
+      ret { pack: "fs", op: op }
+    }
+    let syn = lookup_std_synonym("fs", op)
+    if syn != none {
+      ret { pack: "fs", op: syn ?? "" }
+    }
+    ret none
+  }
+  if pack == "os" {
+    ret match op {
+      "getenv" => { pack: "env", op: "get" },
+      "get_env" => { pack: "env", op: "get" },
+      "env" => { pack: "env", op: "get" },
+      "getcwd" => { pack: "env", op: "cwd" },
+      "cwd" => { pack: "env", op: "cwd" },
+      "platform" => { pack: "env", op: "os" },
+      "os" => { pack: "env", op: "os" },
+      "remove" => { pack: "fs", op: "del" },
+      "unlink" => { pack: "fs", op: "del" },
+      "rm" => { pack: "fs", op: "del" },
+      "mkdir" => { pack: "fs", op: "mkdir" },
+      "makedirs" => { pack: "fs", op: "mkdir" },
+      "rename" => { pack: "fs", op: "move" },
+      _ => none
+    }
+  }
+  if (((pack == "sh") || (pack == "shell")) || (pack == "cmd")) || (pack == "proc") {
+    ret match op {
+      "run" => { pack: "exec", op: "run" },
+      "exec" => { pack: "exec", op: "run" },
+      _ => none
+    }
+  }
+  if (pack == "base64") || (pack == "b64") {
+    ret match op {
+      "decode" => { pack: "bytes", op: "from_base64" },
+      "from_base64" => { pack: "bytes", op: "from_base64" },
+      "encode" => { pack: "bytes", op: "to_base64" },
+      "to_base64" => { pack: "bytes", op: "to_base64" },
+      _ => none
+    }
+  }
+  if pack == "hex" {
+    ret match op {
+      "decode" => { pack: "bytes", op: "from_hex" },
+      "from_hex" => { pack: "bytes", op: "from_hex" },
+      "encode" => { pack: "bytes", op: "to_hex" },
+      "to_hex" => { pack: "bytes", op: "to_hex" },
+      _ => none
+    }
+  }
+  if (pack == "hash") || (pack == "crypto") {
+    ret match op {
+      "blake3" => { pack: "data", op: "hash" },
+      "hash" => { pack: "data", op: "hash" },
+      _ => none
+    }
+  }
+  none
+}
+
+// ---------------- Re-export Helpers (Collision-Free Delegates) ----------------
+
+fn reg_is_pure_builtin(name: str) -> bool {
+  is_pure_builtin(name)
+}
+
+fn reg_all_pure_builtins() -> list<str> {
+  all_pure_builtins()
+}
+
+fn reg_is_known_std_pack(pack: str) -> bool {
+  is_known_std_pack(pack)
+}
+
+fn reg_is_known_std_op(pack: str, op: str) -> bool {
+  is_known_std_op(pack, op)
+}
+
+fn reg_known_std_ops_for_pack(pack: str) -> list<str> {
+  known_std_ops_for_pack(pack)
+}
+
+fn reg_cap_required_for(pack: str, op: str) -> str? {
+  cap_required_for(pack, op)
+}
+
+fn reg_std_op_sig(pack: str, op: str, type_arg: any) -> any {
+  std_op_sig(pack, op, type_arg)
+}
+
+fn reg_lookup_std_synonym(pack: str, op: str) -> str? {
+  lookup_std_synonym(pack, op)
+}
+
+fn reg_lookup_cross_pack_synonym(pack: str, op: str) -> { pack: str, op: str }? {
+  lookup_cross_pack_synonym(pack, op)
+}
+
+fn reg_lookup_builtin_spec(name: str) -> any {
+  lookup_builtin_spec(name)
+}
+
+fn reg_lookup_builtin_synonym(name: str) -> str? {
+  lookup_builtin_synonym(name)
+}
+
+fn reg_builtin_ops_doc() -> list<any> {
+  let packs = ["fs", "txt", "data", "bytes", "exec", "path", "env", "time"]
+  let mut out: list<any> = []
+  for pk in packs {
+    for op in known_std_ops_for_pack(pk) {
+      let ent = std_op_entry(pk, op)
+      if ent != none {
+        let rc: str? = ent["cap"]
+        out.push({ pack: pk, op: op, cap: rc, effect: cap_effect_kind(rc), sig: str(ent.sig) })
+      }
+    }
+  }
+  out
+}

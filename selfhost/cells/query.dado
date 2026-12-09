@@ -17,6 +17,7 @@ use "./index.dado" {
   build_program_index
 }
 use "./codegen_types.dado" { count_wire_auto_par_batches }
+use "./std_registry.dado" { mk_op_spec, lookup_std_op_spec, lookup_builtin_spec }
 
 type IdeAction = enum(
   | Map
@@ -151,6 +152,12 @@ fn collect_wire_edges(block: any, cell_names: map<str, bool>, var_source: map<st
       let cr = extract_cell_call_edges(v.value, cell_names, vs, arrow)
       for ed in cr.edges { edges.push(ed) }
       if cr.callee != none { vs[v.name] = str(cr.callee) }
+    } else if tag == "LetDestr" {
+      let cr = extract_cell_call_edges(v.value, cell_names, vs, arrow)
+      for ed in cr.edges { edges.push(ed) }
+      if cr.callee != none {
+        for df in v.fields { vs[str(df.bind)] = str(cr.callee) }
+      }
     } else if tag == "Assign" {
       let segs = v["path"] ?? []
       for seg in segs {
@@ -185,7 +192,7 @@ fn collect_wire_edges(block: any, cell_names: map<str, bool>, var_source: map<st
       } else {
         for ed in extract_out_edges(v.value, vs, arrow) { edges.push(ed) }
       }
-    } else if tag == "For" || tag == "While" {
+    } else if tag == "For" || tag == "ForRange" || tag == "While" {
       let br = collect_wire_edges(v.body, cell_names, vs, "*")
       vs = br.var_source
       for ed in br.edges { edges.push(ed) }
@@ -338,10 +345,57 @@ fn ide_extract_map(idx: any) -> any {
 
 // ---------------- Go-to-Definition (`dado def`) ----------------
 
-fn ide_find_defs(idx: any, symbol: str) -> any {
+fn get_end_line(node: any) -> int {
+  let sl = get_line(node)
+  if node == none { ret sl }
+  let el = node["end_line"]
+  if el == none { ret sl }
+  let n: int = el
+  if n < sl { sl } else { n }
+}
+
+fn slice_source_lines(orig_sources: any, file: str, start_line: int, end_line: int) -> str? {
+  if orig_sources == none { ret none }
+  let src_v = orig_sources[file]
+  if src_v == none { ret none }
+  let norm = txt.replace(text: str(src_v), from: "\r\n", to: "\n")
+  let lines = txt.split(text: norm, sep: "\n")
+  if lines.len == 0 { ret "" }
+  let s = if start_line < 1 { 1 } else if start_line > lines.len { lines.len } else { start_line }
+  let e0 = if end_line < s { s } else { end_line }
+  let e = if e0 > lines.len { lines.len } else { e0 }
+  txt.join(items: lines[(s - 1)..e], sep: "\n")
+}
+
+fn mk_def_hit(kind: str, name: str, file: str, node: any, sig: str, want_body: bool, orig_sources: any) -> any {
+  let line = get_line(node)
+  let col = get_col(node)
+  if !want_body {
+    ret { kind:, name:, file:, line:, col:, sig: }
+  }
+  let end_line = get_end_line(node)
+  let body = slice_source_lines(orig_sources, file, line, end_line) ?? ""
+  { kind:, name:, file:, line:, col:, end_line:, sig:, body: }
+}
+
+fn attach_inspect_body(obj: any, file: str, start_line: int, end_line: int, want_body: bool, orig_sources: any) -> any {
+  if !want_body { ret obj }
+  let body = slice_source_lines(orig_sources, file, start_line, end_line) ?? ""
+  { ...obj, end_line:, body: }
+}
+
+fn find_type_end_line(modules: any, file: str, name: str, fallback_line: int) -> int {
+  if modules == none || modules[file] == none { ret fallback_line }
+  for t in (modules[file].types ?? []) {
+    if str(t.name) == name { ret get_end_line(t) }
+  }
+  fallback_line
+}
+
+fn ide_find_defs(idx: any, symbol: str, want_body: bool, orig_sources: any) -> any {
   let modules = idx.modules
   let mod_keys = keys(modules)
-  let mut defs: list<DefHit> = []
+  let mut defs: list<any> = []
 
   let dot_idx = txt.index_of(text: symbol, sub: ".")
   if dot_idx >= 0 {
@@ -362,7 +416,7 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
                   } else {
                     f"{t.name}.{vr.name}"
                   }
-                  defs.push({ kind: "enum_variant", name: symbol, file: f, line: get_line(t), col: get_col(t), sig: })
+                  defs.push(mk_def_hit("enum_variant", symbol, f, t, sig, want_body, orig_sources))
                 }
               }
             }
@@ -375,7 +429,7 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
             if op.name == field {
               let mut ps: list<str> = []
               for pair in op.params { ps.push(f"{pair[0]}:{display_compact_ty(pair[1])}") }
-              defs.push({ kind: "effect_op", name: symbol, file: f, line: get_line(op), col: get_col(op), sig: f"{e.name}.{op.name}({txt.join(items: ps, sep: ",")}) -> {display_compact_ty(op.ret_ty)}" })
+              defs.push(mk_def_hit("effect_op", symbol, f, op, f"{e.name}.{op.name}({txt.join(items: ps, sep: ",")}) -> {display_compact_ty(op.ret_ty)}", want_body, orig_sources))
             }
           }
         }
@@ -384,12 +438,12 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
         if c.name == unit {
           for inp in c.inputs {
             if inp.name == field {
-              defs.push({ kind: "cell_in", name: symbol, file: f, line: get_line(inp), col: get_col(inp), sig: f"{inp.name}: {display_compact_ty(inp.ty)}" })
+              defs.push(mk_def_hit("cell_in", symbol, f, inp, f"{inp.name}: {display_compact_ty(inp.ty)}", want_body, orig_sources))
             }
           }
           for o in c.outputs {
             if o.name == field {
-              defs.push({ kind: "cell_out", name: symbol, file: f, line: get_line(o), col: get_col(o), sig: f"{o.name}: {display_compact_ty(o.ty)}" })
+              defs.push(mk_def_hit("cell_out", symbol, f, o, f"{o.name}: {display_compact_ty(o.ty)}", want_body, orig_sources))
             }
           }
         }
@@ -398,12 +452,12 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
         if w.name == unit {
           for inp in w.inputs {
             if inp.name == field {
-              defs.push({ kind: "wire_in", name: symbol, file: f, line: get_line(inp), col: get_col(inp), sig: f"{inp.name}: {display_compact_ty(inp.ty)}" })
+              defs.push(mk_def_hit("wire_in", symbol, f, inp, f"{inp.name}: {display_compact_ty(inp.ty)}", want_body, orig_sources))
             }
           }
           for o in w.outputs {
             if o.name == field {
-              defs.push({ kind: "wire_out", name: symbol, file: f, line: get_line(o), col: get_col(o), sig: f"{o.name}: {display_compact_ty(o.ty)}" })
+              defs.push(mk_def_hit("wire_out", symbol, f, o, f"{o.name}: {display_compact_ty(o.ty)}", want_body, orig_sources))
             }
           }
         }
@@ -416,14 +470,14 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
     let f = str(m.file)
     for t in m.types {
       if t.name == symbol {
-        defs.push({ kind: "type", name: str(t.name), file: f, line: get_line(t), col: get_col(t), sig: f"type {t.name}{fmt_tparams(t["type_params"])} = {display_compact_ty(t.ty)}" })
+        defs.push(mk_def_hit("type", str(t.name), f, t, f"type {t.name}{fmt_tparams(t["type_params"])} = {display_compact_ty(t.ty)}", want_body, orig_sources))
       }
     }
     for e in (m["effects"] ?? []) {
       if e.name == symbol {
         let mut onames: list<str> = []
         for op in (e["ops"] ?? []) { onames.push(str(op.name)) }
-        defs.push({ kind: "effect", name: str(e.name), file: f, line: get_line(e), col: get_col(e), sig: f"effect {e.name} {{ {txt.join(items: onames, sep: ", ")} }}" })
+        defs.push(mk_def_hit("effect", str(e.name), f, e, f"effect {e.name} {{ {txt.join(items: onames, sep: ", ")} }}", want_body, orig_sources))
       }
     }
     for fun in m.fns {
@@ -435,16 +489,10 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
         let ext = fun["extern_spec"]
         if ext != none {
           let ret_s = if fun.ret_ty != none { f" -> {display_compact_ty(fun.ret_ty)}" } else { "" }
-          defs.push({
-            kind: "extern_fn",
-            name: str(fun.name),
-            file: f,
-            line: get_line(fun),
-            col: get_col(fun),
-            sig: "@extern(abi: \"" + str(ext.abi) + "\", symbol: \"" + str(ext.symbol) + "\", cap: \"" + str(ext.cap) + "\") fn " + str(fun.name) + "(" + txt.join(items: ps, sep: ",") + ")" + ret_s
-          })
+          let esig = "@extern(abi: \"" + str(ext.abi) + "\", symbol: \"" + str(ext.symbol) + "\", cap: \"" + str(ext.cap) + "\") fn " + str(fun.name) + "(" + txt.join(items: ps, sep: ",") + ")" + ret_s
+          defs.push(mk_def_hit("extern_fn", str(fun.name), f, fun, esig, want_body, orig_sources))
         } else {
-          defs.push({ kind: "fn", name: str(fun.name), file: f, line: get_line(fun), col: get_col(fun), sig: f"fn {fun.name}{fmt_tparams(fun["type_params"])}({txt.join(items: ps, sep: ",")})" })
+          defs.push(mk_def_hit("fn", str(fun.name), f, fun, f"fn {fun.name}{fmt_tparams(fun["type_params"])}({txt.join(items: ps, sep: ",")})", want_body, orig_sources))
         }
       }
     }
@@ -456,12 +504,12 @@ fn ide_find_defs(idx: any, symbol: str) -> any {
         for o in c.outputs { outs.push(str(o.name)) }
         let in_s = txt.join(items: ins, sep: ",")
         let out_s = txt.join(items: outs, sep: ",")
-        defs.push({ kind: "cell", name: str(c.name), file: f, line: get_line(c), col: get_col(c), sig: f"cell {c.name} in({{{in_s}}}) out({{{out_s}}})" })
+        defs.push(mk_def_hit("cell", str(c.name), f, c, f"cell {c.name} in({{{in_s}}}) out({{{out_s}}})", want_body, orig_sources))
       }
     }
     for w in m.wires {
       if w.name == symbol {
-        defs.push({ kind: "wire", name: str(w.name), file: f, line: get_line(w), col: get_col(w), sig: f"wire {w.name}" })
+        defs.push(mk_def_hit("wire", str(w.name), f, w, f"wire {w.name}", want_body, orig_sources))
       }
     }
   }
@@ -548,6 +596,11 @@ fn collect_block_refs(b: any, sym: str, flags: RefSearchFlags, outer_shadowed: m
       }
       for h in collect_expr_refs(v.value, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
       shadowed[str(v.name)] = true
+    } else if tag == "LetDestr" {
+      for h in collect_expr_refs(v.value, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+      for df in v.fields {
+        shadowed[str(df.bind)] = true
+      }
     } else if tag == "Assign" {
       let nm = str(v.name)
       if flags.callables && nm == sym && !(shadowed[nm] ?? false) {
@@ -574,6 +627,13 @@ fn collect_block_refs(b: any, sym: str, flags: RefSearchFlags, outer_shadowed: m
     } else if tag == "For" {
       for h in collect_expr_refs(v.iter, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
       let mut inner = shadowed
+      if v["index_var"] != none { inner[str(v["index_var"])] = true }
+      inner[str(v.var)] = true
+      for h in collect_block_refs(v.body, sym, flags, inner, bound_tparams, file, ctx) { res.push(h) }
+    } else if tag == "ForRange" {
+      for h in collect_expr_refs(v.start, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+      for h in collect_expr_refs(v.end, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
+      let mut inner = shadowed
       inner[str(v.var)] = true
       for h in collect_block_refs(v.body, sym, flags, inner, bound_tparams, file, ctx) { res.push(h) }
     } else if tag == "While" {
@@ -587,6 +647,35 @@ fn collect_block_refs(b: any, sym: str, flags: RefSearchFlags, outer_shadowed: m
     for h in collect_expr_refs(b.tail, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
   }
   res
+}
+
+fn collect_pat_refs(p: any, sym: str, flags: RefSearchFlags, inner0: map<str, bool>, bound_tparams: map<str, bool>, file: str, line: int, ctx: str) -> any {
+  let mut inner = inner0
+  let mut hits: list<RefHit> = []
+  if p == "None" || p == "Wild" { ret { inner:, hits: } }
+  let pks = keys(p)
+  if pks.len == 0 { ret { inner:, hits: } }
+  let ptag = pks[0]
+  let pv = p[ptag]
+  if ptag == "Or" {
+    for sub in pv {
+      let sr = collect_pat_refs(sub, sym, flags, inner, bound_tparams, file, line, ctx)
+      inner = sr.inner
+      for h in sr.hits { hits.push(h) }
+    }
+    ret { inner:, hits: }
+  }
+  if ptag == "Ok" || ptag == "Err" || ptag == "Some" || ptag == "Bind" {
+    if str(pv) != "_" { inner[str(pv)] = true }
+  } else if ptag == "Variant" {
+    if flags.types && str(pv.enum_name) == sym && !(bound_tparams[str(pv.enum_name)] ?? false) {
+      hits.push({ file:, line:, context: ctx, kind: "match_pat" })
+    }
+    if pv.bind != none && str(pv.bind) != "_" {
+      inner[str(pv.bind)] = true
+    }
+  }
+  { inner:, hits: }
 }
 
 fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str, bool>, bound_tparams: map<str, bool>, file: str, ctx: str) -> list<RefHit> {
@@ -737,24 +826,11 @@ fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str,
   if tag == "Match" {
     for h in collect_expr_refs(v.subject, sym, flags, shadowed, bound_tparams, file, ctx) { res.push(h) }
     for a in v.arms {
-      let mut inner = shadowed
-      let p = a.pat
-      if p != "None" && p != "Wild" {
-        let pks = keys(p)
-        if pks.len > 0 {
-          let ptag = pks[0]
-          let pv = p[ptag]
-          if ptag == "Ok" || ptag == "Err" || ptag == "Some" {
-            inner[str(pv)] = true
-          } else if ptag == "Variant" {
-            if flags.types && str(pv.enum_name) == sym && !(bound_tparams[str(pv.enum_name)] ?? false) {
-              res.push({ file:, line: get_line(a), context: ctx, kind: "match_pat" })
-            }
-            if pv.bind != none && str(pv.bind) != "_" {
-              inner[str(pv.bind)] = true
-            }
-          }
-        }
+      let pr = collect_pat_refs(a.pat, sym, flags, shadowed, bound_tparams, file, get_line(a), ctx)
+      let inner = pr.inner
+      for h in pr.hits { res.push(h) }
+      if a["guard"] != none {
+        for h in collect_expr_refs(a["guard"], sym, flags, inner, bound_tparams, file, ctx) { res.push(h) }
       }
       for h in collect_expr_refs(a.body, sym, flags, inner, bound_tparams, file, ctx) { res.push(h) }
     }
@@ -939,116 +1015,7 @@ fn ide_find_refs(idx: any, symbol: str) -> any {
 
 // ---------------- Hover / Contract Introspection (`dado inspect`) ----------------
 
-fn mk_op_spec(
-  name: str,
-  req_cap: str?,
-  effect: str,
-  params: list<str>,
-  optional_params: list<str>,
-  pipe_param: str?,
-  fallible: bool,
-  sig: str
-) -> any {
-  {
-    ok: true,
-    kind: "cap_op",
-    name:,
-    "cap": req_cap,
-    effect:,
-    params:,
-    optional_params:,
-    pipe_param:,
-    fallible:,
-    sig:
-  }
-}
-
-fn lookup_std_op_spec(pack: str, op: str) -> any {
-  let full = f"{pack}.{op}"
-  if pack == "fs" {
-    if op == "find" { ret mk_op_spec(full, "fs.read", "read", ["dir", "glob"], ["exclude_dirs"], "dir", true, "fs.find(dir: path, glob: str, exclude_dirs?: list<str>) -> list<path>!") }
-    if op == "read" { ret mk_op_spec(full, "fs.read", "read", ["path"], [], "path", true, "fs.read(path: path) -> str!") }
-    if op == "exists" { ret mk_op_spec(full, "fs.read", "read", ["path"], [], "path", false, "fs.exists(path: path) -> bool") }
-    if op == "stat" { ret mk_op_spec(full, "fs.read", "read", ["path"], [], "path", true, "fs.stat(path: path) -> {size: int, is_dir: bool, exists: bool}!") }
-    if op == "write" { ret mk_op_spec(full, "fs.write", "write", ["path", "text"], [], none, true, "fs.write(path: path, text: str) -> {path: path, bytes: int}!") }
-    if op == "append" { ret mk_op_spec(full, "fs.write", "write", ["path", "text"], [], none, true, "fs.append(path: path, text: str) -> {path: path, bytes: int}!") }
-    if op == "mkdir" { ret mk_op_spec(full, "fs.write", "write", ["path"], [], "path", true, "fs.mkdir(path: path) -> bool!") }
-    if op == "move" { ret mk_op_spec(full, "fs.write", "write", ["from", "to"], [], none, true, "fs.move(from: path, to: path) -> bool!") }
-    if op == "del" { ret mk_op_spec(full, "fs.del", "destructive", ["path"], [], "path", true, "fs.del(path: path) -> bool!") }
-    if op == "read_bytes" { ret mk_op_spec(full, "fs.read", "read", ["path"], [], "path", true, "fs.read_bytes(path: path) -> bytes!") }
-    if op == "write_bytes" { ret mk_op_spec(full, "fs.write", "write", ["path", "data"], [], none, true, "fs.write_bytes(path: path, data: bytes) -> {path: path, bytes: int}!") }
-  }
-  if pack == "txt" {
-    if op == "contains" { ret mk_op_spec(full, none, "pure", ["text", "sub"], [], "text", false, "txt.contains(text: str, sub: str) -> bool") }
-    if op == "count" { ret mk_op_spec(full, none, "pure", ["text", "sub"], [], "text", false, "txt.count(text: str, sub: str) -> int") }
-    if op == "replace" { ret mk_op_spec(full, none, "pure", ["text", "from", "to"], [], "text", false, "txt.replace(text: str, from: str, to: str) -> str") }
-    if op == "split" { ret mk_op_spec(full, none, "pure", ["text", "sep"], [], "text", false, "txt.split(text: str, sep: str) -> list<str>") }
-    if op == "join" { ret mk_op_spec(full, none, "pure", ["items", "sep"], [], "items", false, "txt.join(items: list<str>, sep: str) -> str") }
-    if op == "trim" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.trim(text: str) -> str") }
-    if op == "lower" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.lower(text: str) -> str") }
-    if op == "upper" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.upper(text: str) -> str") }
-    if op == "lines" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.lines(text: str) -> list<str>") }
-    if op == "words" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.words(text: str) -> list<str>") }
-    if op == "starts_with" { ret mk_op_spec(full, none, "pure", ["text", "prefix"], [], "text", false, "txt.starts_with(text: str, prefix: str) -> bool") }
-    if op == "ends_with" { ret mk_op_spec(full, none, "pure", ["text", "suffix"], [], "text", false, "txt.ends_with(text: str, suffix: str) -> bool") }
-    if op == "regex_find" { ret mk_op_spec(full, none, "pure", ["text", "pattern"], [], "text", true, "txt.regex_find(text: str, pattern: str) -> list<str>!") }
-    if op == "regex_replace" { ret mk_op_spec(full, none, "pure", ["text", "pattern", "to"], [], "text", true, "txt.regex_replace(text: str, pattern: str, to: str) -> str!") }
-    if op == "chars" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "txt.chars(text: str) -> list<str>") }
-    if op == "slice" { ret mk_op_spec(full, none, "pure", ["text", "start"], ["end"], "text", false, "txt.slice(text: str, start: int, end?: int) -> str") }
-    if op == "index_of" { ret mk_op_spec(full, none, "pure", ["text", "sub"], [], "text", false, "txt.index_of(text: str, sub: str) -> int") }
-    if op == "char_code" { ret mk_op_spec(full, none, "pure", ["ch"], [], "ch", false, "txt.char_code(ch: str) -> int") }
-    if op == "from_char_code" { ret mk_op_spec(full, none, "pure", ["code"], [], "code", true, "txt.from_char_code(code: int) -> str!") }
-  }
-  if pack == "data" {
-    if op == "from_json" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", true, "data.from_json<T>(text: str) -> T!") }
-    if op == "to_json" { ret mk_op_spec(full, none, "pure", ["value"], ["pretty"], "value", true, "data.to_json(value: any, pretty?: bool) -> str!") }
-    if op == "from_toml" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", true, "data.from_toml(text: str) -> any!") }
-    if op == "to_toml" { ret mk_op_spec(full, none, "pure", ["value"], [], "value", true, "data.to_toml(value: any) -> str!") }
-    if op == "from_csv" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", true, "data.from_csv(text: str) -> list<record>!") }
-    if op == "to_csv" { ret mk_op_spec(full, none, "pure", ["rows"], [], "rows", true, "data.to_csv(rows: list<record>) -> str!") }
-    if op == "hash" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "data.hash(text: str) -> str") }
-  }
-  if pack == "bytes" {
-    if op == "empty" { ret mk_op_spec(full, none, "pure", [], [], none, false, "bytes.empty() -> bytes") }
-    if op == "alloc" { ret mk_op_spec(full, none, "pure", ["len"], [], "len", true, "bytes.alloc(len: int) -> bytes!") }
-    if op == "from_str" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", false, "bytes.from_str(text: str) -> bytes") }
-    if op == "to_str" { ret mk_op_spec(full, none, "pure", ["data"], [], "data", true, "bytes.to_str(data: bytes) -> str!") }
-    if op == "from_list" { ret mk_op_spec(full, none, "pure", ["items"], [], "items", true, "bytes.from_list(items: list<int>) -> bytes!") }
-    if op == "to_list" { ret mk_op_spec(full, none, "pure", ["data"], [], "data", false, "bytes.to_list(data: bytes) -> list<int>") }
-    if op == "from_hex" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", true, "bytes.from_hex(text: str) -> bytes!") }
-    if op == "to_hex" { ret mk_op_spec(full, none, "pure", ["data"], [], "data", false, "bytes.to_hex(data: bytes) -> str") }
-    if op == "from_base64" { ret mk_op_spec(full, none, "pure", ["text"], [], "text", true, "bytes.from_base64(text: str) -> bytes!") }
-    if op == "to_base64" { ret mk_op_spec(full, none, "pure", ["data"], [], "data", false, "bytes.to_base64(data: bytes) -> str") }
-    if op == "slice" { ret mk_op_spec(full, none, "pure", ["data", "start"], ["end"], "data", false, "bytes.slice(data: bytes, start: int, end?: int) -> bytes") }
-    if op == "concat" { ret mk_op_spec(full, none, "pure", ["items"], [], "items", false, "bytes.concat(items: list<bytes>) -> bytes") }
-    if op == "index_of" { ret mk_op_spec(full, none, "pure", ["data", "sub"], [], "data", false, "bytes.index_of(data: bytes, sub: bytes) -> int") }
-    if op == "hash" { ret mk_op_spec(full, none, "pure", ["data"], [], "data", false, "bytes.hash(data: bytes) -> str") }
-    if op == "read_int" { ret mk_op_spec(full, none, "pure", ["data", "offset", "width"], ["signed", "endian"], "data", true, "bytes.read_int(data: bytes, offset: int, width: int, signed?: bool, endian?: str) -> int!") }
-    if op == "from_int" { ret mk_op_spec(full, none, "pure", ["value", "width"], ["endian"], "value", true, "bytes.from_int(value: int, width: int, endian?: str) -> bytes!") }
-  }
-  if pack == "exec" && op == "run" {
-    ret mk_op_spec(full, "exec", "exec", ["bin", "args"], ["cwd", "timeout_ms", "env"], none, true, "exec.run(bin: str, args: list<str>, cwd?: path, timeout_ms?: int, env?: map<str,str>) -> {code: int, stdout: str, stderr: str}!")
-  }
-  if pack == "path" {
-    if op == "join" { ret mk_op_spec(full, none, "pure", ["base", "child"], [], "base", false, "path.join(base: path, child: str) -> path") }
-    if op == "dir" { ret mk_op_spec(full, none, "pure", ["path"], [], "path", false, "path.dir(path: path) -> path") }
-    if op == "name" { ret mk_op_spec(full, none, "pure", ["path"], [], "path", false, "path.name(path: path) -> str") }
-    if op == "stem" { ret mk_op_spec(full, none, "pure", ["path"], [], "path", false, "path.stem(path: path) -> str") }
-    if op == "ext" { ret mk_op_spec(full, none, "pure", ["path"], [], "path", false, "path.ext(path: path) -> str") }
-  }
-  if pack == "env" {
-    if op == "get" { ret mk_op_spec(full, "env.read", "read", ["name"], [], "name", false, "env.get(name: str) -> str?") }
-    if op == "cwd" { ret mk_op_spec(full, "env.read", "read", [], [], none, false, "env.cwd() -> path") }
-    if op == "os" { ret mk_op_spec(full, "env.read", "read", [], [], none, false, "env.os() -> str") }
-  }
-  if pack == "time" {
-    if op == "now" { ret mk_op_spec(full, "time", "read", [], [], none, false, "time.now() -> str") }
-    if op == "unix_ms" { ret mk_op_spec(full, "time", "read", [], [], none, false, "time.unix_ms() -> int") }
-  }
-  none
-}
-
-fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modules: any, module_deps: any) -> any {
+fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modules: any, module_deps: any, want_body: bool, orig_sources: any) -> any {
   // 1. Capability pack op (built-in or sidecar extra_packs)
   let dot_idx = txt.index_of(text: symbol, sub: ".")
   if dot_idx >= 0 {
@@ -1062,6 +1029,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
         let eff = info["effect"] ?? (if info["pure"] ?? false { "pure" } else { "exec" })
         let sig = info["sig"] ?? f"{pack}.{op}"
         ret mk_op_spec(
+          "cap_op",
           symbol,
           info["cap"],
           str(eff),
@@ -1081,7 +1049,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
           let mut ps: list<str> = []
           for pair in eop.params { ps.push(f"{pair[0]}:{display_compact_ty(pair[1])}") }
           let ret_s = display_compact_ty(eop.ret_ty)
-          ret {
+          let base = {
             ok: true,
             kind: "effect_op",
             name: symbol,
@@ -1092,6 +1060,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
             "ret": ret_s,
             sig: f"{e.name}.{eop.name}({txt.join(items: ps, sep: ", ")}) -> {ret_s}"
           }
+          ret attach_inspect_body(base, str(item.file), get_line(eop), get_end_line(eop), want_body, orig_sources)
         }
       }
     }
@@ -1111,7 +1080,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
     }
     let mut caps_list: list<str> = []
     for pair in c.caps { caps_list.push(str(pair[0])) }
-    ret {
+    let base = {
       ok: true,
       kind: "cell",
       name: str(c.name),
@@ -1121,6 +1090,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
       "in": inputs,
       "out": outputs
     }
+    ret attach_inspect_body(base, str(item.file), get_line(c), get_end_line(c), want_body, orig_sources)
   }
 
   // 3. Wire contract
@@ -1136,7 +1106,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
       outputs.push({ name: str(f.name), "type": display_compact_ty(f.ty) })
     }
     let auto_par_batches = count_wire_auto_par_batches(w, str(item.file), entry, modules, module_deps)
-    ret {
+    let base = {
       ok: true,
       kind: "wire",
       name: str(w.name),
@@ -1146,20 +1116,25 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
       "in": inputs,
       "out": outputs
     }
+    ret attach_inspect_body(base, str(item.file), get_line(w), get_end_line(w), want_body, orig_sources)
   }
 
   // 4. Type definition
   if idx.flat_types[symbol] != none {
     let t = idx.flat_types[symbol]
-    ret {
+    let tf = str(t.file)
+    let tl = get_line(t)
+    let base = {
       ok: true,
       kind: "type",
       name: str(t.name),
       type_params: t["type_params"] ?? [],
-      file: str(t.file),
-      line: get_line(t),
+      file: tf,
+      line: tl,
       def: display_compact_ty(t.ty)
     }
+    let tel = find_type_end_line(modules, tf, str(t.name), tl)
+    ret attach_inspect_body(base, tf, tl, tel, want_body, orig_sources)
   }
 
   // 4b. Effect definition
@@ -1172,7 +1147,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
       for pair in eop.params { ps.push(f"{pair[0]}:{display_compact_ty(pair[1])}") }
       ops_out.push({ name: str(eop.name), params: ps, "ret": display_compact_ty(eop.ret_ty) })
     }
-    ret {
+    let base = {
       ok: true,
       kind: "effect",
       name: str(e.name),
@@ -1180,6 +1155,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
       line: get_line(e),
       ops: ops_out
     }
+    ret attach_inspect_body(base, str(item.file), get_line(e), get_end_line(e), want_body, orig_sources)
   }
 
   // 5. Pure fn or @extern fn definition
@@ -1193,7 +1169,7 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
     let ret_s = if f.ret_ty != none { display_compact_ty(f.ret_ty) } else { none }
     let ext = f["extern_spec"]
     if ext != none {
-      ret {
+      let base = {
         ok: true,
         kind: "extern_fn",
         name: str(f.name),
@@ -1203,8 +1179,9 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
         "ret": ret_s,
         "extern": { abi: str(ext.abi), symbol: str(ext.symbol), "cap": str(ext.cap) }
       }
+      ret attach_inspect_body(base, str(item.file), get_line(f), get_end_line(f), want_body, orig_sources)
     }
-    ret {
+    let base = {
       ok: true,
       kind: "fn",
       name: str(f.name),
@@ -1215,6 +1192,13 @@ fn ide_inspect_symbol(idx: any, symbol: str, extra_packs: any, entry: str, modul
       params: ps,
       "ret": ret_s
     }
+    ret attach_inspect_body(base, str(item.file), get_line(f), get_end_line(f), want_body, orig_sources)
+  }
+
+  // 6. Pure built-in operation (24 ops, zero cap)
+  let builtin_hit = lookup_builtin_spec(symbol)
+  if builtin_hit != none {
+    ret builtin_hit
   }
 
   {
@@ -1232,7 +1216,9 @@ cell query_code {
     entry: str,
     modules: any,
     module_deps: any?,
-    extra_packs: any?
+    extra_packs: any?,
+    want_body: bool = false,
+    orig_sources: any? = none
   }
   out { result: any }
   run {
@@ -1240,9 +1226,9 @@ cell query_code {
     let act = parse_ide_action(action, symbol)
     let res: any = match act {
       IdeAction.Map => ide_extract_map(idx),
-      IdeAction.Def(sym) => ide_find_defs(idx, sym),
+      IdeAction.Def(sym) => ide_find_defs(idx, sym, want_body, orig_sources),
       IdeAction.Refs(sym) => ide_find_refs(idx, sym),
-      IdeAction.Inspect(sym) => ide_inspect_symbol(idx, sym, extra_packs, entry, modules, module_deps),
+      IdeAction.Inspect(sym) => ide_inspect_symbol(idx, sym, extra_packs, entry, modules, module_deps, want_body, orig_sources),
       IdeAction.Unknown(bad) => {
         ok: false,
         code: "IDE_ACTION",

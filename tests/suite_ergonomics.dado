@@ -1,0 +1,485 @@
+// Zero-cap pure Dado test fixtures for Suite 11 (`ergonomics_v019`)
+// Covers v0.19 Ergonomics + all audit regressions (P0-1..P0-4, P1-1..P1-6, P2-1..P2-5).
+
+fn src_erg_comment_fix() -> str {
+  txt.join(items: [
+    "// Header comment about helper",
+    "fn normalize(s: str) -> str {",
+    "  // Trim whitespace first",
+    "  let t = s.trim() // inline trim note",
+    "  if t === \"\" {",
+    "    \"empty\" // fallback comment",
+    "  } else {",
+    "    t",
+    "  }",
+    "}",
+    "",
+    "// Main entry cell",
+    "cell comment_demo {",
+    "  in  { raw: str = \"  ok  \" }",
+    "  out { val: str }",
+    "  run {",
+    "    // Compute normalized value",
+    "    let out_v = normalize(raw) // call site",
+    "    { val: out_v }",
+    "  }",
+    "}",
+    "// Trailing EOF comment",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_autofix_all() -> str {
+  txt.join(items: [
+    "fn mk_adder(a: int, b: int) -> any {",
+    "  (c, d) => a + b + c + d",
+    "}",
+    "",
+    "fn check_families(s: str, b: bytes) -> any {",
+    "  let mut acc = 0",
+    "  let x = 10",
+    "  if x === 1 {",
+    "    acc = 1",
+    "  } elseif x === 10 {",
+    "    acc = 2",
+    "  } else {",
+    "    acc = 3",
+    "  }",
+    "  let trimmed = s.trim()",
+    "  let parts = str.split(trimmed, \",\")",
+    "  let upper = parts.map(p -> p.upper())",
+    "  let parsed = json.parse(\"{\\\"k\\\":7}\") !? {}",
+    "  let decoded = bytes.decode(b) !? \"\"",
+    "  let mut_fix = 0",
+    "  mut_fix += 5",
+    "  let joined = txt.join(upper, \"-\")",
+    "  // P1-1: chained record closure MUST NOT be hijacked, and chained calls MUST NOT collide",
+    "  let r_inner = { trim: () => \"  nested  \" }",
+    "  let r_outer = { trim: () => r_inner }",
+    "  let r_chain = r_outer.trim().trim()",
+    "  let fn_chain = mk_adder(1, 2)(3, 4)",
+    "  {",
+    "    acc: acc,",
+    "    joined: joined,",
+    "    k: parsed[\"k\"] ?? 0,",
+    "    decoded: decoded,",
+    "    mut_fix: mut_fix,",
+    "    r_chain: r_chain,",
+    "    fn_chain: fn_chain",
+    "  }",
+    "}",
+    "",
+    "cell autofix_demo {",
+    "  in  { s: str = \" a,b \" }",
+    "  out { acc: int, joined: str, k: int, decoded: str, mut_fix: int, r_chain: str, fn_chain: int }",
+    "  run {",
+    "    check_families(s, bytes.from_str(\"hi\"))",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_neg_arg001() -> str {
+  txt.join(items: [
+    "cell bad_arg {",
+    "  in  {}",
+    "  out { s: str }",
+    "  run { { s: txt.replace(\"abc\", \"a\", \"z\") } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_neg_mut001() -> str {
+  txt.join(items: [
+    "cell bad_mut {",
+    "  in  {}",
+    "  out { n: int }",
+    "  run {",
+    "    let x = 1",
+    "    x += 2",
+    "    { n: x }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_neg_cap001() -> str {
+  txt.join(items: [
+    "cell bad_cap {",
+    "  in  {}",
+    "  out { ok: bool }",
+    "  run { { ok: fs.exists(path: \"nonexistent\") } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_neg_nam001() -> str {
+  txt.join(items: [
+    "cell bad_nam {",
+    "  in  { count: int = 1 }",
+    "  out { n: int }",
+    "  run { { n: cont } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_neg_letdestr_mut001() -> str {
+  txt.join(items: [
+    "cell bad_destr_mut {",
+    "  in  {}",
+    "  out { n: int }",
+    "  run {",
+    "    let { a } = { a: 1 }",
+    "    a = 2",
+    "    { n: a }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_syntax_parity() -> str {
+  txt.join(items: [
+    "type Tag = enum(A | B | C(int))",
+    "effect Gate { allow(n: int) -> bool }",
+    "",
+    "fn classify(t: Tag) -> int {",
+    "  match t {",
+    "    Tag.A | Tag.B => 10,",
+    "    Tag.C(v) if v > 5 => v * 2,",
+    "    Tag.C(v) => v",
+    "  }",
+    "}",
+    "",
+    "fn bind_guard(x: int) -> int with Gate {",
+    "  match x {",
+    "    v if Gate.allow(v) => v + 100,",
+    "    other => other",
+    "  }",
+    "}",
+    "",
+    "cell syntax_parity {",
+    "  in  {}",
+    "  out {",
+    "    comp: int,",
+    "    idx_calls: int,",
+    "    arr1: int,",
+    "    range_sum: int,",
+    "    empty_cnt: int,",
+    "    max_cnt: int,",
+    "    list_idx_sum: int,",
+    "    bytes_idx_sum: int,",
+    "    destr_sum: int,",
+    "    or_match: int,",
+    "    eff_guard: int",
+    "  }",
+    "  run {",
+    "    // Compound assign + single-eval index",
+    "    let mut acc = 10",
+    "    acc += 5",
+    "    acc -= 3",
+    "    acc *= 4",
+    "    acc /= 6",
+    "    let mut calls = 0",
+    "    let mut arr = [10, 20, 30]",
+    "    arr[{ calls += 1; 1 }] += 7",
+    "",
+    "    // for i in a..b (continue, empty, INT64_MAX edge)",
+    "    let mut rsum = 0",
+    "    for i in 0..6 {",
+    "      if i == 2 { continue }",
+    "      rsum += i",
+    "    }",
+    "    let mut ecnt = 0",
+    "    for i in 5..2 { ecnt += 1 }",
+    "    let mx = 9223372036854775807",
+    "    let mut mcnt = 0",
+    "    for i in (mx - 2)..mx { mcnt += 1 }",
+    "",
+    "    // for i, x in xs (list & bytes)",
+    "    let mut lsum = 0",
+    "    for i, x in [10, 20, 30] {",
+    "      lsum += i * 100 + x",
+    "    }",
+    "    let mut bsum = 0",
+    "    let bs = bytes.from_str(\"ABC\")",
+    "    for i, b in bs {",
+    "      bsum += i * 10 + b",
+    "    }",
+    "",
+    "    // let { a, b: y } = rec",
+    "    let rec = { a: 7, b: 13, c: 99 }",
+    "    let { a, b: y } = rec",
+    "    let dsum = a + y",
+    "",
+    "    // match Or-patterns + Bind + effectful guard",
+    "    let om = classify(Tag.A) + classify(Tag.B) + classify(Tag.C(8)) + classify(Tag.C(3))",
+    "    let eg = handle {",
+    "      bind_guard(9) + bind_guard(2)",
+    "    } with {",
+    "      Gate.allow(n, resume) => resume(n > 5)",
+    "    }",
+    "    {",
+    "      comp: acc,",
+    "      idx_calls: calls,",
+    "      arr1: arr[1],",
+    "      range_sum: rsum,",
+    "      empty_cnt: ecnt,",
+    "      max_cnt: mcnt,",
+    "      list_idx_sum: lsum,",
+    "      bytes_idx_sum: bsum,",
+    "      destr_sum: dsum,",
+    "      or_match: om,",
+    "      eff_guard: eg",
+    "    }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_neg_mat002_guard() -> str {
+  txt.join(items: [
+    "type Color = enum(Red | Blue)",
+    "fn bad_match(c: Color) -> int {",
+    "  match c {",
+    "    Color.Red => 1,",
+    "    Color.Blue if true => 2",
+    "  }",
+    "}",
+    "cell m {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run { { v: bad_match(Color.Red) } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_narrow_positive() -> str {
+  txt.join(items: [
+    "fn narrow_early(x: int?) -> int {",
+    "  if x == none { ret 0 }",
+    "  x + 3",
+    "}",
+    "",
+    "fn narrow_and(x: int?) -> bool {",
+    "  (x != none) && (x > 5)",
+    "}",
+    "",
+    "fn narrow_while(x0: int?) -> int {",
+    "  let mut x = x0",
+    "  let mut total = 0",
+    "  while x != none {",
+    "    total += x + 1",
+    "    x = none",
+    "  }",
+    "  total",
+    "}",
+    "",
+    "cell narrow_ok {",
+    "  in  {}",
+    "  out { a: int, b: bool, c: int }",
+    "  run {",
+    "    { a: narrow_early(10) + narrow_early(none), b: narrow_and(9), c: narrow_while(4) }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_narrow_neg_p0_2a() -> str {
+  txt.join(items: [
+    "fn bad(x0: int?) -> int {",
+    "  let mut x = x0",
+    "  if x == none { ret 0 } else { x = none }",
+    "  x + 1",
+    "}",
+    "cell c { in {} out { v: int } run { { v: bad(1) } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_narrow_neg_p0_2b() -> str {
+  txt.join(items: [
+    "fn bad(x0: int?) -> int {",
+    "  let mut x = x0",
+    "  if x != none { x = none } else { ret 0 }",
+    "  x + 1",
+    "}",
+    "cell c { in {} out { v: int } run { { v: bad(1) } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_narrow_neg_p0_3_let() -> str {
+  txt.join(items: [
+    "fn bad(x0: int?, c: bool) -> int {",
+    "  let mut x = x0",
+    "  if x != none {",
+    "    let _ = if c { x = none }",
+    "    ret x + 1",
+    "  }",
+    "  0",
+    "}",
+    "cell c { in {} out { v: int } run { { v: bad(1, true) } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_narrow_neg_p0_3_while() -> str {
+  txt.join(items: [
+    "fn bad(x0: int?) -> int {",
+    "  let mut x = x0",
+    "  let mut acc = 0",
+    "  while (x != none) && { x = none; true } {",
+    "    acc += x + 1",
+    "    break",
+    "  }",
+    "  acc",
+    "}",
+    "cell c { in {} out { v: int } run { { v: bad(1) } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_narrow_neg_p0_3_and() -> str {
+  txt.join(items: [
+    "fn bad(x0: int?) -> int {",
+    "  let mut x = x0",
+    "  if (x != none) && { x = none; true } {",
+    "    ret x + 1",
+    "  }",
+    "  0",
+    "}",
+    "cell c { in {} out { v: int } run { { v: bad(1) } } }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_ide_helper() -> str {
+  txt.join(items: [
+    "effect Ping { ping() -> int }",
+    "fn used_h(x: int) -> int { x + 1 }",
+    "fn unused_h(x: int) -> int { x + 2 }",
+    "fn resume(x: int) -> int { x }",
+    "fn idx_shadow(x: int) -> int { x }",
+    "fn bind_shadow(x: int) -> int { x }",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_ide_main() -> str {
+  txt.join(items: [
+    "use \"./helper.dado\" { Ping, used_h, unused_h, resume, idx_shadow, bind_shadow }",
+    "",
+    "fn movable_fn(x: int?) -> int {",
+    "  let unused_local = 99",
+    "  let v1 = match x {",
+    "    some(v) => v,",
+    "    none => 0",
+    "  }",
+    "  let v2 = match v1 {",
+    "    bind_shadow if bind_shadow > 0 => bind_shadow,",
+    "    _ => 0",
+    "  }",
+    "  let mut v3 = 0",
+    "  for idx_shadow, item in [1, 2] {",
+    "    v3 += idx_shadow + item",
+    "  }",
+    "  let v4 = handle {",
+    "    Ping.ping()",
+    "  } with {",
+    "    Ping.ping(resume) => resume(5)",
+    "  }",
+    "  used_h(v2 + v3 + v4)",
+    "}",
+    "",
+    "cell ide_entry {",
+    "  in  {}",
+    "  out { v: int }",
+    "  run { { v: movable_fn(10) } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_move_target_comments() -> str {
+  txt.join(items: [
+    "// Target top comment MUST stay above existing_fn",
+    "fn existing_fn(n: int) -> int {",
+    "  // Inside existing_fn comment MUST NOT be stolen",
+    "  let a = n + 1 // inline comment in target",
+    "  let b = a * 2",
+    "  // Second comment in target body",
+    "  b + 3",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_test_discover_file() -> str {
+  txt.join(items: [
+    "fn test_ok_with_err_field() -> { ok: bool, err: str } {",
+    "  { ok: true, err: \"\" }",
+    "}",
+    "",
+    "fn test_returns_err() -> int! {",
+    "  err(\"E\", \"expected failure\")",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_js_tiny() -> str {
+  txt.join(items: [
+    "cell tiny {",
+    "  in  {}",
+    "  out { n: int }",
+    "  run { { n: 42 } }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_erg_js_rec_adt() -> str {
+  txt.join(items: [
+    "type Expr = enum(",
+    "  Lit(int) |",
+    "  Neg(Expr) |",
+    "  Add({ a: Expr, b: Expr }) |",
+    "  Sub({ a: Expr, b: Expr }) |",
+    "  Mul({ a: Expr, b: Expr }) |",
+    "  Div({ a: Expr, b: Expr })",
+    ")",
+    "",
+    "fn eval_expr(e: Expr) -> int {",
+    "  match e {",
+    "    Expr.Lit(v) => v,",
+    "    Expr.Neg(x) => -eval_expr(x),",
+    "    Expr.Add(p) => eval_expr(p.a) + eval_expr(p.b),",
+    "    Expr.Sub(p) => eval_expr(p.a) - eval_expr(p.b),",
+    "    Expr.Mul(p) => eval_expr(p.a) * eval_expr(p.b),",
+    "    Expr.Div(p) => eval_expr(p.a) / eval_expr(p.b)",
+    "  }",
+    "}",
+    "",
+    "cell rec_adt {",
+    "  in  { base: int = 10 }",
+    "  out { res: int }",
+    "  run {",
+    "    let e = Expr.Add({",
+    "      a: Expr.Mul({ a: Expr.Lit(base), b: Expr.Lit(3) }),",
+    "      b: Expr.Sub({ a: Expr.Div({ a: Expr.Lit(24), b: Expr.Lit(2) }), b: Expr.Neg(Expr.Lit(5)) })",
+    "    })",
+    "    { res: eval_expr(e) }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}

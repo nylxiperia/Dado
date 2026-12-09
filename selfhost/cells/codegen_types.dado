@@ -899,6 +899,9 @@ fn collect_call_targs_expr(e: any, cur_mod: str, scopes: map<str, any>, bound_tp
   if tag == "Match" {
     out = collect_call_targs_expr(v.subject, cur_mod, scopes, bound_tparams, out)
     for a in v.arms {
+      if a["guard"] != none {
+        out = collect_call_targs_expr(a["guard"], cur_mod, scopes, bound_tparams, out)
+      }
       out = collect_call_targs_expr(a.body, cur_mod, scopes, bound_tparams, out)
     }
     ret out
@@ -1231,7 +1234,7 @@ fn dag_scan_caps_expr(e: any, cur_mod: str, scopes: map<str, any>, bound: map<st
       let mut nb = bound
       if (a.pat != "None") && (a.pat != "Wild") {
         let pk = keys(a.pat)[0]
-        if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
+        if (((pk == "Ok") || (pk == "Err")) || (pk == "Some")) || (pk == "Bind") {
           let bn = str(a.pat[pk])
           if (bn != "") && (bn != "_") {
             nb[bn] = true
@@ -1244,6 +1247,9 @@ fn dag_scan_caps_expr(e: any, cur_mod: str, scopes: map<str, any>, bound: map<st
             }
           }
         }
+      }
+      if a["guard"] != none {
+        acc = dag_scan_caps_expr(a["guard"], cur_mod, scopes, nb, acc)
       }
       acc = dag_scan_caps_expr(a.body, cur_mod, scopes, nb, acc)
     }
@@ -1539,7 +1545,7 @@ fn dag_collect_free_idents_expr(e: any, bound: map<str, bool>, out0: map<str, bo
       let mut nb = bound
       if (a.pat != "None") && (a.pat != "Wild") {
         let pk = keys(a.pat)[0]
-        if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
+        if (((pk == "Ok") || (pk == "Err")) || (pk == "Some")) || (pk == "Bind") {
           let bn = str(a.pat[pk])
           if (bn != "") && (bn != "_") {
             nb[bn] = true
@@ -1552,6 +1558,9 @@ fn dag_collect_free_idents_expr(e: any, bound: map<str, bool>, out0: map<str, bo
             }
           }
         }
+      }
+      if a["guard"] != none {
+        out = dag_collect_free_idents_expr(a["guard"], nb, out)
       }
       out = dag_collect_free_idents_expr(a.body, nb, out)
     }
@@ -1700,7 +1709,7 @@ fn dag_expr_is_safe(e: any, cur_mod: str, idx: any, bound: map<str, bool>, avail
       let mut nb = bound
       if (a.pat != "None") && (a.pat != "Wild") {
         let pk = keys(a.pat)[0]
-        if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
+        if (((pk == "Ok") || (pk == "Err")) || (pk == "Some")) || (pk == "Bind") {
           let bn = str(a.pat[pk])
           if (bn != "") && (bn != "_") {
             nb[bn] = true
@@ -1713,6 +1722,9 @@ fn dag_expr_is_safe(e: any, cur_mod: str, idx: any, bound: map<str, bool>, avail
             }
           }
         }
+      }
+      if (a["guard"] != none) && !dag_expr_is_safe(a["guard"], cur_mod, idx, nb, avail) {
+        ret false
       }
       if !dag_expr_is_safe(a.body, cur_mod, idx, nb, avail) {
         ret false
@@ -3073,13 +3085,16 @@ fn scan_generic_cands_expr(e: any, cur_mod: str, idx: any, svars: map<str, str>,
       let mut asv = svars
       if (a.pat != "None") && (a.pat != "Wild") {
         let pk = keys(a.pat)[0]
-        if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
+        if (((pk == "Ok") || (pk == "Err")) || (pk == "Some")) || (pk == "Bind") {
           asv.remove(str(a.pat[pk]))
         } else {
           if (pk == "Variant") && (a.pat["Variant"].bind != none) {
             asv.remove(str(a.pat["Variant"].bind))
           }
         }
+      }
+      if a["guard"] != none {
+        gen_cands = scan_generic_cands_expr(a["guard"], cur_mod, idx, asv, ufns, gen_cands, cur_tsubst)
       }
       gen_cands = scan_generic_cands_expr(a.body, cur_mod, idx, asv, ufns, gen_cands, cur_tsubst)
     }

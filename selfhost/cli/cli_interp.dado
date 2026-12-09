@@ -1,0 +1,793 @@
+// Interpreter Host Runner Cell (`cell_interp_cmd`)
+// Drives `interp_step.dado` NeedHost loop + real fs/env/time/exec + persistent
+// `handle<SidecarProc>` pool (strictly contained inside this cell for ISO005).
+
+use "./host_extern.dado" {
+  dcli_read_stdin, dcli_realpath, dcli_sidecar_open, dcli_sidecar_rpc, dcli_sidecar_close
+}
+use "./manifest.dado" {
+  path_starts_with, build_interp_sidecars_map, clean_fault_obj
+}
+use "./cli_common.dado" {
+  json_line, ival_to_host_json_val, mk_profile_report, bind_scanned_tool_args
+}
+use "../cells/interp_val.dado" {
+  IVal, iv_none, iv_bool, iv_int, iv_str, iv_path, iv_bytes,
+  iv_list, iv_rec, iv_err,
+  ival_to_json, ival_compact_summary, json_to_ival
+}
+use "../cells/interp_ops.dado" { mock_store_from_ival }
+use "../cells/interp_step.dado" {
+  vm_default_config, vm_init_unit, vm_init_fn,
+  vm_step_until_io, vm_resume_host, vm_get_report
+}
+
+cell cell_interp_cmd {
+  cap fs.read, fs.write, fs.del, env.read, time, exec, cli.host
+  in  {
+    mode: str,
+    prog: any,
+    target_name: str,
+    scanned_args: any?,
+    raw_in_arg: str,
+    raw_expect_arg: str?,
+    raw_cases_arg: str?,
+    mock_file: str?,
+    sidecars: list<any>,
+    trace_cfg: any?,
+    want_profile: bool,
+    sandbox_ast_path: str?,
+    canon_pkg_roots: map<str, str>
+  }
+  out {
+    ok: bool,
+    exit_code: int,
+    code: str,
+    err: str,
+    out_val: any,
+    is_err: bool,
+    out_summary: any,
+    fault: any,
+    ops_counts: map<str, int>,
+    captured_ops: list<any>,
+    trace_events: list<any>,
+    trace_truncated: int,
+    steps: int,
+    exec_ms: int,
+    stderr: str,
+    captured_ast_json: str,
+    profile_data: any
+  }
+  run {
+    let is_win = env.os() == "windows"
+    let sidecars_map = build_interp_sidecars_map(sidecars)
+
+    // Load stdin / @file inputs if needed
+    let mut stdin_cached: str? = none
+    let mut scanned_files: map<str, str> = {}
+    if scanned_args != none {
+      let sc: any = scanned_args
+      if sc.need_stdin {
+        match dcli_read_stdin() {
+          ok(s) => { stdin_cached = s },
+          err(e) => {
+            ret {
+              ok: false, exit_code: 2, code: "IN_ARG", err: f"failed to read stdin: {e.detail}",
+              out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+        }
+      }
+      for fp in sc.files ?? [] {
+        match fs.read(path: str(fp)) {
+          ok(s) => { scanned_files[str(fp)] = s },
+          err(e) => {
+            ret {
+              ok: false, exit_code: 2, code: "IN_ARG", err: f"failed to read '@{fp}': {e.detail}",
+              out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+        }
+      }
+    }
+
+    // Load mock store if --mock-cap provided
+    let mut mock_store: any = none
+    if mock_file != none {
+      let mf = str(mock_file)
+      let mraw = match fs.read(path: mf) {
+        ok(s) => s,
+        err(e) => {
+          ret {
+            ok: false, exit_code: 2, code: "MOCK_ERR", err: str(e.detail ?? "cannot read mock file"),
+            out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+          }
+        }
+      }
+      let mir = json_to_ival(mraw)
+      if !mir.ok {
+        ret {
+          ok: false, exit_code: 2, code: "MOCK_ERR", err: mir.msg,
+          out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+        }
+      }
+      let msr = mock_store_from_ival(mir.val)
+      if !msr.ok {
+        ret {
+          ok: false, exit_code: 2, code: "MOCK_ERR", err: msr.msg,
+          out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+        }
+      }
+      mock_store = msr.val
+    }
+
+    // ---- Special mode: `test_fn` (pure fn single or batch cases) ----
+    if mode == "test_fn" {
+      let batch_mode = raw_cases_arg != none
+      let mut cases: list<any> = []
+      if batch_mode {
+        let ca = str(raw_cases_arg)
+        let mut cstr = ca
+        if ca == "@-" {
+          cstr = match dcli_read_stdin() {
+            ok(s) => s,
+            err(e) => {
+              ret {
+                ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
+                out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              }
+            }
+          }
+        } else if txt.starts_with(text: ca, prefix: "@") {
+          let fp = txt.slice(text: ca, start: 1)
+          cstr = match fs.read(path: fp) {
+            ok(s) => s,
+            err(e) => {
+              ret {
+                ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '{fp}': {e.detail}",
+                out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              }
+            }
+          }
+        } else {
+          let st = fs.stat(path: ca) !? { exists: false, is_dir: false, size: 0 }
+          if st.exists && !st.is_dir {
+            cstr = match fs.read(path: ca) {
+              ok(s) => s,
+              err(e) => {
+                ret {
+                  ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '{ca}': {e.detail}",
+                  out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                }
+              }
+            }
+          }
+        }
+        let cir = json_to_ival(cstr)
+        if !cir.ok || (cir.val.t != "list") {
+          ret {
+            ok: false, exit_code: 2, code: "TEST_JSON",
+            err: if !cir.ok { cir.msg } else { "--cases must be a JSON array of test case objects" },
+            out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+          }
+        }
+        let items: list<IVal> = cir.val.v
+        let mut idx = 0
+        for it in items {
+          if it.t != "rec" {
+            ret {
+              ok: false, exit_code: 2, code: "TEST_JSON", err: f"case #{idx} must be a JSON object",
+              out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+          let im: map<str, IVal> = it.v
+          let cname = if (im["name"] != none) && (im["name"].t == "str") { str(im["name"].v) } else { f"case_{idx}" }
+          let args_iv: IVal = im["args"] ?? (im["in"] ?? iv_rec({}))
+          let exp_iv: any = im["expect"]
+          cases.push({ name: cname, args: args_iv, expect: exp_iv })
+          idx = idx + 1
+        }
+      } else {
+        let mut in_s = raw_in_arg
+        if raw_in_arg == "@-" {
+          in_s = match dcli_read_stdin() {
+            ok(s) => s,
+            err(e) => {
+              ret {
+                ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
+                out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              }
+            }
+          }
+        } else if txt.starts_with(text: raw_in_arg, prefix: "@") {
+          let fp = txt.slice(text: raw_in_arg, start: 1)
+          in_s = match fs.read(path: fp) {
+            ok(s) => s,
+            err(e) => {
+              ret {
+                ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '@{fp}': {e.detail}",
+                out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+              }
+            }
+          }
+        }
+        let air = json_to_ival(in_s)
+        if !air.ok {
+          ret {
+            ok: false, exit_code: 2, code: "TEST_JSON", err: air.msg,
+            out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+            trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+          }
+        }
+        let mut exp_iv: any = none
+        if raw_expect_arg != none {
+          let ea = str(raw_expect_arg)
+          let mut es = ea
+          if ea == "@-" {
+            es = match dcli_read_stdin() {
+              ok(s) => s,
+              err(e) => {
+                ret {
+                  ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
+                  out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                }
+              }
+            }
+          } else if txt.starts_with(text: ea, prefix: "@") {
+            let fp = txt.slice(text: ea, start: 1)
+            es = match fs.read(path: fp) {
+              ok(s) => s,
+              err(e) => {
+                ret {
+                  ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '@{fp}': {e.detail}",
+                  out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+                  trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+                }
+              }
+            }
+          }
+          let eir = json_to_ival(es)
+          if !eir.ok {
+            ret {
+              ok: false, exit_code: 2, code: "TEST_JSON", err: f"invalid --expect JSON: {eir.msg}",
+              out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+          exp_iv = eir.val
+        }
+        cases.push({ name: target_name, args: air.val, expect: exp_iv })
+      }
+
+      let t0 = time.unix_ms()
+      let mut passed = 0
+      let mut failed = 0
+      let mut total_steps = 0
+      let mut reports: list<any> = []
+      let mut single_out: any = none
+      let mut single_is_err = false
+      let mut has_single_out = false
+      let max_steps_env_fn = env.get("DADO_MAX_STEPS") ?? ""
+      let eff_max_steps_fn = if max_steps_env_fn != "" {
+        let pm = int(txt.trim(max_steps_env_fn)) !? 0
+        if pm > 0 { pm } else { 20000000 }
+      } else { 20000000 }
+      let cfg = { ...(vm_default_config()), max_steps: eff_max_steps_fn, mock_mode: true, sidecars: sidecars_map, profile: want_profile }
+      let mut last_pdata: any = none
+
+      for cs in cases {
+        let aiv: IVal = cs.args
+        let mut st = if aiv.t == "list" {
+          vm_init_fn(prog, target_name, aiv.v, none, cfg)
+        } else if aiv.t == "rec" {
+          vm_init_fn(prog, target_name, [], aiv.v, cfg)
+        } else {
+          vm_init_fn(prog, target_name, [aiv], none, cfg)
+        }
+        let step_r = vm_step_until_io(st)
+        let rep = vm_get_report(step_r.state)
+        total_steps = total_steps + rep.steps
+        last_pdata = rep.profile_data
+        if step_r.kind == "Done" {
+          let act_json_s = str((ival_to_json(step_r.value, false)).val ?? "null")
+          let act_hv = ival_to_host_json_val(step_r.value)
+          let act_is_err = step_r.value.t == "err"
+          if cs.expect != none {
+            let exp_json_s = str((ival_to_json(cs.expect, false)).val ?? "null")
+            let exp_hv = ival_to_host_json_val(cs.expect)
+            if act_json_s == exp_json_s {
+              passed = passed + 1
+              if !batch_mode {
+                single_out = act_hv
+                single_is_err = act_is_err
+                has_single_out = true
+              }
+              reports.push({ name: cs.name, ok: true, out: act_hv })
+            } else {
+              failed = failed + 1
+              reports.push({ name: cs.name, ok: false, expected: exp_hv, actual: act_hv })
+            }
+          } else {
+            passed = passed + 1
+            if !batch_mode {
+              single_out = act_hv
+              single_is_err = act_is_err
+              has_single_out = true
+            }
+            reports.push({ name: cs.name, ok: true, out: act_hv })
+          }
+        } else {
+          failed = failed + 1
+          let flt = if step_r.kind == "Fault" { clean_fault_obj(step_r.fault) } else { { ok: false, code: "ISO003", msg: "pure fn attempted host I/O" } }
+          reports.push({ name: cs.name, ok: false, fault: flt })
+        }
+      }
+      let exec_ms = time.unix_ms() - t0
+      let all_ok = failed == 0
+      let mut resp: map<str, any> = {
+        ok: all_ok,
+        fn: target_name,
+        passed: passed,
+        failed: failed,
+        total: passed + failed,
+        cases: reports
+      }
+      if !batch_mode && has_single_out { resp["out"] = single_out }
+      let serr = if want_profile { json_line({ profile: mk_profile_report(0, exec_ms, total_steps, last_pdata) }) } else { "" }
+      ret {
+        ok: all_ok, exit_code: if all_ok { 0 } else { 1 }, code: "", err: "",
+        out_val: resp, is_err: single_is_err, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+        trace_events: [], trace_truncated: 0, steps: total_steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: "", profile_data: last_pdata
+      }
+    }
+
+    // ---- Prepare unit inputs for `run` / `trace` / `test_cell` / `bootstrap_stage` ----
+    let mut unit_inputs: map<str, IVal> = {}
+    if scanned_args != none {
+      let sc: any = scanned_args
+      let br = bind_scanned_tool_args(sc.items, prog.idx.canon_types, stdin_cached ?? "", scanned_files)
+      if !br.ok {
+        ret {
+          ok: false, exit_code: 2, code: "IN_ARG", err: br.err,
+          out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+        }
+      }
+      unit_inputs = br.inputs
+    } else {
+      let mut in_s = raw_in_arg
+      if raw_in_arg == "@-" {
+        in_s = match dcli_read_stdin() {
+          ok(s) => s,
+          err(e) => {
+            ret {
+              ok: false, exit_code: 2, code: "TEST_IO", err: str(e.detail ?? "stdin failed"),
+              out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+        }
+      } else if txt.starts_with(text: raw_in_arg, prefix: "@") {
+        let fp = txt.slice(text: raw_in_arg, start: 1)
+        in_s = match fs.read(path: fp) {
+          ok(s) => s,
+          err(e) => {
+            ret {
+              ok: false, exit_code: 2, code: "TEST_IO", err: f"cannot read '@{fp}': {e.detail}",
+              out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+              trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+            }
+          }
+        }
+      }
+      let ir = json_to_ival(in_s)
+      if !ir.ok {
+        ret {
+          ok: false, exit_code: 2, code: "TEST_JSON", err: ir.msg,
+          out_val: none, is_err: false, out_summary: none, fault: none, ops_counts: {}, captured_ops: [],
+          trace_events: [], trace_truncated: 0, steps: 0, exec_ms: 0, stderr: "", captured_ast_json: "", profile_data: none
+        }
+      }
+      if ir.val.t == "rec" {
+        unit_inputs = ir.val.v
+      }
+    }
+
+    let is_mock = (mode == "test_cell") || (mode == "trace")
+    let is_sandbox = mode == "bootstrap_stage"
+    let default_max_steps = if is_sandbox { 200000000 } else { 20000000 }
+    let max_steps_env = env.get("DADO_MAX_STEPS") ?? ""
+    let eff_max_steps = if max_steps_env != "" {
+      let pm = int(txt.trim(max_steps_env)) !? 0
+      if pm > 0 { pm } else { default_max_steps }
+    } else {
+      default_max_steps
+    }
+    let cfg = {
+      ...(vm_default_config()),
+      max_steps: eff_max_steps,
+      mock_mode: is_mock,
+      mock_store: mock_store,
+      trace: trace_cfg,
+      sidecars: sidecars_map,
+      profile: want_profile
+    }
+
+    let t0 = time.unix_ms()
+    let mut step_res = vm_step_until_io(vm_init_unit(prog, target_name, unit_inputs, cfg))
+    let mut host_ops_counts: map<str, int> = {}
+    let mut captured_ast = ""
+    // Persistent sidecar handle pool strictly scoped inside this cell (ISO005 safe)
+    let mut sc_handles: map<str, handle<SidecarProc>> = {}
+    let mut sc_next_id: map<str, int> = {}
+
+    while step_res.kind == "NeedHost" {
+      let hop = str(step_res.op)
+      let pack = str(step_res.pack)
+      let op_name = str(step_res.op_name)
+      let args: map<str, IVal> = step_res.args ?? {}
+      let meta = step_res.meta ?? {}
+      let mut io_reply: any = { ok: false, hard: true, code: "HOST_ERR", msg: f"unsupported host op '{pack}.{op_name}'" }
+
+      if hop == "extern" {
+        let abi = str(meta.abi ?? "c")
+        let sym = str(meta.symbol ?? op_name)
+        let cap = str(meta.cap ?? "")
+        if is_sandbox {
+          io_reply = { ok: false, hard: true, code: "CAP001", msg: f"selfhost sandbox denies @extern symbol '{sym}'" }
+        } else {
+          io_reply = {
+            ok: false, hard: true, code: "EXT001",
+            msg: f"extern symbol '{sym}' (abi: '{abi}', cap: '{cap}') requires native compilation ('dado build --native') or 'dado test --mock-cap'"
+          }
+        }
+      } else if is_sandbox {
+        // Strict selfhost sandbox host for Stage 2/3 bootstrap execution
+        if (pack == "fs") && (((op_name == "read") || (op_name == "exists")) || (op_name == "stat")) {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let mut denied: str? = none
+          for alias in keys(canon_pkg_roots) {
+            let root_c = canon_pkg_roots[alias]
+            if path_starts_with(p, root_c, is_win) && fs.exists(path: p) {
+              match dcli_realpath(p) {
+                ok(rp) => {
+                  if !path_starts_with(rp, root_c, is_win) {
+                    denied = f"package import '{p}' escapes package root via symlink"
+                  }
+                },
+                err(e) => { denied = f"cannot resolve package path '{p}': {e.detail}" }
+              }
+            }
+          }
+          if denied != none {
+            io_reply = { ok: false, hard: true, code: "SELFHOST_MOD004", msg: str(denied) }
+          } else if op_name == "read" {
+            match fs.read(path: p) {
+              ok(s) => { io_reply = { ok: true, value: iv_str(s) } },
+              err(e) => { io_reply = { ok: true, value: iv_err("fs_read_err", iv_str(f"{p}: {e.detail}")) } }
+            }
+          } else if op_name == "exists" {
+            io_reply = { ok: true, value: iv_bool(fs.exists(path: p)) }
+          } else {
+            let st = fs.stat(path: p) !? { size: 0, is_dir: false, exists: false }
+            io_reply = { ok: true, value: iv_rec({ size: iv_int(st.size), is_dir: iv_bool(st.is_dir), exists: iv_bool(st.exists) }) }
+          }
+        } else if (pack == "fs") && (op_name == "write") {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let text = if args["text"] != none { str(args["text"].v) } else { "" }
+          if (sandbox_ast_path != none) && (p == str(sandbox_ast_path)) {
+            captured_ast = text
+            let blen = bytes.from_str(text).len
+            io_reply = { ok: true, value: iv_rec({ path: iv_path(p), bytes: iv_int(blen) }) }
+          } else {
+            io_reply = { ok: false, hard: true, code: "SELFHOST_SANDBOX", msg: f"selfhost frontend forbidden from writing '{p}'" }
+          }
+        } else if (pack == "fs") && ((op_name == "read_bytes") || (op_name == "write_bytes")) {
+          io_reply = { ok: false, hard: true, code: "CAP001", msg: f"selfhost sandbox denies '{pack}.{op_name}'" }
+        } else {
+          io_reply = { ok: false, hard: true, code: "SELFHOST_SANDBOX", msg: f"selfhost frontend is not permitted to invoke '{pack}.{op_name}'" }
+        }
+      } else if pack == "fs" {
+        if op_name == "find" {
+          let dir_s = if args["dir"] != none { str(args["dir"].v) } else { "." }
+          let glob_s = if args["glob"] != none { str(args["glob"].v) } else { "*" }
+          let mut excl: list<str>? = none
+          let mut arg_err: str? = none
+          if (args["exclude_dirs"] != none) && (args["exclude_dirs"].t != "none") {
+            if args["exclude_dirs"].t != "list" {
+              arg_err = "fs.find 'exclude_dirs' must be list<str>"
+            } else {
+              let mut exl: list<str> = []
+              let raw_ex: list<IVal> = args["exclude_dirs"].v
+              for it in raw_ex {
+                if (it.t != "str") && (it.t != "path") {
+                  arg_err = "fs.find 'exclude_dirs' entries must be strings"
+                  break
+                }
+                exl.push(str(it.v))
+              }
+              excl = exl
+            }
+          }
+          if arg_err != none {
+            io_reply = { ok: false, hard: true, code: "ARG_ERR", msg: str(arg_err) }
+          } else {
+            let fr = if excl != none {
+              fs.find(dir: dir_s, glob: glob_s, exclude_dirs: excl)
+            } else {
+              fs.find(dir: dir_s, glob: glob_s)
+            }
+            match fr {
+              ok(ps) => {
+                let mut ivs: list<IVal> = []
+                for p in ps { ivs.push(iv_path(str(p))) }
+                io_reply = { ok: true, value: iv_list(ivs) }
+              },
+              err(e) => { io_reply = { ok: true, value: iv_err(str(e.code), iv_str(str(e.detail ?? ""))) } }
+            }
+          }
+        } else if op_name == "read" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          match fs.read(path: p) {
+            ok(s) => { io_reply = { ok: true, value: iv_str(s) } },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_read_err", iv_str(f"{p}: {e.detail}")) } }
+          }
+        } else if op_name == "exists" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          io_reply = { ok: true, value: iv_bool(fs.exists(path: p)) }
+        } else if op_name == "stat" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let st = fs.stat(path: p) !? { size: 0, is_dir: false, exists: false }
+          io_reply = { ok: true, value: iv_rec({ size: iv_int(st.size), is_dir: iv_bool(st.is_dir), exists: iv_bool(st.exists) }) }
+        } else if op_name == "write" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let text = if args["text"] != none { str(args["text"].v) } else { "" }
+          match fs.write(path: p, text: text) {
+            ok(r) => {
+              host_ops_counts["fs.write"] = (host_ops_counts["fs.write"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_rec({ path: iv_path(p), bytes: iv_int(r.bytes) }) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_write_err", iv_str(f"{p}: {e.detail}")) } }
+          }
+        } else if op_name == "append" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let text = if args["text"] != none { str(args["text"].v) } else { "" }
+          match fs.append(path: p, text: text) {
+            ok(r) => {
+              host_ops_counts["fs.append"] = (host_ops_counts["fs.append"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_rec({ path: iv_path(p), bytes: iv_int(r.bytes) }) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_append_err", iv_str(str(e.detail ?? ""))) } }
+          }
+        } else if op_name == "mkdir" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          match fs.mkdir(path: p) {
+            ok(_) => {
+              host_ops_counts["fs.mkdir"] = (host_ops_counts["fs.mkdir"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_bool(true) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_mkdir_err", iv_str(str(e.detail ?? ""))) } }
+          }
+        } else if op_name == "move" {
+          let fr = if args["from"] != none { str(args["from"].v) } else { "" }
+          let to = if args["to"] != none { str(args["to"].v) } else { "" }
+          match fs.move(from: fr, to: to) {
+            ok(_) => {
+              host_ops_counts["fs.move"] = (host_ops_counts["fs.move"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_bool(true) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_move_err", iv_str(str(e.detail ?? ""))) } }
+          }
+        } else if op_name == "del" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          match fs.del(path: p) {
+            ok(_) => {
+              host_ops_counts["fs.del"] = (host_ops_counts["fs.del"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_bool(true) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_del_err", iv_str(str(e.detail ?? ""))) } }
+          }
+        } else if op_name == "read_bytes" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          match fs.read_bytes(path: p) {
+            ok(b) => { io_reply = { ok: true, value: iv_bytes(b) } },
+            err(e) => { io_reply = { ok: true, value: iv_err("fs_read_err", iv_str(f"{p}: {e.detail}")) } }
+          }
+        } else if op_name == "write_bytes" {
+          let p = if args["path"] != none { str(args["path"].v) } else { "" }
+          let bv = args["data"]
+          if (bv == none) || (bv.t != "bytes") {
+            io_reply = { ok: false, hard: true, code: "ARG_ERR", msg: "fs.write_bytes expects data: bytes" }
+          } else {
+            let bdata: bytes = bv.v
+            match fs.write_bytes(path: p, data: bdata) {
+              ok(r) => {
+                host_ops_counts["fs.write_bytes"] = (host_ops_counts["fs.write_bytes"] ?? 0) + 1
+                io_reply = { ok: true, value: iv_rec({ path: iv_path(p), bytes: iv_int(r.bytes) }) }
+              },
+              err(e) => { io_reply = { ok: true, value: iv_err("fs_write_err", iv_str(f"{p}: {e.detail}")) } }
+            }
+          }
+        }
+      } else if pack == "env" {
+        if op_name == "get" {
+          let nm = if args["name"] != none { str(args["name"].v) } else { "" }
+          let ev = env.get(nm)
+          io_reply = { ok: true, value: if ev != none { iv_str(str(ev)) } else { iv_none() } }
+        } else if op_name == "cwd" {
+          io_reply = { ok: true, value: iv_path(str(env.cwd())) }
+        } else if op_name == "os" {
+          io_reply = { ok: true, value: iv_str(env.os()) }
+        }
+      } else if pack == "time" {
+        if op_name == "now" {
+          io_reply = { ok: true, value: iv_str(time.now()) }
+        } else if op_name == "unix_ms" {
+          io_reply = { ok: true, value: iv_int(time.unix_ms()) }
+        }
+      } else if pack == "exec" {
+        if op_name == "run" {
+          let bin_s = if args["bin"] != none { str(args["bin"].v) } else { "" }
+          let mut eargs: list<str> = []
+          if (args["args"] != none) && (args["args"].t == "list") {
+            let raw_al: list<IVal> = args["args"].v
+            for x in raw_al { eargs.push(str(x.v)) }
+          }
+          let cwd_opt: path? = if (args["cwd"] != none) && (args["cwd"].t != "none") { str(args["cwd"].v) } else { none }
+          let tms_opt: int? = if (args["timeout_ms"] != none) && (args["timeout_ms"].t == "int") { args["timeout_ms"].v } else { none }
+          let mut env_opt: map<str, str>? = none
+          if (args["env"] != none) && (args["env"].t == "rec") {
+            let mut em: map<str, str> = {}
+            let raw_em: map<str, IVal> = args["env"].v
+            for ek in keys(raw_em) { em[ek] = str(raw_em[ek].v) }
+            env_opt = em
+          }
+          match exec.run(bin: bin_s, args: eargs, cwd: cwd_opt, timeout_ms: tms_opt, env: env_opt) {
+            ok(r) => {
+              host_ops_counts["exec.run"] = (host_ops_counts["exec.run"] ?? 0) + 1
+              io_reply = { ok: true, value: iv_rec({ code: iv_int(r.code), stdout: iv_str(r.stdout), stderr: iv_str(r.stderr) }) }
+            },
+            err(e) => { io_reply = { ok: true, value: iv_err(str(e.code), iv_str(str(e.detail ?? ""))) } }
+          }
+        }
+      } else if sidecars_map[pack] != none {
+        let sc = sidecars_map[pack]
+        let fallible: bool = meta.fallible ?? false
+        let mutating: bool = meta.mutating ?? false
+        if is_mock {
+          let msg = f"unmocked sidecar op '{pack}.{op_name}' in test mode; provide a fixture in --mock-cap"
+          if fallible {
+            io_reply = { ok: true, value: iv_err("test_unmocked", iv_str(msg)) }
+          } else {
+            io_reply = { ok: false, hard: true, code: "TEST_UNMOCKED", msg: msg }
+          }
+        } else {
+          let args_j_r = ival_to_json(iv_rec(args), false)
+          if !args_j_r.ok {
+            io_reply = { ok: false, hard: true, code: args_j_r.code, msg: args_j_r.msg }
+          } else {
+            // Lazily open persistent sidecar handle
+            let mut open_err: str? = none
+            if sc_handles[pack] == none {
+              let sc_cwd: str? = if sc["cwd"] != none { str(sc.cwd) } else { none }
+              match dcli_sidecar_open(str(sc.bin), sc.args ?? [], sc_cwd) {
+                ok(h) => {
+                  sc_handles[pack] = h
+                  sc_next_id[pack] = 1
+                },
+                err(e) => { open_err = f"failed to start sidecar '{pack}': {e.detail}" }
+              }
+            }
+            if open_err != none {
+              if fallible { io_reply = { ok: true, value: iv_err("sidecar_spawn_err", iv_str(str(open_err))) } }
+              else { io_reply = { ok: false, hard: true, code: "sidecar_spawn_err", msg: str(open_err) } }
+            } else {
+              let req_id = sc_next_id[pack] ?? 1
+              sc_next_id[pack] = req_id + 1
+              let args_j = str(args_j_r.val)
+              let op_j = data.to_json(value: op_name, pretty: false) !? "\"\""
+              let req_line = f"{{\"id\":{req_id},\"method\":\"invoke\",\"op\":{op_j},\"args\":{args_j}}}"
+              let op_spec = sc.ops[op_name]
+              let raw_t: int = sc["timeout_ms"] ?? (if op_spec != none { op_spec["timeout_ms"] ?? 30000 } else { 30000 })
+              let t_ms = if raw_t < 1000 { 1000 } else if raw_t > 600000 { 600000 } else { raw_t }
+              let rpc_r = dcli_sidecar_rpc(sc_handles[pack], req_line, t_ms)
+              match rpc_r {
+                ok(resp_line) => {
+                  let rir = json_to_ival(txt.trim(resp_line))
+                  if !rir.ok || (rir.val.t != "rec") {
+                    let _ = dcli_sidecar_close(sc_handles[pack])
+                    let _ = sc_handles.remove(pack)
+                    let emsg = f"invalid JSON response: {rir.msg}"
+                    io_reply = if fallible { { ok: true, value: iv_err("sidecar_proto_err", iv_str(emsg)) } } else { { ok: false, hard: true, code: "sidecar_proto_err", msg: emsg } }
+                  } else {
+                    let rm: map<str, IVal> = rir.val.v
+                    let rid_ok = (rm["id"] != none) && ((rm["id"].t == "int") && (rm["id"].v == req_id))
+                    if !rid_ok {
+                      let _ = dcli_sidecar_close(sc_handles[pack])
+                      let _ = sc_handles.remove(pack)
+                      io_reply = if fallible { { ok: true, value: iv_err("sidecar_proto_err", iv_str("sidecar response id mismatch")) } } else { { ok: false, hard: true, code: "sidecar_proto_err", msg: "sidecar response id mismatch" } }
+                    } else if (rm["ok"] != none) && ((rm["ok"].t == "bool") && rm["ok"].v) {
+                      if mutating {
+                        let fbk = f"{pack}.{op_name}"
+                        host_ops_counts[fbk] = (host_ops_counts[fbk] ?? 0) + 1
+                      }
+                      let rv = rm["value"] ?? iv_none()
+                      io_reply = { ok: true, value: rv }
+                    } else {
+                      let ecode = if (rm["code"] != none) && (rm["code"].t == "str") { str(rm["code"].v) } else { "sidecar_err" }
+                      let det = rm["detail"]
+                      if fallible {
+                        io_reply = { ok: true, value: iv_err(ecode, det) }
+                      } else {
+                        let dmsg = if det != none { str((ival_to_json(det, false)).val ?? "sidecar call failed") } else { "sidecar call failed" }
+                        io_reply = { ok: false, hard: true, code: ecode, msg: dmsg }
+                      }
+                    }
+                  }
+                },
+                err(e) => {
+                  let _ = dcli_sidecar_close(sc_handles[pack])
+                  let _ = sc_handles.remove(pack)
+                  let ec = str(e.code)
+                  let mapped = if ec == "SIDECAR_TIMEOUT" { "sidecar_timeout" } else if ec == "SIDECAR_EOF" { "sidecar_crash" } else { "sidecar_io_err" }
+                  let emsg = str(e.detail ?? "sidecar rpc failed")
+                  io_reply = if fallible { { ok: true, value: iv_err(mapped, iv_str(emsg)) } } else { { ok: false, hard: true, code: mapped, msg: emsg } }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      step_res = vm_resume_host(step_res.state, io_reply)
+    }
+
+    // Explicitly close all opened sidecars before returning
+    for sk in keys(sc_handles) {
+      let _ = dcli_sidecar_close(sc_handles[sk])
+    }
+
+    let exec_ms = time.unix_ms() - t0
+    let rep = vm_get_report(step_res.state)
+    let mut merged_ops: map<str, int> = { ...(rep.ops_counts ?? {}) }
+    for hk in keys(host_ops_counts) {
+      merged_ops[hk] = (merged_ops[hk] ?? 0) + host_ops_counts[hk]
+    }
+    let serr = if want_profile && (mode != "run") { json_line({ profile: mk_profile_report(0, exec_ms, rep.steps, rep.profile_data) }) } else { "" }
+
+    if step_res.kind == "Fault" {
+      let fcode = str(step_res.fault["code"] ?? "VM001")
+      let fmsg = str(step_res.fault["msg"] ?? "")
+      ret {
+        ok: false, exit_code: 1, code: fcode, err: fmsg,
+        out_val: none, is_err: false, out_summary: none, fault: step_res.fault,
+        ops_counts: merged_ops, captured_ops: rep.captured_ops,
+        trace_events: rep.trace_events, trace_truncated: rep.trace_truncated,
+        steps: rep.steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: captured_ast, profile_data: rep.profile_data
+      }
+    }
+
+    let out_hv = ival_to_host_json_val(step_res.value)
+    let out_sum = ival_compact_summary(step_res.value)
+    {
+      ok: true, exit_code: 0, code: "", err: "",
+      out_val: out_hv, is_err: (step_res.value.t == "err"), out_summary: out_sum, fault: none,
+      ops_counts: merged_ops, captured_ops: rep.captured_ops,
+      trace_events: rep.trace_events, trace_truncated: rep.trace_truncated,
+      steps: rep.steps, exec_ms: exec_ms, stderr: serr, captured_ast_json: captured_ast, profile_data: rep.profile_data
+    }
+  }
+}

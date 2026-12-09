@@ -1,10 +1,24 @@
+use "./std_registry.dado" {
+  reg_is_pure_builtin,
+  reg_all_pure_builtins,
+  reg_is_known_std_pack,
+  reg_is_known_std_op,
+  reg_known_std_ops_for_pack,
+  reg_cap_required_for,
+  reg_std_op_sig,
+  reg_lookup_std_synonym,
+  reg_lookup_cross_pack_synonym,
+  reg_lookup_builtin_spec,
+  reg_lookup_builtin_synonym
+}
+
 type Span = { line: int, col: int, offset: int, len: int }
-type Diag = { code: str, file: str, line: int, col: int?, offset: int?, len: int?, msg: str }
+type Diag = { code: str, file: str, line: int, col: int?, offset: int?, len: int?, msg: str, fix_hint: str? }
 type RepairReceipt = { kind: str, file: str, line: int, from: str, to: str }
-type VarInfo = { ty: any, mutable: bool }
+type VarInfo = { ty: any, mutable: bool, is_let: bool?, decl_key: str?, unannotated_none: bool?, orig_ty: any? }
 type ScopeLookup = { info: VarInfo, depth: int }
-type Side = { caps: map<str, bool>, units: list<str>, diags: list<Diag>, repairs: list<RepairReceipt>, rets: list<any>, rewrites: map<str, str> }
-type CheckRes = { ty: any, caps: map<str, bool>, units: list<str>, diags: list<Diag>, repairs: list<RepairReceipt>, rets: list<any>, rewrites: map<str, str> }
+type Side = { caps: map<str, bool>, units: list<str>, diags: list<Diag>, repairs: list<RepairReceipt>, rets: list<any>, rewrites: map<str, any> }
+type CheckRes = { ty: any, caps: map<str, bool>, units: list<str>, diags: list<Diag>, repairs: list<RepairReceipt>, rets: list<any>, rewrites: map<str, any> }
 type PathIndices = { idx_tys: list<any>, side: Side }
 type PathTyRes = { ty: any, side: Side }
 type CheckSummary = { modules: int, uses: int, types: list<str>, fns: list<str>, cells: list<str>, wires: list<str>, caps: list<str>, edges: list<str> }
@@ -24,185 +38,23 @@ fn is_reserved_field(name: str) -> bool {
 }
 
 fn is_pure_builtin(name: str) -> bool {
-  match name {
-    "ok" => true,
-    "str" => true,
-    "int" => true,
-    "float" => true,
-    "map" => true,
-    "par_map" => true,
-    "flat_map" => true,
-    "filter_map" => true,
-    "filter" => true,
-    "take" => true,
-    "skip" => true,
-    "slice" => true,
-    "reverse" => true,
-    "unique" => true,
-    "sum" => true,
-    "sort_by" => true,
-    "fold" => true,
-    "any" => true,
-    "all" => true,
-    "find" => true,
-    "group_by" => true,
-    "keys" => true,
-    "values" => true,
-    "entries" => true,
-    _ => false
-  }
+  reg_is_pure_builtin(name)
 }
 
 fn all_pure_builtins() -> list<str> {
-  ["ok", "str", "int", "float", "map", "par_map", "flat_map", "filter_map", "filter", "take", "skip", "slice", "reverse", "unique", "sum", "sort_by", "fold", "any", "all", "find", "group_by", "keys", "values", "entries"]
+  reg_all_pure_builtins()
 }
 
 fn is_known_std_pack(pack: str) -> bool {
-  match pack {
-    "fs" => true,
-    "txt" => true,
-    "data" => true,
-    "bytes" => true,
-    "path" => true,
-    "env" => true,
-    "time" => true,
-    "exec" => true,
-    _ => false
-  }
+  reg_is_known_std_pack(pack)
 }
 
 fn is_known_std_op(pack: str, op: str) -> bool {
-  if pack == "fs" {
-    ret match op {
-      "find" => true,
-      "read" => true,
-      "exists" => true,
-      "stat" => true,
-      "write" => true,
-      "append" => true,
-      "mkdir" => true,
-      "move" => true,
-      "del" => true,
-      "read_bytes" => true,
-      "write_bytes" => true,
-      _ => false
-    }
-  }
-  if pack == "txt" {
-    ret match op {
-      "contains" => true,
-      "count" => true,
-      "replace" => true,
-      "split" => true,
-      "join" => true,
-      "trim" => true,
-      "lower" => true,
-      "upper" => true,
-      "lines" => true,
-      "words" => true,
-      "starts_with" => true,
-      "ends_with" => true,
-      "regex_find" => true,
-      "regex_replace" => true,
-      "chars" => true,
-      "slice" => true,
-      "index_of" => true,
-      "char_code" => true,
-      "from_char_code" => true,
-      _ => false
-    }
-  }
-  if pack == "data" {
-    ret match op {
-      "from_json" => true,
-      "to_json" => true,
-      "from_toml" => true,
-      "to_toml" => true,
-      "from_csv" => true,
-      "to_csv" => true,
-      "hash" => true,
-      _ => false
-    }
-  }
-  if pack == "bytes" {
-    ret match op {
-      "empty" => true,
-      "alloc" => true,
-      "from_str" => true,
-      "to_str" => true,
-      "from_list" => true,
-      "to_list" => true,
-      "from_hex" => true,
-      "to_hex" => true,
-      "from_base64" => true,
-      "to_base64" => true,
-      "slice" => true,
-      "concat" => true,
-      "index_of" => true,
-      "hash" => true,
-      "read_int" => true,
-      "from_int" => true,
-      _ => false
-    }
-  }
-  if pack == "path" {
-    ret match op {
-      "join" => true,
-      "dir" => true,
-      "name" => true,
-      "stem" => true,
-      "ext" => true,
-      _ => false
-    }
-  }
-  if pack == "env" {
-    ret match op {
-      "get" => true,
-      "cwd" => true,
-      "os" => true,
-      _ => false
-    }
-  }
-  if pack == "time" {
-    ret match op {
-      "now" => true,
-      "unix_ms" => true,
-      _ => false
-    }
-  }
-  if pack == "exec" {
-    ret op == "run"
-  }
-  false
+  reg_is_known_std_op(pack, op)
 }
 
 fn cap_required_for(pack: str, op: str) -> str? {
-  if pack == "fs" {
-    ret match op {
-      "find" => "fs.read",
-      "read" => "fs.read",
-      "exists" => "fs.read",
-      "stat" => "fs.read",
-      "write" => "fs.write",
-      "append" => "fs.write",
-      "mkdir" => "fs.write",
-      "move" => "fs.write",
-      "del" => "fs.del",
-      "read_bytes" => "fs.read",
-      "write_bytes" => "fs.write",
-      _ => none
-    }
-  }
-  if pack == "exec" {
-    ret "exec"
-  }
-  if pack == "env" {
-    ret "env.read"
-  }
-  if pack == "time" {
-    ret "time"
-  }
-  none
+  reg_cap_required_for(pack, op)
 }
 
 fn is_known_pack(pack: str, extra_packs: any) -> bool {
@@ -229,31 +81,7 @@ fn is_known_op(pack: str, op: str, extra_packs: any) -> bool {
 }
 
 fn std_ops_for_pack(pack: str) -> list<str> {
-  if pack == "fs" {
-    ret ["find", "read", "exists", "stat", "write", "append", "mkdir", "move", "del", "read_bytes", "write_bytes"]
-  }
-  if pack == "txt" {
-    ret ["contains", "count", "replace", "split", "join", "trim", "lower", "upper", "lines", "words", "starts_with", "ends_with", "regex_find", "regex_replace", "chars", "slice", "index_of", "char_code", "from_char_code"]
-  }
-  if pack == "data" {
-    ret ["from_json", "to_json", "from_toml", "to_toml", "from_csv", "to_csv", "hash"]
-  }
-  if pack == "bytes" {
-    ret ["empty", "alloc", "from_str", "to_str", "from_list", "to_list", "from_hex", "to_hex", "from_base64", "to_base64", "slice", "concat", "index_of", "hash", "read_int", "from_int"]
-  }
-  if pack == "path" {
-    ret ["join", "dir", "name", "stem", "ext"]
-  }
-  if pack == "env" {
-    ret ["get", "cwd", "os"]
-  }
-  if pack == "time" {
-    ret ["now", "unix_ms"]
-  }
-  if pack == "exec" {
-    ret ["run"]
-  }
-  []
+  reg_known_std_ops_for_pack(pack)
 }
 
 fn known_ops_for_pack(pack: str, extra_packs: any) -> list<str> {
@@ -267,55 +95,19 @@ fn known_ops_for_pack(pack: str, extra_packs: any) -> list<str> {
 }
 
 fn lookup_std_synonym(pack: str, op: str) -> str? {
-  if pack == "fs" {
-    ret match op {
-      "remove" => "del",
-      "rm" => "del",
-      "unlink" => "del",
-      "delete" => "del",
-      "ls" => "find",
-      "glob" => "find",
-      "list" => "find",
-      "mv" => "move",
-      "rename" => "move",
-      "read_text" => "read",
-      "read_file" => "read",
-      "write_text" => "write",
-      "write_file" => "write",
-      _ => none
-    }
-  }
-  if pack == "txt" {
-    ret match op {
-      "includes" => "contains",
-      "replace_all" => "replace",
-      "to_lower" => "lower",
-      "lowercase" => "lower",
-      "to_upper" => "upper",
-      "uppercase" => "upper",
-      "strip" => "trim",
-      _ => none
-    }
-  }
-  if pack == "data" {
-    ret match op {
-      "parse_json" => "from_json",
-      "json_parse" => "from_json",
-      "stringify" => "to_json",
-      "json_stringify" => "to_json",
-      _ => none
-    }
-  }
-  if pack == "path" {
-    ret match op {
-      "dirname" => "dir",
-      "parent" => "dir",
-      "basename" => "name",
-      "filename" => "name",
-      _ => none
-    }
-  }
-  none
+  reg_lookup_std_synonym(pack, op)
+}
+
+fn lookup_cross_pack_synonym(pack: str, op: str) -> { pack: str, op: str }? {
+  reg_lookup_cross_pack_synonym(pack, op)
+}
+
+fn lookup_builtin_spec(name: str) -> any {
+  reg_lookup_builtin_spec(name)
+}
+
+fn lookup_builtin_synonym(name: str) -> str? {
+  reg_lookup_builtin_synonym(name)
 }
 
 fn cap_required_for_any(pack: str, op: str, extra_packs: any) -> str? {
@@ -339,191 +131,7 @@ fn cap_satisfies(declared: str, req: str) -> bool {
 }
 
 fn std_op_sig(pack: str, op: str, type_arg: any) -> any {
-  if pack == "fs" {
-    if op == "find" {
-      ret { params: { dir: "Path", glob: "Str", exclude_dirs: { Optional: { List: "Str" } } }, req: ["dir", "glob"], pipe: "dir", ret_ty: { Fallible: { List: "Path" } } }
-    }
-    if op == "read" {
-      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: { Fallible: "Str" } }
-    }
-    if op == "exists" {
-      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: "Bool" }
-    }
-    if op == "stat" {
-      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: { Fallible: { Record: { size: "Int", is_dir: "Bool", exists: "Bool" } } } }
-    }
-    if (op == "write") || (op == "append") {
-      ret { params: { path: "Path", text: "Str" }, req: ["path", "text"], pipe: none, ret_ty: { Fallible: { Record: { path: "Path", bytes: "Int" } } } }
-    }
-    if (op == "mkdir") || (op == "del") {
-      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: { Fallible: "Bool" } }
-    }
-    if op == "move" {
-      ret { params: { from: "Path", to: "Path" }, req: ["from", "to"], pipe: none, ret_ty: { Fallible: "Bool" } }
-    }
-    if op == "read_bytes" {
-      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: { Fallible: "Bytes" } }
-    }
-    if op == "write_bytes" {
-      ret { params: { path: "Path", data: "Bytes" }, req: ["path", "data"], pipe: none, ret_ty: { Fallible: { Record: { path: "Path", bytes: "Int" } } } }
-    }
-  }
-  if pack == "txt" {
-    if op == "contains" {
-      ret { params: { text: "Str", sub: "Str" }, req: ["text", "sub"], pipe: "text", ret_ty: "Bool" }
-    }
-    if (op == "count") || (op == "index_of") {
-      ret { params: { text: "Str", sub: "Str" }, req: ["text", "sub"], pipe: "text", ret_ty: "Int" }
-    }
-    if op == "replace" {
-      ret { params: { text: "Str", from: "Str", to: "Str" }, req: ["text", "from", "to"], pipe: "text", ret_ty: "Str" }
-    }
-    if op == "split" {
-      ret { params: { text: "Str", sep: "Str" }, req: ["text", "sep"], pipe: "text", ret_ty: { List: "Str" } }
-    }
-    if op == "join" {
-      ret { params: { items: { List: "Str" }, sep: "Str" }, req: ["items", "sep"], pipe: "items", ret_ty: "Str" }
-    }
-    if ((op == "trim") || (op == "lower")) || (op == "upper") {
-      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: "Str" }
-    }
-    if ((op == "lines") || (op == "words")) || (op == "chars") {
-      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { List: "Str" } }
-    }
-    if op == "starts_with" {
-      ret { params: { text: "Str", prefix: "Str" }, req: ["text", "prefix"], pipe: "text", ret_ty: "Bool" }
-    }
-    if op == "ends_with" {
-      ret { params: { text: "Str", suffix: "Str" }, req: ["text", "suffix"], pipe: "text", ret_ty: "Bool" }
-    }
-    if op == "regex_find" {
-      ret { params: { text: "Str", pattern: "Str" }, req: ["text", "pattern"], pipe: "text", ret_ty: { Fallible: { List: "Str" } } }
-    }
-    if op == "regex_replace" {
-      ret { params: { text: "Str", pattern: "Str", to: "Str" }, req: ["text", "pattern", "to"], pipe: "text", ret_ty: { Fallible: "Str" } }
-    }
-    if op == "slice" {
-      ret { params: { text: "Str", start: "Int", end: { Optional: "Int" } }, req: ["text", "start"], pipe: "text", ret_ty: "Str" }
-    }
-    if op == "char_code" {
-      ret { params: { ch: "Str" }, req: ["ch"], pipe: "ch", ret_ty: "Int" }
-    }
-    if op == "from_char_code" {
-      ret { params: { code: "Int" }, req: ["code"], pipe: "code", ret_ty: { Fallible: "Str" } }
-    }
-  }
-  if pack == "data" {
-    if op == "from_json" {
-      let inner = if type_arg != none {
-        type_arg
-      } else {
-        "Any"
-      }
-      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: inner } }
-    }
-    if op == "to_json" {
-      ret { params: { value: "Any", pretty: { Optional: "Bool" } }, req: ["value"], pipe: "value", ret_ty: { Fallible: "Str" } }
-    }
-    if op == "from_toml" {
-      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: "Any" } }
-    }
-    if op == "to_toml" {
-      ret { params: { value: "Any" }, req: ["value"], pipe: "value", ret_ty: { Fallible: "Str" } }
-    }
-    if op == "from_csv" {
-      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: { List: { Map: ["Str", "Any"] } } } }
-    }
-    if op == "to_csv" {
-      ret { params: { rows: { List: { Map: ["Str", "Any"] } } }, req: ["rows"], pipe: "rows", ret_ty: { Fallible: "Str" } }
-    }
-    if op == "hash" {
-      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: "Str" }
-    }
-  }
-  if pack == "bytes" {
-    if op == "empty" {
-      ret { params: {}, req: [], pipe: none, ret_ty: "Bytes" }
-    }
-    if op == "alloc" {
-      ret { params: { len: "Int" }, req: ["len"], pipe: "len", ret_ty: { Fallible: "Bytes" } }
-    }
-    if op == "from_str" {
-      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: "Bytes" }
-    }
-    if op == "to_str" {
-      ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: { Fallible: "Str" } }
-    }
-    if op == "from_list" {
-      ret { params: { items: { List: "Int" } }, req: ["items"], pipe: "items", ret_ty: { Fallible: "Bytes" } }
-    }
-    if op == "to_list" {
-      ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: { List: "Int" } }
-    }
-    if op == "from_hex" {
-      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: "Bytes" } }
-    }
-    if op == "to_hex" {
-      ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: "Str" }
-    }
-    if op == "from_base64" {
-      ret { params: { text: "Str" }, req: ["text"], pipe: "text", ret_ty: { Fallible: "Bytes" } }
-    }
-    if op == "to_base64" {
-      ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: "Str" }
-    }
-    if op == "slice" {
-      ret { params: { data: "Bytes", start: "Int", end: { Optional: "Int" } }, req: ["data", "start"], pipe: "data", ret_ty: "Bytes" }
-    }
-    if op == "concat" {
-      ret { params: { items: { List: "Bytes" } }, req: ["items"], pipe: "items", ret_ty: "Bytes" }
-    }
-    if op == "index_of" {
-      ret { params: { data: "Bytes", sub: "Bytes" }, req: ["data", "sub"], pipe: "data", ret_ty: "Int" }
-    }
-    if op == "hash" {
-      ret { params: { data: "Bytes" }, req: ["data"], pipe: "data", ret_ty: "Str" }
-    }
-    if op == "read_int" {
-      ret { params: { data: "Bytes", offset: "Int", width: "Int", signed: { Optional: "Bool" }, endian: { Optional: "Str" } }, req: ["data", "offset", "width"], pipe: "data", ret_ty: { Fallible: "Int" } }
-    }
-    if op == "from_int" {
-      ret { params: { value: "Int", width: "Int", endian: { Optional: "Str" } }, req: ["value", "width"], pipe: "value", ret_ty: { Fallible: "Bytes" } }
-    }
-  }
-  if (pack == "exec") && (op == "run") {
-    ret { params: { bin: "Str", args: { List: "Str" }, cwd: { Optional: "Path" }, timeout_ms: { Optional: "Int" }, env: { Optional: { Map: ["Str", "Str"] } } }, req: ["bin", "args"], pipe: none, ret_ty: { Fallible: { Record: { code: "Int", stdout: "Str", stderr: "Str" } } } }
-  }
-  if pack == "path" {
-    if op == "join" {
-      ret { params: { base: "Path", child: "Str" }, req: ["base", "child"], pipe: "base", ret_ty: "Path" }
-    }
-    if op == "dir" {
-      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: "Path" }
-    }
-    if ((op == "name") || (op == "stem")) || (op == "ext") {
-      ret { params: { path: "Path" }, req: ["path"], pipe: "path", ret_ty: "Str" }
-    }
-  }
-  if pack == "env" {
-    if op == "get" {
-      ret { params: { name: "Str" }, req: ["name"], pipe: "name", ret_ty: { Optional: "Str" } }
-    }
-    if op == "cwd" {
-      ret { params: {}, req: [], pipe: none, ret_ty: "Path" }
-    }
-    if op == "os" {
-      ret { params: {}, req: [], pipe: none, ret_ty: "Str" }
-    }
-  }
-  if pack == "time" {
-    if op == "now" {
-      ret { params: {}, req: [], pipe: none, ret_ty: "Str" }
-    }
-    if op == "unix_ms" {
-      ret { params: {}, req: [], pipe: none, ret_ty: "Int" }
-    }
-  }
-  none
+  reg_std_op_sig(pack, op, type_arg)
 }
 
 fn extra_op_sig(pack: str, op: str, extra_packs: any) -> any {
@@ -541,18 +149,23 @@ fn extra_op_sig(pack: str, op: str, extra_packs: any) -> any {
   let req = info["params"] ?? []
   let opt = info["optional_params"] ?? []
   let mut pmap = {}
+  let mut param_order: list<str> = []
   for p in req {
-    pmap[str(p)] = "Any"
+    let ps = str(p)
+    pmap[ps] = "Any"
+    param_order.push(ps)
   }
   for p in opt {
-    pmap[str(p)] = "Any"
+    let ps = str(p)
+    pmap[ps] = "Any"
+    param_order.push(ps)
   }
   let rty = if info["fallible"] ?? false {
     { Fallible: "Any" }
   } else {
     "Any"
   }
-  { params: pmap, req: req, pipe: info["pipe_param"], ret_ty: rty }
+  { params: pmap, req: req, param_order: param_order, pipe: info["pipe_param"], ret_ty: rty }
 }
 
 fn edit_dist(a: str, b: str) -> int {
@@ -647,6 +260,13 @@ fn get_line(node: any) -> int {
 
 fn mk_span_diag(code: str, file: str, sp: Span, msg: str) -> Diag {
   { code: code, file: file, line: sp.line, col: sp.col, offset: sp.offset, len: sp.len, msg: msg }
+}
+
+fn mk_span_diag_hint(code: str, file: str, sp: Span, msg: str, hint: str?) -> Diag {
+  match hint {
+    some(h) => { code: code, file: file, line: sp.line, col: sp.col, offset: sp.offset, len: sp.len, msg: msg, fix_hint: h },
+    none => { code: code, file: file, line: sp.line, col: sp.col, offset: sp.offset, len: sp.len, msg: msg }
+  }
 }
 
 fn canon_sym_key(mk: str, name: str) -> str {
@@ -1840,7 +1460,8 @@ fn check_ast_type_known(t: any, mod_types: any, type_params_map: any, bound_tpar
       } else {
         f"unknown type '{nm}'"
       }
-      diags.push(mk_span_diag("TYP001", file, sp, msg))
+      let hint: str? = if sug != none { f"replace '{nm}' with '{sug ?? ""}'" } else { none }
+      diags.push(mk_span_diag_hint("TYP001", file, sp, msg, hint))
     } else {
       if type_params_map != none {
         let tps = type_params_map[ck] ?? []
@@ -1865,7 +1486,8 @@ fn check_ast_type_known(t: any, mod_types: any, type_params_map: any, bound_tpar
         } else {
           f"unknown type '{nm}'"
         }
-        diags.push(mk_span_diag("TYP001", file, sp, msg))
+        let hint: str? = if sug != none { f"replace '{nm}' with '{sug ?? ""}'" } else { none }
+        diags.push(mk_span_diag_hint("TYP001", file, sp, msg, hint))
       } else {
         if type_params_map != none {
           let tps = type_params_map[ck] ?? []
@@ -1939,15 +1561,21 @@ fn add_span_diag(side0: Side, code: str, file: str, sp: Span, msg: str) -> Side 
   s
 }
 
+fn add_span_diag_hint(side0: Side, code: str, file: str, sp: Span, msg: str, hint: str?) -> Side {
+  let mut s = side0
+  s.diags.push(mk_span_diag_hint(code, file, sp, msg, hint))
+  s
+}
+
 fn add_repair(side0: Side, kind: str, file: str, line: int, from: str, to: str) -> Side {
   let mut s = side0
   s.repairs.push({ kind: kind, file: file, line: line, from: from, to: to })
   s
 }
 
-fn add_rewrite(side0: Side, key: str, to_op: str) -> Side {
+fn add_rewrite(side0: Side, key: str, action: any) -> Side {
   let mut s = side0
-  s.rewrites[key] = to_op
+  s.rewrites[key] = action
   s
 }
 

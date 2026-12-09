@@ -249,7 +249,7 @@ wire selfhost_compile {
     if lx.diags.len > 0 {
       ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: lx.diags, repairs:, summary: {}, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files:, c_source: none }
     }
-    let pr = parse_tokens(file: entry_norm, tokens: lx.tokens, allow_repairs:)?
+    let pr = parse_tokens(file: entry_norm, tokens: lx.tokens, allow_repairs:, comments: lx.comments)?
     for rp in pr.repairs { repairs.push(rp) }
     if pr.diags.len > 0 {
       ret { ok: false, token_count: lx.tokens.len, module_count: 1, diags: pr.diags, repairs:, summary: {}, wrote_bytes: 0, formatted: none, formatted_modules: none, ide_result: none, loaded_files:, c_source: none }
@@ -397,7 +397,7 @@ wire selfhost_compile {
         for d in lx.diags { diags.push(d) }
         for rp in lx.repairs { repairs.push(rp) }
 
-        let pr = parse_tokens(file: cur, tokens: lx.tokens, allow_repairs:)?
+        let pr = parse_tokens(file: cur, tokens: lx.tokens, allow_repairs:, comments: lx.comments)?
         for d in pr.diags { diags.push(d) }
         for rp in pr.repairs { repairs.push(rp) }
         modules[cur] = pr.module_ast
@@ -520,7 +520,7 @@ wire selfhost_compile {
             let mut sub_diags: list<Diag> = []
             let lx_sub = lex_source(file: target_path, src: rd_sub.src, allow_repairs:)?
             for d in lx_sub.diags { sub_diags.push(d) }
-            let pr_sub = parse_tokens(file: target_path, tokens: lx_sub.tokens, allow_repairs:)?
+            let pr_sub = parse_tokens(file: target_path, tokens: lx_sub.tokens, allow_repairs:, comments: lx_sub.comments)?
             for d in pr_sub.diags { sub_diags.push(d) }
             if sub_diags.len > 0 {
               new_cell_mod = {

@@ -156,6 +156,12 @@ fn fmt_pat(p: any) -> str {
     if v.bind != none { ret f"{v.enum_name}.{v.variant}({v.bind})" }
     ret f"{v.enum_name}.{v.variant}"
   }
+  if tag == "Bind" { ret str(v) }
+  if tag == "Or" {
+    let mut parts: list<str> = []
+    for sub in v { parts.push(fmt_pat(sub)) }
+    ret txt.join(items: parts, sep: " | ")
+  }
   "_"
 }
 
@@ -387,7 +393,8 @@ fn fmt_expr(e: any, indent: int) -> str {
     let inner = make_indent(indent + 1)
     let mut arm_lines = []
     for arm in v.arms {
-      arm_lines.push(f"{inner}{fmt_pat(arm.pat)} => {fmt_expr(arm.body, indent + 1)}")
+      let gs = if arm["guard"] != none { f" if {fmt_expr(arm["guard"], indent + 1)}" } else { "" }
+      arm_lines.push(f"{inner}{fmt_pat(arm.pat)}{gs} => {fmt_expr(arm.body, indent + 1)}")
     }
     let arms_s = txt.join(items: arm_lines, sep: ",\n")
     let subj_s = fmt_expr(v.subject, indent)
@@ -432,11 +439,25 @@ fn fmt_stmt(st: any, indent: int) -> str {
     let ta = if p.ty != none { f": {fmt_type(p.ty)}" } else { "" }
     ret f"{pad}{kw} {p.name}{ta} = {fmt_expr(p.value, indent)}"
   }
+  if sk == "LetDestr" {
+    let mut parts: list<str> = []
+    for df in p.fields {
+      if df.field == df.bind {
+        parts.push(str(df.field))
+      } else {
+        parts.push(f"{df.field}: {df.bind}")
+      }
+    }
+    let fs_s = txt.join(items: parts, sep: ", ")
+    ret f"{pad}let {{ {fs_s} }} = {fmt_expr(p.value, indent)}"
+  }
   if sk == "Assign" {
-    ret f"{pad}{fmt_mut_path(str(p.name), p["path"], indent)} = {fmt_expr(p.value, indent)}"
+    let op_s = if p["op"] != none { f"{p["op"]}=" } else { "=" }
+    ret f"{pad}{fmt_mut_path(str(p.name), p["path"], indent)} {op_s} {fmt_expr(p.value, indent)}"
   }
   if sk == "IndexAssign" {
-    ret f"{pad}{p.target}[{fmt_expr(p.index, indent)}] = {fmt_expr(p.value, indent)}"
+    let op_s = if p["op"] != none { f"{p["op"]}=" } else { "=" }
+    ret f"{pad}{p.target}[{fmt_expr(p.index, indent)}] {op_s} {fmt_expr(p.value, indent)}"
   }
   if sk == "Push" {
     ret f"{pad}{fmt_mut_path(str(p.target), p["path"], indent)}.push({fmt_expr(p.value, indent)})"
@@ -454,7 +475,15 @@ fn fmt_stmt(st: any, indent: int) -> str {
     let body_lines = fmt_block_lines(p.body, indent + 1)
     let body_s = txt.join(items: body_lines, sep: "\n")
     let iter_s = fmt_expr(p.iter, indent)
-    ret pad + "for " + p.var + " in " + iter_s + " {\n" + body_s + "\n" + pad + "}"
+    let bind_s = if p["index_var"] != none { f"{p["index_var"]}, {p.var}" } else { str(p.var) }
+    ret pad + "for " + bind_s + " in " + iter_s + " {\n" + body_s + "\n" + pad + "}"
+  }
+  if sk == "ForRange" {
+    let body_lines = fmt_block_lines(p.body, indent + 1)
+    let body_s = txt.join(items: body_lines, sep: "\n")
+    let start_s = fmt_expr(p.start, indent)
+    let end_s = fmt_expr(p.end, indent)
+    ret pad + "for " + p.var + " in " + start_s + ".." + end_s + " {\n" + body_s + "\n" + pad + "}"
   }
   if sk == "While" {
     let body_lines = fmt_block_lines(p.body, indent + 1)
@@ -489,10 +518,1042 @@ fn fmt_fields(fs: list<any>) -> str {
   txt.join(items: parts, sep: ", ")
 }
 
+// ---------------- Comment-Preserving Formatter Helpers ----------------
+
+fn node_start_line(node: any) -> int {
+  if node == none { ret 0 }
+  let sp = node["span"]
+  if sp == none { ret 0 }
+  sp["line"] ?? 0
+}
+
+fn node_end_line(node: any) -> int {
+  if node == none { ret 0 }
+  let el = node["end_line"]
+  if el != none { ret el }
+  node_start_line(node)
+}
+
+fn stmt_start_line(st: any) -> int {
+  if st == none { ret 0 }
+  let ks = keys(st)
+  if ks.len == 0 { ret 0 }
+  node_start_line(st[ks[0]])
+}
+
+fn stmt_end_line(st: any) -> int {
+  if st == none { ret 0 }
+  let ks = keys(st)
+  if ks.len == 0 { ret 0 }
+  node_end_line(st[ks[0]])
+}
+
+fn append_inline(s: str, ctext: str?) -> str {
+  if ctext == none { ret s }
+  s + "  " + (ctext ?? "")
+}
+
+fn take_leading(cs: any, min_line: int, before_line: int, indent: int) -> any {
+  let pad = make_indent(indent)
+  let mut lines: list<str> = []
+  let mut used = cs.used
+  let mut i = 0
+  while i < cs.comments.len {
+    let c = cs.comments[i]
+    let cl: int = c.line
+    if cl >= before_line { break }
+    if cl >= min_line && !(c["inline"] ?? false) && !(used[str(i)] ?? false) {
+      used[str(i)] = true
+      lines.push(pad + str(c.text))
+    }
+    i = i + 1
+  }
+  { lines:, cs: { comments: cs.comments, used: } }
+}
+
+fn take_any_range(cs: any, min_line: int, max_line: int, indent: int) -> any {
+  if max_line < min_line { ret { lines: [], cs: } }
+  let pad = make_indent(indent)
+  let mut lines: list<str> = []
+  let mut used = cs.used
+  let mut i = 0
+  while i < cs.comments.len {
+    let c = cs.comments[i]
+    let cl: int = c.line
+    if cl > max_line { break }
+    if cl >= min_line && !(used[str(i)] ?? false) {
+      used[str(i)] = true
+      lines.push(pad + str(c.text))
+    }
+    i = i + 1
+  }
+  { lines:, cs: { comments: cs.comments, used: } }
+}
+
+fn take_inline_on(cs: any, line: int) -> any {
+  if line <= 0 { ret { text: none, cs: } }
+  let mut used = cs.used
+  let mut i = 0
+  while i < cs.comments.len {
+    let c = cs.comments[i]
+    let cl: int = c.line
+    if cl > line { break }
+    if cl == line && (c["inline"] ?? false) && !(used[str(i)] ?? false) {
+      used[str(i)] = true
+      ret { text: str(c.text), cs: { comments: cs.comments, used: } }
+    }
+    i = i + 1
+  }
+  { text: none, cs: }
+}
+
+fn take_remaining(cs: any, indent: int) -> any {
+  let pad = make_indent(indent)
+  let mut lines: list<str> = []
+  let mut used = cs.used
+  let mut i = 0
+  while i < cs.comments.len {
+    if !(used[str(i)] ?? false) {
+      used[str(i)] = true
+      lines.push(pad + str(cs.comments[i].text))
+    }
+    i = i + 1
+  }
+  { lines:, cs: { comments: cs.comments, used: } }
+}
+
+fn prev_decl_end(decls: list<any>, start_line: int) -> int {
+  let mut best = 0
+  for d in decls {
+    if d.start < start_line && d.end > best {
+      best = d.end
+    }
+  }
+  best
+}
+
+fn fmt_mut_path_c(root: str, path: any, indent: int, cs: any) -> any {
+  let mut res = root
+  let mut cur_cs = cs
+  let segs = path ?? []
+  for seg in segs {
+    let sk = keys(seg)[0]
+    if sk == "Field" {
+      res = res + "." + str(seg["Field"])
+    } else {
+      let ir = fmt_expr_c(seg["Index"], indent, cur_cs)
+      cur_cs = ir.cs
+      res = res + "[" + ir.text + "]"
+    }
+  }
+  { text: res, cs: cur_cs }
+}
+
+fn fmt_expr_c(e: any, indent: int, cs: any) -> any {
+  if e == none { ret { text: "none", cs: } }
+  let k = e.kind
+  if k == "None" { ret { text: "none", cs: } }
+  let ks = keys(k)
+  if ks.len == 0 { ret { text: "none", cs: } }
+  let tag = ks[0]
+  let v = k[tag]
+
+  if tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" || tag == "Ident" {
+    ret { text: fmt_expr(e, indent), cs: }
+  }
+
+  let mut cur_cs = cs
+
+  if tag == "FStr" {
+    let mut parts = []
+    for p in v {
+      let pk = keys(p)[0]
+      if pk == "Lit" {
+        parts.push(escape_fstr_lit(p["Lit"]))
+      } else {
+        let sr = fmt_expr_c(p["Expr"], indent, cur_cs)
+        cur_cs = sr.cs
+        let sub_s = sr.text
+        if txt.starts_with(text: sub_s, prefix: "{") || txt.ends_with(text: sub_s, suffix: "}") {
+          parts.push("{ " + sub_s + " }")
+        } else {
+          parts.push("{" + sub_s + "}")
+        }
+      }
+    }
+    let body = txt.join(items: parts, sep: "")
+    ret { text: "f\"" + body + "\"", cs: cur_cs }
+  }
+
+  if tag == "List" {
+    let mut items = []
+    for x in v {
+      let xr = fmt_expr_c(x, indent, cur_cs)
+      cur_cs = xr.cs
+      items.push(xr.text)
+    }
+    ret { text: "[" + txt.join(items:, sep: ", ") + "]", cs: cur_cs }
+  }
+
+  if tag == "Record" {
+    if v.len == 0 { ret { text: "{}", cs: cur_cs } }
+    let mut parts = []
+    for ent in v {
+      let ek = keys(ent)[0]
+      if ek == "Spread" {
+        let sr = fmt_expr_c(ent["Spread"], indent, cur_cs)
+        cur_cs = sr.cs
+        parts.push("..." + sr.text)
+      } else {
+        let pair = ent["Field"]
+        let fk = pair[0]
+        let fv = pair[1]
+        let key_s = if is_ident_key(fk) { fk } else { "\"" + escape_str(fk) + "\"" }
+        let vr = fmt_expr_c(fv, indent, cur_cs)
+        cur_cs = vr.cs
+        parts.push(f"{key_s}: {vr.text}")
+      }
+    }
+    ret { text: "{ " + txt.join(items: parts, sep: ", ") + " }", cs: cur_cs }
+  }
+
+  if tag == "Unary" {
+    let op_s = if v.op == "Not" { "!" } else if v.op == "BitNot" { "~" } else { "-" }
+    let sr = fmt_expr_c(v.expr, indent, cur_cs)
+    cur_cs = sr.cs
+    if needs_paren_in_binary(v.expr) {
+      ret { text: f"{op_s}({sr.text})", cs: cur_cs }
+    }
+    ret { text: f"{op_s}{sr.text}", cs: cur_cs }
+  }
+
+  if tag == "Binary" {
+    let lr = fmt_expr_c(v.left, indent, cur_cs)
+    cur_cs = lr.cs
+    let rr = fmt_expr_c(v.right, indent, cur_cs)
+    cur_cs = rr.cs
+    let l_paren = if v.op == "Pipe" {
+      needs_paren_in_postfix(v.left) && !is_pipe_expr(v.left)
+    } else {
+      needs_paren_in_binary(v.left)
+    }
+    let lout = if l_paren { f"({lr.text})" } else { lr.text }
+    let rout = if needs_paren_in_binary(v.right) { f"({rr.text})" } else { rr.text }
+    ret { text: f"{lout} {fmt_binop(v.op)} {rout}", cs: cur_cs }
+  }
+
+  if tag == "Field" {
+    let tr = fmt_expr_c(v.target, indent, cur_cs)
+    cur_cs = tr.cs
+    if needs_paren_in_postfix(v.target) {
+      ret { text: f"({tr.text}).{v.field}", cs: cur_cs }
+    }
+    ret { text: f"{tr.text}.{v.field}", cs: cur_cs }
+  }
+
+  if tag == "Index" {
+    let tr = fmt_expr_c(v.target, indent, cur_cs)
+    cur_cs = tr.cs
+    let ir = fmt_expr_c(v.index, indent, cur_cs)
+    cur_cs = ir.cs
+    if needs_paren_in_postfix(v.target) {
+      ret { text: f"({tr.text})[{ir.text}]", cs: cur_cs }
+    }
+    ret { text: f"{tr.text}[{ir.text}]", cs: cur_cs }
+  }
+
+  if tag == "Slice" {
+    let tr = fmt_expr_c(v.target, indent, cur_cs)
+    cur_cs = tr.cs
+    let mut ss = ""
+    if v.start != none {
+      let sr = fmt_expr_c(v.start, indent, cur_cs)
+      cur_cs = sr.cs
+      ss = sr.text
+    }
+    let mut es = ""
+    if v.end != none {
+      let er = fmt_expr_c(v.end, indent, cur_cs)
+      cur_cs = er.cs
+      es = er.text
+    }
+    if needs_paren_in_postfix(v.target) {
+      ret { text: f"({tr.text})[{ss}..{es}]", cs: cur_cs }
+    }
+    ret { text: f"{tr.text}[{ss}..{es}]", cs: cur_cs }
+  }
+
+  if tag == "Pop" {
+    let pr = fmt_mut_path_c(str(v.target), v["path"], indent, cur_cs)
+    ret { text: f"{pr.text}.pop()", cs: pr.cs }
+  }
+
+  if tag == "Remove" {
+    let pr = fmt_mut_path_c(str(v.target), v["path"], indent, cur_cs)
+    cur_cs = pr.cs
+    let kr = fmt_expr_c(v.key, indent, cur_cs)
+    ret { text: f"{pr.text}.remove({kr.text})", cs: kr.cs }
+  }
+
+  if tag == "Call" {
+    let cr = fmt_expr_c(v.callee, indent, cur_cs)
+    cur_cs = cr.cs
+    let cs_s = if needs_paren_in_postfix(v.callee) { f"({cr.text})" } else { cr.text }
+    let targs = v["type_args"] ?? []
+    let ta = if targs.len > 0 {
+      let tparts = targs |> map(t => fmt_type(t))
+      "<" + txt.join(items: tparts, sep: ", ") + ">"
+    } else if v.type_arg != none {
+      f"<{fmt_type(v.type_arg)}>"
+    } else {
+      ""
+    }
+    let mut arg_strs = []
+    for a in v.args {
+      let vr = fmt_expr_c(a.value, indent, cur_cs)
+      cur_cs = vr.cs
+      if a.name != none {
+        let nm = a.name ?? ""
+        arg_strs.push(f"{nm}: {vr.text}")
+      } else {
+        arg_strs.push(vr.text)
+      }
+    }
+    let joined = txt.join(items: arg_strs, sep: ", ")
+    ret { text: f"{cs_s}{ta}({joined})", cs: cur_cs }
+  }
+
+  if tag == "Try" {
+    let sr = fmt_expr_c(v, indent, cur_cs)
+    if needs_paren_in_postfix(v) {
+      ret { text: f"({sr.text})?", cs: sr.cs }
+    }
+    ret { text: f"{sr.text}?", cs: sr.cs }
+  }
+
+  if tag == "ErrVal" {
+    let cr = fmt_expr_c(v.code, indent, cur_cs)
+    cur_cs = cr.cs
+    if v.detail != none {
+      let dr = fmt_expr_c(v.detail, indent, cur_cs)
+      ret { text: f"err({cr.text}, {dr.text})", cs: dr.cs }
+    }
+    ret { text: f"err({cr.text})", cs: cur_cs }
+  }
+
+  if tag == "Lambda" {
+    let ps = v.params
+    let joined_ps = txt.join(items: ps, sep: ", ")
+    let head = if ps.len == 1 { ps[0] } else { f"({joined_ps})" }
+    let br = fmt_expr_c(v.body, indent, cur_cs)
+    ret { text: f"{head} => {br.text}", cs: br.cs }
+  }
+
+  if tag == "If" {
+    let pad = make_indent(indent)
+    let cond_r = fmt_expr_c(v.cond, indent, cur_cs)
+    cur_cs = cond_r.cs
+    let tb_start = node_start_line(v.then_block)
+    let tb_end = node_end_line(v.then_block)
+    let mut open_hdr = "if " + cond_r.text + " {"
+    if tb_end > tb_start {
+      let hi = take_inline_on(cur_cs, tb_start)
+      cur_cs = hi.cs
+      open_hdr = append_inline(open_hdr, hi.text)
+    }
+    let then_r = fmt_block_lines_c(v.then_block, indent + 1, cur_cs, tb_start + 1, tb_end)
+    cur_cs = then_r.cs
+    let then_body = txt.join(items: then_r.lines, sep: "\n")
+    if v.else_block != none {
+      let eb_start = node_start_line(v.else_block)
+      let eb_end = node_end_line(v.else_block)
+      let mut mid_hdr = pad + "} else {"
+      if eb_end > eb_start {
+        let ei = take_inline_on(cur_cs, eb_start)
+        cur_cs = ei.cs
+        mid_hdr = append_inline(mid_hdr, ei.text)
+      }
+      let else_min = if eb_start > tb_end { tb_end + 1 } else { eb_start + 1 }
+      let else_r = fmt_block_lines_c(v.else_block, indent + 1, cur_cs, else_min, eb_end)
+      cur_cs = else_r.cs
+      let else_body = txt.join(items: else_r.lines, sep: "\n")
+      ret { text: open_hdr + "\n" + then_body + "\n" + mid_hdr + "\n" + else_body + "\n" + pad + "}", cs: cur_cs }
+    }
+    ret { text: open_hdr + "\n" + then_body + "\n" + pad + "}", cs: cur_cs }
+  }
+
+  if tag == "Match" {
+    let pad = make_indent(indent)
+    let inner = make_indent(indent + 1)
+    let subj_r = fmt_expr_c(v.subject, indent, cur_cs)
+    cur_cs = subj_r.cs
+    let m_start = node_start_line(e)
+    let m_end = v["end_line"] ?? node_end_line(e)
+    let mut open_hdr = "match " + subj_r.text + " {"
+    if m_end > m_start {
+      let hi = take_inline_on(cur_cs, m_start)
+      cur_cs = hi.cs
+      open_hdr = append_inline(open_hdr, hi.text)
+    }
+    let mut out_lines: list<str> = []
+    let mut prev_line = m_start + 1
+    let mut ai = 0
+    while ai < v.arms.len {
+      let arm = v.arms[ai]
+      let a_start = node_start_line(arm)
+      let a_end = node_end_line(arm)
+      let lead = take_leading(cur_cs, prev_line, a_start, indent + 1)
+      cur_cs = lead.cs
+      let mut gs = ""
+      if arm["guard"] != none {
+        let gr = fmt_expr_c(arm["guard"], indent + 1, cur_cs)
+        cur_cs = gr.cs
+        gs = f" if {gr.text}"
+      }
+      let body_r = fmt_expr_c(arm.body, indent + 1, cur_cs)
+      cur_cs = body_r.cs
+      let comma = if ai + 1 < v.arms.len { "," } else { "" }
+      let mut arm_str = f"{inner}{fmt_pat(arm.pat)}{gs} => {body_r.text}{comma}"
+      let inl = take_inline_on(cur_cs, a_end)
+      cur_cs = inl.cs
+      arm_str = append_inline(arm_str, inl.text)
+      let swept = take_any_range(cur_cs, prev_line, a_end, indent + 1)
+      cur_cs = swept.cs
+      for l in lead.lines { out_lines.push(l) }
+      for l in swept.lines { out_lines.push(l) }
+      out_lines.push(arm_str)
+      if a_end + 1 > prev_line { prev_line = a_end + 1 }
+      ai = ai + 1
+    }
+    if m_end > prev_line {
+      let trail = take_any_range(cur_cs, prev_line, m_end - 1, indent + 1)
+      cur_cs = trail.cs
+      for l in trail.lines { out_lines.push(l) }
+    }
+    let arms_s = txt.join(items: out_lines, sep: "\n")
+    ret { text: open_hdr + "\n" + arms_s + "\n" + pad + "}", cs: cur_cs }
+  }
+
+  if tag == "Handle" {
+    let pad = make_indent(indent)
+    let inner = make_indent(indent + 1)
+    let b_start = node_start_line(v.body)
+    let b_end = node_end_line(v.body)
+    let mut b_hdr_in: str? = none
+    if b_end > b_start {
+      let hi = take_inline_on(cur_cs, b_start)
+      cur_cs = hi.cs
+      b_hdr_in = hi.text
+    }
+    let body_r = fmt_block_lines_c(v.body, indent + 1, cur_cs, b_start + 1, b_end)
+    cur_cs = body_r.cs
+    let body_s = txt.join(items: body_r.lines, sep: "\n")
+    let b_block = if body_r.lines.len == 0 && b_hdr_in == none { "{}" } else { append_inline("{", b_hdr_in) + "\n" + body_s + "\n" + pad + "}" }
+    let h_end = v["end_line"] ?? node_end_line(e)
+    let mut with_hdr = " with {"
+    if h_end > b_end {
+      let wi = take_inline_on(cur_cs, b_end)
+      cur_cs = wi.cs
+      with_hdr = append_inline(with_hdr, wi.text)
+    }
+    let mut cl_lines: list<str> = []
+    let mut prev_line = b_end + 1
+    let mut ci = 0
+    while ci < v.clauses.len {
+      let cl = v.clauses[ci]
+      let c_start = node_start_line(cl)
+      let c_end = node_end_line(cl)
+      let lead = take_leading(cur_cs, prev_line, c_start, indent + 1)
+      cur_cs = lead.cs
+      let mut ps = []
+      for p in (cl["params"] ?? []) { ps.push(str(p)) }
+      ps.push(str(cl.resume))
+      let p_str = txt.join(items: ps, sep: ", ")
+      let cbr = fmt_expr_c(cl.body, indent + 1, cur_cs)
+      cur_cs = cbr.cs
+      let comma = if ci + 1 < v.clauses.len { "," } else { "" }
+      let mut cl_str = f"{inner}{cl.effect}.{cl.op}({p_str}) => {cbr.text}{comma}"
+      let inl = take_inline_on(cur_cs, c_end)
+      cur_cs = inl.cs
+      cl_str = append_inline(cl_str, inl.text)
+      let swept = take_any_range(cur_cs, prev_line, c_end, indent + 1)
+      cur_cs = swept.cs
+      for l in lead.lines { cl_lines.push(l) }
+      for l in swept.lines { cl_lines.push(l) }
+      cl_lines.push(cl_str)
+      if c_end + 1 > prev_line { prev_line = c_end + 1 }
+      ci = ci + 1
+    }
+    if h_end > prev_line {
+      let trail = take_any_range(cur_cs, prev_line, h_end - 1, indent + 1)
+      cur_cs = trail.cs
+      for l in trail.lines { cl_lines.push(l) }
+    }
+    let cls_s = txt.join(items: cl_lines, sep: "\n")
+    ret { text: "handle " + b_block + with_hdr + "\n" + cls_s + "\n" + pad + "}", cs: cur_cs }
+  }
+
+  if tag == "Block" {
+    let pad = make_indent(indent)
+    let b_start = node_start_line(v)
+    let b_end = node_end_line(v)
+    let mut hdr_txt: str? = none
+    if b_end > b_start {
+      let hi = take_inline_on(cur_cs, b_start)
+      cur_cs = hi.cs
+      hdr_txt = hi.text
+    }
+    let br = fmt_block_lines_c(v, indent + 1, cur_cs, b_start + 1, b_end)
+    cur_cs = br.cs
+    if br.lines.len == 0 && hdr_txt == none { ret { text: "{}", cs: cur_cs } }
+    let body = txt.join(items: br.lines, sep: "\n")
+    ret { text: append_inline("{", hdr_txt) + "\n" + body + "\n" + pad + "}", cs: cur_cs }
+  }
+
+  { text: "none", cs: cur_cs }
+}
+
+fn fmt_stmt_c(st: any, indent: int, cs: any) -> any {
+  let pad = make_indent(indent)
+  let sk = keys(st)[0]
+  let p = st[sk]
+  let mut cur_cs = cs
+  if sk == "Let" {
+    let kw = if p.mutable { "let mut" } else { "let" }
+    let ta = if p.ty != none { f": {fmt_type(p.ty)}" } else { "" }
+    let vr = fmt_expr_c(p.value, indent, cur_cs)
+    ret { text: f"{pad}{kw} {p.name}{ta} = {vr.text}", cs: vr.cs }
+  }
+  if sk == "LetDestr" {
+    let mut parts: list<str> = []
+    for df in p.fields {
+      if df.field == df.bind {
+        parts.push(str(df.field))
+      } else {
+        parts.push(f"{df.field}: {df.bind}")
+      }
+    }
+    let fs_s = txt.join(items: parts, sep: ", ")
+    let vr = fmt_expr_c(p.value, indent, cur_cs)
+    ret { text: f"{pad}let {{ {fs_s} }} = {vr.text}", cs: vr.cs }
+  }
+  if sk == "Assign" {
+    let pr = fmt_mut_path_c(str(p.name), p["path"], indent, cur_cs)
+    cur_cs = pr.cs
+    let vr = fmt_expr_c(p.value, indent, cur_cs)
+    let op_s = if p["op"] != none { f"{p["op"]}=" } else { "=" }
+    ret { text: f"{pad}{pr.text} {op_s} {vr.text}", cs: vr.cs }
+  }
+  if sk == "IndexAssign" {
+    let ir = fmt_expr_c(p.index, indent, cur_cs)
+    cur_cs = ir.cs
+    let vr = fmt_expr_c(p.value, indent, cur_cs)
+    let op_s = if p["op"] != none { f"{p["op"]}=" } else { "=" }
+    ret { text: f"{pad}{p.target}[{ir.text}] {op_s} {vr.text}", cs: vr.cs }
+  }
+  if sk == "Push" {
+    let pr = fmt_mut_path_c(str(p.target), p["path"], indent, cur_cs)
+    cur_cs = pr.cs
+    let vr = fmt_expr_c(p.value, indent, cur_cs)
+    ret { text: f"{pad}{pr.text}.push({vr.text})", cs: vr.cs }
+  }
+  if sk == "Ret" {
+    let vr = fmt_expr_c(p.value, indent, cur_cs)
+    ret { text: f"{pad}ret {vr.text}", cs: vr.cs }
+  }
+  if sk == "Break" {
+    ret { text: f"{pad}break", cs: cur_cs }
+  }
+  if sk == "Continue" {
+    ret { text: f"{pad}continue", cs: cur_cs }
+  }
+  if sk == "For" {
+    let ir = fmt_expr_c(p.iter, indent, cur_cs)
+    cur_cs = ir.cs
+    let b_start = node_start_line(p.body)
+    let b_end = node_end_line(p.body)
+    let bind_s = if p["index_var"] != none { f"{p["index_var"]}, {p.var}" } else { str(p.var) }
+    let mut open_hdr = pad + "for " + bind_s + " in " + ir.text + " {"
+    if b_end > b_start {
+      let hi = take_inline_on(cur_cs, b_start)
+      cur_cs = hi.cs
+      open_hdr = append_inline(open_hdr, hi.text)
+    }
+    let br = fmt_block_lines_c(p.body, indent + 1, cur_cs, b_start + 1, b_end)
+    cur_cs = br.cs
+    let body_s = txt.join(items: br.lines, sep: "\n")
+    ret { text: open_hdr + "\n" + body_s + "\n" + pad + "}", cs: cur_cs }
+  }
+  if sk == "ForRange" {
+    let sr = fmt_expr_c(p.start, indent, cur_cs)
+    cur_cs = sr.cs
+    let er = fmt_expr_c(p.end, indent, cur_cs)
+    cur_cs = er.cs
+    let b_start = node_start_line(p.body)
+    let b_end = node_end_line(p.body)
+    let mut open_hdr = pad + "for " + p.var + " in " + sr.text + ".." + er.text + " {"
+    if b_end > b_start {
+      let hi = take_inline_on(cur_cs, b_start)
+      cur_cs = hi.cs
+      open_hdr = append_inline(open_hdr, hi.text)
+    }
+    let br = fmt_block_lines_c(p.body, indent + 1, cur_cs, b_start + 1, b_end)
+    cur_cs = br.cs
+    let body_s = txt.join(items: br.lines, sep: "\n")
+    ret { text: open_hdr + "\n" + body_s + "\n" + pad + "}", cs: cur_cs }
+  }
+  if sk == "While" {
+    let cr = fmt_expr_c(p.cond, indent, cur_cs)
+    cur_cs = cr.cs
+    let b_start = node_start_line(p.body)
+    let b_end = node_end_line(p.body)
+    let mut open_hdr = pad + "while " + cr.text + " {"
+    if b_end > b_start {
+      let hi = take_inline_on(cur_cs, b_start)
+      cur_cs = hi.cs
+      open_hdr = append_inline(open_hdr, hi.text)
+    }
+    let br = fmt_block_lines_c(p.body, indent + 1, cur_cs, b_start + 1, b_end)
+    cur_cs = br.cs
+    let body_s = txt.join(items: br.lines, sep: "\n")
+    ret { text: open_hdr + "\n" + body_s + "\n" + pad + "}", cs: cur_cs }
+  }
+  if sk == "Expr" {
+    let er = fmt_expr_c(p, indent, cur_cs)
+    ret { text: f"{pad}{er.text}", cs: er.cs }
+  }
+  { text: f"{pad}none", cs: cur_cs }
+}
+
+fn fmt_block_lines_c(blk: any, indent: int, cs: any, min_line: int, max_line: int) -> any {
+  let mut cur_cs = cs
+  let mut lines: list<str> = []
+  let mut prev_line = min_line
+  for st in blk.stmts {
+    let s_start = stmt_start_line(st)
+    let s_end = stmt_end_line(st)
+    let lead = take_leading(cur_cs, prev_line, s_start, indent)
+    cur_cs = lead.cs
+    let sr = fmt_stmt_c(st, indent, cur_cs)
+    cur_cs = sr.cs
+    let mut st_str = sr.text
+    let inl = take_inline_on(cur_cs, s_end)
+    cur_cs = inl.cs
+    st_str = append_inline(st_str, inl.text)
+    let swept = take_any_range(cur_cs, prev_line, s_end, indent)
+    cur_cs = swept.cs
+    for l in lead.lines { lines.push(l) }
+    for l in swept.lines { lines.push(l) }
+    lines.push(st_str)
+    if s_end + 1 > prev_line { prev_line = s_end + 1 }
+  }
+  if blk.tail != none {
+    let pad = make_indent(indent)
+    let t_start = node_start_line(blk.tail)
+    let t_end = node_end_line(blk.tail)
+    let lead = take_leading(cur_cs, prev_line, t_start, indent)
+    cur_cs = lead.cs
+    let tr = fmt_expr_c(blk.tail, indent, cur_cs)
+    cur_cs = tr.cs
+    let mut t_str = f"{pad}{tr.text}"
+    let inl = take_inline_on(cur_cs, t_end)
+    cur_cs = inl.cs
+    t_str = append_inline(t_str, inl.text)
+    let swept = take_any_range(cur_cs, prev_line, t_end, indent)
+    cur_cs = swept.cs
+    for l in lead.lines { lines.push(l) }
+    for l in swept.lines { lines.push(l) }
+    lines.push(t_str)
+    if t_end + 1 > prev_line { prev_line = t_end + 1 }
+  }
+  if max_line > prev_line {
+    let trail = take_any_range(cur_cs, prev_line, max_line - 1, indent)
+    cur_cs = trail.cs
+    for l in trail.lines { lines.push(l) }
+  }
+  { lines:, cs: cur_cs }
+}
+
+fn format_module_with_comments(module_ast: any, comments: list<any>) -> str {
+  let mut all_decls: list<any> = []
+  for u in module_ast.uses {
+    all_decls.push({ start: node_start_line(u), end: node_end_line(u) })
+  }
+  for t in module_ast.types {
+    all_decls.push({ start: node_start_line(t), end: node_end_line(t) })
+  }
+  for e in (module_ast["effects"] ?? []) {
+    all_decls.push({ start: node_start_line(e), end: node_end_line(e) })
+  }
+  for f in module_ast.fns {
+    all_decls.push({ start: node_start_line(f), end: node_end_line(f) })
+  }
+  for c in module_ast.cells {
+    all_decls.push({ start: node_start_line(c), end: node_end_line(c) })
+  }
+  for w in module_ast.wires {
+    all_decls.push({ start: node_start_line(w), end: node_end_line(w) })
+  }
+
+  let mut cur_cs: any = { comments:, used: {} }
+  let mut blocks: list<str> = []
+
+  if module_ast.uses.len > 0 {
+    let mut u_lines: list<str> = []
+    for u in module_ast.uses {
+      let u_start = node_start_line(u)
+      let u_end = node_end_line(u)
+      let min_l = prev_decl_end(all_decls, u_start) + 1
+      let lead = take_leading(cur_cs, min_l, u_start, 0)
+      cur_cs = lead.cs
+      let names = txt.join(items: u.names, sep: ", ")
+      let mut u_str = "use \"" + escape_str(u.path) + "\" { " + names + " }"
+      let inl = take_inline_on(cur_cs, u_end)
+      cur_cs = inl.cs
+      if inl.text != none {
+        u_str = append_inline(u_str, inl.text)
+      } else if u_start != u_end {
+        let inl0 = take_inline_on(cur_cs, u_start)
+        cur_cs = inl0.cs
+        u_str = append_inline(u_str, inl0.text)
+      }
+      let swept = take_any_range(cur_cs, min_l, u_end, 0)
+      cur_cs = swept.cs
+      for l in lead.lines { u_lines.push(l) }
+      for l in swept.lines { u_lines.push(l) }
+      u_lines.push(u_str)
+    }
+    blocks.push(txt.join(items: u_lines, sep: "\n"))
+  }
+
+  if module_ast.types.len > 0 {
+    let mut t_lines: list<str> = []
+    for t in module_ast.types {
+      let t_start = node_start_line(t)
+      let t_end = node_end_line(t)
+      let min_l = prev_decl_end(all_decls, t_start) + 1
+      let lead = take_leading(cur_cs, min_l, t_start, 0)
+      cur_cs = lead.cs
+      let tps = t["type_params"] ?? []
+      let tp_s = if tps.len > 0 { "<" + txt.join(items: tps, sep: ", ") + ">" } else { "" }
+      let mut t_str = f"type {t.name}{tp_s} = {fmt_type(t.ty)}"
+      let inl = take_inline_on(cur_cs, t_end)
+      cur_cs = inl.cs
+      if inl.text != none {
+        t_str = append_inline(t_str, inl.text)
+      } else if t_start != t_end {
+        let inl0 = take_inline_on(cur_cs, t_start)
+        cur_cs = inl0.cs
+        t_str = append_inline(t_str, inl0.text)
+      }
+      let swept = take_any_range(cur_cs, min_l, t_end, 0)
+      cur_cs = swept.cs
+      for l in lead.lines { t_lines.push(l) }
+      for l in swept.lines { t_lines.push(l) }
+      t_lines.push(t_str)
+    }
+    blocks.push(txt.join(items: t_lines, sep: "\n"))
+  }
+
+  for e in (module_ast["effects"] ?? []) {
+    let e_start = node_start_line(e)
+    let e_end = node_end_line(e)
+    let min_l = prev_decl_end(all_decls, e_start) + 1
+    let lead = take_leading(cur_cs, min_l, e_start, 0)
+    cur_cs = lead.cs
+    let mut el: list<str> = []
+    let mut hdr = "effect " + e.name + " {"
+    if e_end > e_start {
+      let hi = take_inline_on(cur_cs, e_start)
+      cur_cs = hi.cs
+      hdr = append_inline(hdr, hi.text)
+    }
+    el.push(hdr)
+    let mut prev_l = e_start + 1
+    for op in (e["ops"] ?? []) {
+      let o_start = node_start_line(op)
+      let o_end = node_end_line(op)
+      let olead = take_leading(cur_cs, prev_l, o_start, 1)
+      cur_cs = olead.cs
+      let ps = op.params |> map(pair => f"{pair[0]}: {fmt_type(pair[1])}")
+      let p_str = txt.join(items: ps, sep: ", ")
+      let mut op_s = "  " + op.name + "(" + p_str + ") -> " + fmt_type(op.ret_ty)
+      let oin = take_inline_on(cur_cs, o_end)
+      cur_cs = oin.cs
+      op_s = append_inline(op_s, oin.text)
+      let oswept = take_any_range(cur_cs, prev_l, o_end, 1)
+      cur_cs = oswept.cs
+      for l in olead.lines { el.push(l) }
+      for l in oswept.lines { el.push(l) }
+      el.push(op_s)
+      if o_end + 1 > prev_l { prev_l = o_end + 1 }
+    }
+    if e_end > prev_l {
+      let etrail = take_any_range(cur_cs, prev_l, e_end - 1, 1)
+      cur_cs = etrail.cs
+      for l in etrail.lines { el.push(l) }
+    }
+    let close_in = take_inline_on(cur_cs, e_end)
+    cur_cs = close_in.cs
+    el.push(append_inline("}", close_in.text))
+    let swept = take_any_range(cur_cs, min_l, e_end, 0)
+    cur_cs = swept.cs
+    let mut full: list<str> = []
+    for l in lead.lines { full.push(l) }
+    for l in swept.lines { full.push(l) }
+    for l in el { full.push(l) }
+    blocks.push(txt.join(items: full, sep: "\n"))
+  }
+
+  for f in module_ast.fns {
+    let f_start = node_start_line(f)
+    let f_end = node_end_line(f)
+    let min_l = prev_decl_end(all_decls, f_start) + 1
+    let lead = take_leading(cur_cs, min_l, f_start, 0)
+    cur_cs = lead.cs
+    let tps = f["type_params"] ?? []
+    let tp_s = if tps.len > 0 { "<" + txt.join(items: tps, sep: ", ") + ">" } else { "" }
+    let ps = f.params |> map(pair => f"{pair[0]}: {fmt_type(pair[1])}")
+    let p_str = txt.join(items: ps, sep: ", ")
+    let ret_s = if f.ret_ty != none { f" -> {fmt_type(f.ret_ty)}" } else { "" }
+    let ext = f["extern_spec"]
+    let mut body_text = ""
+    if ext != none {
+      let abi_s = escape_str(str(ext.abi))
+      let sym_s = escape_str(str(ext.symbol))
+      let cap_s = escape_str(str(ext.cap))
+      let hdr = "@extern(abi: \"" + abi_s + "\", symbol: \"" + sym_s + "\", cap: \"" + cap_s + "\")\n"
+      let inl = take_inline_on(cur_cs, f_end)
+      cur_cs = inl.cs
+      body_text = append_inline(hdr + "fn " + f.name + "(" + p_str + ")" + ret_s, inl.text)
+    } else {
+      let fn_effs = f["effects"] ?? []
+      let eff_s = if fn_effs.len > 0 { " with " + txt.join(items: fn_effs, sep: ", ") } else { "" }
+      let b_start = node_start_line(f.body)
+      let b_end = node_end_line(f.body)
+      let mut open_hdr = "fn " + f.name + tp_s + "(" + p_str + ")" + ret_s + eff_s + " {"
+      if b_end > b_start {
+        let hi = take_inline_on(cur_cs, b_start)
+        cur_cs = hi.cs
+        open_hdr = append_inline(open_hdr, hi.text)
+      }
+      let br = fmt_block_lines_c(f.body, 1, cur_cs, b_start + 1, b_end)
+      cur_cs = br.cs
+      let b_str = txt.join(items: br.lines, sep: "\n")
+      let close_in = take_inline_on(cur_cs, b_end)
+      cur_cs = close_in.cs
+      body_text = open_hdr + "\n" + b_str + "\n" + append_inline("}", close_in.text)
+    }
+    let swept = take_any_range(cur_cs, min_l, f_end, 0)
+    cur_cs = swept.cs
+    let mut full: list<str> = []
+    for l in lead.lines { full.push(l) }
+    for l in swept.lines { full.push(l) }
+    full.push(body_text)
+    blocks.push(txt.join(items: full, sep: "\n"))
+  }
+
+  for c in module_ast.cells {
+    let c_start = node_start_line(c)
+    let c_end = node_end_line(c)
+    let min_l = prev_decl_end(all_decls, c_start) + 1
+    let lead = take_leading(cur_cs, min_l, c_start, 0)
+    cur_cs = lead.cs
+    let mut cl: list<str> = []
+    let mut hdr = "cell " + c.name + " {"
+    if c_end > c_start {
+      let hi = take_inline_on(cur_cs, c_start)
+      cur_cs = hi.cs
+      hdr = append_inline(hdr, hi.text)
+    }
+    cl.push(hdr)
+    let mut prev_l = c_start + 1
+    if c.caps.len > 0 {
+      let cap_l = c["cap_line"] ?? 0
+      if cap_l > 0 {
+        let clead = take_leading(cur_cs, prev_l, cap_l, 1)
+        cur_cs = clead.cs
+        for l in clead.lines { cl.push(l) }
+      }
+      let cnames = c.caps |> map(pair => pair[0])
+      let caps_s = txt.join(items: cnames, sep: ", ")
+      let mut cap_str = "  cap " + caps_s
+      if cap_l > 0 {
+        let ci = take_inline_on(cur_cs, cap_l)
+        cur_cs = ci.cs
+        cap_str = append_inline(cap_str, ci.text)
+        if cap_l + 1 > prev_l { prev_l = cap_l + 1 }
+      }
+      cl.push(cap_str)
+    }
+    if c.inputs.len > 0 {
+      let in_l = c["in_line"] ?? 0
+      let in_el = c["in_end_line"] ?? in_l
+      if in_l > 0 {
+        let ilead = take_leading(cur_cs, prev_l, in_l, 1)
+        cur_cs = ilead.cs
+        for l in ilead.lines { cl.push(l) }
+      }
+      let mut in_str = "  in  { " + fmt_fields(c.inputs) + " }"
+      if in_el > 0 {
+        let ii = take_inline_on(cur_cs, in_el)
+        cur_cs = ii.cs
+        in_str = append_inline(in_str, ii.text)
+        let isw = take_any_range(cur_cs, prev_l, in_el, 1)
+        cur_cs = isw.cs
+        for l in isw.lines { cl.push(l) }
+        if in_el + 1 > prev_l { prev_l = in_el + 1 }
+      }
+      cl.push(in_str)
+    }
+    if c.outputs.len > 0 {
+      let out_l = c["out_line"] ?? 0
+      let out_el = c["out_end_line"] ?? out_l
+      if out_l > 0 {
+        let olead = take_leading(cur_cs, prev_l, out_l, 1)
+        cur_cs = olead.cs
+        for l in olead.lines { cl.push(l) }
+      }
+      let mut out_str = "  out { " + fmt_fields(c.outputs) + " }"
+      if out_el > 0 {
+        let oi = take_inline_on(cur_cs, out_el)
+        cur_cs = oi.cs
+        out_str = append_inline(out_str, oi.text)
+        let osw = take_any_range(cur_cs, prev_l, out_el, 1)
+        cur_cs = osw.cs
+        for l in osw.lines { cl.push(l) }
+        if out_el + 1 > prev_l { prev_l = out_el + 1 }
+      }
+      cl.push(out_str)
+    }
+    let rb_start = node_start_line(c.run)
+    let rb_end = node_end_line(c.run)
+    let run_l = c["run_line"] ?? rb_start
+    if run_l > 0 {
+      let rlead = take_leading(cur_cs, prev_l, run_l, 1)
+      cur_cs = rlead.cs
+      for l in rlead.lines { cl.push(l) }
+    }
+    let mut run_hdr = "  run {"
+    if rb_end > rb_start {
+      let ri = take_inline_on(cur_cs, rb_start)
+      cur_cs = ri.cs
+      run_hdr = append_inline(run_hdr, ri.text)
+    }
+    let r_res = fmt_block_lines_c(c.run, 2, cur_cs, rb_start + 1, rb_end)
+    cur_cs = r_res.cs
+    let r_str = txt.join(items: r_res.lines, sep: "\n")
+    let mut run_close = "  }"
+    if c_end > rb_end {
+      let rci = take_inline_on(cur_cs, rb_end)
+      cur_cs = rci.cs
+      run_close = append_inline(run_close, rci.text)
+    }
+    cl.push(run_hdr + "\n" + r_str + "\n" + run_close)
+    if rb_end + 1 > prev_l { prev_l = rb_end + 1 }
+    if c_end > prev_l {
+      let ctrail = take_any_range(cur_cs, prev_l, c_end - 1, 1)
+      cur_cs = ctrail.cs
+      for l in ctrail.lines { cl.push(l) }
+    }
+    let close_in = take_inline_on(cur_cs, c_end)
+    cur_cs = close_in.cs
+    cl.push(append_inline("}", close_in.text))
+    let swept = take_any_range(cur_cs, min_l, c_end, 0)
+    cur_cs = swept.cs
+    let mut full: list<str> = []
+    for l in lead.lines { full.push(l) }
+    for l in swept.lines { full.push(l) }
+    for l in cl { full.push(l) }
+    blocks.push(txt.join(items: full, sep: "\n"))
+  }
+
+  for w in module_ast.wires {
+    let w_start = node_start_line(w)
+    let w_end = node_end_line(w)
+    let min_l = prev_decl_end(all_decls, w_start) + 1
+    let lead = take_leading(cur_cs, min_l, w_start, 0)
+    cur_cs = lead.cs
+    let mut wl: list<str> = []
+    let mut hdr = "wire " + w.name + " {"
+    if w_end > w_start {
+      let hi = take_inline_on(cur_cs, w_start)
+      cur_cs = hi.cs
+      hdr = append_inline(hdr, hi.text)
+    }
+    wl.push(hdr)
+    let mut prev_l = w_start + 1
+    if w.inputs.len > 0 {
+      let in_l = w["in_line"] ?? 0
+      let in_el = w["in_end_line"] ?? in_l
+      if in_l > 0 {
+        let ilead = take_leading(cur_cs, prev_l, in_l, 1)
+        cur_cs = ilead.cs
+        for l in ilead.lines { wl.push(l) }
+      }
+      let mut in_str = "  in  { " + fmt_fields(w.inputs) + " }"
+      if in_el > 0 {
+        let ii = take_inline_on(cur_cs, in_el)
+        cur_cs = ii.cs
+        in_str = append_inline(in_str, ii.text)
+        let isw = take_any_range(cur_cs, prev_l, in_el, 1)
+        cur_cs = isw.cs
+        for l in isw.lines { wl.push(l) }
+        if in_el + 1 > prev_l { prev_l = in_el + 1 }
+      }
+      wl.push(in_str)
+    }
+    if w.outputs.len > 0 {
+      let out_l = w["out_line"] ?? 0
+      let out_el = w["out_end_line"] ?? out_l
+      if out_l > 0 {
+        let olead = take_leading(cur_cs, prev_l, out_l, 1)
+        cur_cs = olead.cs
+        for l in olead.lines { wl.push(l) }
+      }
+      let mut out_str = "  out { " + fmt_fields(w.outputs) + " }"
+      if out_el > 0 {
+        let oi = take_inline_on(cur_cs, out_el)
+        cur_cs = oi.cs
+        out_str = append_inline(out_str, oi.text)
+        let osw = take_any_range(cur_cs, prev_l, out_el, 1)
+        cur_cs = osw.cs
+        for l in osw.lines { wl.push(l) }
+        if out_el + 1 > prev_l { prev_l = out_el + 1 }
+      }
+      wl.push(out_str)
+    }
+    let b_res = fmt_block_lines_c(w.body, 1, cur_cs, prev_l, w_end)
+    cur_cs = b_res.cs
+    for bl in b_res.lines { wl.push(bl) }
+    let close_in = take_inline_on(cur_cs, w_end)
+    cur_cs = close_in.cs
+    wl.push(append_inline("}", close_in.text))
+    let swept = take_any_range(cur_cs, min_l, w_end, 0)
+    cur_cs = swept.cs
+    let mut full: list<str> = []
+    for l in lead.lines { full.push(l) }
+    for l in swept.lines { full.push(l) }
+    for l in wl { full.push(l) }
+    blocks.push(txt.join(items: full, sep: "\n"))
+  }
+
+  let rem = take_remaining(cur_cs, 0)
+  if rem.lines.len > 0 {
+    blocks.push(txt.join(items: rem.lines, sep: "\n"))
+  }
+
+  if blocks.len == 0 { "" } else { txt.join(items: blocks, sep: "\n\n") + "\n" }
+}
+
 cell format_module {
   in  { module_ast: any }
   out { source: str }
   run {
+    let comments = module_ast["comments"] ?? []
+    if comments.len > 0 {
+      ret { source: format_module_with_comments(module_ast, comments) }
+    }
     let mut blocks = []
 
     if module_ast.uses.len > 0 {

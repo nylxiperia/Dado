@@ -1,0 +1,665 @@
+// Shared Mid-End Desugar Pass (0 cap, pure AST walker)
+// Produces fresh immutable AST copies without mutating caller inputs,
+// so formatter / query / refactor continue observing the untouched AST.
+
+fn desugar_init_state() -> any {
+  { next_tmp: 0 }
+}
+
+fn desugar_fresh_tmp(st: any) -> any {
+  let n: int = st.next_tmp
+  { name: f"__dado_d{n}", st: { ...st, next_tmp: n + 1 } }
+}
+
+fn desugar_binop_name(op: str) -> str {
+  match op {
+    "+" => "Add",
+    "-" => "Sub",
+    "*" => "Mul",
+    "/" => "Div",
+    _ => "Add"
+  }
+}
+
+fn desugar_build_path_read(root: str, path: list<any>, sp: any) -> any {
+  let mut cur: any = { kind: { Ident: root }, span: sp }
+  for seg in path {
+    let ks = keys(seg)
+    if ks.len == 0 { continue }
+    let sk = ks[0]
+    if sk == "Field" {
+      cur = { kind: { Field: { target: cur, field: seg["Field"] } }, span: sp }
+    } else if sk == "Index" {
+      cur = { kind: { Index: { target: cur, index: seg["Index"] } }, span: sp }
+    }
+  }
+  cur
+}
+
+fn desugar_freeze_path(path: list<any>, sp: any, st0: any) -> any {
+  let mut st = st0
+  let mut binds: list<any> = []
+  let mut frozen: list<any> = []
+  for seg in path {
+    let ks = keys(seg)
+    if ks.len == 0 {
+      frozen.push({ ...seg })
+      continue
+    }
+    let sk = ks[0]
+    if sk == "Index" {
+      let ir = desugar_expr(seg["Index"], st)
+      let tf = desugar_fresh_tmp(ir.st)
+      st = tf.st
+      binds.push({ Let: { name: tf.name, mutable: false, ty: none, value: ir.expr, span: sp } })
+      frozen.push({ Index: { kind: { Ident: tf.name }, span: sp } })
+    } else {
+      frozen.push({ ...seg })
+    }
+  }
+  { binds:, path: frozen, st: }
+}
+
+fn flatten_or_pat(pat: any) -> list<any> {
+  if (pat == "None") || (pat == "Wild") { ret [pat] }
+  let ks = keys(pat)
+  if (ks.len > 0) && (ks[0] == "Or") {
+    let mut out: list<any> = []
+    for sub in pat["Or"] {
+      for fp in flatten_or_pat(sub) {
+        out.push(fp)
+      }
+    }
+    ret out
+  }
+  [pat]
+}
+
+fn desugar_path(path: any, st0: any) -> any {
+  let segs = path ?? []
+  if segs.len == 0 {
+    ret { path: [], st: st0 }
+  }
+  let mut st = st0
+  let mut res: list<any> = []
+  for seg in segs {
+    let ks = keys(seg)
+    if ks.len == 0 {
+      res.push({ ...seg })
+      continue
+    }
+    let sk = ks[0]
+    if sk == "Index" {
+      let ir = desugar_expr(seg["Index"], st)
+      st = ir.st
+      res.push({ Index: ir.expr })
+    } else {
+      res.push({ ...seg })
+    }
+  }
+  { path: res, st: }
+}
+
+fn desugar_expr(expr: any, st0: any) -> any {
+  if expr == none {
+    ret { expr: none, st: st0 }
+  }
+  if expr.kind == "None" {
+    ret { expr: { ...expr, kind: "None" }, st: st0 }
+  }
+  let ks = keys(expr.kind)
+  if ks.len == 0 {
+    ret { expr: { ...expr }, st: st0 }
+  }
+  let tag = ks[0]
+  let v = expr.kind[tag]
+
+  if ((((tag == "Int") || (tag == "Float")) || (tag == "Bool")) || (tag == "Str")) || (tag == "Ident") {
+    ret { expr: { ...expr }, st: st0 }
+  }
+
+  if tag == "FStr" {
+    let mut st = st0
+    let mut parts: list<any> = []
+    for p in v {
+      let pks = keys(p)
+      if (pks.len > 0) && (pks[0] == "Expr") {
+        let er = desugar_expr(p["Expr"], st)
+        st = er.st
+        parts.push({ Expr: er.expr })
+      } else {
+        parts.push({ ...p })
+      }
+    }
+    ret { expr: { ...expr, kind: { FStr: parts } }, st: }
+  }
+
+  if tag == "List" {
+    let mut st = st0
+    let mut xs: list<any> = []
+    for x in v {
+      let xr = desugar_expr(x, st)
+      st = xr.st
+      xs.push(xr.expr)
+    }
+    ret { expr: { ...expr, kind: { List: xs } }, st: }
+  }
+
+  if tag == "Record" {
+    let mut st = st0
+    let mut es: list<any> = []
+    for en in v {
+      let eks = keys(en)
+      if eks.len == 0 {
+        es.push({ ...en })
+        continue
+      }
+      let ek = eks[0]
+      if ek == "Field" {
+        let fv = en["Field"]
+        let vr = desugar_expr(fv[1], st)
+        st = vr.st
+        es.push({ Field: [fv[0], vr.expr] })
+      } else if ek == "Spread" {
+        let sr = desugar_expr(en["Spread"], st)
+        st = sr.st
+        es.push({ Spread: sr.expr })
+      } else {
+        es.push({ ...en })
+      }
+    }
+    ret { expr: { ...expr, kind: { Record: es } }, st: }
+  }
+
+  if tag == "Unary" {
+    let er = desugar_expr(v.expr, st0)
+    ret { expr: { ...expr, kind: { Unary: { ...v, expr: er.expr } } }, st: er.st }
+  }
+
+  if tag == "Binary" {
+    let lr = desugar_expr(v.left, st0)
+    let rr = desugar_expr(v.right, lr.st)
+    ret { expr: { ...expr, kind: { Binary: { ...v, left: lr.expr, right: rr.expr } } }, st: rr.st }
+  }
+
+  if (tag == "Pipe") || ((tag == "Fallback") || (tag == "Coalesce")) {
+    let lr = desugar_expr(v.left, st0)
+    let rr = desugar_expr(v.right, lr.st)
+    let mut kmap: map<str, any> = {}
+    kmap[tag] = { ...v, left: lr.expr, right: rr.expr }
+    ret { expr: { ...expr, kind: kmap }, st: rr.st }
+  }
+
+  if tag == "Field" {
+    let tr = desugar_expr(v.target, st0)
+    ret { expr: { ...expr, kind: { Field: { ...v, target: tr.expr } } }, st: tr.st }
+  }
+
+  if tag == "Index" {
+    let tr = desugar_expr(v.target, st0)
+    let ir = desugar_expr(v.index, tr.st)
+    ret { expr: { ...expr, kind: { Index: { ...v, target: tr.expr, index: ir.expr } } }, st: ir.st }
+  }
+
+  if tag == "Slice" {
+    let tr = desugar_expr(v.target, st0)
+    let mut st = tr.st
+    let s_e = if v.start != none {
+      let sr = desugar_expr(v.start, st)
+      st = sr.st
+      sr.expr
+    } else {
+      none
+    }
+    let e_e = if v.end != none {
+      let er = desugar_expr(v.end, st)
+      st = er.st
+      er.expr
+    } else {
+      none
+    }
+    ret { expr: { ...expr, kind: { Slice: { ...v, target: tr.expr, start: s_e, end: e_e } } }, st: }
+  }
+
+  if tag == "Pop" {
+    if v["path"] != none {
+      let pr = desugar_path(v["path"], st0)
+      ret { expr: { ...expr, kind: { Pop: { ...v, path: pr.path } } }, st: pr.st }
+    }
+    ret { expr: { ...expr, kind: { Pop: { ...v } } }, st: st0 }
+  }
+
+  if tag == "Remove" {
+    let mut st = st0
+    let has_path = v["path"] != none
+    let mut new_path: any = none
+    if has_path {
+      let pr = desugar_path(v["path"], st)
+      st = pr.st
+      new_path = pr.path
+    }
+    let kr = desugar_expr(v.key, st)
+    st = kr.st
+    let inner = if has_path {
+      { ...v, path: new_path, key: kr.expr }
+    } else {
+      { ...v, key: kr.expr }
+    }
+    ret { expr: { ...expr, kind: { Remove: inner } }, st: }
+  }
+
+  if tag == "Call" {
+    let cr = desugar_expr(v.callee, st0)
+    let mut st = cr.st
+    let mut new_args: list<any> = []
+    for a in v.args {
+      let ar = desugar_expr(a.value, st)
+      st = ar.st
+      new_args.push({ ...a, value: ar.expr })
+    }
+    ret { expr: { ...expr, kind: { Call: { ...v, callee: cr.expr, args: new_args } } }, st: }
+  }
+
+  if tag == "Try" {
+    let er = desugar_expr(v, st0)
+    ret { expr: { ...expr, kind: { Try: er.expr } }, st: er.st }
+  }
+
+  if tag == "ErrVal" {
+    let cr = desugar_expr(v.code, st0)
+    let mut st = cr.st
+    let det = if v.detail != none {
+      let dr = desugar_expr(v.detail, st)
+      st = dr.st
+      dr.expr
+    } else {
+      none
+    }
+    ret { expr: { ...expr, kind: { ErrVal: { ...v, code: cr.expr, detail: det } } }, st: }
+  }
+
+  if tag == "Lambda" {
+    let br = desugar_expr(v.body, st0)
+    ret { expr: { ...expr, kind: { Lambda: { ...v, body: br.expr } } }, st: br.st }
+  }
+
+  if tag == "If" {
+    let cr = desugar_expr(v.cond, st0)
+    let tr = desugar_block(v.then_block, cr.st)
+    let mut st = tr.st
+    let eb = if v.else_block != none {
+      let er = desugar_block(v.else_block, st)
+      st = er.st
+      er.block
+    } else {
+      none
+    }
+    ret { expr: { ...expr, kind: { If: { ...v, cond: cr.expr, then_block: tr.block, else_block: eb } } }, st: }
+  }
+
+  if tag == "Match" {
+    let sr = desugar_expr(v.subject, st0)
+    let mut st = sr.st
+    let mut new_arms: list<any> = []
+    for a in v.arms {
+      let flat_pats = flatten_or_pat(a.pat)
+      for fp in flat_pats {
+        let mut g_expr: any = none
+        if a["guard"] != none {
+          let gr = desugar_expr(a["guard"], st)
+          st = gr.st
+          g_expr = gr.expr
+        }
+        let ar = desugar_expr(a.body, st)
+        st = ar.st
+        new_arms.push({ ...a, pat: fp, guard: g_expr, body: ar.expr })
+      }
+    }
+    ret { expr: { ...expr, kind: { Match: { ...v, subject: sr.expr, arms: new_arms } } }, st: }
+  }
+
+  if tag == "Handle" {
+    let br = desugar_block(v.body, st0)
+    let mut st = br.st
+    let mut new_clauses: list<any> = []
+    for cl in v.clauses {
+      let cr = desugar_expr(cl.body, st)
+      st = cr.st
+      new_clauses.push({ ...cl, body: cr.expr })
+    }
+    ret { expr: { ...expr, kind: { Handle: { ...v, body: br.block, clauses: new_clauses } } }, st: }
+  }
+
+  if tag == "Block" {
+    let br = desugar_block(v, st0)
+    ret { expr: { ...expr, kind: { Block: br.block } }, st: br.st }
+  }
+
+  if tag == "EnumLit" {
+    if (v != none) && (v["payload"] != none) {
+      let pr = desugar_expr(v["payload"], st0)
+      ret { expr: { ...expr, kind: { EnumLit: { ...v, payload: pr.expr } } }, st: pr.st }
+    }
+    ret { expr: { ...expr }, st: st0 }
+  }
+
+  { expr: { ...expr }, st: st0 }
+}
+
+fn desugar_stmt(stmt: any, st0: any) -> any {
+  if stmt == none {
+    ret { stmts: [], st: st0 }
+  }
+  let ks = keys(stmt)
+  if ks.len == 0 {
+    ret { stmts: [{ ...stmt }], st: st0 }
+  }
+  let sk = ks[0]
+  let p = stmt[sk]
+
+  if sk == "Let" {
+    let vr = desugar_expr(p.value, st0)
+    ret { stmts: [{ Let: { ...p, value: vr.expr } }], st: vr.st }
+  }
+
+  if sk == "LetDestr" {
+    let sp = p.span
+    let vr = desugar_expr(p.value, st0)
+    let tf = desugar_fresh_tmp(vr.st)
+    let mut st = tf.st
+    let mut out_s: list<any> = [
+      { Let: { name: tf.name, mutable: false, ty: none, value: vr.expr, span: sp } }
+    ]
+    for df in p.fields {
+      let fexpr = { kind: { Field: { target: { kind: { Ident: tf.name }, span: sp }, field: df.field } }, span: sp }
+      if str(df.bind) == "_" {
+        out_s.push({ Expr: fexpr })
+      } else {
+        out_s.push({ Let: { name: df.bind, mutable: false, ty: none, value: fexpr, span: sp } })
+      }
+    }
+    ret { stmts: out_s, st: }
+  }
+
+  if (sk == "Assign") || (sk == "MutPathAssign") {
+    let mut st = st0
+    let sp = p.span
+    let cop = p["op"]
+    let segs = p["path"] ?? []
+    if cop != none {
+      let bop = desugar_binop_name(str(cop))
+      if segs.len == 0 {
+        let vr = desugar_expr(p.value, st)
+        let lhs_e = { kind: { Ident: p.name }, span: sp }
+        let bin_e = { kind: { Binary: { op: bop, left: lhs_e, right: vr.expr } }, span: sp }
+        ret { stmts: [{ Assign: { name: p.name, path: [], value: bin_e, span: sp } }], st: vr.st }
+      }
+      let fr = desugar_freeze_path(segs, sp, st)
+      let vr = desugar_expr(p.value, fr.st)
+      let lhs_e = desugar_build_path_read(str(p.name), fr.path, sp)
+      let bin_e = { kind: { Binary: { op: bop, left: lhs_e, right: vr.expr } }, span: sp }
+      let mut out_s: list<any> = fr.binds
+      out_s.push({ Assign: { name: p.name, path: fr.path, value: bin_e, span: sp } })
+      ret { stmts: out_s, st: vr.st }
+    }
+    let has_path = p["path"] != none
+    let mut new_path: any = none
+    if has_path {
+      let pr = desugar_path(p["path"], st)
+      st = pr.st
+      new_path = pr.path
+    }
+    let vr = desugar_expr(p.value, st)
+    st = vr.st
+    let inner = if has_path {
+      { name: p.name, path: new_path, value: vr.expr, span: sp }
+    } else {
+      { name: p.name, value: vr.expr, span: sp }
+    }
+    if sk == "MutPathAssign" {
+      ret { stmts: [{ Assign: { name: p.name, path: new_path ?? [], value: vr.expr, span: sp } }], st: }
+    }
+    ret { stmts: [{ Assign: inner }], st: }
+  }
+
+  if sk == "IndexAssign" {
+    let sp = p.span
+    let cop = p["op"]
+    let ir = desugar_expr(p.index, st0)
+    if cop != none {
+      let tf = desugar_fresh_tmp(ir.st)
+      let vr = desugar_expr(p.value, tf.st)
+      let bop = desugar_binop_name(str(cop))
+      let tid = { kind: { Ident: tf.name }, span: sp }
+      let lhs_e = { kind: { Index: { target: { kind: { Ident: p.target }, span: sp }, index: tid } }, span: sp }
+      let bin_e = { kind: { Binary: { op: bop, left: lhs_e, right: vr.expr } }, span: sp }
+      let out_s: list<any> = [
+        { Let: { name: tf.name, mutable: false, ty: none, value: ir.expr, span: sp } },
+        { IndexAssign: { target: p.target, index: tid, value: bin_e, span: sp } }
+      ]
+      ret { stmts: out_s, st: vr.st }
+    }
+    let vr = desugar_expr(p.value, ir.st)
+    ret { stmts: [{ IndexAssign: { target: p.target, index: ir.expr, value: vr.expr, span: sp } }], st: vr.st }
+  }
+
+  if sk == "Push" {
+    let mut st = st0
+    let has_path = p["path"] != none
+    let mut new_path: any = none
+    if has_path {
+      let pr = desugar_path(p["path"], st)
+      st = pr.st
+      new_path = pr.path
+    }
+    let vr = desugar_expr(p.value, st)
+    st = vr.st
+    let inner = if has_path {
+      { ...p, path: new_path, value: vr.expr }
+    } else {
+      { ...p, value: vr.expr }
+    }
+    ret { stmts: [{ Push: inner }], st: }
+  }
+
+  if sk == "Ret" {
+    let vr = desugar_expr(p.value, st0)
+    ret { stmts: [{ Ret: { ...p, value: vr.expr } }], st: vr.st }
+  }
+
+  if sk == "For" {
+    let sp = p.span
+    let ir = desugar_expr(p.iter, st0)
+    let br = desugar_block(p.body, ir.st)
+    let ivar = p["index_var"]
+    if ivar != none {
+      let tf = desugar_fresh_tmp(br.st)
+      let idx_id = { kind: { Ident: tf.name }, span: sp }
+      let inc_e = { kind: { Binary: { op: "Add", left: idx_id, right: { kind: { Int: 1 }, span: sp } } }, span: sp }
+      let mut new_body_stmts: list<any> = []
+      if str(ivar) != "_" {
+        new_body_stmts.push({ Let: { name: str(ivar), mutable: false, ty: none, value: idx_id, span: sp } })
+      }
+      new_body_stmts.push({ Assign: { name: tf.name, path: [], value: inc_e, span: sp } })
+      for bs in br.block.stmts {
+        new_body_stmts.push(bs)
+      }
+      let new_body = { ...br.block, stmts: new_body_stmts }
+      let out_s: list<any> = [
+        { Let: { name: tf.name, mutable: true, ty: none, value: { kind: { Int: 0 }, span: sp }, span: sp } },
+        { For: { var: p.var, iter: ir.expr, body: new_body, span: sp } }
+      ]
+      ret { stmts: out_s, st: tf.st }
+    }
+    ret { stmts: [{ For: { var: p.var, iter: ir.expr, body: br.block, span: sp } }], st: br.st }
+  }
+
+  if sk == "ForRange" {
+    let sp = p.span
+    let sr = desugar_expr(p.start, st0)
+    let er = desugar_expr(p.end, sr.st)
+    let br = desugar_block(p.body, er.st)
+    let t_next = desugar_fresh_tmp(br.st)
+    let t_end = desugar_fresh_tmp(t_next.st)
+    let t_done = desugar_fresh_tmp(t_end.st)
+    let next_id = { kind: { Ident: t_next.name }, span: sp }
+    let end_id = { kind: { Ident: t_end.name }, span: sp }
+    let done_id = { kind: { Ident: t_done.name }, span: sp }
+    let cond_e = {
+      kind: {
+        Binary: {
+          op: "And",
+          left: { kind: { Unary: { op: "Not", expr: done_id } }, span: sp },
+          right: { kind: { Binary: { op: "Lt", left: next_id, right: end_id } }, span: sp }
+        }
+      },
+      span: sp
+    }
+    let at_max_cond = {
+      kind: { Binary: { op: "Eq", left: next_id, right: { kind: { Int: 9223372036854775807 }, span: sp } } },
+      span: sp
+    }
+    let step_if = {
+      kind: {
+        If: {
+          cond: at_max_cond,
+          then_block: {
+            stmts: [{ Assign: { name: t_done.name, path: [], value: { kind: { Bool: true }, span: sp }, span: sp } }],
+            tail: none,
+            span: sp
+          },
+          else_block: {
+            stmts: [{ Assign: { name: t_next.name, path: [], value: { kind: { Binary: { op: "Add", left: next_id, right: { kind: { Int: 1 }, span: sp } } }, span: sp }, span: sp } }],
+            tail: none,
+            span: sp
+          }
+        }
+      },
+      span: sp
+    }
+    let mut new_body_stmts: list<any> = []
+    if str(p.var) != "_" {
+      new_body_stmts.push({ Let: { name: str(p.var), mutable: false, ty: none, value: next_id, span: sp } })
+    }
+    new_body_stmts.push({ Expr: step_if })
+    for bs in br.block.stmts {
+      new_body_stmts.push(bs)
+    }
+    let new_body = { ...br.block, stmts: new_body_stmts }
+    let out_s: list<any> = [
+      { Let: { name: t_next.name, mutable: true, ty: none, value: sr.expr, span: sp } },
+      { Let: { name: t_end.name, mutable: false, ty: none, value: er.expr, span: sp } },
+      { Let: { name: t_done.name, mutable: true, ty: none, value: { kind: { Bool: false }, span: sp }, span: sp } },
+      { While: { cond: cond_e, body: new_body, span: sp } }
+    ]
+    ret { stmts: out_s, st: t_done.st }
+  }
+
+  if sk == "While" {
+    let cr = desugar_expr(p.cond, st0)
+    let br = desugar_block(p.body, cr.st)
+    ret { stmts: [{ While: { ...p, cond: cr.expr, body: br.block } }], st: br.st }
+  }
+
+  if sk == "Break" {
+    ret { stmts: [{ Break: { ...p } }], st: st0 }
+  }
+
+  if sk == "Continue" {
+    ret { stmts: [{ Continue: { ...p } }], st: st0 }
+  }
+
+  if sk == "Expr" {
+    let er = desugar_expr(p, st0)
+    ret { stmts: [{ Expr: er.expr }], st: er.st }
+  }
+
+  { stmts: [{ ...stmt }], st: st0 }
+}
+
+fn desugar_block(blk: any, st0: any) -> any {
+  if blk == none {
+    ret { block: none, st: st0 }
+  }
+  let mut st = st0
+  let mut out_stmts: list<any> = []
+  for s in (blk.stmts ?? []) {
+    let sr = desugar_stmt(s, st)
+    st = sr.st
+    for ds in sr.stmts {
+      out_stmts.push(ds)
+    }
+  }
+  let new_tail = if blk.tail != none {
+    let tr = desugar_expr(blk.tail, st)
+    st = tr.st
+    tr.expr
+  } else {
+    none
+  }
+  { block: { ...blk, stmts: out_stmts, tail: new_tail }, st: }
+}
+
+fn desugar_fields(fs: list<any>, st0: any) -> any {
+  let mut st = st0
+  let mut res: list<any> = []
+  for f in fs {
+    if f.default != none {
+      let dr = desugar_expr(f.default, st)
+      st = dr.st
+      res.push({ ...f, default: dr.expr })
+    } else {
+      res.push({ ...f })
+    }
+  }
+  { fields: res, st: }
+}
+
+fn desugar_module(m: any) -> any {
+  if m == none { ret m }
+  let mut st = desugar_init_state()
+
+  let mut new_fns: list<any> = []
+  for f in (m.fns ?? []) {
+    if f["body"] != none {
+      let br = desugar_block(f.body, st)
+      st = br.st
+      new_fns.push({ ...f, body: br.block })
+    } else {
+      new_fns.push({ ...f })
+    }
+  }
+
+  let mut new_cells: list<any> = []
+  for c in (m.cells ?? []) {
+    let ir = desugar_fields(c.inputs ?? [], st)
+    st = ir.st
+    let rr = desugar_block(c.run, st)
+    st = rr.st
+    new_cells.push({ ...c, inputs: ir.fields, run: rr.block })
+  }
+
+  let mut new_wires: list<any> = []
+  for w in (m.wires ?? []) {
+    let ir = desugar_fields(w.inputs ?? [], st)
+    st = ir.st
+    let br = desugar_block(w.body, st)
+    st = br.st
+    new_wires.push({ ...w, inputs: ir.fields, body: br.block })
+  }
+
+  { ...m, fns: new_fns, cells: new_cells, wires: new_wires }
+}
+
+fn desugar_program(modules: map<str, any>) -> map<str, any> {
+  let mut out: map<str, any> = {}
+  for mk in keys(modules) {
+    let m = modules[mk]
+    if m != none {
+      out[mk] = desugar_module(m)
+    } else {
+      out[mk] = m
+    }
+  }
+  out
+}

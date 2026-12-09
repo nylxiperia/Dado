@@ -106,6 +106,9 @@ fn expr_has_try(e: any) -> bool {
       ret true
     }
     for a in mv.arms {
+      if (a["guard"] != none) && expr_has_try(a["guard"]) {
+        ret true
+      }
       if expr_has_try(a.body) {
         ret true
       }
@@ -331,7 +334,7 @@ fn collect_free_in_expr(e: any, bound: map<str, bool>, avail: map<str, str>, out
       let mut nb = bound
       if (a.pat != "None") && (a.pat != "Wild") {
         let pk = keys(a.pat)[0]
-        if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
+        if (((pk == "Ok") || (pk == "Err")) || (pk == "Some")) || (pk == "Bind") {
           let bn = str(a.pat[pk])
           if (bn != "") && (bn != "_") {
             nb[bn] = true
@@ -344,6 +347,9 @@ fn collect_free_in_expr(e: any, bound: map<str, bool>, avail: map<str, str>, out
             }
           }
         }
+      }
+      if a["guard"] != none {
+        out = collect_free_in_expr(a["guard"], nb, avail, out)
       }
       out = collect_free_in_expr(a.body, nb, avail, out)
     }
@@ -865,7 +871,7 @@ fn var_i64_ok_expr(nm: str, e: any, avail: map<str, str>) -> bool {
       if (pat != "Wild") && (pat != "None") {
         let pk = keys(pat)[0]
         let pv = pat[pk]
-        if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
+        if (((pk == "Ok") || (pk == "Err")) || (pk == "Some")) || (pk == "Bind") {
           let bn = str(pv)
           if bn == nm {
             shadowed = true
@@ -886,6 +892,9 @@ fn var_i64_ok_expr(nm: str, e: any, avail: map<str, str>) -> bool {
             }
           }
         }
+      }
+      if (!shadowed && (arm["guard"] != none)) && !var_i64_ok_expr(nm, arm["guard"], arm_av) {
+        ret false
       }
       if !shadowed && !var_i64_ok_expr(nm, arm.body, arm_av) {
         ret false
@@ -2766,55 +2775,162 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
     let mut has_wild = false
     for arm in mv.arms {
       let pat = arm.pat
+      let guard_e = arm["guard"]
+      let has_guard = guard_e != none
       if pat == "Wild" {
-        has_wild = true
-        parts.push(f"  dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n")
+        if !has_guard {
+          has_wild = true
+          parts.push(f"  dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n")
+          let br = emit_expr(arm.body, ctx, st)
+          st = br.st
+          parts.push(br.code)
+          parts.push(f"  {rt.name} = dado_move(&{br.tmp_name});\n")
+          parts.push(f"  goto L_me_{end_lb.id};\n")
+          st = free_tmp(st, br.tmp_id)
+          break
+        }
+        let g_lb = alloc_lbl(st)
+        st = g_lb.st
+        let gr = emit_expr(guard_e, ctx, st)
+        st = gr.st
         let br = emit_expr(arm.body, ctx, st)
         st = br.st
-        parts.push(br.code)
-        parts.push(f"  {rt.name} = dado_move(&{br.tmp_name});\n")
-        parts.push(f"  goto L_me_{end_lb.id};\n")
+        parts.push(f"  {{\n{gr.code}    int b_{g_lb.id} = dado_expect_bool(dado_move(&{gr.tmp_name}), \"VM002\", \"match guard must be bool\", &d_err);\n    if (b_{g_lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    if (b_{g_lb.id} != 0) {{\n      dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}      {rt.name} = dado_move(&{br.tmp_name});\n      goto L_me_{end_lb.id};\n    }}\n  }}\n")
+        st = free_tmp(st, gr.tmp_id)
         st = free_tmp(st, br.tmp_id)
-        break
+        continue
       }
       if pat == "None" {
+        if !has_guard {
+          let br = emit_expr(arm.body, ctx, st)
+          st = br.st
+          parts.push(f"  if (dado_is_none({sr.tmp_name})) {{\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
+          st = free_tmp(st, br.tmp_id)
+          continue
+        }
+        let g_lb = alloc_lbl(st)
+        st = g_lb.st
+        let gr = emit_expr(guard_e, ctx, st)
+        st = gr.st
         let br = emit_expr(arm.body, ctx, st)
         st = br.st
-        parts.push(f"  if (dado_is_none({sr.tmp_name})) {{\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
+        parts.push(f"  if (dado_is_none({sr.tmp_name})) {{\n{gr.code}    int b_{g_lb.id} = dado_expect_bool(dado_move(&{gr.tmp_name}), \"VM002\", \"match guard must be bool\", &d_err);\n    if (b_{g_lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    if (b_{g_lb.id} != 0) {{\n{br.code}      {rt.name} = dado_move(&{br.tmp_name});\n      goto L_me_{end_lb.id};\n    }}\n  }}\n")
+        st = free_tmp(st, gr.tmp_id)
         st = free_tmp(st, br.tmp_id)
         continue
       }
       let pk = keys(pat)[0]
       let pv = pat[pk]
+      if pk == "Bind" {
+        let bn = str(pv)
+        let mut arm_ctx = ctx
+        let mut bind_code = ""
+        let mut rel_bind = ""
+        if (bn != "") && (bn != "_") {
+          let la = alloc_loc(st, bn)
+          st = la.st
+          let mut nvars = ctx.vars
+          nvars[bn] = la.name
+          let mut nsvars: map<str, str> = ctx.scalar_vars ?? {}
+          nsvars.remove(bn)
+          let mut ni64: map<str, str> = ctx["i64_vars"] ?? {}
+          ni64.remove(bn)
+          arm_ctx = { ...ctx, vars: nvars, scalar_vars: nsvars, i64_vars: ni64 }
+          if has_guard {
+            bind_code = f"    dado_assign(&{la.name}, dado_retain({sr.tmp_name}));\n"
+          } else {
+            bind_code = f"    dado_assign(&{la.name}, dado_move(&{sr.tmp_name}));\n"
+          }
+          rel_bind = f"    dado_assign(&{la.name}, dado_none());\n"
+        } else {
+          if !has_guard {
+            bind_code = f"    dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n"
+          }
+        }
+        if !has_guard {
+          has_wild = true
+          let br = emit_expr(arm.body, arm_ctx, st)
+          st = br.st
+          parts.push(f"  {{\n{bind_code}{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n{rel_bind}    goto L_me_{end_lb.id};\n  }}\n")
+          st = free_tmp(st, br.tmp_id)
+          break
+        }
+        let g_lb = alloc_lbl(st)
+        st = g_lb.st
+        let gr = emit_expr(guard_e, arm_ctx, st)
+        st = gr.st
+        let br = emit_expr(arm.body, arm_ctx, st)
+        st = br.st
+        parts.push(f"  {{\n{bind_code}{gr.code}    int b_{g_lb.id} = dado_expect_bool(dado_move(&{gr.tmp_name}), \"VM002\", \"match guard must be bool\", &d_err);\n    if (b_{g_lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    if (b_{g_lb.id} != 0) {{\n      dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}      {rt.name} = dado_move(&{br.tmp_name});\n{rel_bind}      goto L_me_{end_lb.id};\n    }}\n{rel_bind}  }}\n")
+        st = free_tmp(st, gr.tmp_id)
+        st = free_tmp(st, br.tmp_id)
+        continue
+      }
       if pk == "Bool" {
         let bv = if pv == true {
           "DADO_VAL_TRUE"
         } else {
           "DADO_VAL_FALSE"
         }
-        let br = emit_expr(arm.body, ctx, st)
-        st = br.st
-        parts.push(f"  if ({sr.tmp_name} == {bv}) {{\n    {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
-        st = free_tmp(st, br.tmp_id)
-      } else {
-        if pk == "Int" {
+        if !has_guard {
           let br = emit_expr(arm.body, ctx, st)
           st = br.st
+          parts.push(f"  if ({sr.tmp_name} == {bv}) {{\n    {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
+          st = free_tmp(st, br.tmp_id)
+        } else {
+          let g_lb = alloc_lbl(st)
+          st = g_lb.st
+          let gr = emit_expr(guard_e, ctx, st)
+          st = gr.st
+          let br = emit_expr(arm.body, ctx, st)
+          st = br.st
+          parts.push(f"  if ({sr.tmp_name} == {bv}) {{\n{gr.code}    int b_{g_lb.id} = dado_expect_bool(dado_move(&{gr.tmp_name}), \"VM002\", \"match guard must be bool\", &d_err);\n    if (b_{g_lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    if (b_{g_lb.id} != 0) {{\n      {sr.tmp_name} = dado_none();\n{br.code}      {rt.name} = dado_move(&{br.tmp_name});\n      goto L_me_{end_lb.id};\n    }}\n  }}\n")
+          st = free_tmp(st, gr.tmp_id)
+          st = free_tmp(st, br.tmp_id)
+        }
+      } else {
+        if pk == "Int" {
           let icond = if int_fits_sint(pv) {
             f"{sr.tmp_name} == dado_sint({c_int_lit(pv)})"
           } else {
             f"dado_is_int({sr.tmp_name}) && dado_as_int({sr.tmp_name}) == {c_int_lit(pv)}"
           }
-          parts.push(f"  if ({icond}) {{\n    dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
-          st = free_tmp(st, br.tmp_id)
+          if !has_guard {
+            let br = emit_expr(arm.body, ctx, st)
+            st = br.st
+            parts.push(f"  if ({icond}) {{\n    dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
+            st = free_tmp(st, br.tmp_id)
+          } else {
+            let g_lb = alloc_lbl(st)
+            st = g_lb.st
+            let gr = emit_expr(guard_e, ctx, st)
+            st = gr.st
+            let br = emit_expr(arm.body, ctx, st)
+            st = br.st
+            parts.push(f"  if ({icond}) {{\n{gr.code}    int b_{g_lb.id} = dado_expect_bool(dado_move(&{gr.tmp_name}), \"VM002\", \"match guard must be bool\", &d_err);\n    if (b_{g_lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    if (b_{g_lb.id} != 0) {{\n      dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}      {rt.name} = dado_move(&{br.tmp_name});\n      goto L_me_{end_lb.id};\n    }}\n  }}\n")
+            st = free_tmp(st, gr.tmp_id)
+            st = free_tmp(st, br.tmp_id)
+          }
         } else {
           if pk == "Str" {
             let ps = intern_str(st, str(pv))
             st = ps.st
-            let br = emit_expr(arm.body, ctx, st)
-            st = br.st
-            parts.push(f"  if (dado_is_strlike_v({sr.tmp_name}) && dado_str_eq(dado_as_str({sr.tmp_name}), {ps.expr})) {{\n    dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
-            st = free_tmp(st, br.tmp_id)
+            if !has_guard {
+              let br = emit_expr(arm.body, ctx, st)
+              st = br.st
+              parts.push(f"  if (dado_is_strlike_v({sr.tmp_name}) && dado_str_eq(dado_as_str({sr.tmp_name}), {ps.expr})) {{\n    dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n    goto L_me_{end_lb.id};\n  }}\n")
+              st = free_tmp(st, br.tmp_id)
+            } else {
+              let g_lb = alloc_lbl(st)
+              st = g_lb.st
+              let gr = emit_expr(guard_e, ctx, st)
+              st = gr.st
+              let br = emit_expr(arm.body, ctx, st)
+              st = br.st
+              parts.push(f"  if (dado_is_strlike_v({sr.tmp_name}) && dado_str_eq(dado_as_str({sr.tmp_name}), {ps.expr})) {{\n{gr.code}    int b_{g_lb.id} = dado_expect_bool(dado_move(&{gr.tmp_name}), \"VM002\", \"match guard must be bool\", &d_err);\n    if (b_{g_lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    if (b_{g_lb.id} != 0) {{\n      dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}      {rt.name} = dado_move(&{br.tmp_name});\n      goto L_me_{end_lb.id};\n    }}\n  }}\n")
+              st = free_tmp(st, gr.tmp_id)
+              st = free_tmp(st, br.tmp_id)
+            }
           } else {
             if ((pk == "Ok") || (pk == "Err")) || (pk == "Some") {
               let bn = str(pv)
@@ -2831,14 +2947,24 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
                 let mut ni64: map<str, str> = ctx["i64_vars"] ?? {}
                 ni64.remove(bn)
                 arm_ctx = { ...ctx, vars: nvars, scalar_vars: nsvars, i64_vars: ni64 }
-                if pk == "Ok" {
-                  bind_code = f"    dado_assign(&{la.name}, dado_unwrap_ok(dado_move(&{sr.tmp_name})));\n"
+                if has_guard {
+                  if pk == "Ok" {
+                    bind_code = f"    dado_assign(&{la.name}, dado_unwrap_ok(dado_retain({sr.tmp_name})));\n"
+                  } else {
+                    bind_code = f"    dado_assign(&{la.name}, dado_retain({sr.tmp_name}));\n"
+                  }
                 } else {
-                  bind_code = f"    dado_assign(&{la.name}, dado_move(&{sr.tmp_name}));\n"
+                  if pk == "Ok" {
+                    bind_code = f"    dado_assign(&{la.name}, dado_unwrap_ok(dado_move(&{sr.tmp_name})));\n"
+                  } else {
+                    bind_code = f"    dado_assign(&{la.name}, dado_move(&{sr.tmp_name}));\n"
+                  }
                 }
                 rel_bind = f"    dado_assign(&{la.name}, dado_none());\n"
               } else {
-                bind_code = f"    dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n"
+                if !has_guard {
+                  bind_code = f"    dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n"
+                }
               }
               let cond_c = if pk == "Ok" {
                 f"dado_is_ok({sr.tmp_name})"
@@ -2849,10 +2975,22 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
                   f"!dado_is_none({sr.tmp_name})"
                 }
               }
-              let br = emit_expr(arm.body, arm_ctx, st)
-              st = br.st
-              parts.push(f"  if ({cond_c}) {{\n{bind_code}{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n{rel_bind}    goto L_me_{end_lb.id};\n  }}\n")
-              st = free_tmp(st, br.tmp_id)
+              if !has_guard {
+                let br = emit_expr(arm.body, arm_ctx, st)
+                st = br.st
+                parts.push(f"  if ({cond_c}) {{\n{bind_code}{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n{rel_bind}    goto L_me_{end_lb.id};\n  }}\n")
+                st = free_tmp(st, br.tmp_id)
+              } else {
+                let g_lb = alloc_lbl(st)
+                st = g_lb.st
+                let gr = emit_expr(guard_e, arm_ctx, st)
+                st = gr.st
+                let br = emit_expr(arm.body, arm_ctx, st)
+                st = br.st
+                parts.push(f"  if ({cond_c}) {{\n{bind_code}{gr.code}    int b_{g_lb.id} = dado_expect_bool(dado_move(&{gr.tmp_name}), \"VM002\", \"match guard must be bool\", &d_err);\n    if (b_{g_lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n    if (b_{g_lb.id} != 0) {{\n      dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}      {rt.name} = dado_move(&{br.tmp_name});\n{rel_bind}      goto L_me_{end_lb.id};\n    }}\n{rel_bind}  }}\n")
+                st = free_tmp(st, gr.tmp_id)
+                st = free_tmp(st, br.tmp_id)
+              }
             } else {
               if pk == "Variant" {
                 let vtag = str(pv.variant)
@@ -2883,10 +3021,22 @@ fn emit_expr(e: any, ctx: any, st0: any) -> any {
                 } else {
                   bind_code = f"    dado_release({vp.name}); {vp.name} = dado_none();\n"
                 }
-                let br = emit_expr(arm.body, arm_ctx, st)
-                st = br.st
-                parts.push(f"  if (dado_match_variant_str({sr.tmp_name}, {vs.expr}, {hp_s}, &{vp.name}) == 1) {{\n    {sr.tmp_name} = dado_none();\n{bind_code}{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n{rel_bind}    goto L_me_{end_lb.id};\n  }}\n")
-                st = free_tmp(st, br.tmp_id)
+                if !has_guard {
+                  let br = emit_expr(arm.body, arm_ctx, st)
+                  st = br.st
+                  parts.push(f"  if (dado_match_variant_str({sr.tmp_name}, {vs.expr}, {hp_s}, &{vp.name}) == 1) {{\n    {sr.tmp_name} = dado_none();\n{bind_code}{br.code}    {rt.name} = dado_move(&{br.tmp_name});\n{rel_bind}    goto L_me_{end_lb.id};\n  }}\n")
+                  st = free_tmp(st, br.tmp_id)
+                } else {
+                  let g_lb = alloc_lbl(st)
+                  st = g_lb.st
+                  let gr = emit_expr(guard_e, arm_ctx, st)
+                  st = gr.st
+                  let br = emit_expr(arm.body, arm_ctx, st)
+                  st = br.st
+                  parts.push(f"  {{\n    DadoVal d_vm_{g_lb.id} = dado_retain({sr.tmp_name});\n    if (dado_match_variant_str(d_vm_{g_lb.id}, {vs.expr}, {hp_s}, &{vp.name}) == 1) {{\n{bind_code}{gr.code}      int b_{g_lb.id} = dado_expect_bool(dado_move(&{gr.tmp_name}), \"VM002\", \"match guard must be bool\", &d_err);\n      if (b_{g_lb.id} < 0) {{ d_ret = dado_move(&d_err); goto cleanup; }}\n      if (b_{g_lb.id} != 0) {{\n        dado_release({sr.tmp_name}); {sr.tmp_name} = dado_none();\n{br.code}        {rt.name} = dado_move(&{br.tmp_name});\n{rel_bind}        goto L_me_{end_lb.id};\n      }}\n{rel_bind}    }} else {{\n      dado_release(d_vm_{g_lb.id});\n    }}\n  }}\n")
+                  st = free_tmp(st, gr.tmp_id)
+                  st = free_tmp(st, br.tmp_id)
+                }
               }
             }
           }

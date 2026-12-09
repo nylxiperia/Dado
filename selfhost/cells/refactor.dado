@@ -5,6 +5,7 @@ use "./index.dado" {
   RenameFlags,
   RenameOut,
   RefactorOutcome,
+  get_line,
   expr_tag,
   make_tparam_set,
   display_compact_ty,
@@ -16,6 +17,8 @@ use "./index.dado" {
 type RefactorAction = enum(
   | Rename({ from: str, to: str, apply: bool })
   | Swap({ wire: str, old_cell: str, new_cell: str, use_path: str?, apply: bool, new_cell_mod: any? })
+  | Unused({ apply: bool, pkg_files: map<str, bool> })
+  | Move({ symbol: str, to_file: str, to_mod_ast: any?, extra_mods: map<str, any>, extra_deps: map<str, list<any>>, apply: bool, pkg_files: map<str, bool>, is_win: bool })
   | Unknown(str)
 )
 
@@ -34,6 +37,22 @@ fn parse_refactor_action(action: str, ide_req: any?, new_cell_mod: any?) -> Refa
     let up: str? = if req["use_path"] != none { str(req["use_path"]) } else { none }
     let apply: bool = req["apply"] ?? false
     ret RefactorAction.Swap({ wire: wire_nm, old_cell: old_c, new_cell: new_c, use_path: up, apply:, new_cell_mod: })
+  }
+  if action == "unused" {
+    let apply: bool = req["apply"] ?? false
+    let pkg_files: map<str, bool> = req["pkg_files"] ?? {}
+    ret RefactorAction.Unused({ apply:, pkg_files: })
+  }
+  if action == "move" {
+    let sym = if req["symbol"] != none { str(req["symbol"]) } else { "" }
+    let to_f = if req["to_file"] != none { str(req["to_file"]) } else { "" }
+    let to_ast: any? = req["to_mod_ast"]
+    let extra_mods: map<str, any> = req["extra_mods"] ?? {}
+    let extra_deps: map<str, list<any>> = req["extra_deps"] ?? {}
+    let apply: bool = req["apply"] ?? false
+    let pkg_files: map<str, bool> = req["pkg_files"] ?? {}
+    let is_win: bool = req["is_win"] ?? false
+    ret RefactorAction.Move({ symbol: sym, to_file: to_f, to_mod_ast: to_ast, extra_mods:, extra_deps:, apply:, pkg_files:, is_win: })
   }
   RefactorAction.Unknown(action)
 }
@@ -198,6 +217,13 @@ fn rename_in_block(b: any, old: str, new: str, flags: RenameFlags, outer_shadowe
       total = total + rv.count
       shadowed[str(v.name)] = true
       out_stmts.push({ Let: { ...v, ty: ty_out, value: rv.node } })
+    } else if tag == "LetDestr" {
+      let rv = rename_in_expr(v.value, old, new, flags, shadowed, bound_tparams)
+      total = total + rv.count
+      for df in v.fields {
+        shadowed[str(df.bind)] = true
+      }
+      out_stmts.push({ LetDestr: { ...v, value: rv.node } })
     } else if tag == "Assign" {
       let mut nm = str(v.name)
       if flags.callables && nm == old && !(shadowed[nm] ?? false) {
@@ -239,10 +265,20 @@ fn rename_in_block(b: any, old: str, new: str, flags: RenameFlags, outer_shadowe
       let ri = rename_in_expr(v.iter, old, new, flags, shadowed, bound_tparams)
       total = total + ri.count
       let mut inner = shadowed
+      if v["index_var"] != none { inner[str(v["index_var"])] = true }
       inner[str(v.var)] = true
       let rb = rename_in_block(v.body, old, new, flags, inner, bound_tparams)
       total = total + rb.count
       out_stmts.push({ For: { ...v, iter: ri.node, body: rb.node } })
+    } else if tag == "ForRange" {
+      let rs = rename_in_expr(v.start, old, new, flags, shadowed, bound_tparams)
+      let re = rename_in_expr(v.end, old, new, flags, shadowed, bound_tparams)
+      total = total + rs.count + re.count
+      let mut inner = shadowed
+      inner[str(v.var)] = true
+      let rb = rename_in_block(v.body, old, new, flags, inner, bound_tparams)
+      total = total + rb.count
+      out_stmts.push({ ForRange: { ...v, start: rs.node, end: re.node, body: rb.node } })
     } else if tag == "While" {
       let rc = rename_in_expr(v.cond, old, new, flags, shadowed, bound_tparams)
       total = total + rc.count
@@ -264,6 +300,43 @@ fn rename_in_block(b: any, old: str, new: str, flags: RenameFlags, outer_shadowe
     total = total + rt.count
   }
   { node: { ...b, stmts: out_stmts, tail: tail_out }, count: total }
+}
+
+fn rename_in_pat(p: any, old: str, new: str, flags: RenameFlags, inner0: map<str, bool>, bound_tparams: map<str, bool>) -> any {
+  let mut inner = inner0
+  if p == "None" || p == "Wild" { ret { pat: p, inner:, count: 0 } }
+  let pks = keys(p)
+  if pks.len == 0 { ret { pat: p, inner:, count: 0 } }
+  let ptag = pks[0]
+  let pv = p[ptag]
+  if ptag == "Or" {
+    let mut sub_out: list<any> = []
+    let mut cnt = 0
+    for sub in pv {
+      let sr = rename_in_pat(sub, old, new, flags, inner, bound_tparams)
+      inner = sr.inner
+      cnt = cnt + sr.count
+      sub_out.push(sr.pat)
+    }
+    ret { pat: { Or: sub_out }, inner:, count: cnt }
+  }
+  if ptag == "Ok" || ptag == "Err" || ptag == "Some" || ptag == "Bind" {
+    if str(pv) != "_" { inner[str(pv)] = true }
+    ret { pat: p, inner:, count: 0 }
+  }
+  if ptag == "Variant" {
+    let mut pat_out = p
+    let mut cnt = 0
+    if flags.types && str(pv.enum_name) == old && !(bound_tparams[str(pv.enum_name)] ?? false) {
+      pat_out = { Variant: { ...pv, enum_name: new } }
+      cnt = 1
+    }
+    if pv.bind != none && str(pv.bind) != "_" {
+      inner[str(pv.bind)] = true
+    }
+    ret { pat: pat_out, inner:, count: cnt }
+  }
+  { pat: p, inner:, count: 0 }
 }
 
 fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<str, bool>, bound_tparams: map<str, bool>) -> RenameOut {
@@ -462,29 +535,18 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
     let mut total = rs.count
     let mut arms_out: list<any> = []
     for a in v.arms {
-      let mut inner = shadowed
-      let mut pat_out = a.pat
-      if a.pat != "None" && a.pat != "Wild" {
-        let pks = keys(a.pat)
-        if pks.len > 0 {
-          let ptag = pks[0]
-          let pv = a.pat[ptag]
-          if ptag == "Ok" || ptag == "Err" || ptag == "Some" {
-            inner[str(pv)] = true
-          } else if ptag == "Variant" {
-            if flags.types && str(pv.enum_name) == old && !(bound_tparams[str(pv.enum_name)] ?? false) {
-              pat_out = { Variant: { ...pv, enum_name: new } }
-              total = total + 1
-            }
-            if pv.bind != none && str(pv.bind) != "_" {
-              inner[str(pv.bind)] = true
-            }
-          }
-        }
+      let pr = rename_in_pat(a.pat, old, new, flags, shadowed, bound_tparams)
+      total = total + pr.count
+      let inner = pr.inner
+      let mut g_out = a["guard"]
+      if a["guard"] != none {
+        let rg = rename_in_expr(a["guard"], old, new, flags, inner, bound_tparams)
+        total = total + rg.count
+        g_out = rg.node
       }
       let rb = rename_in_expr(a.body, old, new, flags, inner, bound_tparams)
       total = total + rb.count
-      arms_out.push({ ...a, pat: pat_out, body: rb.node })
+      arms_out.push({ ...a, pat: pr.pat, guard: g_out, body: rb.node })
     }
     ret { node: { ...e, kind: { Match: { subject: rs.node, arms: arms_out } } }, count: total }
   }
@@ -529,7 +591,7 @@ fn block_calls_symbol(b: any, sym: str) -> bool {
   for s in b.stmts {
     let tag = keys(s)[0]
     let v = s[tag]
-    if tag == "Let" || tag == "Ret" {
+    if tag == "Let" || tag == "LetDestr" || tag == "Ret" {
       if expr_calls_symbol(v.value, sym) { ret true }
     } else if tag == "Expr" {
       if expr_calls_symbol(v, sym) { ret true }
@@ -539,6 +601,8 @@ fn block_calls_symbol(b: any, sym: str) -> bool {
       if expr_calls_symbol(v.index, sym) || expr_calls_symbol(v.value, sym) { ret true }
     } else if tag == "For" {
       if expr_calls_symbol(v.iter, sym) || block_calls_symbol(v.body, sym) { ret true }
+    } else if tag == "ForRange" {
+      if expr_calls_symbol(v.start, sym) || expr_calls_symbol(v.end, sym) || block_calls_symbol(v.body, sym) { ret true }
     } else if tag == "While" {
       if expr_calls_symbol(v.cond, sym) || block_calls_symbol(v.body, sym) { ret true }
     }
@@ -609,6 +673,7 @@ fn expr_calls_symbol(e: any, sym: str) -> bool {
   if tag == "Match" {
     if expr_calls_symbol(v.subject, sym) { ret true }
     for a in v.arms {
+      if a["guard"] != none && expr_calls_symbol(a["guard"], sym) { ret true }
       if expr_calls_symbol(a.body, sym) { ret true }
     }
     ret false
@@ -1290,6 +1355,1523 @@ fn ide_swap_cell(
   }
 }
 
+// ---------------- Unused Imports & Locals (`dado refactor unused`) ----------------
+
+fn rf_norm_path(raw: str) -> str {
+  let s0 = txt.replace(text: raw, from: "\\", to: "/")
+  let is_abs = txt.starts_with(text: s0, prefix: "/")
+  let parts = txt.split(text: s0, sep: "/")
+  let mut drive = ""
+  let mut start_i = 0
+  if (parts.len > 0) && (parts[0].len == 2) && txt.ends_with(text: parts[0], suffix: ":") {
+    drive = parts[0]
+    start_i = 1
+  }
+  let mut stack: list<str> = []
+  let mut i = start_i
+  while i < parts.len {
+    let seg = parts[i]
+    i = i + 1
+    if (seg == "") || (seg == ".") { continue }
+    if seg == ".." {
+      if (stack.len > 0) && (stack[stack.len - 1] != "..") {
+        let _ = stack.pop()
+      } else if !is_abs && (drive == "") {
+        stack.push("..")
+      }
+      continue
+    }
+    stack.push(seg)
+  }
+  let body = txt.join(items: stack, sep: "/")
+  if drive != "" {
+    if body == "" { drive + "/" } else { drive + "/" + body }
+  } else if is_abs {
+    "/" + body
+  } else if body == "" {
+    "."
+  } else {
+    body
+  }
+}
+
+fn rf_path_key(p: str, is_win: bool) -> str {
+  let n = rf_norm_path(p)
+  if is_win { txt.lower(n) } else { n }
+}
+
+fn rf_resolve_rel(base_dir: str, rel: str) -> str {
+  let r = txt.replace(text: rel, from: "\\", to: "/")
+  if txt.starts_with(text: r, prefix: "/") { ret rf_norm_path(r) }
+  if (r.len >= 2) && (txt.slice(text: r, start: 1, end: 2) == ":") { ret rf_norm_path(r) }
+  let bd = if base_dir == "" { "." } else { base_dir }
+  rf_norm_path(path.join(base: bd, child: r))
+}
+
+fn compute_rel_import_path(from_file: str, to_file: str, is_win: bool) -> str {
+  let fn_norm = rf_norm_path(from_file)
+  let tn_norm = rf_norm_path(to_file)
+  let fdir = path.dir(fn_norm)
+  let tdir = path.dir(tn_norm)
+  let tname = path.name(tn_norm)
+
+  let mut fparts: list<str> = []
+  if (fdir != "") && (fdir != ".") {
+    for seg in txt.split(text: fdir, sep: "/") {
+      if seg != "" { fparts.push(seg) }
+    }
+  }
+  let mut tparts: list<str> = []
+  if (tdir != "") && (tdir != ".") {
+    for seg in txt.split(text: tdir, sep: "/") {
+      if seg != "" { tparts.push(seg) }
+    }
+  }
+
+  let mut k = 0
+  while (k < fparts.len) && (k < tparts.len) {
+    let a = if is_win { txt.lower(fparts[k]) } else { fparts[k] }
+    let b = if is_win { txt.lower(tparts[k]) } else { tparts[k] }
+    if a != b { break }
+    k = k + 1
+  }
+
+  let mut rel_parts: list<str> = []
+  let mut up = fparts.len - k
+  while up > 0 {
+    rel_parts.push("..")
+    up = up - 1
+  }
+  let mut ti = k
+  while ti < tparts.len {
+    rel_parts.push(tparts[ti])
+    ti = ti + 1
+  }
+  rel_parts.push(tname)
+  let joined = txt.join(items: rel_parts, sep: "/")
+  if txt.starts_with(text: joined, prefix: "../") || (joined == "..") {
+    joined
+  } else {
+    "./" + joined
+  }
+}
+
+fn collect_used_syms_in_ty(ty: any, bound_tparams: map<str, bool>, out: map<str, bool>) -> map<str, bool> {
+  if ty == none || ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" || ty == "Any" { ret out }
+  let ks = keys(ty)
+  if ks.len == 0 { ret out }
+  let tag = ks[0]
+  let v = ty[tag]
+  let mut res = out
+  if tag == "Named" {
+    let nm = str(v)
+    if !(bound_tparams[nm] ?? false) { res[nm] = true }
+    ret res
+  }
+  if tag == "App" {
+    let nm = str(v[0])
+    if !(bound_tparams[nm] ?? false) { res[nm] = true }
+    for a in v[1] { res = collect_used_syms_in_ty(a, bound_tparams, res) }
+    ret res
+  }
+  if tag == "List" || tag == "Optional" || tag == "Fallible" {
+    ret collect_used_syms_in_ty(v, bound_tparams, res)
+  }
+  if tag == "Map" {
+    res = collect_used_syms_in_ty(v[0], bound_tparams, res)
+    ret collect_used_syms_in_ty(v[1], bound_tparams, res)
+  }
+  if tag == "Record" {
+    for pair in v { res = collect_used_syms_in_ty(pair[1], bound_tparams, res) }
+    ret res
+  }
+  if tag == "TaggedEnum" {
+    for vr in v {
+      if vr.payload != none { res = collect_used_syms_in_ty(vr.payload, bound_tparams, res) }
+    }
+    ret res
+  }
+  res
+}
+
+fn collect_pat_syms_and_binds(pat: any, bound_tparams: map<str, bool>, shadowed0: map<str, bool>, out0: map<str, bool>) -> any {
+  let mut shadowed = { ...shadowed0 }
+  let mut out = out0
+  if pat == none || pat == "Wild" || pat == "None" || pat == "NoneLit" {
+    ret { shadowed:, out: }
+  }
+  let ks = keys(pat)
+  if ks.len == 0 { ret { shadowed:, out: } }
+  let tag = ks[0]
+  let v = pat[tag]
+  if tag == "Ok" || tag == "Err" || tag == "Some" || tag == "Bind" {
+    let bn = str(v)
+    if bn != "_" && bn != "" { shadowed[bn] = true }
+    ret { shadowed:, out: }
+  }
+  if tag == "Variant" {
+    let ename = str(v.enum_name)
+    if !(bound_tparams[ename] ?? false) { out[ename] = true }
+    if v.bind != none {
+      let bn = str(v.bind)
+      if bn != "_" && bn != "" { shadowed[bn] = true }
+    }
+    ret { shadowed:, out: }
+  }
+  if tag == "Or" {
+    for sub in v {
+      let r = collect_pat_syms_and_binds(sub, bound_tparams, shadowed, out)
+      shadowed = r.shadowed
+      out = r.out
+    }
+    ret { shadowed:, out: }
+  }
+  { shadowed:, out: }
+}
+
+fn collect_used_syms_in_path(segs: any, shadowed: map<str, bool>, bound_tparams: map<str, bool>, out0: map<str, bool>) -> map<str, bool> {
+  let mut out = out0
+  for seg in (segs ?? []) {
+    let ks = keys(seg)
+    if ks.len > 0 && ks[0] == "Index" {
+      out = collect_used_syms_in_expr(seg["Index"], shadowed, bound_tparams, out)
+    }
+  }
+  out
+}
+
+fn collect_used_syms_in_block(b: any, outer_shadowed: map<str, bool>, bound_tparams: map<str, bool>, out0: map<str, bool>) -> map<str, bool> {
+  if b == none { ret out0 }
+  let mut shadowed: map<str, bool> = { ...outer_shadowed }
+  let mut out = out0
+  for st in (b.stmts ?? []) {
+    let ks = keys(st)
+    if ks.len == 0 { continue }
+    let sk = ks[0]
+    let p = st[sk]
+    if sk == "Let" {
+      if p["ty"] != none {
+        out = collect_used_syms_in_ty(p["ty"], bound_tparams, out)
+      }
+      out = collect_used_syms_in_expr(p.value, shadowed, bound_tparams, out)
+      let nm = str(p.name)
+      if nm != "" { shadowed[nm] = true }
+    } else if sk == "LetDestr" {
+      out = collect_used_syms_in_expr(p.value, shadowed, bound_tparams, out)
+      for df in (p.fields ?? []) {
+        let bn = str(df.bind)
+        if bn != "" && bn != "_" { shadowed[bn] = true }
+      }
+    } else if sk == "Assign" {
+      out = collect_used_syms_in_path(p["path"], shadowed, bound_tparams, out)
+      out = collect_used_syms_in_expr(p.value, shadowed, bound_tparams, out)
+    } else if sk == "Push" {
+      out = collect_used_syms_in_path(p["path"], shadowed, bound_tparams, out)
+      out = collect_used_syms_in_expr(p.value, shadowed, bound_tparams, out)
+    } else if sk == "IndexAssign" {
+      out = collect_used_syms_in_expr(p.index, shadowed, bound_tparams, out)
+      out = collect_used_syms_in_expr(p.value, shadowed, bound_tparams, out)
+    } else if sk == "Ret" {
+      out = collect_used_syms_in_expr(p.value, shadowed, bound_tparams, out)
+    } else if sk == "For" {
+      out = collect_used_syms_in_expr(p.iter, shadowed, bound_tparams, out)
+      let mut inner = { ...shadowed }
+      if p["index_var"] != none {
+        let iv = str(p["index_var"])
+        if iv != "" && iv != "_" { inner[iv] = true }
+      }
+      let vn = str(p.var)
+      if vn != "" && vn != "_" { inner[vn] = true }
+      out = collect_used_syms_in_block(p.body, inner, bound_tparams, out)
+    } else if sk == "ForRange" {
+      out = collect_used_syms_in_expr(p.start, shadowed, bound_tparams, out)
+      out = collect_used_syms_in_expr(p.end, shadowed, bound_tparams, out)
+      let mut inner = { ...shadowed }
+      inner[str(p.var)] = true
+      out = collect_used_syms_in_block(p.body, inner, bound_tparams, out)
+    } else if sk == "While" {
+      out = collect_used_syms_in_expr(p.cond, shadowed, bound_tparams, out)
+      out = collect_used_syms_in_block(p.body, shadowed, bound_tparams, out)
+    } else if sk == "Expr" {
+      out = collect_used_syms_in_expr(p, shadowed, bound_tparams, out)
+    }
+  }
+  if b.tail != none {
+    out = collect_used_syms_in_expr(b.tail, shadowed, bound_tparams, out)
+  }
+  out
+}
+
+fn collect_used_syms_in_expr(e: any, shadowed: map<str, bool>, bound_tparams: map<str, bool>, out0: map<str, bool>) -> map<str, bool> {
+  if e == none { ret out0 }
+  let tag = expr_tag(e)
+  if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" {
+    ret out0
+  }
+  let v = e.kind[tag]
+  let mut out = out0
+  if tag == "Ident" {
+    let nm = str(v)
+    if !(shadowed[nm] ?? false) { out[nm] = true }
+    ret out
+  }
+  if tag == "FStr" {
+    for part in v {
+      let pks = keys(part)
+      if pks.len > 0 && pks[0] == "Expr" {
+        out = collect_used_syms_in_expr(part["Expr"], shadowed, bound_tparams, out)
+      }
+    }
+    ret out
+  }
+  if tag == "List" {
+    for x in v { out = collect_used_syms_in_expr(x, shadowed, bound_tparams, out) }
+    ret out
+  }
+  if tag == "Record" {
+    for en in v {
+      let eks = keys(en)
+      if eks.len > 0 && eks[0] == "Spread" {
+        out = collect_used_syms_in_expr(en["Spread"], shadowed, bound_tparams, out)
+      } else if eks.len > 0 && eks[0] == "Field" {
+        out = collect_used_syms_in_expr(en["Field"][1], shadowed, bound_tparams, out)
+      }
+    }
+    ret out
+  }
+  if tag == "Binary" {
+    out = collect_used_syms_in_expr(v.left, shadowed, bound_tparams, out)
+    ret collect_used_syms_in_expr(v.right, shadowed, bound_tparams, out)
+  }
+  if tag == "Unary" {
+    ret collect_used_syms_in_expr(v.expr, shadowed, bound_tparams, out)
+  }
+  if tag == "Field" {
+    ret collect_used_syms_in_expr(v.target, shadowed, bound_tparams, out)
+  }
+  if tag == "Index" {
+    out = collect_used_syms_in_expr(v.target, shadowed, bound_tparams, out)
+    ret collect_used_syms_in_expr(v.index, shadowed, bound_tparams, out)
+  }
+  if tag == "Slice" {
+    out = collect_used_syms_in_expr(v.target, shadowed, bound_tparams, out)
+    if v["start"] != none { out = collect_used_syms_in_expr(v.start, shadowed, bound_tparams, out) }
+    if v["end"] != none { out = collect_used_syms_in_expr(v.end, shadowed, bound_tparams, out) }
+    ret out
+  }
+  if tag == "Call" {
+    out = collect_used_syms_in_expr(v.callee, shadowed, bound_tparams, out)
+    if v["type_arg"] != none {
+      out = collect_used_syms_in_ty(v.type_arg, bound_tparams, out)
+    }
+    for ta in (v["type_args"] ?? []) {
+      out = collect_used_syms_in_ty(ta, bound_tparams, out)
+    }
+    for a in (v.args ?? []) {
+      out = collect_used_syms_in_expr(a.value, shadowed, bound_tparams, out)
+    }
+    ret out
+  }
+  if tag == "Try" {
+    ret collect_used_syms_in_expr(v, shadowed, bound_tparams, out)
+  }
+  if tag == "ErrVal" {
+    out = collect_used_syms_in_expr(v.code, shadowed, bound_tparams, out)
+    if v["detail"] != none { out = collect_used_syms_in_expr(v.detail, shadowed, bound_tparams, out) }
+    ret out
+  }
+  if tag == "Pop" {
+    ret collect_used_syms_in_path(v["path"], shadowed, bound_tparams, out)
+  }
+  if tag == "Remove" {
+    out = collect_used_syms_in_path(v["path"], shadowed, bound_tparams, out)
+    ret collect_used_syms_in_expr(v.key, shadowed, bound_tparams, out)
+  }
+  if tag == "Lambda" {
+    let mut inner = { ...shadowed }
+    for pn in (v.params ?? []) { inner[str(pn)] = true }
+    ret collect_used_syms_in_expr(v.body, inner, bound_tparams, out)
+  }
+  if tag == "If" {
+    out = collect_used_syms_in_expr(v.cond, shadowed, bound_tparams, out)
+    out = collect_used_syms_in_block(v.then_block, shadowed, bound_tparams, out)
+    if v["else_block"] != none {
+      out = collect_used_syms_in_block(v.else_block, shadowed, bound_tparams, out)
+    }
+    ret out
+  }
+  if tag == "Match" {
+    out = collect_used_syms_in_expr(v.subject, shadowed, bound_tparams, out)
+    for arm in (v.arms ?? []) {
+      let pr = collect_pat_syms_and_binds(arm.pat, bound_tparams, shadowed, out)
+      out = pr.out
+      if arm["guard"] != none {
+        out = collect_used_syms_in_expr(arm.guard, pr.shadowed, bound_tparams, out)
+      }
+      out = collect_used_syms_in_expr(arm.body, pr.shadowed, bound_tparams, out)
+    }
+    ret out
+  }
+  if tag == "Handle" {
+    out = collect_used_syms_in_block(v.body, shadowed, bound_tparams, out)
+    for cl in (v.clauses ?? []) {
+      let eff_nm = str(cl.effect)
+      if eff_nm != "" { out[eff_nm] = true }
+      let mut inner = { ...shadowed }
+      for pn in (cl.params ?? []) {
+        let pns = str(pn)
+        if pns != "" && pns != "_" { inner[pns] = true }
+      }
+      if cl["resume"] != none {
+        let rn = str(cl["resume"])
+        if rn != "" && rn != "_" { inner[rn] = true }
+      }
+      out = collect_used_syms_in_expr(cl.body, inner, bound_tparams, out)
+    }
+    ret out
+  }
+  if tag == "Block" {
+    ret collect_used_syms_in_block(v, shadowed, bound_tparams, out)
+  }
+  out
+}
+
+fn collect_used_syms_in_decl(kind: str, decl: any, out0: map<str, bool>) -> map<str, bool> {
+  let mut out = out0
+  if kind == "type" {
+    let btp = make_tparam_set(decl["type_params"])
+    ret collect_used_syms_in_ty(decl.ty, btp, out)
+  }
+  if kind == "effect" {
+    for op in (decl["ops"] ?? []) {
+      for pair in (op.params ?? []) {
+        out = collect_used_syms_in_ty(pair[1], {}, out)
+      }
+      out = collect_used_syms_in_ty(op.ret_ty, {}, out)
+    }
+    ret out
+  }
+  if kind == "fn" {
+    let btp = make_tparam_set(decl["type_params"])
+    let mut sh: map<str, bool> = {}
+    for pair in (decl.params ?? []) {
+      sh[str(pair[0])] = true
+      out = collect_used_syms_in_ty(pair[1], btp, out)
+    }
+    if decl.ret_ty != none {
+      out = collect_used_syms_in_ty(decl.ret_ty, btp, out)
+    }
+    for eff in (decl["effects"] ?? []) {
+      out[str(eff)] = true
+    }
+    if decl["extern_spec"] == none {
+      out = collect_used_syms_in_block(decl.body, sh, btp, out)
+    }
+    ret out
+  }
+  if kind == "cell" {
+    for pair in (decl.caps ?? []) {
+      let cp = str(pair[0])
+      out[cp] = true
+      let dot = txt.index_of(text: cp, sub: ".")
+      if dot > 0 { out[txt.slice(text: cp, start: 0, end: dot)] = true }
+    }
+    let mut sh: map<str, bool> = {}
+    for inp in (decl.inputs ?? []) {
+      out = collect_used_syms_in_ty(inp.ty, {}, out)
+      if inp.default != none {
+        out = collect_used_syms_in_expr(inp.default, sh, {}, out)
+      }
+      sh[str(inp.name)] = true
+    }
+    for o in (decl.outputs ?? []) {
+      out = collect_used_syms_in_ty(o.ty, {}, out)
+    }
+    ret collect_used_syms_in_block(decl.run, sh, {}, out)
+  }
+  if kind == "wire" {
+    let mut sh: map<str, bool> = {}
+    for inp in (decl.inputs ?? []) {
+      out = collect_used_syms_in_ty(inp.ty, {}, out)
+      if inp.default != none {
+        out = collect_used_syms_in_expr(inp.default, sh, {}, out)
+      }
+      sh[str(inp.name)] = true
+    }
+    for o in (decl.outputs ?? []) {
+      out = collect_used_syms_in_ty(o.ty, {}, out)
+    }
+    ret collect_used_syms_in_block(decl.body, sh, {}, out)
+  }
+  out
+}
+
+fn collect_used_syms_in_module(m: any) -> map<str, bool> {
+  let mut out: map<str, bool> = {}
+  for t in (m.types ?? []) { out = collect_used_syms_in_decl("type", t, out) }
+  for e in (m["effects"] ?? []) { out = collect_used_syms_in_decl("effect", e, out) }
+  for f in (m.fns ?? []) { out = collect_used_syms_in_decl("fn", f, out) }
+  for c in (m.cells ?? []) { out = collect_used_syms_in_decl("cell", c, out) }
+  for w in (m.wires ?? []) { out = collect_used_syms_in_decl("wire", w, out) }
+  out
+}
+
+// Local unused variable analysis using unique bind IDs per lexical declaration
+
+fn local_scope_lookup(scopes: list<map<str, int>>, name: str) -> int {
+  let mut i = scopes.len - 1
+  while i >= 0 {
+    let hit = scopes[i][name]
+    if hit != none {
+      let id: int = hit
+      ret id
+    }
+    i = i - 1
+  }
+  -1
+}
+
+fn mark_local_used(scopes: list<map<str, int>>, name: str, st: any) -> any {
+  let id = local_scope_lookup(scopes, name)
+  if id >= 0 {
+    let mut u: map<str, bool> = { ...st.used }
+    u[str(id)] = true
+    ret { decls: st.decls, used: u }
+  }
+  st
+}
+
+fn collect_pat_local_binds(pat: any, inner0: map<str, int>) -> map<str, int> {
+  let mut inner = { ...inner0 }
+  if pat == none || pat == "Wild" || pat == "None" || pat == "NoneLit" { ret inner }
+  let ks = keys(pat)
+  if ks.len == 0 { ret inner }
+  let tag = ks[0]
+  let v = pat[tag]
+  if tag == "Ok" || tag == "Err" || tag == "Some" || tag == "Bind" {
+    let bn = str(v)
+    if bn != "" && bn != "_" { inner[bn] = -1 }
+    ret inner
+  }
+  if tag == "Variant" {
+    if v.bind != none {
+      let bn = str(v.bind)
+      if bn != "" && bn != "_" { inner[bn] = -1 }
+    }
+    ret inner
+  }
+  if tag == "Or" {
+    for sub in v { inner = collect_pat_local_binds(sub, inner) }
+    ret inner
+  }
+  inner
+}
+
+fn walk_locals_path(segs: any, scopes: list<map<str, int>>, st0: any) -> any {
+  let mut st = st0
+  for seg in (segs ?? []) {
+    let ks = keys(seg)
+    if ks.len > 0 && ks[0] == "Index" {
+      st = walk_locals_expr(seg["Index"], scopes, st)
+    }
+  }
+  st
+}
+
+fn walk_locals_block(b: any, outer_scopes: list<map<str, int>>, st0: any) -> any {
+  if b == none { ret st0 }
+  let mut scopes: list<map<str, int>> = []
+  for sc in outer_scopes { scopes.push(sc) }
+  scopes.push({})
+  let mut st = st0
+
+  for stmt in (b.stmts ?? []) {
+    let ks = keys(stmt)
+    if ks.len == 0 { continue }
+    let sk = ks[0]
+    let p = stmt[sk]
+    if sk == "Let" {
+      st = walk_locals_expr(p.value, scopes, st)
+      let nm = str(p.name)
+      if nm != "" {
+        if txt.starts_with(text: nm, prefix: "_") {
+          scopes[scopes.len - 1][nm] = -1
+        } else {
+          let mut ds: list<any> = st.decls
+          let nid = ds.len
+          ds.push({ name: nm, line: get_line(p) })
+          st = { decls: ds, used: st.used }
+          scopes[scopes.len - 1][nm] = nid
+        }
+      }
+    } else if sk == "LetDestr" {
+      st = walk_locals_expr(p.value, scopes, st)
+      for df in (p.fields ?? []) {
+        let bn = str(df.bind)
+        if bn != "" {
+          if txt.starts_with(text: bn, prefix: "_") {
+            scopes[scopes.len - 1][bn] = -1
+          } else {
+            let mut ds: list<any> = st.decls
+            let nid = ds.len
+            ds.push({ name: bn, line: get_line(p) })
+            st = { decls: ds, used: st.used }
+            scopes[scopes.len - 1][bn] = nid
+          }
+        }
+      }
+    } else if sk == "Assign" {
+      st = mark_local_used(scopes, str(p.name), st)
+      st = walk_locals_path(p["path"], scopes, st)
+      st = walk_locals_expr(p.value, scopes, st)
+    } else if sk == "Push" {
+      st = mark_local_used(scopes, str(p.target), st)
+      st = walk_locals_path(p["path"], scopes, st)
+      st = walk_locals_expr(p.value, scopes, st)
+    } else if sk == "IndexAssign" {
+      st = mark_local_used(scopes, str(p.target), st)
+      st = walk_locals_expr(p.index, scopes, st)
+      st = walk_locals_expr(p.value, scopes, st)
+    } else if sk == "Ret" {
+      st = walk_locals_expr(p.value, scopes, st)
+    } else if sk == "For" {
+      st = walk_locals_expr(p.iter, scopes, st)
+      let mut inner_scopes: list<map<str, int>> = []
+      for sc in scopes { inner_scopes.push(sc) }
+      let mut fsc: map<str, int> = {}
+      if p["index_var"] != none {
+        let iv = str(p["index_var"])
+        if iv != "" && iv != "_" { fsc[iv] = -1 }
+      }
+      let vn = str(p.var)
+      if vn != "" && vn != "_" { fsc[vn] = -1 }
+      inner_scopes.push(fsc)
+      st = walk_locals_block(p.body, inner_scopes, st)
+    } else if sk == "ForRange" {
+      st = walk_locals_expr(p.start, scopes, st)
+      st = walk_locals_expr(p.end, scopes, st)
+      let mut inner_scopes: list<map<str, int>> = []
+      for sc in scopes { inner_scopes.push(sc) }
+      let mut fsc: map<str, int> = {}
+      fsc[str(p.var)] = -1
+      inner_scopes.push(fsc)
+      st = walk_locals_block(p.body, inner_scopes, st)
+    } else if sk == "While" {
+      st = walk_locals_expr(p.cond, scopes, st)
+      st = walk_locals_block(p.body, scopes, st)
+    } else if sk == "Expr" {
+      st = walk_locals_expr(p, scopes, st)
+    }
+  }
+  if b.tail != none {
+    st = walk_locals_expr(b.tail, scopes, st)
+  }
+  st
+}
+
+fn walk_locals_expr(e: any, scopes: list<map<str, int>>, st0: any) -> any {
+  if e == none { ret st0 }
+  let tag = expr_tag(e)
+  if tag == "None" || tag == "Int" || tag == "Float" || tag == "Bool" || tag == "Str" {
+    ret st0
+  }
+  let v = e.kind[tag]
+  let mut st = st0
+  if tag == "Ident" {
+    ret mark_local_used(scopes, str(v), st)
+  }
+  if tag == "FStr" {
+    for part in v {
+      let pks = keys(part)
+      if pks.len > 0 && pks[0] == "Expr" {
+        st = walk_locals_expr(part["Expr"], scopes, st)
+      }
+    }
+    ret st
+  }
+  if tag == "List" {
+    for x in v { st = walk_locals_expr(x, scopes, st) }
+    ret st
+  }
+  if tag == "Record" {
+    for en in v {
+      let eks = keys(en)
+      if eks.len > 0 && eks[0] == "Spread" {
+        st = walk_locals_expr(en["Spread"], scopes, st)
+      } else if eks.len > 0 && eks[0] == "Field" {
+        st = walk_locals_expr(en["Field"][1], scopes, st)
+      }
+    }
+    ret st
+  }
+  if tag == "Binary" {
+    st = walk_locals_expr(v.left, scopes, st)
+    ret walk_locals_expr(v.right, scopes, st)
+  }
+  if tag == "Unary" {
+    ret walk_locals_expr(v.expr, scopes, st)
+  }
+  if tag == "Field" {
+    ret walk_locals_expr(v.target, scopes, st)
+  }
+  if tag == "Index" {
+    st = walk_locals_expr(v.target, scopes, st)
+    ret walk_locals_expr(v.index, scopes, st)
+  }
+  if tag == "Slice" {
+    st = walk_locals_expr(v.target, scopes, st)
+    if v["start"] != none { st = walk_locals_expr(v.start, scopes, st) }
+    if v["end"] != none { st = walk_locals_expr(v.end, scopes, st) }
+    ret st
+  }
+  if tag == "Call" {
+    st = walk_locals_expr(v.callee, scopes, st)
+    for a in (v.args ?? []) {
+      st = walk_locals_expr(a.value, scopes, st)
+    }
+    ret st
+  }
+  if tag == "Try" {
+    ret walk_locals_expr(v, scopes, st)
+  }
+  if tag == "ErrVal" {
+    st = walk_locals_expr(v.code, scopes, st)
+    if v["detail"] != none { st = walk_locals_expr(v.detail, scopes, st) }
+    ret st
+  }
+  if tag == "Pop" {
+    st = mark_local_used(scopes, str(v.target), st)
+    ret walk_locals_path(v["path"], scopes, st)
+  }
+  if tag == "Remove" {
+    st = mark_local_used(scopes, str(v.target), st)
+    st = walk_locals_path(v["path"], scopes, st)
+    ret walk_locals_expr(v.key, scopes, st)
+  }
+  if tag == "Lambda" {
+    let mut inner_scopes: list<map<str, int>> = []
+    for sc in scopes { inner_scopes.push(sc) }
+    let mut lsc: map<str, int> = {}
+    for pn in (v.params ?? []) { lsc[str(pn)] = -1 }
+    inner_scopes.push(lsc)
+    ret walk_locals_expr(v.body, inner_scopes, st)
+  }
+  if tag == "If" {
+    st = walk_locals_expr(v.cond, scopes, st)
+    st = walk_locals_block(v.then_block, scopes, st)
+    if v["else_block"] != none {
+      st = walk_locals_block(v.else_block, scopes, st)
+    }
+    ret st
+  }
+  if tag == "Match" {
+    st = walk_locals_expr(v.subject, scopes, st)
+    for arm in (v.arms ?? []) {
+      let mut inner_scopes: list<map<str, int>> = []
+      for sc in scopes { inner_scopes.push(sc) }
+      let psc = collect_pat_local_binds(arm.pat, {})
+      inner_scopes.push(psc)
+      if arm["guard"] != none {
+        st = walk_locals_expr(arm.guard, inner_scopes, st)
+      }
+      st = walk_locals_expr(arm.body, inner_scopes, st)
+    }
+    ret st
+  }
+  if tag == "Handle" {
+    st = walk_locals_block(v.body, scopes, st)
+    for cl in (v.clauses ?? []) {
+      let mut inner_scopes: list<map<str, int>> = []
+      for sc in scopes { inner_scopes.push(sc) }
+      let mut csc: map<str, int> = {}
+      for pn in (cl.params ?? []) {
+        let pns = str(pn)
+        if pns != "" && pns != "_" { csc[pns] = -1 }
+      }
+      if cl["resume"] != none {
+        let rn = str(cl["resume"])
+        if rn != "" && rn != "_" { csc[rn] = -1 }
+      }
+      inner_scopes.push(csc)
+      st = walk_locals_expr(cl.body, inner_scopes, st)
+    }
+    ret st
+  }
+  if tag == "Block" {
+    ret walk_locals_block(v, scopes, st)
+  }
+  st
+}
+
+fn collect_unused_locals_for_unit(file: str, unit_name: str, param_names: list<str>, block: any, out0: list<any>) -> list<any> {
+  let mut out = out0
+  let mut psc: map<str, int> = {}
+  for pn in param_names { psc[pn] = -1 }
+  let res = walk_locals_block(block, [psc], { decls: [], used: {} })
+  let mut i = 0
+  while i < res.decls.len {
+    if !(res.used[str(i)] ?? false) {
+      let d = res.decls[i]
+      out.push({ file:, unit: unit_name, name: str(d.name), line: d.line })
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn ide_find_unused(idx: any, apply: bool, pkg_files: map<str, bool>) -> RefactorOutcome {
+  let modules = idx.modules
+  let mod_keys = keys(modules) |> sort_by(by: k => k)
+  let mut unused_imports: list<any> = []
+  let mut unused_locals: list<any> = []
+  let mut changed_files: list<str> = []
+  let mut updated_mods: map<str, any> = {}
+
+  for mk in mod_keys {
+    if pkg_files[mk] ?? false { continue }
+    let m = modules[mk]
+    let used_syms = collect_used_syms_in_module(m)
+
+    let mut new_uses: list<any> = []
+    let mut mod_changed = false
+    for u in (m.uses ?? []) {
+      let mut kept: list<str> = []
+      let uline = get_line(u)
+      for nm in (u.names ?? []) {
+        let s = str(nm)
+        if used_syms[s] ?? false {
+          kept.push(s)
+        } else {
+          unused_imports.push({ file: mk, symbol: s, from: str(u.path), line: uline })
+          mod_changed = true
+        }
+      }
+      if kept.len > 0 {
+        if kept.len < (u.names ?? []).len {
+          new_uses.push({ ...u, names: kept })
+        } else {
+          new_uses.push(u)
+        }
+      }
+    }
+    if mod_changed {
+      changed_files.push(mk)
+      updated_mods[mk] = { ...m, uses: new_uses }
+    }
+
+    for f in (m.fns ?? []) {
+      if f["extern_spec"] == none {
+        let mut pns: list<str> = []
+        for pair in (f.params ?? []) { pns.push(str(pair[0])) }
+        unused_locals = collect_unused_locals_for_unit(mk, str(f.name), pns, f.body, unused_locals)
+      }
+    }
+    for c in (m.cells ?? []) {
+      let mut pns: list<str> = []
+      for inp in (c.inputs ?? []) { pns.push(str(inp.name)) }
+      unused_locals = collect_unused_locals_for_unit(mk, str(c.name), pns, c.run, unused_locals)
+    }
+    for w in (m.wires ?? []) {
+      let mut pns: list<str> = []
+      for inp in (w.inputs ?? []) { pns.push(str(inp.name)) }
+      unused_locals = collect_unused_locals_for_unit(mk, str(w.name), pns, w.body, unused_locals)
+    }
+  }
+
+  let upd_opt: any? = if apply && (changed_files.len > 0) { updated_mods } else { none }
+  {
+    result: {
+      ok: true,
+      action: "unused",
+      applied: apply,
+      unused_imports:,
+      unused_locals:,
+      files: changed_files
+    },
+    updated_modules: upd_opt
+  }
+}
+
+// ---------------- Move Top-Level Symbol (`dado refactor move`) ----------------
+
+fn mod_declares_symbol(m: any, sym: str) -> bool {
+  for t in (m.types ?? []) { if str(t.name) == sym { ret true } }
+  for e in (m["effects"] ?? []) { if str(e.name) == sym { ret true } }
+  for f in (m.fns ?? []) { if str(f.name) == sym { ret true } }
+  for c in (m.cells ?? []) { if str(c.name) == sym { ret true } }
+  for w in (m.wires ?? []) { if str(w.name) == sym { ret true } }
+  false
+}
+
+fn mod_declared_names(m: any) -> map<str, bool> {
+  let mut res: map<str, bool> = {}
+  for t in (m.types ?? []) { res[str(t.name)] = true }
+  for e in (m["effects"] ?? []) { res[str(e.name)] = true }
+  for f in (m.fns ?? []) { res[str(f.name)] = true }
+  for c in (m.cells ?? []) { res[str(c.name)] = true }
+  for w in (m.wires ?? []) { res[str(w.name)] = true }
+  res
+}
+
+fn mod_imported_names(m: any) -> map<str, bool> {
+  let mut res: map<str, bool> = {}
+  for u in (m.uses ?? []) {
+    for nm in (u.names ?? []) { res[str(nm)] = true }
+  }
+  res
+}
+
+fn add_use_symbols(uses0: list<any>, rel_path: str, syms: list<str>) -> list<any> {
+  if syms.len == 0 { ret uses0 }
+  let mut out: list<any> = []
+  let mut merged = false
+  for u in uses0 {
+    if !merged && (str(u.path) == rel_path) {
+      let mut existing: map<str, bool> = {}
+      let mut nms: list<str> = []
+      for n in (u.names ?? []) {
+        let ns = str(n)
+        existing[ns] = true
+        nms.push(ns)
+      }
+      for s in syms {
+        if !(existing[s] ?? false) {
+          existing[s] = true
+          nms.push(s)
+        }
+      }
+      out.push({ ...u, names: nms })
+      merged = true
+    } else {
+      out.push(u)
+    }
+  }
+  if !merged {
+    out.push({ "path": rel_path, names: syms, span: { offset: 0, len: 0, line: 0, col: 0 }, end_line: 0 })
+  }
+  out
+}
+
+fn neutralize_path_spans(segs: any) -> any {
+  if segs == none { ret none }
+  let mut out: list<any> = []
+  for seg in segs {
+    let ks = keys(seg)
+    if ks.len > 0 && ks[0] == "Index" {
+      out.push({ Index: neutralize_expr_spans(seg["Index"]) })
+    } else {
+      out.push(seg)
+    }
+  }
+  out
+}
+
+fn neutralize_expr_spans(e: any) -> any {
+  if e == none { ret none }
+  let zsp = { offset: 0, len: 0, line: 0, col: 0 }
+  if e.kind == "None" {
+    ret { ...e, span: zsp, end_line: 0 }
+  }
+  let tag = expr_tag(e)
+  if tag == "" {
+    ret { ...e, span: zsp, end_line: 0 }
+  }
+  let v = e.kind[tag]
+  if tag == "FStr" {
+    let mut parts: list<any> = []
+    for p in v {
+      if keys(p)[0] == "Expr" {
+        parts.push({ Expr: neutralize_expr_spans(p["Expr"]) })
+      } else {
+        parts.push(p)
+      }
+    }
+    ret { ...e, kind: { FStr: parts }, span: zsp, end_line: 0 }
+  }
+  if tag == "List" {
+    let mut xs: list<any> = []
+    for x in v { xs.push(neutralize_expr_spans(x)) }
+    ret { ...e, kind: { List: xs }, span: zsp, end_line: 0 }
+  }
+  if tag == "Record" {
+    let mut ents: list<any> = []
+    for en in v {
+      let ek = keys(en)[0]
+      if ek == "Spread" {
+        ents.push({ Spread: neutralize_expr_spans(en["Spread"]) })
+      } else {
+        let pair = en["Field"]
+        ents.push({ Field: [pair[0], neutralize_expr_spans(pair[1])] })
+      }
+    }
+    ret { ...e, kind: { Record: ents }, span: zsp, end_line: 0 }
+  }
+  if tag == "Unary" {
+    ret { ...e, kind: { Unary: { ...v, expr: neutralize_expr_spans(v.expr) } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Binary" {
+    ret { ...e, kind: { Binary: { ...v, left: neutralize_expr_spans(v.left), right: neutralize_expr_spans(v.right) } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Field" {
+    ret { ...e, kind: { Field: { ...v, target: neutralize_expr_spans(v.target) } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Index" {
+    ret { ...e, kind: { Index: { ...v, target: neutralize_expr_spans(v.target), index: neutralize_expr_spans(v.index) } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Slice" {
+    let ns = if v.start != none { neutralize_expr_spans(v.start) } else { none }
+    let ne = if v.end != none { neutralize_expr_spans(v.end) } else { none }
+    ret { ...e, kind: { Slice: { ...v, target: neutralize_expr_spans(v.target), start: ns, end: ne } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Pop" {
+    ret { ...e, kind: { Pop: { ...v, path: neutralize_path_spans(v["path"]) } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Remove" {
+    ret { ...e, kind: { Remove: { ...v, path: neutralize_path_spans(v["path"]), key: neutralize_expr_spans(v.key) } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Call" {
+    let mut nargs: list<any> = []
+    for a in (v.args ?? []) {
+      nargs.push({ ...a, value: neutralize_expr_spans(a.value), span: zsp })
+    }
+    ret { ...e, kind: { Call: { ...v, callee: neutralize_expr_spans(v.callee), args: nargs } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Try" {
+    ret { ...e, kind: { Try: neutralize_expr_spans(v) }, span: zsp, end_line: 0 }
+  }
+  if tag == "ErrVal" {
+    let nd = if v.detail != none { neutralize_expr_spans(v.detail) } else { none }
+    ret { ...e, kind: { ErrVal: { ...v, code: neutralize_expr_spans(v.code), detail: nd } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Lambda" {
+    ret { ...e, kind: { Lambda: { ...v, body: neutralize_expr_spans(v.body) } }, span: zsp, end_line: 0 }
+  }
+  if tag == "If" {
+    let neb = if v.else_block != none { neutralize_block_spans(v.else_block) } else { none }
+    ret { ...e, kind: { If: { ...v, cond: neutralize_expr_spans(v.cond), then_block: neutralize_block_spans(v.then_block), else_block: neb } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Match" {
+    let mut narms: list<any> = []
+    for a in (v.arms ?? []) {
+      let ng = if a["guard"] != none { neutralize_expr_spans(a["guard"]) } else { none }
+      narms.push({ ...a, guard: ng, body: neutralize_expr_spans(a.body), span: zsp, end_line: 0 })
+    }
+    ret { ...e, kind: { Match: { ...v, subject: neutralize_expr_spans(v.subject), arms: narms, end_line: 0 } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Handle" {
+    let mut ncls: list<any> = []
+    for cl in (v.clauses ?? []) {
+      ncls.push({ ...cl, body: neutralize_expr_spans(cl.body), span: zsp, end_line: 0 })
+    }
+    ret { ...e, kind: { Handle: { ...v, body: neutralize_block_spans(v.body), clauses: ncls, end_line: 0 } }, span: zsp, end_line: 0 }
+  }
+  if tag == "Block" {
+    ret { ...e, kind: { Block: neutralize_block_spans(v) }, span: zsp, end_line: 0 }
+  }
+  { ...e, span: zsp, end_line: 0 }
+}
+
+fn neutralize_block_spans(b: any) -> any {
+  if b == none { ret none }
+  let zsp = { offset: 0, len: 0, line: 0, col: 0 }
+  let mut stmts: list<any> = []
+  for st in (b.stmts ?? []) {
+    let ks = keys(st)
+    if ks.len == 0 {
+      stmts.push(st)
+      continue
+    }
+    let sk = ks[0]
+    let p = st[sk]
+    if sk == "Let" {
+      stmts.push({ Let: { ...p, value: neutralize_expr_spans(p.value), span: zsp, end_line: 0 } })
+    } else if sk == "LetDestr" {
+      stmts.push({ LetDestr: { ...p, value: neutralize_expr_spans(p.value), span: zsp, end_line: 0 } })
+    } else if sk == "Assign" {
+      stmts.push({ Assign: { ...p, path: neutralize_path_spans(p["path"]), value: neutralize_expr_spans(p.value), span: zsp, end_line: 0 } })
+    } else if sk == "Push" {
+      stmts.push({ Push: { ...p, path: neutralize_path_spans(p["path"]), value: neutralize_expr_spans(p.value), span: zsp, end_line: 0 } })
+    } else if sk == "IndexAssign" {
+      stmts.push({ IndexAssign: { ...p, index: neutralize_expr_spans(p.index), value: neutralize_expr_spans(p.value), span: zsp, end_line: 0 } })
+    } else if sk == "Ret" {
+      stmts.push({ Ret: { ...p, value: neutralize_expr_spans(p.value), span: zsp, end_line: 0 } })
+    } else if sk == "Break" {
+      stmts.push({ Break: { ...p, span: zsp, end_line: 0 } })
+    } else if sk == "Continue" {
+      stmts.push({ Continue: { ...p, span: zsp, end_line: 0 } })
+    } else if sk == "For" {
+      stmts.push({ For: { ...p, iter: neutralize_expr_spans(p.iter), body: neutralize_block_spans(p.body), span: zsp, end_line: 0 } })
+    } else if sk == "ForRange" {
+      stmts.push({ ForRange: { ...p, start: neutralize_expr_spans(p.start), end: neutralize_expr_spans(p.end), body: neutralize_block_spans(p.body), span: zsp, end_line: 0 } })
+    } else if sk == "While" {
+      stmts.push({ While: { ...p, cond: neutralize_expr_spans(p.cond), body: neutralize_block_spans(p.body), span: zsp, end_line: 0 } })
+    } else if sk == "Expr" {
+      stmts.push({ Expr: neutralize_expr_spans(p) })
+    } else {
+      stmts.push(st)
+    }
+  }
+  let ntail = if b.tail != none { neutralize_expr_spans(b.tail) } else { none }
+  { ...b, stmts:, tail: ntail, span: zsp, end_line: 0 }
+}
+
+fn neutralize_fields_spans(fields: any) -> any {
+  if fields == none { ret none }
+  let zsp = { offset: 0, len: 0, line: 0, col: 0 }
+  let mut out: list<any> = []
+  for f in fields {
+    let nd = if f["default"] != none { neutralize_expr_spans(f["default"]) } else { none }
+    out.push({ ...f, default: nd, span: zsp, end_line: 0 })
+  }
+  out
+}
+
+fn neutralize_decl_spans(kind: str, decl: any) -> any {
+  let zsp = { offset: 0, len: 0, line: 0, col: 0 }
+  if kind == "fn" {
+    let nb = if decl["body"] != none { neutralize_block_spans(decl.body) } else { decl["body"] }
+    ret { ...decl, body: nb, span: zsp, end_line: 0 }
+  }
+  if kind == "effect" {
+    let mut nops: list<any> = []
+    for op in (decl["ops"] ?? []) {
+      nops.push({ ...op, span: zsp, end_line: 0 })
+    }
+    ret { ...decl, ops: nops, span: zsp, end_line: 0 }
+  }
+  if kind == "cell" {
+    let nr = if decl["run"] != none { neutralize_block_spans(decl.run) } else { decl["run"] }
+    ret {
+      ...decl,
+      inputs: neutralize_fields_spans(decl["inputs"]),
+      outputs: neutralize_fields_spans(decl["outputs"]),
+      run: nr,
+      span: zsp, end_line: 0, cap_line: 0, in_line: 0, in_end_line: 0, out_line: 0, out_end_line: 0, run_line: 0
+    }
+  }
+  if kind == "wire" {
+    let nb = if decl["body"] != none { neutralize_block_spans(decl.body) } else { decl["body"] }
+    ret {
+      ...decl,
+      inputs: neutralize_fields_spans(decl["inputs"]),
+      outputs: neutralize_fields_spans(decl["outputs"]),
+      body: nb,
+      span: zsp, end_line: 0, in_line: 0, in_end_line: 0, out_line: 0, out_end_line: 0
+    }
+  }
+  { ...decl, span: zsp, end_line: 0 }
+}
+
+fn resolve_use_target_for_mod(mk: str, u_path: str, orig_module_deps: any, key_by_cmp: map<str, str>, is_win: bool) -> str? {
+  if txt.starts_with(text: u_path, prefix: "@") {
+    if orig_module_deps != none && orig_module_deps[mk] != none {
+      for dep in orig_module_deps[mk] {
+        if str(dep.spec) == u_path {
+          let t = str(dep.target)
+          if t != "" { ret t }
+        }
+      }
+    }
+    ret none
+  }
+  let mdir = path.dir(rf_norm_path(mk))
+  let resolved = rf_resolve_rel(mdir, u_path)
+  let hit = key_by_cmp[rf_path_key(resolved, is_win)]
+  if hit != none { ret str(hit) }
+  resolved
+}
+
+fn has_import_cycle(post_mods: map<str, any>, orig_module_deps: any, is_win: bool) -> bool {
+  let mod_keys = keys(post_mods)
+  let mut key_by_cmp: map<str, str> = {}
+  for mk in mod_keys {
+    key_by_cmp[rf_path_key(mk, is_win)] = mk
+  }
+  let mut adj: map<str, list<str>> = {}
+  for mk in mod_keys {
+    let m = post_mods[mk]
+    let mut nbrs: list<str> = []
+    let mut seen: map<str, bool> = {}
+    for u in (m.uses ?? []) {
+      let tgt_opt = resolve_use_target_for_mod(mk, str(u.path), orig_module_deps, key_by_cmp, is_win)
+      if tgt_opt != none {
+        let tgt = str(tgt_opt)
+        if (post_mods[tgt] != none) && !(seen[tgt] ?? false) {
+          seen[tgt] = true
+          nbrs.push(tgt)
+        }
+      }
+    }
+    adj[mk] = nbrs
+  }
+
+  // Iterative 3-color DFS cycle detection (0=unvisited, 1=visiting, 2=done)
+  let mut color: map<str, int> = {}
+  for start in mod_keys {
+    if (color[start] ?? 0) != 0 { continue }
+    let mut stack: list<any> = [{ node: start, idx: 0 }]
+    color[start] = 1
+    while stack.len > 0 {
+      let top_i = stack.len - 1
+      let top = stack[top_i]
+      let cur = str(top.node)
+      let nbrs: list<str> = adj[cur] ?? []
+      let ni: int = top.idx
+      if ni >= nbrs.len {
+        color[cur] = 2
+        let _ = stack.pop()
+        continue
+      }
+      stack[top_i] = { node: cur, idx: ni + 1 }
+      let nxt = nbrs[ni]
+      let nc = color[nxt] ?? 0
+      if nc == 1 { ret true }
+      if nc == 0 {
+        color[nxt] = 1
+        stack.push({ node: nxt, idx: 0 })
+      }
+    }
+  }
+  false
+}
+
+fn ide_move_symbol(idx: any, module_deps: any, symbol: str, to_file: str, to_mod_ast: any?, extra_mods: map<str, any>, extra_deps: map<str, list<any>>, apply: bool, pkg_files: map<str, bool>, is_win: bool) -> RefactorOutcome {
+  let modules = idx.modules
+  let mut all_deps: map<str, any> = {}
+  if module_deps != none {
+    for dk in keys(module_deps) { all_deps[dk] = module_deps[dk] }
+  }
+  for dk in keys(extra_deps) {
+    if all_deps[dk] == none { all_deps[dk] = extra_deps[dk] }
+  }
+  let from_file = str(idx.entry)
+  let src_mod = modules[from_file]
+  if src_mod == none {
+    ret { result: { ok: false, code: "REF001", msg: f"source module '{from_file}' not loaded" }, updated_modules: none }
+  }
+  if pkg_files[from_file] ?? false {
+    ret { result: { ok: false, code: "REF004", msg: f"refusing to move symbol from read-only @pkg module '{from_file}'" }, updated_modules: none }
+  }
+
+  // 1. Locate top-level symbol in source module
+  let mut decl_kind = ""
+  let mut decl_node: any = none
+  for t in (src_mod.types ?? []) {
+    if str(t.name) == symbol {
+      decl_kind = "type"
+      decl_node = t
+      break
+    }
+  }
+  if decl_kind == "" {
+    for e in (src_mod["effects"] ?? []) {
+      if str(e.name) == symbol {
+        decl_kind = "effect"
+        decl_node = e
+        break
+      }
+    }
+  }
+  if decl_kind == "" {
+    for f in (src_mod.fns ?? []) {
+      if str(f.name) == symbol {
+        decl_kind = "fn"
+        decl_node = f
+        break
+      }
+    }
+  }
+  if decl_kind == "" {
+    for c in (src_mod.cells ?? []) {
+      if str(c.name) == symbol {
+        decl_kind = "cell"
+        decl_node = c
+        break
+      }
+    }
+  }
+  if decl_kind == "" {
+    for w in (src_mod.wires ?? []) {
+      if str(w.name) == symbol {
+        decl_kind = "wire"
+        decl_node = w
+        break
+      }
+    }
+  }
+  if decl_kind == "" {
+    ret {
+      result: { ok: false, code: "REF001", msg: f"top-level symbol '{symbol}' not found in '{from_file}'" },
+      updated_modules: none
+    }
+  }
+
+  let from_cmp = rf_path_key(from_file, is_win)
+  let to_cmp = rf_path_key(to_file, is_win)
+  if from_cmp == to_cmp {
+    ret {
+      result: { ok: false, code: "REF002", msg: f"source and target file are the same ('{to_file}')" },
+      updated_modules: none
+    }
+  }
+
+  // 2. Locate or initialize target module
+  let mut key_by_cmp: map<str, str> = {}
+  for mk in keys(modules) {
+    key_by_cmp[rf_path_key(mk, is_win)] = mk
+  }
+  let existing_tgt_key = key_by_cmp[to_cmp]
+  let tgt_key = if existing_tgt_key != none { str(existing_tgt_key) } else { to_file }
+  if pkg_files[tgt_key] ?? false {
+    ret {
+      result: { ok: false, code: "REF004", msg: f"cannot move symbol into read-only @pkg module '{tgt_key}'" },
+      updated_modules: none
+    }
+  }
+  let base_tgt_mod: any = if existing_tgt_key != none {
+    modules[tgt_key]
+  } else if to_mod_ast != none {
+    to_mod_ast
+  } else {
+    { file: tgt_key, uses: [], types: [], effects: [], fns: [], cells: [], wires: [], comments: [] }
+  }
+  key_by_cmp[to_cmp] = tgt_key
+
+  if mod_declares_symbol(base_tgt_mod, symbol) {
+    ret {
+      result: { ok: false, code: "REF002", msg: f"target module '{tgt_key}' already declares symbol '{symbol}'" },
+      updated_modules: none
+    }
+  }
+
+  // Remove any import of `symbol` in target module that came from `from_file`; reject collision if imported from elsewhere
+  let mut tgt_uses: list<any> = []
+  for u in (base_tgt_mod.uses ?? []) {
+    let utgt_opt = resolve_use_target_for_mod(tgt_key, str(u.path), all_deps, key_by_cmp, is_win)
+    let is_from_src = (utgt_opt != none) && (rf_path_key(str(utgt_opt), is_win) == from_cmp)
+    let mut kept: list<str> = []
+    for nm in (u.names ?? []) {
+      let ns = str(nm)
+      if ns == symbol {
+        if !is_from_src {
+          ret {
+            result: { ok: false, code: "REF002", msg: f"target module '{tgt_key}' already imports '{symbol}' from '{u.path}'" },
+            updated_modules: none
+          }
+        }
+      } else {
+        kept.push(ns)
+      }
+    }
+    if kept.len > 0 {
+      if kept.len < (u.names ?? []).len {
+        tgt_uses.push({ ...u, names: kept })
+      } else {
+        tgt_uses.push(u)
+      }
+    }
+  }
+
+  // 3. Collect dependencies of moved decl and carry over needed `use` imports into target module
+  let decl_refs = collect_used_syms_in_decl(decl_kind, decl_node, {})
+  let tgt_declared = mod_declared_names(base_tgt_mod)
+  let tgt_imported_init = mod_imported_names({ ...base_tgt_mod, uses: tgt_uses })
+  let mut tgt_has: map<str, bool> = { ...tgt_declared }
+  for k in keys(tgt_imported_init) { tgt_has[k] = true }
+  tgt_has[symbol] = true
+
+  for u in (src_mod.uses ?? []) {
+    let mut needed: list<str> = []
+    for nm in (u.names ?? []) {
+      let ns = str(nm)
+      if (decl_refs[ns] ?? false) && !(tgt_has[ns] ?? false) {
+        needed.push(ns)
+      }
+    }
+    if needed.len > 0 {
+      let up = str(u.path)
+      if txt.starts_with(text: up, prefix: "@") {
+        tgt_uses = add_use_symbols(tgt_uses, up, needed)
+        for ns in needed { tgt_has[ns] = true }
+      } else {
+        let utgt_opt = resolve_use_target_for_mod(from_file, up, all_deps, key_by_cmp, is_win)
+        if utgt_opt != none {
+          let utgt = str(utgt_opt)
+          if rf_path_key(utgt, is_win) != to_cmp {
+            let rel_p = compute_rel_import_path(tgt_key, utgt, is_win)
+            tgt_uses = add_use_symbols(tgt_uses, rel_p, needed)
+            for ns in needed { tgt_has[ns] = true }
+          }
+        }
+      }
+    }
+  }
+
+  // Also import any other local declarations of `from_file` that `decl_node` depends on
+  let src_decls = mod_declared_names(src_mod)
+  let mut needed_from_src: list<str> = []
+  for rsym in keys(decl_refs) |> sort_by(by: k => k) {
+    if (rsym != symbol) && (src_decls[rsym] ?? false) && !(tgt_has[rsym] ?? false) {
+      needed_from_src.push(rsym)
+    }
+  }
+  if needed_from_src.len > 0 {
+    let rel_to_src = compute_rel_import_path(tgt_key, from_file, is_win)
+    tgt_uses = add_use_symbols(tgt_uses, rel_to_src, needed_from_src)
+  }
+
+  // 4. Remove declaration from source module and append to target module
+  let mut src_types: list<any> = []
+  for t in (src_mod.types ?? []) {
+    if !(decl_kind == "type" && str(t.name) == symbol) { src_types.push(t) }
+  }
+  let mut src_effects: list<any> = []
+  for e in (src_mod["effects"] ?? []) {
+    if !(decl_kind == "effect" && str(e.name) == symbol) { src_effects.push(e) }
+  }
+  let mut src_fns: list<any> = []
+  for f in (src_mod.fns ?? []) {
+    if !(decl_kind == "fn" && str(f.name) == symbol) { src_fns.push(f) }
+  }
+  let mut src_cells: list<any> = []
+  for c in (src_mod.cells ?? []) {
+    if !(decl_kind == "cell" && str(c.name) == symbol) { src_cells.push(c) }
+  }
+  let mut src_wires: list<any> = []
+  for w in (src_mod.wires ?? []) {
+    if !(decl_kind == "wire" && str(w.name) == symbol) { src_wires.push(w) }
+  }
+  let src_without_decl = {
+    ...src_mod,
+    types: src_types,
+    effects: src_effects,
+    fns: src_fns,
+    cells: src_cells,
+    wires: src_wires
+  }
+
+  let src_still_refs = collect_used_syms_in_module(src_without_decl)
+  let mut src_uses: list<any> = []
+  for u in (src_mod.uses ?? []) { src_uses.push(u) }
+  if src_still_refs[symbol] ?? false {
+    let rel_to_tgt = compute_rel_import_path(from_file, tgt_key, is_win)
+    src_uses = add_use_symbols(src_uses, rel_to_tgt, [symbol])
+  }
+  let new_src_mod = { ...src_without_decl, uses: src_uses }
+
+  let moved_decl = neutralize_decl_spans(decl_kind, decl_node)
+  let mut tgt_types: list<any> = []
+  for t in (base_tgt_mod.types ?? []) { tgt_types.push(t) }
+  if decl_kind == "type" { tgt_types.push(moved_decl) }
+
+  let mut tgt_effects: list<any> = []
+  for e in (base_tgt_mod["effects"] ?? []) { tgt_effects.push(e) }
+  if decl_kind == "effect" { tgt_effects.push(moved_decl) }
+
+  let mut tgt_fns: list<any> = []
+  for f in (base_tgt_mod.fns ?? []) { tgt_fns.push(f) }
+  if decl_kind == "fn" { tgt_fns.push(moved_decl) }
+
+  let mut tgt_cells: list<any> = []
+  for c in (base_tgt_mod.cells ?? []) { tgt_cells.push(c) }
+  if decl_kind == "cell" { tgt_cells.push(moved_decl) }
+
+  let mut tgt_wires: list<any> = []
+  for w in (base_tgt_mod.wires ?? []) { tgt_wires.push(w) }
+  if decl_kind == "wire" { tgt_wires.push(moved_decl) }
+
+  let new_tgt_mod = {
+    ...base_tgt_mod,
+    uses: tgt_uses,
+    types: tgt_types,
+    effects: tgt_effects,
+    fns: tgt_fns,
+    cells: tgt_cells,
+    wires: tgt_wires
+  }
+
+  let mut updated_mods: map<str, any> = {}
+  updated_mods[from_file] = new_src_mod
+  updated_mods[tgt_key] = new_tgt_mod
+  let mut changed_files: list<str> = [from_file, tgt_key]
+
+  // 5. Update any other loaded module that imported `symbol` from `from_file`
+  for mk in keys(modules) |> sort_by(by: k => k) {
+    let mk_cmp = rf_path_key(mk, is_win)
+    if (mk_cmp == from_cmp) || (mk_cmp == to_cmp) { continue }
+    let m = modules[mk]
+    let mut new_u: list<any> = []
+    let mut imported_moved = false
+    for u in (m.uses ?? []) {
+      let utgt_opt = resolve_use_target_for_mod(mk, str(u.path), all_deps, key_by_cmp, is_win)
+      let is_from_src = (utgt_opt != none) && (rf_path_key(str(utgt_opt), is_win) == from_cmp)
+      if is_from_src {
+        let mut kept: list<str> = []
+        for nm in (u.names ?? []) {
+          if str(nm) == symbol {
+            imported_moved = true
+          } else {
+            kept.push(str(nm))
+          }
+        }
+        if kept.len > 0 {
+          if kept.len < (u.names ?? []).len {
+            new_u.push({ ...u, names: kept })
+          } else {
+            new_u.push(u)
+          }
+        }
+      } else {
+        new_u.push(u)
+      }
+    }
+    if imported_moved {
+      if pkg_files[mk] ?? false {
+        ret {
+          result: { ok: false, code: "REF004", msg: f"cannot update import of '{symbol}' in read-only @pkg module '{mk}'" },
+          updated_modules: none
+        }
+      }
+      let rel_p = compute_rel_import_path(mk, tgt_key, is_win)
+      new_u = add_use_symbols(new_u, rel_p, [symbol])
+      updated_mods[mk] = { ...m, uses: new_u }
+      changed_files.push(mk)
+    }
+  }
+
+  // 6. Verify no circular module imports (MOD001 / REF003)
+  let mut post_mods: map<str, any> = {}
+  for mk in keys(modules) { post_mods[mk] = modules[mk] }
+  for mk in keys(extra_mods) {
+    if post_mods[mk] == none { post_mods[mk] = extra_mods[mk] }
+  }
+  for mk in keys(updated_mods) { post_mods[mk] = updated_mods[mk] }
+  if has_import_cycle(post_mods, all_deps, is_win) {
+    ret {
+      result: {
+        ok: false,
+        code: "REF003",
+        msg: f"moving '{symbol}' from '{from_file}' to '{tgt_key}' would introduce a circular module import (MOD001)"
+      },
+      updated_modules: none
+    }
+  }
+
+  let upd_opt: any? = if apply { updated_mods } else { none }
+  {
+    result: {
+      ok: true,
+      action: "move",
+      symbol:,
+      from: from_file,
+      to: tgt_key,
+      applied: apply,
+      files: changed_files |> sort_by(by: k => k)
+    },
+    updated_modules: upd_opt
+  }
+}
+
 cell refactor_code {
   in  {
     action: str,
@@ -1306,11 +2888,13 @@ cell refactor_code {
     let out: RefactorOutcome = match act {
       RefactorAction.Rename(r) => ide_rename_symbol(idx, r.from, r.to, r.apply),
       RefactorAction.Swap(s) => ide_swap_cell(idx, s.wire, s.old_cell, s.new_cell, s.use_path, s.apply, s.new_cell_mod),
+      RefactorAction.Unused(u) => ide_find_unused(idx, u.apply, u.pkg_files),
+      RefactorAction.Move(mv) => ide_move_symbol(idx, module_deps, mv.symbol, mv.to_file, mv.to_mod_ast, mv.extra_mods, mv.extra_deps, mv.apply, mv.pkg_files, mv.is_win),
       RefactorAction.Unknown(bad) => {
         result: {
           ok: false,
           code: "IDE_ACTION",
-          msg: f"unknown ide_action '{bad}' (expected 'map', 'def', 'refs', 'inspect', 'rename', or 'swap')"
+          msg: f"unknown ide_action '{bad}' (expected 'map', 'def', 'refs', 'inspect', 'rename', 'swap', 'unused', or 'move')"
         },
         updated_modules: none
       }

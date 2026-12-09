@@ -4,7 +4,8 @@ type Token = { kind: str, val: any, line: int, end_line: int?, col: int, offset:
 type Diag = { code: str, file: str, line: int, col: int?, offset: int?, len: int?, msg: str }
 type RepairReceipt = { kind: str, file: str, line: int, from: str, to: str }
 type FStrSeg = { kind: str, val: str, line: int?, col: int?, offset: int? }
-type LexResult = { tokens: list<Token>, diags: list<Diag>, repairs: list<RepairReceipt> }
+type Comment = { line: int, col: int, text: str, inline: bool }
+type LexResult = { tokens: list<Token>, diags: list<Diag>, repairs: list<RepairReceipt>, comments: list<Comment> }
 
 fn utf8_len(c: str) -> int {
   let code = txt.char_code(ch: c)
@@ -84,6 +85,7 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
   let mut tokens: list<Token> = []
   let mut diags: list<Diag> = []
   let mut repairs: list<RepairReceipt> = []
+  let mut comments: list<Comment> = []
 
   while i < n {
     let c = cs[i]
@@ -102,22 +104,40 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
     }
 
     if c == "/" && i + 1 < n && cs[i + 1] == "/" {
+      let c_start = i
+      let c_col = col
+      let is_inline = tokens.len > 0 && ((tokens[tokens.len - 1]["end_line"] ?? tokens[tokens.len - 1].line) == line)
       while i < n && cs[i] != "\n" {
         off = off + utf8_len(cs[i])
         col = col + 1
         i = i + 1
       }
+      let mut c_end = i
+      if c_end > c_start && cs[c_end - 1] == "\r" {
+        c_end = c_end - 1
+      }
+      let ctext = txt.slice(text: src, start: c_start, end: c_end)
+      comments.push({ line:, col: c_col, text: ctext, inline: is_inline })
       continue
     }
 
     if c == "#" {
       if allow_repairs {
+        let c_start = i
+        let c_col = col
+        let is_inline = tokens.len > 0 && ((tokens[tokens.len - 1]["end_line"] ?? tokens[tokens.len - 1].line) == line)
         repairs.push({ kind: "comment_reflex", file:, line:, from: "#", to: "//" })
         while i < n && cs[i] != "\n" {
           off = off + utf8_len(cs[i])
           col = col + 1
           i = i + 1
         }
+        let mut c_end = i
+        if c_end > c_start && cs[c_end - 1] == "\r" {
+          c_end = c_end - 1
+        }
+        let rest_text = txt.slice(text: src, start: c_start + 1, end: c_end)
+        comments.push({ line:, col: c_col, text: "//" + rest_text, inline: is_inline })
       } else {
         diags.push({ code: "LEX003", file:, line:, col:, offset: off, len: 1, msg: "unexpected character '#'" })
         i = i + 1
@@ -622,13 +642,32 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
       continue
     }
 
-    // 3-char operator ...
+    // 3-char operator ... (and Tier 1 JS equality reflexes === / !==)
     if c == "." && i + 2 < n && cs[i + 1] == "." && cs[i + 2] == "." {
       tokens.push({ kind: "DotDotDot", val: "...", line:, col: start_col, offset: start_off, len: 3 })
       i = i + 3
       off = off + 3
       col = col + 3
       continue
+    }
+    if allow_repairs && i + 2 < n {
+      let three = c + cs[i + 1] + cs[i + 2]
+      if three == "===" {
+        repairs.push({ kind: "eq_reflex", file:, line:, from: "===", to: "==" })
+        tokens.push({ kind: "EqEq", val: "==", line:, col: start_col, offset: start_off, len: 3 })
+        i = i + 3
+        off = off + 3
+        col = col + 3
+        continue
+      }
+      if three == "!==" {
+        repairs.push({ kind: "eq_reflex", file:, line:, from: "!==", to: "!=" })
+        tokens.push({ kind: "BangEq", val: "!=", line:, col: start_col, offset: start_off, len: 3 })
+        i = i + 3
+        off = off + 3
+        col = col + 3
+        continue
+      }
     }
 
     // 2-char operators
@@ -648,6 +687,10 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
         "!?" => "BangQ",
         ".." => "DotDot",
         "<<" => "Shl",
+        "+=" => "PlusEq",
+        "-=" => "MinusEq",
+        "*=" => "StarEq",
+        "/=" => "SlashEq",
         _ => ""
       }
       if tk != "" {
@@ -703,12 +746,12 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
   }
 
   tokens.push({ kind: "Eof", val: "", line:, col:, offset: off, len: 0 })
-  { tokens:, diags:, repairs: }
+  { tokens:, diags:, repairs:, comments: }
 }
 
 cell lex_source {
   in  { file: str = "input.dado", src: str, allow_repairs: bool = true }
-  out { tokens: list<Token>, diags: list<Diag>, repairs: list<RepairReceipt> }
+  out { tokens: list<Token>, diags: list<Diag>, repairs: list<RepairReceipt>, comments: list<Comment> }
   run {
     lex_tokens(file, src, allow_repairs)
   }

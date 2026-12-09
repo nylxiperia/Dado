@@ -1,0 +1,755 @@
+// Program Execution, AST Dump, Trace & Test Command Wires
+
+use "./manifest.dado" {
+  strip_win_verbatim_prefix, norm_ast_key_for_dedup, build_extra_packs_map,
+  format_diags, compact_repairs, truncate_output_json, clean_fault_obj
+}
+use "./cli_common.dado" {
+  json_line, cli_json, cli_err, list_slice_from,
+  reconstruct_ast_deps_with_pkgs, resolve_target_unit_prog, resolve_target_fn_prog,
+  mk_profile_report, entry_signature, synthesize_schema, parse_pos_int,
+  split_dado_and_tool_flags, scan_tool_args
+}
+use "./cli_io.dado" {
+  cell_clock, cell_readonly_io, cell_probe_sidecars
+}
+use "./cli_loader.dado" { load_project_wire }
+use "./cli_interp.dado" { cell_interp_cmd }
+use "../cells/checker.dado" { check_program }
+use "../cells/interp_step.dado" { vm_build_program }
+
+// ============================================================================
+// 1. Shared Program Execution Wire (`run`, `run-ast`, Standalone Bundle)
+// ============================================================================
+
+wire execute_program_wire {
+  in  {
+    entry: str,
+    modules: any,
+    module_deps: any,
+    repairs: list<any>,
+    sidecars: list<any>,
+    flags: any,
+    tool_args: list<str>,
+    compile_ms: int,
+    profile_env: bool
+  }
+  out { exit_code: int, stdout: str, stderr: str }
+
+  let prog = vm_build_program(entry, modules, module_deps)
+  let sig = entry_signature(prog)
+  if sig == none {
+    ret cli_err(1, "RUN002", "no entry cell/wire")
+  }
+  let max_chars: int? = flags["max_chars"]
+  if (flags.schema ?? false) || (flags.help ?? false) {
+    let raw = data.to_json(value: synthesize_schema(sig, prog.idx.canon_types), pretty: false) !? "{}"
+    ret { exit_code: 0, stdout: truncate_output_json(raw, max_chars) + "\n", stderr: "" }
+  }
+
+  let scanned = scan_tool_args(tool_args, sig.inputs, prog.idx.canon_types)
+  if !scanned.ok {
+    ret cli_json(2, {
+      ok: false,
+      code: "IN_ARG",
+      msg: scanned.err,
+      schema: synthesize_schema(sig, prog.idx.canon_types)
+    })
+  }
+
+  let want_prof = (flags.profile ?? false) || profile_env
+  let run_r = cell_interp_cmd(
+    mode: "run",
+    prog: prog,
+    target_name: "",
+    scanned_args: scanned,
+    raw_in_arg: "",
+    raw_expect_arg: none,
+    raw_cases_arg: none,
+    mock_file: none,
+    sidecars: sidecars,
+    trace_cfg: none,
+    want_profile: want_prof,
+    sandbox_ast_path: none,
+    canon_pkg_roots: {}
+  )?
+
+  let mut stderr_out = ""
+  let prof_obj = if want_prof {
+    mk_profile_report(compile_ms, run_r.exec_ms, run_r.steps, run_r.profile_data)
+  } else {
+    none
+  }
+  if profile_env && (prof_obj != none) {
+    stderr_out = json_line({ profile: prof_obj })
+  }
+
+  if !run_r.ok {
+    if run_r.fault != none {
+      let mut fv: map<str, any> = clean_fault_obj(run_r.fault)
+      if (flags.profile ?? false) && (prof_obj != none) {
+        fv["profile"] = prof_obj
+      }
+      let raw = data.to_json(value: fv, pretty: false) !? "{}"
+      ret { exit_code: 1, stdout: truncate_output_json(raw, max_chars) + "\n", stderr: stderr_out }
+    }
+    if run_r.code == "IN_ARG" {
+      ret cli_json(2, {
+        ok: false,
+        code: "IN_ARG",
+        msg: run_r.err,
+        schema: synthesize_schema(sig, prog.idx.canon_types)
+      })
+    }
+    ret cli_err(run_r.exit_code, run_r.code, run_r.err)
+  }
+
+  let mut out: map<str, any> = { ok: true, mode: "run", out: run_r.out_val }
+  let creps = compact_repairs(repairs)
+  if creps.len > 0 { out["repairs"] = creps }
+  if keys(run_r.ops_counts ?? {}).len > 0 { out["ops"] = run_r.ops_counts }
+  if (flags.profile ?? false) && (prof_obj != none) { out["profile"] = prof_obj }
+  let raw = data.to_json(value: out, pretty: false) !? "{}"
+  { exit_code: 0, stdout: truncate_output_json(raw, max_chars) + "\n", stderr: stderr_out }
+}
+
+// ============================================================================
+// 2. Command: `ast <file.dado> [--entry-only]`
+// ============================================================================
+
+wire cmd_ast_wire {
+  in  { rest: list<str>, cwd: str, is_win: bool }
+  out { exit_code: int, stdout: str, stderr: str }
+
+  if rest.len == 0 { ret cli_err(2, "CLI_ARG", "usage: dado ast <file.dado> [--entry-only]") }
+  let mut entry_only = false
+  for fl in list_slice_from(rest, 1) {
+    if fl == "--entry-only" { entry_only = true }
+    else { ret cli_err(2, "CLI_ARG", f"unknown flag '{fl}' for dado ast") }
+  }
+  let ld = load_project_wire(file: rest[0], want_formatted: false, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+  if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+  let diags = format_diags(ld.diags, ld.clean_file)
+  if diags.len > 0 {
+    ret cli_json(1, { ok: false, diagnostics: diags })
+  }
+  if entry_only {
+    let em = ld.modules[ld.entry]
+    if em != none { ret cli_json(0, em) }
+  }
+  cli_json(0, {
+    ok: true,
+    frontend: "selfhost",
+    entry: ld.entry,
+    modules: ld.modules
+  })
+}
+
+// ============================================================================
+// 3. Command: `run <file.dado> ...`
+// ============================================================================
+
+wire cmd_run_wire {
+  in  { rest: list<str>, cwd: str, is_win: bool, profile_env: bool }
+  out { exit_code: int, stdout: str, stderr: str }
+
+  let sp = split_dado_and_tool_flags(rest, false)
+  if !sp.ok { ret cli_err(2, "CLI_ARG", sp.err) }
+  let t0 = cell_clock()?
+  let ld = load_project_wire(file: sp.file, want_formatted: false, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+  let t1 = cell_clock()?
+  if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+  let diags = format_diags(ld.diags, ld.clean_file)
+  if diags.len > 0 {
+    ret cli_json(1, {
+      ok: false,
+      code: str(diags[0].code),
+      repairs: compact_repairs(ld.repairs),
+      diagnostics: diags
+    })
+  }
+  execute_program_wire(
+    entry: ld.entry,
+    modules: ld.modules,
+    module_deps: ld.module_deps,
+    repairs: ld.repairs,
+    sidecars: ld.sidecars,
+    flags: sp.flags,
+    tool_args: sp.tool_args,
+    compile_ms: t1.ms - t0.ms,
+    profile_env: profile_env
+  )?
+}
+
+// ============================================================================
+// 4. Command: `run-ast <ast.json> ...`
+// ============================================================================
+
+wire cmd_run_ast_wire {
+  in  { rest: list<str>, cwd: str, is_win: bool, profile_env: bool }
+  out { exit_code: int, stdout: str, stderr: str }
+
+  let sp = split_dado_and_tool_flags(rest, false)
+  if !sp.ok { ret cli_err(2, "CLI_ARG", sp.err) }
+  let rd = cell_readonly_io(op: "read_text", payload: { path: sp.file })?
+  if !rd.ok { ret cli_err(1, "AST_IO", f"cannot read '{sp.file}': {rd.err}") }
+  let parsed = match data.from_json(str(rd.result.text)) {
+    ok(v) => v,
+    err(e) => { ret cli_err(1, "AST_JSON", str(e.detail ?? "invalid JSON")) }
+  }
+  let disc = cell_readonly_io(op: "discover_for_file", payload: { file: sp.file, cwd: cwd, is_win: is_win })?
+  if !disc.ok { ret cli_err(1, "PRJ_ERR", disc.err) }
+  let ctx = disc.result
+  let mut sidecars: list<any> = []
+  if keys(ctx.manifest.capabilities ?? {}).len > 0 {
+    let spr = cell_probe_sidecars(op: "probe_all", payload: { manifest_dir: ctx.manifest_dir, capabilities: ctx.manifest.capabilities })?
+    if !spr.ok { ret cli_err(1, "PRJ_ERR", spr.err) }
+    sidecars = spr.result
+  }
+  let extra_packs = build_extra_packs_map(sidecars)
+
+  let mut entry_key = ""
+  let mut mods_map: map<str, any> = {}
+  if (parsed["modules"] != none) || (parsed["entry"] != none) {
+    let entry_s = if parsed["entry"] != none { str(parsed["entry"]) } else { "" }
+    if entry_s == "" { ret cli_err(1, "AST_SCHEMA", "'entry' must be a non-empty string") }
+    if parsed["modules"] == none { ret cli_err(1, "AST_SCHEMA", "missing 'modules' object in AST") }
+    let raw_mods = parsed["modules"]
+    let mut seen_slash: map<str, bool> = {}
+    let mut seen_cmp: map<str, str> = {}
+    for mk in keys(raw_mods) {
+      let nk = norm_ast_key_for_dedup(mk, is_win)
+      let sk = str(nk.slash)
+      let ck = str(nk.cmp)
+      if (seen_slash[sk] ?? false) || (seen_cmp[ck] != none) {
+        ret cli_err(1, "AST_SCHEMA", f"duplicate normalized module key '{mk}'")
+      }
+      seen_slash[sk] = true
+      seen_cmp[ck] = sk
+      let m0 = raw_mods[mk]
+      let mf = if (m0["file"] == none) || (str(m0["file"]) == "") { sk } else { str(m0["file"]) }
+      mods_map[sk] = { ...m0, file: mf }
+    }
+    let enk = norm_ast_key_for_dedup(entry_s, is_win)
+    let matched = seen_cmp[str(enk.cmp)]
+    if matched == none {
+      ret cli_err(1, "AST_SCHEMA", f"entry module '{entry_s}' not found in 'modules'")
+    }
+    entry_key = str(matched)
+  } else {
+    if ((parsed["fns"] == none) && (parsed["cells"] == none)) && (parsed["wires"] == none) {
+      ret cli_err(1, "AST_SCHEMA", "invalid Module AST JSON")
+    }
+    let mf = if (parsed["file"] != none) && (str(parsed["file"]) != "") { str(parsed["file"]) } else { sp.file }
+    entry_key = strip_win_verbatim_prefix(mf)
+    mods_map[entry_key] = { ...parsed, file: entry_key }
+  }
+
+  let mut pkg_roots_use = ctx.pkg_roots
+  if (ctx.manifest_path == none) && (entry_key != sp.file) {
+    let disc2 = cell_readonly_io(op: "discover_for_file", payload: { file: entry_key, cwd: cwd, is_win: is_win })?
+    if disc2.ok && (disc2.result.manifest_path != none) {
+      pkg_roots_use = disc2.result.pkg_roots
+    }
+  }
+
+  let module_deps = reconstruct_ast_deps_with_pkgs(mods_map, pkg_roots_use, is_win)
+  let mut missing_diags: list<any> = []
+  for mk in keys(module_deps) {
+    for dep in module_deps[mk] {
+      if mods_map[str(dep.target)] == none {
+        missing_diags.push({
+          code: "MOD002",
+          file: mk,
+          line: dep.line,
+          col: dep.col,
+          msg: f"cannot resolve module import '{dep.spec}' in AST"
+        })
+      }
+    }
+  }
+  if missing_diags.len > 0 {
+    let fdiags = format_diags(missing_diags, entry_key)
+    ret cli_json(1, { ok: false, code: str(fdiags[0].code), repairs: [], diagnostics: fdiags })
+  }
+
+  let ck = check_program(modules: mods_map, module_deps: module_deps, extra_packs: extra_packs, allow_repairs: false)?
+  if !ck.ok {
+    let fdiags = format_diags(ck.diags, entry_key)
+    ret cli_json(1, { ok: false, code: str(fdiags[0].code), repairs: [], diagnostics: fdiags })
+  }
+  execute_program_wire(
+    entry: entry_key,
+    modules: ck.modules,
+    module_deps: module_deps,
+    repairs: [],
+    sidecars: sidecars,
+    flags: sp.flags,
+    tool_args: sp.tool_args,
+    compile_ms: 0,
+    profile_env: profile_env
+  )?
+}
+
+// ============================================================================
+// 5. Command: `trace <file.dado> [--cell <name>] [--line <N>] [--watch a,b] [--max-steps <K>] [-- --arg val...]`
+// ============================================================================
+
+wire cmd_trace_wire {
+  in  { rest: list<str>, cwd: str, is_win: bool, profile_env: bool }
+  out { exit_code: int, stdout: str, stderr: str }
+
+  if rest.len == 0 {
+    ret cli_err(2, "CLI_ARG", "usage: dado trace <file.dado> [--cell <name>] [--line <N>] [--watch a,b] [--max-steps <K>] [-- --arg val...]")
+  }
+  let file = rest[0]
+  let mut t_cell: str? = none
+  let mut t_line: int? = none
+  let mut t_watch: map<str, bool> = {}
+  let mut t_max_events = 50
+  let mut tool_args: list<str> = []
+  let mut passthrough = false
+  let mut i = 1
+  while i < rest.len {
+    let a = rest[i]
+    if passthrough {
+      tool_args.push(a)
+      i = i + 1
+      continue
+    }
+    if a == "--" {
+      passthrough = true
+      i = i + 1
+      continue
+    }
+    if a == "--cell" {
+      if (i + 1) >= rest.len { ret cli_err(2, "CLI_ARG", "missing value for '--cell'") }
+      i = i + 1
+      t_cell = rest[i]
+    } else if txt.starts_with(text: a, prefix: "--cell=") {
+      t_cell = txt.slice(text: a, start: 7)
+    } else if a == "--line" {
+      if (i + 1) >= rest.len { ret cli_err(2, "CLI_ARG", "missing value for '--line'") }
+      i = i + 1
+      let pv = parse_pos_int(rest[i])
+      if pv == none { ret cli_err(2, "CLI_ARG", f"invalid '--line' value '{rest[i]}'") }
+      t_line = pv
+    } else if txt.starts_with(text: a, prefix: "--line=") {
+      let vs = txt.slice(text: a, start: 7)
+      let pv = parse_pos_int(vs)
+      if pv == none { ret cli_err(2, "CLI_ARG", f"invalid '--line' value '{vs}'") }
+      t_line = pv
+    } else if a == "--max-steps" {
+      if (i + 1) >= rest.len { ret cli_err(2, "CLI_ARG", "missing value for '--max-steps'") }
+      i = i + 1
+      let pv = parse_pos_int(rest[i])
+      if pv == none { ret cli_err(2, "CLI_ARG", f"invalid '--max-steps' value '{rest[i]}'") }
+      let n = pv ?? 50
+      t_max_events = if n > 200 { 200 } else { n }
+    } else if txt.starts_with(text: a, prefix: "--max-steps=") {
+      let vs = txt.slice(text: a, start: 12)
+      let pv = parse_pos_int(vs)
+      if pv == none { ret cli_err(2, "CLI_ARG", f"invalid '--max-steps' value '{vs}'") }
+      let n = pv ?? 50
+      t_max_events = if n > 200 { 200 } else { n }
+    } else if a == "--watch" {
+      if (i + 1) >= rest.len { ret cli_err(2, "CLI_ARG", "missing value for '--watch'") }
+      i = i + 1
+      t_watch = {}
+      for w in txt.split(text: rest[i], sep: ",") {
+        if w != "" { t_watch[w] = true }
+      }
+    } else if txt.starts_with(text: a, prefix: "--watch=") {
+      t_watch = {}
+      for w in txt.split(text: txt.slice(text: a, start: 8), sep: ",") {
+        if w != "" { t_watch[w] = true }
+      }
+    } else if (a == "--write-fix") || txt.starts_with(text: a, prefix: "--write-fix=") {
+      ret cli_err(2, "CLI_ARG", "'--write-fix' has been removed; use 'dado fix' to write formatted files to disk")
+    } else if (a == "--frontend") || txt.starts_with(text: a, prefix: "--frontend=") {
+      ret cli_err(2, "CLI_ARG", "'--frontend' has been removed in v0.6.0 (Dado uses the unified self-hosted frontend)")
+    } else {
+      tool_args.push(a)
+    }
+    i = i + 1
+  }
+
+  let ld = load_project_wire(file: file, want_formatted: false, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+  if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+  let diags = format_diags(ld.diags, ld.clean_file)
+  if diags.len > 0 { ret cli_json(1, { ok: false, diagnostics: diags }) }
+
+  let prog = vm_build_program(ld.entry, ld.modules, ld.module_deps)
+  if t_cell != none {
+    let tc = str(t_cell)
+    let ur = resolve_target_unit_prog(prog, tc)
+    if (tc == "") || !ur.found {
+      ret cli_err(2, "IDE_NOT_FOUND", f"unknown cell/wire '{tc}' for --cell")
+    }
+  }
+  let sig = entry_signature(prog)
+  if sig == none { ret cli_err(1, "RUN002", "no entry cell/wire") }
+
+  let scanned = scan_tool_args(tool_args, sig.inputs, prog.idx.canon_types)
+  if !scanned.ok { ret cli_err(2, "IN_ARG", scanned.err) }
+
+  let trace_cfg = { cell: t_cell, line: t_line, watch: t_watch, max_events: t_max_events }
+  let run_r = cell_interp_cmd(
+    mode: "trace",
+    prog: prog,
+    target_name: "",
+    scanned_args: scanned,
+    raw_in_arg: "",
+    raw_expect_arg: none,
+    raw_cases_arg: none,
+    mock_file: none,
+    sidecars: ld.sidecars,
+    trace_cfg: trace_cfg,
+    want_profile: profile_env,
+    sandbox_ast_path: none,
+    canon_pkg_roots: {}
+  )?
+  if !run_r.ok {
+    if run_r.fault != none {
+      ret {
+        exit_code: 1,
+        stdout: json_line({
+          ok: false,
+          fault: clean_fault_obj(run_r.fault),
+          events: run_r.trace_events,
+          truncated: run_r.trace_truncated
+        }),
+        stderr: run_r.stderr
+      }
+    }
+    ret cli_err(run_r.exit_code, run_r.code, run_r.err)
+  }
+  {
+    exit_code: 0,
+    stdout: json_line({
+      ok: true,
+      mode: "trace",
+      out: run_r.out_summary,
+      events: run_r.trace_events,
+      truncated: run_r.trace_truncated
+    }),
+    stderr: run_r.stderr
+  }
+}
+
+// ============================================================================
+// 6. Command: `test <file.dado|dir> ...`
+// ============================================================================
+
+fn is_optional_ast_ty(ty: any) -> bool {
+  if ty == none || ty == "Float" || ty == "Bool" || ty == "Bytes" || ty == "Path" || ty == "Any" { ret false }
+  let ks = keys(ty)
+  ks.len > 0 && ks[0] == "Optional"
+}
+
+fn is_zero_req_cell(c: any) -> bool {
+  for inp in (c.inputs ?? []) {
+    if (inp.default == none) && !is_optional_ast_ty(inp.ty) {
+      ret false
+    }
+  }
+  true
+}
+
+fn eval_discovered_test_val(val: any, is_err: bool) -> any {
+  if is_err {
+    let ec = if val != none { str(val["err"] ?? "ERR") } else { "ERR" }
+    let ed = if val != none { val["detail"] } else { none }
+    let det = if ed != none { f"err({ec}): {ed}" } else { f"err({ec})" }
+    ret { ok: false, detail: det }
+  }
+  if val == false {
+    ret { ok: false, detail: "returned false" }
+  }
+  let js = data.to_json(value: val, pretty: false) !? ""
+  if txt.starts_with(text: js, prefix: "{") {
+    if val["ok"] == false {
+      let ed = val["detail"] ?? val["msg"]
+      let det = if ed != none { str(ed) } else { "returned ok: false" }
+      ret { ok: false, detail: det }
+    }
+  }
+  { ok: true, detail: none }
+}
+
+wire cmd_test_wire {
+  in  { rest: list<str>, cwd: str, is_win: bool, profile_env: bool }
+  out { exit_code: int, stdout: str, stderr: str }
+
+  if rest.len == 0 {
+    ret cli_err(2, "CLI_ARG", "usage: dado test <dir|file.dado> | dado test <file.dado> <cell>|--cell <cell> --in '<json>' [--mock-cap <file.json>] | dado test <file.dado> --fn <fn> [--args|--in '<json>'] [--expect '<json>'] [--cases <file.json>]")
+  }
+  let file = rest[0]
+  let mut cell_name_opt: str? = none
+  let mut fn_name_opt: str? = none
+  let mut in_json = "{}"
+  let mut has_explicit_test_flag = false
+  let mut expect_json_opt: str? = none
+  let mut cases_arg_opt: str? = none
+  let mut mock_file: str? = none
+  let mut i = 1
+  if (rest.len >= 2) && !txt.starts_with(text: rest[1], prefix: "-") {
+    cell_name_opt = rest[1]
+    i = 2
+  }
+  while i < rest.len {
+    let a = rest[i]
+    if (a == "--fn") && ((i + 1) < rest.len) {
+      i = i + 1
+      fn_name_opt = rest[i]
+    } else if txt.starts_with(text: a, prefix: "--fn=") { fn_name_opt = txt.slice(text: a, start: 5) }
+    else if (a == "--cell") && ((i + 1) < rest.len) {
+      i = i + 1
+      cell_name_opt = rest[i]
+    } else if txt.starts_with(text: a, prefix: "--cell=") { cell_name_opt = txt.slice(text: a, start: 7) }
+    else if ((a == "--in") || (a == "--args")) && ((i + 1) < rest.len) {
+      i = i + 1
+      in_json = rest[i]
+      has_explicit_test_flag = true
+    } else if txt.starts_with(text: a, prefix: "--in=") {
+      in_json = txt.slice(text: a, start: 5)
+      has_explicit_test_flag = true
+    } else if txt.starts_with(text: a, prefix: "--args=") {
+      in_json = txt.slice(text: a, start: 7)
+      has_explicit_test_flag = true
+    } else if (a == "--expect") && ((i + 1) < rest.len) {
+      i = i + 1
+      expect_json_opt = rest[i]
+      has_explicit_test_flag = true
+    } else if txt.starts_with(text: a, prefix: "--expect=") {
+      expect_json_opt = txt.slice(text: a, start: 9)
+      has_explicit_test_flag = true
+    } else if (a == "--cases") && ((i + 1) < rest.len) {
+      i = i + 1
+      cases_arg_opt = rest[i]
+      has_explicit_test_flag = true
+    } else if txt.starts_with(text: a, prefix: "--cases=") {
+      cases_arg_opt = txt.slice(text: a, start: 8)
+      has_explicit_test_flag = true
+    } else if (a == "--mock-cap") && ((i + 1) < rest.len) {
+      i = i + 1
+      mock_file = rest[i]
+      has_explicit_test_flag = true
+    } else if txt.starts_with(text: a, prefix: "--mock-cap=") {
+      mock_file = txt.slice(text: a, start: 11)
+      has_explicit_test_flag = true
+    } else {
+      ret cli_err(2, "CLI_ARG", f"unknown or incomplete flag '{a}' for dado test")
+    }
+    i = i + 1
+  }
+  if (fn_name_opt != none) && (cell_name_opt != none) {
+    ret cli_err(2, "CLI_ARG", "cannot combine '--fn' with a cell/wire target")
+  }
+
+  // Batch Discovery Mode: `dado test <dir>` or `dado test <file.dado>` without `--fn`/`--cell`
+  if (fn_name_opt == none) && (cell_name_opt == none) && !has_explicit_test_flag {
+    let disc = cell_readonly_io(op: "discover_test_files", payload: {
+      path_arg: file,
+      cwd: cwd,
+      is_win: is_win
+    })?
+    if !disc.ok { ret cli_err(1, disc.code, disc.err) }
+    let test_files: list<str> = disc.result.files
+    let mut results: list<any> = []
+    let mut passed = 0
+    let mut failed = 0
+    for tf in test_files {
+      let ld = load_project_wire(file: tf, want_formatted: false, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+      if !ld.ctx_ok {
+        failed = failed + 1
+        results.push({ file: tf, test: "<load>", ok: false, detail: ld.ctx_err })
+        continue
+      }
+      let diags = format_diags(ld.diags, ld.clean_file)
+      if diags.len > 0 {
+        failed = failed + 1
+        let d0 = diags[0]
+        results.push({ file: tf, test: "<check>", ok: false, detail: f"{d0.code}: {d0.msg}" })
+        continue
+      }
+      let prog = vm_build_program(ld.entry, ld.modules, ld.module_deps)
+      let entry_mod = ld.modules[ld.entry]
+      if entry_mod == none { continue }
+
+      // Discover 0-param top-level test_* pure fns
+      for f in (entry_mod.fns ?? []) {
+        let fnm = str(f.name)
+        if !txt.starts_with(text: fnm, prefix: "test_") { continue }
+        if (f["extern_spec"] != none) || ((f.params ?? []).len > 0) || ((f["type_params"] ?? []).len > 0) || ((f["effects"] ?? []).len > 0) {
+          continue
+        }
+        let run_r = cell_interp_cmd(
+          mode: "test_fn",
+          prog: prog,
+          target_name: fnm,
+          scanned_args: none,
+          raw_in_arg: "{}",
+          raw_expect_arg: none,
+          raw_cases_arg: none,
+          mock_file: none,
+          sidecars: ld.sidecars,
+          trace_cfg: none,
+          want_profile: false,
+          sandbox_ast_path: none,
+          canon_pkg_roots: {}
+        )?
+        if !run_r.ok {
+          failed = failed + 1
+          let mut det = run_r.err
+          if (run_r.out_val != none) && ((run_r.out_val["cases"] ?? []).len > 0) {
+            let flt = run_r.out_val["cases"][0]["fault"]
+            if flt != none {
+              det = f"{flt["code"] ?? "VM001"}: {flt["msg"] ?? ""}"
+            }
+          }
+          results.push({ file: tf, test: fnm, ok: false, detail: det })
+        } else {
+          let rv = if run_r.out_val != none { run_r.out_val["out"] } else { none }
+          let ev = eval_discovered_test_val(rv, run_r.is_err)
+          if ev.ok {
+            passed = passed + 1
+            results.push({ file: tf, test: fnm, ok: true })
+          } else {
+            failed = failed + 1
+            results.push({ file: tf, test: fnm, ok: false, detail: str(ev.detail ?? "failed") })
+          }
+        }
+      }
+
+      // Discover 0-required-input test_* cells
+      for c in (entry_mod.cells ?? []) {
+        let cnm = str(c.name)
+        if !txt.starts_with(text: cnm, prefix: "test_") { continue }
+        if !is_zero_req_cell(c) { continue }
+        let run_r = cell_interp_cmd(
+          mode: "test_cell",
+          prog: prog,
+          target_name: cnm,
+          scanned_args: none,
+          raw_in_arg: "{}",
+          raw_expect_arg: none,
+          raw_cases_arg: none,
+          mock_file: none,
+          sidecars: ld.sidecars,
+          trace_cfg: none,
+          want_profile: false,
+          sandbox_ast_path: none,
+          canon_pkg_roots: {}
+        )?
+        if !run_r.ok {
+          failed = failed + 1
+          let det = if run_r.fault != none {
+            f"{run_r.fault["code"] ?? "VM001"}: {run_r.fault["msg"] ?? ""}"
+          } else {
+            run_r.err
+          }
+          results.push({ file: tf, test: cnm, ok: false, detail: det })
+        } else {
+          let ev = eval_discovered_test_val(run_r.out_val, run_r.is_err)
+          if ev.ok {
+            passed = passed + 1
+            results.push({ file: tf, test: cnm, ok: true })
+          } else {
+            failed = failed + 1
+            results.push({ file: tf, test: cnm, ok: false, detail: str(ev.detail ?? "failed") })
+          }
+        }
+      }
+    }
+    let total = passed + failed
+    let all_ok = failed == 0
+    ret cli_json(if all_ok { 0 } else { 1 }, {
+      ok: all_ok,
+      mode: "discover",
+      total: total,
+      passed: passed,
+      failed: failed,
+      results: results
+    })
+  }
+
+  let ld = load_project_wire(file: file, want_formatted: false, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
+  if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
+  let diags = format_diags(ld.diags, ld.clean_file)
+  if diags.len > 0 { ret cli_json(1, { ok: false, diagnostics: diags }) }
+
+  let prog0 = vm_build_program(ld.entry, ld.modules, ld.module_deps)
+
+  if fn_name_opt != none {
+    let fn_name = str(fn_name_opt)
+    let fr = resolve_target_fn_prog(prog0, fn_name)
+    if !fr.found {
+      ret cli_err(1, "TEST_NOT_FOUND", f"pure fn '{fn_name}' not found or ambiguous across modules")
+    }
+    let run_r = cell_interp_cmd(
+      mode: "test_fn",
+      prog: fr.prog,
+      target_name: fn_name,
+      scanned_args: none,
+      raw_in_arg: in_json,
+      raw_expect_arg: expect_json_opt,
+      raw_cases_arg: cases_arg_opt,
+      mock_file: none,
+      sidecars: ld.sidecars,
+      trace_cfg: none,
+      want_profile: profile_env,
+      sandbox_ast_path: none,
+      canon_pkg_roots: {}
+    )?
+    if !run_r.ok {
+      if run_r.out_val != none {
+        ret { exit_code: 1, stdout: json_line(run_r.out_val), stderr: run_r.stderr }
+      }
+      ret cli_err(run_r.exit_code, run_r.code, run_r.err)
+    }
+    ret { exit_code: 0, stdout: json_line(run_r.out_val), stderr: run_r.stderr }
+  }
+
+  // Cell / Wire test mode
+  let target_cell = if cell_name_opt != none {
+    str(cell_name_opt)
+  } else {
+    let sig = entry_signature(prog0)
+    if sig == none { ret cli_err(2, "RUN002", "no cell, wire, or --fn target specified") }
+    str(sig.name)
+  }
+  let ur = resolve_target_unit_prog(prog0, target_cell)
+  let use_prog = if ur.found { ur.prog } else { prog0 }
+  let run_r = cell_interp_cmd(
+    mode: "test_cell",
+    prog: use_prog,
+    target_name: target_cell,
+    scanned_args: none,
+    raw_in_arg: in_json,
+    raw_expect_arg: none,
+    raw_cases_arg: none,
+    mock_file: mock_file,
+    sidecars: ld.sidecars,
+    trace_cfg: none,
+    want_profile: profile_env,
+    sandbox_ast_path: none,
+    canon_pkg_roots: {}
+  )?
+  if !run_r.ok {
+    if run_r.fault != none {
+      ret { exit_code: 1, stdout: json_line(clean_fault_obj(run_r.fault)), stderr: run_r.stderr }
+    }
+    ret cli_err(run_r.exit_code, run_r.code, run_r.err)
+  }
+  {
+    exit_code: 0,
+    stdout: json_line({
+      ok: true,
+      cell: target_cell,
+      out: run_r.out_val,
+      captured_ops: run_r.captured_ops
+    }),
+    stderr: run_r.stderr
+  }
+}

@@ -1,0 +1,1009 @@
+// Shared Pure CLI Types, Formatting, Argument Parsing & Schema Synthesis (0 cap)
+
+use "./manifest.dado" {
+  norm_path, path_cmp_key, has_bad_rel_components
+}
+use "../cells/codegen_types.dado" {
+  ty_tag, short_sym_name, qualify_ty_in_mod, q_ty_compact, q_instantiate_app, q_ty_depth
+}
+use "../cells/interp_val.dado" {
+  IVal, iv_none, iv_bool, iv_int, iv_float, iv_str, iv_path, iv_bytes, iv_list, iv_rec,
+  ival_to_json, json_to_ival
+}
+
+type CliRes = { exit_code: int, stdout: str, stderr: str }
+type DfsFrame = enum(Enter(str) | Exit({ path: str, deps: list<any> }))
+
+// ============================================================================
+// 1. Pure Formatting, Response & Program Helpers
+// ============================================================================
+
+fn json_line(v: any) -> str {
+  (data.to_json(value: v, pretty: false) !? "{}") + "\n"
+}
+
+fn cli_json(code: int, v: any) -> CliRes {
+  { exit_code: code, stdout: json_line(v), stderr: "" }
+}
+
+fn cli_err(exit_code: int, code: str, msg: str) -> CliRes {
+  cli_json(exit_code, { ok: false, code: code, msg: msg })
+}
+
+fn list_slice_from(xs: list<str>, start: int) -> list<str> {
+  if start >= xs.len { ret [] }
+  xs[start..xs.len]
+}
+
+fn parse_ide_args(rest: list<str>) -> any {
+  let r = parse_ide_args_ext(rest, false)
+  { ok: r.ok, pos: r.pos, err: r.err }
+}
+
+fn parse_ide_args_ext(rest: list<str>, allow_body: bool) -> any {
+  let mut pos: list<str> = []
+  let mut want_body = false
+  let mut passthrough = false
+  for a in rest {
+    if passthrough {
+      pos.push(a)
+      continue
+    }
+    if a == "--" {
+      passthrough = true
+      continue
+    }
+    if allow_body && (a == "--body") {
+      want_body = true
+      continue
+    }
+    if txt.starts_with(text: a, prefix: "--") {
+      ret { ok: false, pos: [], want_body: false, err: f"unknown flag '{a}'" }
+    }
+    pos.push(a)
+  }
+  { ok: true, pos: pos, want_body: want_body, err: "" }
+}
+
+fn module_has_symbol(m: any, sym: str) -> bool {
+  for t in m.types ?? [] { if str(t.name) == sym { ret true } }
+  for e in m["effects"] ?? [] { if str(e.name) == sym { ret true } }
+  for f in m.fns ?? [] { if str(f.name) == sym { ret true } }
+  for c in m.cells ?? [] { if str(c.name) == sym { ret true } }
+  for w in m.wires ?? [] { if str(w.name) == sym { ret true } }
+  false
+}
+
+fn is_lenient_ide_action(action: str?) -> bool {
+  let a = action ?? ""
+  (((a == "def") || (a == "refs")) || (a == "inspect")) || (((a == "rename") || (a == "swap")) || ((a == "unused") || (a == "move")))
+}
+
+fn is_refactor_ide_action(action: str?) -> bool {
+  let a = action ?? ""
+  ((a == "rename") || (a == "swap")) || ((a == "unused") || (a == "move"))
+}
+
+fn has_dup_diag(diags: list<any>) -> bool {
+  for d in diags {
+    if str(d["code"] ?? "") == "DUP001" { ret true }
+  }
+  false
+}
+
+fn resolve_pkg_candidates_pure(spec: str, pkg_roots: any) -> any {
+  let rest = txt.slice(text: spec, start: 1)
+  let slash = txt.index_of(text: rest, sub: "/")
+  let pkg_name = if slash >= 0 { txt.slice(text: rest, start: 0, end: slash) } else { rest }
+  let sub = if slash >= 0 { txt.slice(text: rest, start: slash + 1) } else { "" }
+
+  if (pkg_roots == none) || (pkg_roots[pkg_name] == none) {
+    ret { ok: false, candidates: [], err: f"unknown package '@{pkg_name}' (add it to dado.toml via 'dado add')" }
+  }
+  let info = pkg_roots[pkg_name]
+  let root = norm_path(str(info.root))
+  let is_file: bool = info["is_file"] ?? false
+  if is_file {
+    if sub != "" {
+      ret { ok: false, candidates: [], err: f"package '@{pkg_name}' points to a single file; import it as '@{pkg_name}'" }
+    }
+    ret { ok: true, candidates: [root], err: "" }
+  }
+  if sub != "" {
+    if has_bad_rel_components(sub) {
+      ret { ok: false, candidates: [], err: f"package import '{spec}' cannot traverse outside package root" }
+    }
+    let joined = norm_path(path.join(base: root, child: sub))
+    if path.ext(joined) == "" {
+      ret { ok: true, candidates: [joined, joined + ".dado"], err: "" }
+    }
+    ret { ok: true, candidates: [joined], err: "" }
+  }
+  if info["entry"] != none {
+    let entry_s = str(info["entry"])
+    if has_bad_rel_components(entry_s) {
+      ret { ok: false, candidates: [], err: f"package '@{pkg_name}' entry '{entry_s}' cannot escape package root" }
+    }
+    ret { ok: true, candidates: [norm_path(path.join(base: root, child: entry_s))], err: "" }
+  }
+  {
+    ok: true,
+    candidates: [
+      norm_path(path.join(base: root, child: "mod.dado")),
+      norm_path(path.join(base: root, child: "lib.dado")),
+      norm_path(path.join(base: root, child: "main.dado"))
+    ],
+    err: ""
+  }
+}
+
+fn reconstruct_ast_deps_with_pkgs(mods_map: any, pkg_roots: any, is_win: bool) -> any {
+  let mut cmp_to_key: map<str, str> = {}
+  for mk in keys(mods_map) {
+    cmp_to_key[path_cmp_key(mk, is_win)] = mk
+  }
+  let mut module_deps: map<str, list<any>> = {}
+  for mk in keys(mods_map) {
+    let m = mods_map[mk]
+    let mdir = path.dir(mk)
+    let base_dir = if mdir == "" { "." } else { mdir }
+    let mut deps: list<any> = []
+    for u in m.uses ?? [] {
+      let up = str(u.path)
+      let mut target = ""
+      if txt.starts_with(text: up, prefix: "@") {
+        let rc = resolve_pkg_candidates_pure(up, pkg_roots)
+        if rc.ok {
+          for cand in rc.candidates {
+            let hit = cmp_to_key[path_cmp_key(cand, is_win)]
+            if hit != none {
+              target = str(hit)
+              break
+            }
+          }
+        }
+      } else if txt.starts_with(text: up, prefix: "./m") && (mods_map[txt.slice(text: up, start: 1)] != none) {
+        target = txt.slice(text: up, start: 1)
+      } else {
+        let joined = norm_path(path.join(base: base_dir, child: up))
+        let hit_j = cmp_to_key[path_cmp_key(joined, is_win)]
+        if hit_j != none {
+          target = str(hit_j)
+        } else {
+          let hit_u = cmp_to_key[path_cmp_key(up, is_win)]
+          if hit_u != none {
+            target = str(hit_u)
+          } else if txt.starts_with(text: up, prefix: "./") {
+            let hit_s = cmp_to_key[path_cmp_key(txt.slice(text: up, start: 2), is_win)]
+            if hit_s != none { target = str(hit_s) }
+          }
+        }
+      }
+      let sp = u["span"] ?? {}
+      deps.push({
+        target: target,
+        spec: up,
+        names: u.names ?? [],
+        line: sp["line"] ?? 1,
+        col: sp["col"] ?? 1,
+        offset: sp["offset"] ?? 0,
+        len: sp["len"] ?? 0
+      })
+    }
+    module_deps[mk] = deps
+  }
+  module_deps
+}
+
+fn find_wire_file_in_mods(entry: str, modules: any, module_deps: any, wire_name: str) -> str? {
+  let em = modules[entry]
+  if em != none {
+    for w in em.wires ?? [] { if str(w.name) == wire_name { ret entry } }
+  }
+  if (module_deps != none) && (module_deps[entry] != none) {
+    for dep in module_deps[entry] {
+      for nm in dep.names ?? [] {
+        if str(nm) == wire_name {
+          let dm = modules[str(dep.target)]
+          if dm != none {
+            for w in dm.wires ?? [] { if str(w.name) == wire_name { ret str(dep.target) } }
+          }
+        }
+      }
+    }
+  }
+  for mk in keys(modules) |> sort_by(by: k => k) {
+    let m = modules[mk]
+    for w in m.wires ?? [] { if str(w.name) == wire_name { ret mk } }
+  }
+  none
+}
+
+fn resolve_target_unit_prog(prog: any, unit_name: str) -> any {
+  let entry_sc = prog.idx.scopes[prog.entry]
+  if entry_sc != none {
+    if (entry_sc.cells[unit_name] != none) || (entry_sc.wires[unit_name] != none) {
+      ret { found: true, prog: prog }
+    }
+  }
+  let mut hits: list<str> = []
+  for mk in prog.idx.mod_keys {
+    let m = prog.modules[mk]
+    let mut has = false
+    for c in m.cells ?? [] { if str(c.name) == unit_name { has = true } }
+    for w in m.wires ?? [] { if str(w.name) == unit_name { has = true } }
+    if has { hits.push(mk) }
+  }
+  if hits.len == 1 {
+    ret { found: true, prog: { ...prog, entry: hits[0] } }
+  }
+  { found: false, prog: prog }
+}
+
+fn resolve_target_fn_prog(prog: any, fn_name: str) -> any {
+  let entry_sc = prog.idx.scopes[prog.entry]
+  if (entry_sc != none) && (entry_sc.fns[fn_name] != none) {
+    ret { found: true, prog: prog }
+  }
+  let mut hits: list<str> = []
+  for mk in prog.idx.mod_keys {
+    let m = prog.modules[mk]
+    for f in m.fns ?? [] {
+      if str(f.name) == fn_name {
+        hits.push(mk)
+        break
+      }
+    }
+  }
+  if hits.len == 1 {
+    ret { found: true, prog: { ...prog, entry: hits[0] } }
+  }
+  { found: false, prog: prog }
+}
+
+fn ival_to_host_json_val(v: IVal) -> any {
+  let jr = ival_to_json(v, false)
+  if !jr.ok { ret none }
+  match data.from_json(str(jr.val)) {
+    ok(hv) => hv,
+    err(_) => none
+  }
+}
+
+fn mk_profile_report(compile_ms: int, exec_ms: int, total_steps: int, pdata: any) -> any {
+  let cow_list: int = if pdata != none { pdata["cow_list_clones"] ?? 0 } else { 0 }
+  let cow_rec: int = if pdata != none { pdata["cow_record_clones"] ?? 0 } else { 0 }
+  let exec_f = float(exec_ms) !? 0.0
+  let denom_f = if total_steps > 0 { float(total_steps) !? 1.0 } else { 1.0 }
+
+  let mut raw_fns: list<any> = []
+  if (pdata != none) && (pdata["fns"] != none) {
+    let fmap: map<str, any> = pdata["fns"]
+    for fk in keys(fmap) {
+      let fe = fmap[fk]
+      let c: int = fe["calls"] ?? 0
+      if c > 0 {
+        raw_fns.push(fe)
+      }
+    }
+  }
+  // Insertion sort: self_steps desc, total_steps desc, calls desc, name asc
+  let mut i = 1
+  while i < raw_fns.len {
+    let cur = raw_fns[i]
+    let cs: int = cur["self_steps"] ?? 0
+    let ct: int = cur["total_steps"] ?? 0
+    let cc: int = cur["calls"] ?? 0
+    let cn = str(cur["name"] ?? "")
+    let mut j = i - 1
+    while j >= 0 {
+      let prev = raw_fns[j]
+      let ps: int = prev["self_steps"] ?? 0
+      let pt: int = prev["total_steps"] ?? 0
+      let pc: int = prev["calls"] ?? 0
+      let pn = str(prev["name"] ?? "")
+      let swap = if cs != ps { cs > ps }
+        else if ct != pt { ct > pt }
+        else if cc != pc { cc > pc }
+        else { cn < pn }
+      if !swap { break }
+      raw_fns[j + 1] = prev
+      j = j - 1
+    }
+    raw_fns[j + 1] = cur
+    i = i + 1
+  }
+  let mut top_fns: list<any> = []
+  let fn_lim = if raw_fns.len < 20 { raw_fns.len } else { 20 }
+  let mut fi = 0
+  while fi < fn_lim {
+    let fe = raw_fns[fi]
+    let ss_f = float(fe["self_steps"] ?? 0) !? 0.0
+    let ts_f = float(fe["total_steps"] ?? 0) !? 0.0
+    top_fns.push({
+      name: str(fe["name"] ?? ""),
+      kind: str(fe["kind"] ?? "fn"),
+      calls: fe["calls"] ?? 0,
+      self_ms: (exec_f * ss_f) / denom_f,
+      total_ms: (exec_f * ts_f) / denom_f
+    })
+    fi = fi + 1
+  }
+
+  let mut raw_ops: list<any> = []
+  if (pdata != none) && (pdata["ops"] != none) {
+    let omap: map<str, int> = pdata["ops"]
+    for ok in keys(omap) {
+      let oc: int = omap[ok]
+      if oc > 0 {
+        raw_ops.push({ op: ok, calls: oc })
+      }
+    }
+  }
+  // Insertion sort: calls desc, op asc
+  let mut oi = 1
+  while oi < raw_ops.len {
+    let cur = raw_ops[oi]
+    let cc: int = cur.calls
+    let co = str(cur.op)
+    let mut oj = oi - 1
+    while oj >= 0 {
+      let prev = raw_ops[oj]
+      let pc: int = prev.calls
+      let po = str(prev.op)
+      let swap = if cc != pc { cc > pc } else { co < po }
+      if !swap { break }
+      raw_ops[oj + 1] = prev
+      oj = oj - 1
+    }
+    raw_ops[oj + 1] = cur
+    oi = oi + 1
+  }
+  let mut top_ops: list<any> = []
+  let op_lim = if raw_ops.len < 20 { raw_ops.len } else { 20 }
+  let mut ok_i = 0
+  while ok_i < op_lim {
+    let oe = raw_ops[ok_i]
+    top_ops.push({
+      op: str(oe.op),
+      calls: oe.calls,
+      total_ms: 0.0
+    })
+    ok_i = ok_i + 1
+  }
+
+  {
+    compile_ms: float(compile_ms) !? 0.0,
+    exec_ms: exec_f,
+    total_steps: total_steps,
+    cow_list_clones: cow_list,
+    cow_record_clones: cow_rec,
+    top_fns: top_fns,
+    top_ops: top_ops
+  }
+}
+
+fn escape_init_name(name: str) -> str {
+  let chs = txt.chars(name)
+  let mut out: list<str> = []
+  for ch in chs {
+    let c = txt.char_code(ch)
+    if ch == "\\" { out.push("\\\\") }
+    else if ch == "\"" { out.push("\\\"") }
+    else if ch == "{" { out.push("{{") }
+    else if ch == "}" { out.push("}}") }
+    else if ch == "\n" { out.push("\\n") }
+    else if ch == "\r" { out.push("\\r") }
+    else if ch == "\t" { out.push("\\t") }
+    else if c < 32 { continue }
+    else { out.push(ch) }
+  }
+  txt.join(items: out, sep: "")
+}
+
+// ============================================================================
+// 2. Entry Signature, JSON Schema Synthesis & Tool CLI Argument Parser
+// ============================================================================
+
+fn entry_signature(prog: any) -> any {
+  let em = prog.modules[prog.entry]
+  if em == none { ret none }
+  let scopes = prog.idx.scopes
+  let entry = str(prog.entry)
+  let mut name = ""
+  let mut kind = ""
+  let mut raw_in: list<any> = []
+  let mut raw_out: list<any> = []
+  if (em.wires ?? []).len > 0 {
+    let w = em.wires[0]
+    name = str(w.name)
+    kind = "wire"
+    raw_in = w.inputs ?? []
+    raw_out = w.outputs ?? []
+  } else if (em.cells ?? []).len > 0 {
+    let c = em.cells[0]
+    name = str(c.name)
+    kind = "cell"
+    raw_in = c.inputs ?? []
+    raw_out = c.outputs ?? []
+  } else {
+    ret none
+  }
+
+  let mut q_in: list<any> = []
+  for f in raw_in {
+    q_in.push({
+      name: str(f.name),
+      ty: qualify_ty_in_mod(f.ty, entry, scopes, {}),
+      default: f["default"]
+    })
+  }
+  let mut q_out: list<any> = []
+  for f in raw_out {
+    q_out.push({
+      name: str(f.name),
+      ty: qualify_ty_in_mod(f.ty, entry, scopes, {}),
+      default: none
+    })
+  }
+  { name: name, kind: kind, inputs: q_in, outputs: q_out }
+}
+
+fn resolve_q_ty_in_canon(qt: any, canon_types: any) -> any {
+  let mut cur = qt
+  let mut depth = 0
+  while depth < 32 {
+    let tag = ty_tag(cur)
+    if tag == "Named" {
+      let ck = str(cur["Named"])
+      let td = canon_types[ck]
+      if (td != none) && ((td.type_params ?? []).len == 0) {
+        cur = td.q_ty ?? td.ty
+        depth = depth + 1
+        continue
+      }
+      break
+    }
+    if tag == "App" {
+      let ck = str(cur["App"][0])
+      let inst = q_instantiate_app(ck, cur["App"][1], canon_types)
+      if inst != none {
+        cur = inst
+        depth = depth + 1
+        continue
+      }
+      break
+    }
+    break
+  }
+  cur
+}
+
+fn type_to_json_schema_inner(qt: any, canon_types: any, seen0: map<str, bool>, expand_depth: int) -> any {
+  let tag = ty_tag(qt)
+  if tag == "Int" {
+    let rng = qt["Int"]
+    if rng != none {
+      ret { type: "integer", minimum: rng[0], maximum: rng[1] }
+    }
+    ret { type: "integer" }
+  }
+  if tag == "Float" { ret { type: "number" } }
+  if tag == "Bool" { ret { type: "boolean" } }
+  if tag == "Str" {
+    if qt["Str"] ?? false {
+      ret { type: "string", minLength: 1 }
+    }
+    ret { type: "string" }
+  }
+  if tag == "Path" { ret { type: "string" } }
+  if tag == "Bytes" { ret { type: "string", contentEncoding: "base64" } }
+  if tag == "Any" { ret {} }
+  if tag == "Enum" { ret { type: "string", enum: qt["Enum"] } }
+  if tag == "TaggedEnum" {
+    let mut one_of: list<any> = []
+    for v in qt["TaggedEnum"] {
+      let vn = str(v.name)
+      if v["payload"] != none {
+        let mut props: map<str, any> = {}
+        props[vn] = type_to_json_schema_inner(v.payload, canon_types, seen0, expand_depth)
+        one_of.push({
+          type: "object",
+          properties: props,
+          required: [vn],
+          additionalProperties: false
+        })
+      } else {
+        one_of.push({ type: "string", const: vn })
+      }
+    }
+    ret { oneOf: one_of }
+  }
+  if tag == "List" {
+    ret {
+      type: "array",
+      items: type_to_json_schema_inner(qt["List"], canon_types, seen0, expand_depth)
+    }
+  }
+  if tag == "Map" {
+    ret {
+      type: "object",
+      additionalProperties: type_to_json_schema_inner(qt["Map"][1], canon_types, seen0, expand_depth)
+    }
+  }
+  if tag == "Record" {
+    let mut props: map<str, any> = {}
+    for f in qt["Record"] {
+      props[str(f[0])] = type_to_json_schema_inner(f[1], canon_types, seen0, expand_depth)
+    }
+    ret { type: "object", properties: props }
+  }
+  if tag == "Named" {
+    let n = str(qt["Named"])
+    if (expand_depth < 16) && !(seen0[n] ?? false) {
+      let td = canon_types[n]
+      if (td != none) && ((td.type_params ?? []).len == 0) {
+        let mut seen1: map<str, bool> = { ...seen0 }
+        seen1[n] = true
+        ret type_to_json_schema_inner(td.q_ty ?? td.ty, canon_types, seen1, expand_depth + 1)
+      }
+    }
+    let mut ref_m: map<str, any> = {}
+    ref_m["$ref"] = short_sym_name(n)
+    ret ref_m
+  }
+  if tag == "App" {
+    let nm = str(qt["App"][0])
+    let args: list<any> = qt["App"][1]
+    let canon_key = q_ty_compact(qt, false)
+    let short_ref = q_ty_compact(qt, true)
+    if (((expand_depth < 16) && (q_ty_depth(qt) <= 16)) && (canon_key.len <= 512)) && !(seen0[canon_key] ?? false) {
+      let inst = q_instantiate_app(nm, args, canon_types)
+      if inst != none {
+        let mut seen1: map<str, bool> = { ...seen0 }
+        seen1[canon_key] = true
+        ret type_to_json_schema_inner(inst, canon_types, seen1, expand_depth + 1)
+      }
+    }
+    let mut ref_m: map<str, any> = {}
+    ref_m["$ref"] = short_ref
+    ret ref_m
+  }
+  if tag == "Optional" {
+    ret type_to_json_schema_inner(qt["Optional"], canon_types, seen0, expand_depth)
+  }
+  if tag == "Fallible" {
+    ret type_to_json_schema_inner(qt["Fallible"], canon_types, seen0, expand_depth)
+  }
+  if tag == "Handle" {
+    let mut hm: map<str, any> = { type: "string" }
+    hm["x-dado-handle"] = str(qt["Handle"])
+    ret hm
+  }
+  {}
+}
+
+fn synthesize_schema(sig: any, canon_types: any) -> any {
+  let mut in_props: map<str, any> = {}
+  let mut required: list<str> = []
+  for f in sig.inputs {
+    let fnm = str(f.name)
+    in_props[fnm] = type_to_json_schema_inner(f.ty, canon_types, {}, 0)
+    let rty = resolve_q_ty_in_canon(f.ty, canon_types)
+    if (f.default == none) && (ty_tag(rty) != "Optional") {
+      required.push(fnm)
+    }
+  }
+  let mut out_props: map<str, any> = {}
+  for f in sig.outputs {
+    out_props[str(f.name)] = type_to_json_schema_inner(f.ty, canon_types, {}, 0)
+  }
+  {
+    tool: sig.name,
+    kind: sig.kind,
+    input: { type: "object", properties: in_props, required: required },
+    output: { type: "object", properties: out_props }
+  }
+}
+
+fn parse_pos_int(s: str) -> int? {
+  if s == "" { ret none }
+  let chs = txt.chars(s)
+  for ch in chs {
+    let c = txt.char_code(ch)
+    if (c < 48) || (c > 57) { ret none }
+  }
+  match int(s) {
+    ok(n) => if n > 0 { n } else { none },
+    err(_) => none
+  }
+}
+
+fn split_dado_and_tool_flags(rest: list<str>, standalone: bool) -> any {
+  let mut file = ""
+  let mut start_idx = 0
+  if !standalone {
+    if rest.len == 0 {
+      ret { ok: false, file: "", flags: none, tool_args: [], err: "missing <file.dado> argument" }
+    }
+    file = rest[0]
+    start_idx = 1
+  }
+  let mut f_schema = false
+  let mut f_help = false
+  let mut f_profile = false
+  let mut f_max_chars: int? = none
+  let mut tool_args: list<str> = []
+  let mut passthrough = false
+  let mut i = start_idx
+  while i < rest.len {
+    let a = rest[i]
+    if passthrough {
+      tool_args.push(a)
+      i = i + 1
+      continue
+    }
+    if a == "--" {
+      passthrough = true
+      i = i + 1
+      continue
+    }
+    if a == "--schema" {
+      f_schema = true
+    } else if (a == "--help") || (standalone && (a == "-h")) {
+      f_help = true
+    } else if !standalone && ((a == "--write-fix") || txt.starts_with(text: a, prefix: "--write-fix=")) {
+      ret { ok: false, file: file, flags: none, tool_args: [], err: "'--write-fix' has been removed; use 'dado fix' to write formatted files to disk" }
+    } else if !standalone && ((a == "--frontend") || txt.starts_with(text: a, prefix: "--frontend=")) {
+      ret { ok: false, file: file, flags: none, tool_args: [], err: "'--frontend' has been removed in v0.6.0 (Dado uses the unified self-hosted frontend)" }
+    } else if a == "--profile" {
+      f_profile = true
+    } else if txt.starts_with(text: a, prefix: "--max-chars=") {
+      let ns = txt.slice(text: a, start: 12)
+      let pv = parse_pos_int(ns)
+      if pv == none {
+        ret { ok: false, file: file, flags: none, tool_args: [], err: f"invalid '--max-chars' value '{ns}'" }
+      }
+      f_max_chars = pv
+    } else if a == "--max-chars" {
+      if (i + 1) >= rest.len {
+        ret { ok: false, file: file, flags: none, tool_args: [], err: "missing value for '--max-chars'" }
+      }
+      i = i + 1
+      let pv = parse_pos_int(rest[i])
+      if pv == none {
+        ret { ok: false, file: file, flags: none, tool_args: [], err: f"invalid '--max-chars' value '{rest[i]}'" }
+      }
+      f_max_chars = pv
+    } else {
+      tool_args.push(a)
+      if standalone && ((txt.starts_with(text: a, prefix: "--") && (txt.index_of(text: a, sub: "=") < 0)) && (((i + 1) < rest.len) && !txt.starts_with(text: rest[i + 1], prefix: "--"))) {
+        i = i + 1
+        tool_args.push(rest[i])
+      }
+    }
+    i = i + 1
+  }
+  {
+    ok: true,
+    file: file,
+    flags: { schema: f_schema, help: f_help, profile: f_profile, max_chars: f_max_chars },
+    tool_args: tool_args,
+    err: ""
+  }
+}
+
+fn is_path_type(ty: any, canon_types: any) -> bool {
+  let r = resolve_q_ty_in_canon(ty, canon_types)
+  let tag = ty_tag(r)
+  if tag == "Path" { ret true }
+  if tag == "Optional" {
+    ret ty_tag(resolve_q_ty_in_canon(r["Optional"], canon_types)) == "Path"
+  }
+  if tag == "Fallible" {
+    ret ty_tag(resolve_q_ty_in_canon(r["Fallible"], canon_types)) == "Path"
+  }
+  false
+}
+
+fn coerce_cli_str_to_ival(s: str, ty: any, canon_types: any) -> any {
+  let r = resolve_q_ty_in_canon(ty, canon_types)
+  let tag = ty_tag(r)
+  if (tag == "Optional") || (tag == "Fallible") {
+    let inner = r[tag]
+    if (s == "none") || (s == "null") {
+      ret { ok: true, val: iv_none(), err: "" }
+    }
+    ret coerce_cli_str_to_ival(s, inner, canon_types)
+  }
+  if tag == "Int" {
+    match int(s) {
+      ok(n) => { ret { ok: true, val: iv_int(n), err: "" } },
+      err(_) => { ret { ok: false, val: iv_none(), err: f"expected integer, got '{s}'" } }
+    }
+  }
+  if tag == "Float" {
+    match float(s) {
+      ok(f) => { ret { ok: true, val: iv_float(f), err: "" } },
+      err(_) => { ret { ok: false, val: iv_none(), err: f"expected float, got '{s}'" } }
+    }
+  }
+  if tag == "Bool" {
+    if (s == "true") || (s == "1") { ret { ok: true, val: iv_bool(true), err: "" } }
+    if (s == "false") || (s == "0") { ret { ok: true, val: iv_bool(false), err: "" } }
+    ret { ok: false, val: iv_none(), err: f"expected bool, got '{s}'" }
+  }
+  if (tag == "Str") || (tag == "Enum") {
+    ret { ok: true, val: iv_str(s), err: "" }
+  }
+  if tag == "Bytes" {
+    match bytes.from_base64(s) {
+      ok(b) => { ret { ok: true, val: iv_bytes(b), err: "" } },
+      err(_) => { ret { ok: true, val: iv_str(s), err: "" } }
+    }
+  }
+  if tag == "Path" {
+    ret { ok: true, val: iv_path(s), err: "" }
+  }
+  if tag == "TaggedEnum" {
+    let jr = json_to_ival(s)
+    if jr.ok { ret { ok: true, val: jr.val, err: "" } }
+    for v in r["TaggedEnum"] {
+      if (str(v.name) == s) && (v["payload"] == none) {
+        ret { ok: true, val: iv_str(s), err: "" }
+      }
+    }
+    ret { ok: false, val: iv_none(), err: f"expected JSON or unit variant name for tagged enum: {jr.msg}" }
+  }
+  if tag == "Handle" {
+    let htag = str(r["Handle"])
+    ret { ok: false, val: iv_none(), err: f"ISO005: opaque handle<{htag}> cannot be serialized or cross isolation boundary" }
+  }
+  let jr = json_to_ival(s)
+  if jr.ok { ret { ok: true, val: jr.val, err: "" } }
+  if tag == "Any" { ret { ok: true, val: iv_str(s), err: "" } }
+  { ok: false, val: iv_none(), err: f"expected JSON for structured input: {jr.msg}" }
+}
+
+// Phase 1 (pure): parse flag tokens and identify any @- / @path references to load
+fn scan_tool_args(raw_args: list<str>, specs: list<any>, canon_types: any) -> any {
+  let mut spec_by_name: map<str, any> = {}
+  for sp in specs { spec_by_name[str(sp.name)] = sp }
+  let mut items: list<any> = []
+  let mut need_stdin = false
+  let mut files: list<str> = []
+  let mut seen_files: map<str, bool> = {}
+  let mut i = 0
+  while i < raw_args.len {
+    let arg = raw_args[i]
+    if !txt.starts_with(text: arg, prefix: "--") {
+      ret { ok: false, items: [], need_stdin: false, files: [], err: f"unexpected positional argument '{arg}'; use --name value" }
+    }
+    let body = txt.slice(text: arg, start: 2)
+    let eq = txt.index_of(text: body, sub: "=")
+    let mut key = ""
+    let mut val_str = ""
+    let mut is_bool_shorthand = false
+    if eq >= 0 {
+      key = txt.slice(text: body, start: 0, end: eq)
+      val_str = txt.slice(text: body, start: eq + 1)
+    } else {
+      key = body
+      let sp0 = spec_by_name[key]
+      if sp0 != none {
+        let rty0 = resolve_q_ty_in_canon(sp0.ty, canon_types)
+        if (ty_tag(rty0) == "Bool") && (((i + 1) >= raw_args.len) || txt.starts_with(text: raw_args[i + 1], prefix: "--")) {
+          is_bool_shorthand = true
+        }
+      }
+      if !is_bool_shorthand {
+        if (i + 1) >= raw_args.len {
+          ret { ok: false, items: [], need_stdin: false, files: [], err: f"missing value for '--{key}'" }
+        }
+        i = i + 1
+        val_str = raw_args[i]
+      }
+    }
+    let sp = spec_by_name[key]
+    if sp == none {
+      let known = keys(spec_by_name) |> sort_by(by: k => k)
+      let ks = "[" + txt.join(items: known, sep: ", ") + "]"
+      ret { ok: false, items: [], need_stdin: false, files: [], err: f"unknown input flag '--{key}'; expected one of {ks}" }
+    }
+    if is_bool_shorthand {
+      items.push({ key: key, kind: "bool_true", val_str: "", sp: sp })
+    } else if is_path_type(sp.ty, canon_types) {
+      items.push({ key: key, kind: "literal", val_str: val_str, sp: sp })
+    } else if val_str == "@-" {
+      need_stdin = true
+      items.push({ key: key, kind: "stdin", val_str: "", sp: sp })
+    } else if txt.starts_with(text: val_str, prefix: "@") {
+      let fp = txt.slice(text: val_str, start: 1)
+      if !(seen_files[fp] ?? false) {
+        seen_files[fp] = true
+        files.push(fp)
+      }
+      items.push({ key: key, kind: "file", val_str: fp, sp: sp })
+    } else {
+      items.push({ key: key, kind: "literal", val_str: val_str, sp: sp })
+    }
+    i = i + 1
+  }
+  { ok: true, items: items, need_stdin: need_stdin, files: files, err: "" }
+}
+
+// Phase 2 (pure): finalize scanned tool args using loaded stdin/files into map<str, IVal>
+fn bind_scanned_tool_args(items: list<any>, canon_types: any, stdin_val: str, file_map: map<str, str>) -> any {
+  let mut out: map<str, IVal> = {}
+  for it in items {
+    let k = str(it.key)
+    let kind = str(it.kind)
+    if kind == "bool_true" {
+      out[k] = iv_bool(true)
+      continue
+    }
+    let raw_s = if kind == "stdin" {
+      stdin_val
+    } else if kind == "file" {
+      file_map[str(it.val_str)] ?? ""
+    } else {
+      str(it.val_str)
+    }
+    let cr = coerce_cli_str_to_ival(raw_s, it.sp.ty, canon_types)
+    if !cr.ok {
+      ret { ok: false, inputs: {}, err: cr.err }
+    }
+    out[k] = cr.val
+  }
+  { ok: true, inputs: out, err: "" }
+}
+
+// ============================================================================
+// 3. Pure Unified Diff Generator (for `dado fix --diff`)
+// ============================================================================
+
+fn split_diff_lines(s: str) -> list<str> {
+  if s == "" { ret [] }
+  let norm = txt.replace(text: s, from: "\r\n", to: "\n")
+  let parts = txt.split(text: norm, sep: "\n")
+  if parts.len > 0 && parts[parts.len - 1] == "" {
+    ret parts[0..(parts.len - 1)]
+  }
+  parts
+}
+
+fn compute_unified_diff(file_path: str, old_text: str, new_text: str) -> str {
+  if old_text == new_text { ret "" }
+  let a = split_diff_lines(old_text)
+  let b = split_diff_lines(new_text)
+  let na = a.len
+  let nb = b.len
+
+  // Strip common prefix and suffix to keep LCS table small
+  let mut pfx = 0
+  while pfx < na && pfx < nb && a[pfx] == b[pfx] {
+    pfx = pfx + 1
+  }
+  let mut sfx = 0
+  while (pfx + sfx) < na && (pfx + sfx) < nb && a[na - 1 - sfx] == b[nb - 1 - sfx] {
+    sfx = sfx + 1
+  }
+
+  let ma = na - pfx - sfx
+  let mb = nb - pfx - sfx
+
+  // Build edit script: list of { op: " " | "-" | "+", line: str, old_no: int, new_no: int }
+  let mut ops: list<any> = []
+  let mut k = 0
+  while k < pfx {
+    ops.push({ op: " ", line: a[k], old_no: k + 1, new_no: k + 1 })
+    k = k + 1
+  }
+
+  if (ma * mb) <= 200000 {
+    // Classic LCS DP table on middle slice [pfx .. na - sfx) vs [pfx .. nb - sfx)
+    let cols = mb + 1
+    let mut dp: list<int> = []
+    let total_cells = (ma + 1) * cols
+    let mut ci = 0
+    while ci < total_cells {
+      dp.push(0)
+      ci = ci + 1
+    }
+    let mut i = ma - 1
+    while i >= 0 {
+      let mut j = mb - 1
+      while j >= 0 {
+        let cur_idx = i * cols + j
+        if a[pfx + i] == b[pfx + j] {
+          dp[cur_idx] = dp[(i + 1) * cols + (j + 1)] + 1
+        } else {
+          let d1 = dp[(i + 1) * cols + j]
+          let d2 = dp[i * cols + (j + 1)]
+          dp[cur_idx] = if d1 >= d2 { d1 } else { d2 }
+        }
+        j = j - 1
+      }
+      i = i - 1
+    }
+    let mut ii = 0
+    let mut jj = 0
+    while ii < ma || jj < mb {
+      if ii < ma && jj < mb && a[pfx + ii] == b[pfx + jj] {
+        ops.push({ op: " ", line: a[pfx + ii], old_no: pfx + ii + 1, new_no: pfx + jj + 1 })
+        ii = ii + 1
+        jj = jj + 1
+      } else if ii < ma && (jj >= mb || dp[(ii + 1) * cols + jj] >= dp[ii * cols + (jj + 1)]) {
+        ops.push({ op: "-", line: a[pfx + ii], old_no: pfx + ii + 1, new_no: pfx + jj + 1 })
+        ii = ii + 1
+      } else {
+        ops.push({ op: "+", line: b[pfx + jj], old_no: pfx + ii + 1, new_no: pfx + jj + 1 })
+        jj = jj + 1
+      }
+    }
+  } else {
+    let mut ii = 0
+    while ii < ma {
+      ops.push({ op: "-", line: a[pfx + ii], old_no: pfx + ii + 1, new_no: pfx + 1 })
+      ii = ii + 1
+    }
+    let mut jj = 0
+    while jj < mb {
+      ops.push({ op: "+", line: b[pfx + jj], old_no: pfx + ma + 1, new_no: pfx + jj + 1 })
+      jj = jj + 1
+    }
+  }
+
+  let mut sk = 0
+  while sk < sfx {
+    let oi = na - sfx + sk
+    let ni = nb - sfx + sk
+    ops.push({ op: " ", line: a[oi], old_no: oi + 1, new_no: ni + 1 })
+    sk = sk + 1
+  }
+
+  // Group into unified hunks with 3 lines of context
+  let ctx = 3
+  let mut change_idxs: list<int> = []
+  let mut idx = 0
+  while idx < ops.len {
+    if ops[idx].op != " " { change_idxs.push(idx) }
+    idx = idx + 1
+  }
+  if change_idxs.len == 0 { ret "" }
+
+  let mut out_lines: list<str> = [
+    f"--- a/{file_path}",
+    f"+++ b/{file_path}"
+  ]
+  let mut h_idx = 0
+  while h_idx < change_idxs.len {
+    let first_c = change_idxs[h_idx]
+    let mut last_c = first_c
+    while (h_idx + 1) < change_idxs.len && (change_idxs[h_idx + 1] - last_c) <= (ctx * 2 + 1) {
+      h_idx = h_idx + 1
+      last_c = change_idxs[h_idx]
+    }
+    let h_start = if first_c > ctx { first_c - ctx } else { 0 }
+    let h_end = if (last_c + ctx + 1) < ops.len { last_c + ctx + 1 } else { ops.len }
+    let mut old_cnt = 0
+    let mut new_cnt = 0
+    let mut hi = h_start
+    while hi < h_end {
+      let op_c = str(ops[hi].op)
+      if op_c != "+" { old_cnt = old_cnt + 1 }
+      if op_c != "-" { new_cnt = new_cnt + 1 }
+      hi = hi + 1
+    }
+    let old_start = if old_cnt == 0 { ops[h_start].old_no - 1 } else { ops[h_start].old_no }
+    let new_start = if new_cnt == 0 { ops[h_start].new_no - 1 } else { ops[h_start].new_no }
+    out_lines.push(f"@@ -{old_start},{old_cnt} +{new_start},{new_cnt} @@")
+    hi = h_start
+    while hi < h_end {
+      out_lines.push(str(ops[hi].op) + str(ops[hi].line))
+      hi = hi + 1
+    }
+    h_idx = h_idx + 1
+  }
+  txt.join(items: out_lines, sep: "\n") + "\n"
+}

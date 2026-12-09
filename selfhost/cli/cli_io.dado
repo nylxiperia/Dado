@@ -1,0 +1,842 @@
+// Minimal-Privilege Host I/O Cells (Bundle Detection, Read-Only FS, Sidecar Probe, File Edits)
+
+use "./host_extern.dado" {
+  dcli_realpath, dcli_atomic_write, dcli_gzip_decompress
+}
+use "./manifest.dado" {
+  strip_win_verbatim_prefix, norm_path, resolve_path, path_cmp_key,
+  path_starts_with, has_bad_rel_components, relative_or_normalized, is_valid_link_lib,
+  default_manifest, parse_manifest_toml, validate_sidecar_manifest_json
+}
+use "./builder.dado" {
+  check_bundle_trailer, validate_bundle_payload_json
+}
+use "./cli_common.dado" {
+  compute_unified_diff
+}
+
+cell cell_clock {
+  cap time
+  in  {}
+  out { ms: int }
+  run {
+    { ms: time.unix_ms() }
+  }
+}
+
+cell cell_detect_bundle {
+  cap fs.read, cli.host
+  in  { exe_path: str }
+  out { status: str, payload: any, msg: str }
+  run {
+    let raw_b = match fs.read_bytes(path: exe_path) {
+      ok(b) => b,
+      err(_) => { ret { status: "none", payload: none, msg: "" } }
+    }
+    let chk = check_bundle_trailer(raw_b)
+    if chk.kind == "none" {
+      ret { status: "none", payload: none, msg: "" }
+    }
+    if chk.kind == "corrupt" {
+      ret { status: "corrupt", payload: none, msg: chk.msg }
+    }
+    let dec = match dcli_gzip_decompress(chk.gz_payload, 67108864) {
+      ok(b) => b,
+      err(e) => { ret { status: "corrupt", payload: none, msg: f"invalid compressed bundle: {e.detail}" } }
+    }
+    let jstr = match bytes.to_str(dec) {
+      ok(s) => s,
+      err(e) => { ret { status: "corrupt", payload: none, msg: f"invalid UTF-8 bundle JSON: {e.detail}" } }
+    }
+    let vp = validate_bundle_payload_json(jstr)
+    if !vp.ok {
+      ret { status: "corrupt", payload: none, msg: vp.err }
+    }
+    { status: "bundle", payload: vp.payload, msg: "" }
+  }
+}
+
+cell cell_readonly_io {
+  cap fs.read, env.read, cli.host
+  in  { op: str, payload: any }
+  out { ok: bool, code: str, err: str, result: any }
+  run {
+    if op == "env_info" {
+      let os_s = env.os()
+      let is_win = os_s == "windows"
+      let cwd_raw = str(env.cwd())
+      let cwd_clean = match dcli_realpath(cwd_raw) {
+        ok(rp) => strip_win_verbatim_prefix(rp),
+        err(_) => strip_win_verbatim_prefix(cwd_raw)
+      }
+      let p_env = env.get("DADO_PROFILE") ?? ""
+      let pf_env = env.get("DADO_PROFILE_FRONTEND") ?? ""
+      ret {
+        ok: true, code: "", err: "",
+        result: {
+          cwd: cwd_clean,
+          os: os_s,
+          is_win: is_win,
+          profile_env: (p_env == "1") || (p_env == "stderr"),
+          profile_frontend_env: (pf_env == "1") || (pf_env == "stderr")
+        }
+      }
+    }
+
+    if op == "file_exists_raw" {
+      let p = str(payload.path)
+      let st = fs.stat(path: p) !? { exists: false, is_dir: false, size: 0 }
+      ret { ok: true, code: "", err: "", result: { exists: st.exists && !st.is_dir } }
+    }
+
+    if op == "read_text" {
+      let p = str(payload.path)
+      match fs.read(path: p) {
+        ok(s) => { ret { ok: true, code: "", err: "", result: { text: s } } },
+        err(e) => { ret { ok: false, code: "IO_ERR", err: str(e.detail ?? "read failed"), result: none } }
+      }
+    }
+
+    if (op == "read_checked") || (op == "exists_checked") {
+      let p = str(payload.path)
+      let is_win: bool = payload.is_win ?? false
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+      // Check @pkg symlink containment BEFORE reading!
+      for alias in keys(c_roots) {
+        let root_c = c_roots[alias]
+        if path_starts_with(p, root_c, is_win) {
+          if fs.exists(path: p) {
+            match dcli_realpath(p) {
+              ok(real_p) => {
+                if !path_starts_with(real_p, root_c, is_win) {
+                  ret { ok: false, code: "MOD004", err: f"package import '{p}' escapes package root via symlink", result: none }
+                }
+              },
+              err(e) => {
+                ret { ok: false, code: "MOD004", err: f"cannot resolve package path '{p}': {e.detail}", result: none }
+              }
+            }
+          }
+        }
+      }
+      if op == "exists_checked" {
+        let st = fs.stat(path: p) !? { exists: false, is_dir: false, size: 0 }
+        ret { ok: true, code: "", err: "", result: { exists: st.exists && !st.is_dir } }
+      }
+      match fs.read(path: p) {
+        ok(s) => { ret { ok: true, code: "", err: "", result: { src: s } } },
+        err(e) => { ret { ok: false, code: "MOD002", err: str(e.detail ?? "cannot read file"), result: none } }
+      }
+    }
+
+    if (op == "discover_manifest") || (op == "discover_for_file") {
+      let is_win: bool = payload.is_win ?? false
+      let mut start_dir = ""
+      let mut clean_file = ""
+      let mut entry_exists = true
+      if op == "discover_for_file" {
+        let fraw = str(payload.file)
+        let cwd_s = str(payload.cwd)
+        let st = fs.stat(path: fraw) !? { exists: false, is_dir: false, size: 0 }
+        entry_exists = st.exists && !st.is_dir
+        let abs_f = match dcli_realpath(fraw) {
+          ok(rp) => strip_win_verbatim_prefix(rp),
+          err(_) => resolve_path(cwd_s, fraw)
+        }
+        clean_file = abs_f
+        start_dir = if st.exists && st.is_dir { abs_f } else {
+          let pd = path.dir(abs_f)
+          if pd == "" { cwd_s } else { pd }
+        }
+      } else {
+        let sraw = str(payload.start_dir)
+        start_dir = match dcli_realpath(sraw) {
+          ok(rp) => strip_win_verbatim_prefix(rp),
+          err(_) => norm_path(sraw)
+        }
+      }
+
+      let mut cur = start_dir
+      let mut man_path: str? = none
+      let mut man_dir = start_dir
+      let mut hops = 0
+      while (cur != "") && (hops < 64) {
+        let cand = norm_path(path.join(base: cur, child: "dado.toml"))
+        let st = fs.stat(path: cand) !? { exists: false, is_dir: false, size: 0 }
+        if st.exists && !st.is_dir {
+          man_path = cand
+          man_dir = cur
+          break
+        }
+        let parent = path.dir(cur)
+        if (parent == "") || (parent == cur) { break }
+        cur = parent
+        hops = hops + 1
+      }
+
+      let mut manifest = default_manifest("", none)
+      if man_path != none {
+        let mp = str(man_path)
+        let raw_toml = match fs.read(path: mp) {
+          ok(s) => s,
+          err(e) => { ret { ok: false, code: "PRJ_ERR", err: f"cannot read '{mp}': {e.detail}", result: none } }
+        }
+        let pm = parse_manifest_toml(raw_toml, mp)
+        if !pm.ok {
+          ret { ok: false, code: "PRJ_ERR", err: pm.err, result: none }
+        }
+        manifest = pm.manifest
+      }
+
+      let mut pkg_roots: map<str, any> = {}
+      let mut canon_pkg_roots: map<str, str> = {}
+      for alias in keys(manifest.packages ?? {}) {
+        let pk = manifest.packages[alias]
+        let raw_root = resolve_path(man_dir, str(pk.path))
+        let canon = match dcli_realpath(raw_root) {
+          ok(rp) => strip_win_verbatim_prefix(rp),
+          err(e) => { ret { ok: false, code: "PRJ_ERR", err: f"package '@{alias}' root '{raw_root}' not found: {e.detail}", result: none } }
+        }
+        let st = fs.stat(path: canon) !? { exists: false, is_dir: false, size: 0 }
+        pkg_roots[alias] = { root: canon, is_file: st.exists && !st.is_dir, entry: pk.entry }
+        canon_pkg_roots[alias] = canon
+      }
+
+      ret {
+        ok: true, code: "", err: "",
+        result: {
+          manifest_path: man_path,
+          manifest_dir: man_dir,
+          manifest: manifest,
+          pkg_roots: pkg_roots,
+          canon_pkg_roots: canon_pkg_roots,
+          clean_file: clean_file,
+          entry_exists: entry_exists
+        }
+      }
+    }
+
+    if op == "prepare_add" {
+      let cwd_s = str(payload.cwd)
+      let target_raw = str(payload.target_raw)
+      let is_win: bool = payload.is_win ?? false
+      // Find existing dado.toml upwards or prepare new one in cwd
+      let mut cur = cwd_s
+      let mut man_path = norm_path(path.join(base: cwd_s, child: "dado.toml"))
+      let mut man_dir = cwd_s
+      let mut manifest = default_manifest(if path.name(cwd_s) == "" { "dado-app" } else { path.name(cwd_s) }, none)
+      let mut hops = 0
+      while (cur != "") && (hops < 64) {
+        let cand = norm_path(path.join(base: cur, child: "dado.toml"))
+        let st = fs.stat(path: cand) !? { exists: false, is_dir: false, size: 0 }
+        if st.exists && !st.is_dir {
+          let raw_t = match fs.read(path: cand) {
+            ok(s) => s,
+            err(e) => { ret { ok: false, code: "PRJ_ERR", err: str(e.detail ?? "read failed"), result: none } }
+          }
+          let pm = parse_manifest_toml(raw_t, cand)
+          if !pm.ok { ret { ok: false, code: "PRJ_ERR", err: pm.err, result: none } }
+          man_path = cand
+          man_dir = cur
+          manifest = pm.manifest
+          break
+        }
+        let parent = path.dir(cur)
+        if (parent == "") || (parent == cur) { break }
+        cur = parent
+        hops = hops + 1
+      }
+
+      let target_path = resolve_path(cwd_s, target_raw)
+      let tst = fs.stat(path: target_path) !? { exists: false, is_dir: false, size: 0 }
+      if !tst.exists {
+        ret { ok: false, code: "ADD_NOT_FOUND", err: f"target '{target_raw}' does not exist", result: none }
+      }
+      let canon_base = match dcli_realpath(man_dir) { ok(r) => strip_win_verbatim_prefix(r), err(_) => man_dir }
+      let canon_target = match dcli_realpath(target_path) { ok(r) => strip_win_verbatim_prefix(r), err(_) => target_path }
+      let stored_path = relative_or_normalized(canon_base, canon_target, target_path, is_win)
+      let mut has_dado = false
+      if tst.is_dir {
+        let found = fs.find(dir: target_path, glob: "*.dado") !? []
+        for fp in found {
+          let pd = norm_path(path.dir(str(fp)))
+          if path_cmp_key(pd, is_win) == path_cmp_key(target_path, is_win) {
+            has_dado = true
+            break
+          }
+        }
+      }
+      ret {
+        ok: true, code: "", err: "",
+        result: {
+          manifest_path: man_path,
+          manifest_dir: man_dir,
+          manifest: manifest,
+          target_path: target_path,
+          stored_path: stored_path,
+          is_file: !tst.is_dir,
+          is_dir: tst.is_dir,
+          has_dado: has_dado
+        }
+      }
+    }
+
+    if op == "collect_extern_inputs" {
+      let man_dir = str(payload.manifest_dir)
+      let manifest = payload.manifest
+      let loaded_files: list<str> = payload.loaded_files ?? []
+      let is_win: bool = payload.is_win ?? false
+      let target_mode = str(payload["target"] ?? "c")
+
+      let mut to_collect: list<any> = []
+      let ec = manifest["extern_cfg"]
+      if ec != none {
+        let has_c = (((ec.c_sources ?? []).len > 0) || ((ec.include_dirs ?? []).len > 0)) || ((ec.link_libs ?? []).len > 0)
+        let has_js = (ec["js_sources"] ?? []).len > 0
+        if (target_mode == "js" && has_js) || (target_mode != "js" && has_c) {
+          to_collect.push({ root: man_dir, cfg: ec })
+        }
+      }
+
+      // Also inspect loaded @pkg manifests for [extern]
+      let pkgs = manifest.packages ?? {}
+      if (keys(pkgs).len > 0) && (loaded_files.len > 0) {
+        let mut canon_loaded: list<str> = []
+        for lf in loaded_files {
+          let cl = match dcli_realpath(lf) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(lf) }
+          canon_loaded.push(cl)
+        }
+        for alias in keys(pkgs) |> sort_by(by: k => k) {
+          let pk = pkgs[alias]
+          let raw_r = resolve_path(man_dir, str(pk.path))
+          let cr = match dcli_realpath(raw_r) { ok(r) => strip_win_verbatim_prefix(r), err(_) => "" }
+          if cr == "" { continue }
+          let rst = fs.stat(path: cr) !? { exists: false, is_dir: false, size: 0 }
+          if !rst.is_dir { continue }
+          let mut used = false
+          for cl in canon_loaded {
+            if path_starts_with(cl, cr, is_win) {
+              used = true
+              break
+            }
+          }
+          if !used { continue }
+          let pman_p = norm_path(path.join(base: cr, child: "dado.toml"))
+          let pmst = fs.stat(path: pman_p) !? { exists: false, is_dir: false, size: 0 }
+          if !pmst.exists || pmst.is_dir { continue }
+          let raw_t = match fs.read(path: pman_p) {
+            ok(s) => s,
+            err(e) => { ret { ok: false, code: "BLD003", err: f"cannot read package '@{alias}' manifest '{pman_p}': {e.detail}", result: none } }
+          }
+          let pm = parse_manifest_toml(raw_t, pman_p)
+          if !pm.ok { ret { ok: false, code: "BLD003", err: pm.err, result: none } }
+          let pec = pm.manifest.extern_cfg
+          let has_c = (((pec.c_sources ?? []).len > 0) || ((pec.include_dirs ?? []).len > 0)) || ((pec.link_libs ?? []).len > 0)
+          let has_js = (pec["js_sources"] ?? []).len > 0
+          if (target_mode == "js" && has_js) || (target_mode != "js" && has_c) {
+            to_collect.push({ root: cr, cfg: pec })
+          }
+        }
+      }
+
+      if target_mode == "js" {
+        let mut out_js: list<any> = []
+        let mut seen_js: map<str, bool> = {}
+        for item in to_collect {
+          let canon_root = match dcli_realpath(str(item.root)) {
+            ok(r) => strip_win_verbatim_prefix(r),
+            err(e) => { ret { ok: false, code: "BLD003", err: f"cannot canonicalize [extern] manifest root '{item.root}': {e.detail}", result: none } }
+          }
+          for raw_js in item.cfg["js_sources"] ?? [] {
+            let rs = str(raw_js)
+            if has_bad_rel_components(rs) {
+              ret { ok: false, code: "BLD003", err: f"[extern] js_sources path '{rs}' must be relative and contained inside manifest root", result: none }
+            }
+            let joined = norm_path(path.join(base: canon_root, child: rs))
+            let js_abs = match dcli_realpath(joined) {
+              ok(r) => strip_win_verbatim_prefix(r),
+              err(e) => { ret { ok: false, code: "BLD003", err: f"[extern] js_sources path '{rs}' not found under '{canon_root}': {e.detail}", result: none } }
+            }
+            if !path_starts_with(js_abs, canon_root, is_win) {
+              ret { ok: false, code: "BLD003", err: f"[extern] js_sources path '{rs}' escapes manifest root '{canon_root}'", result: none }
+            }
+            let st = fs.stat(path: js_abs) !? { exists: false, is_dir: false, size: 0 }
+            if !st.exists || st.is_dir {
+              ret { ok: false, code: "BLD003", err: f"[extern] js_sources path '{rs}' is not a file", result: none }
+            }
+            if !(seen_js[js_abs] ?? false) {
+              seen_js[js_abs] = true
+              let js_src = match fs.read(path: js_abs) {
+                ok(s) => s,
+                err(e) => { ret { ok: false, code: "BLD003", err: f"cannot read [extern] js_sources file '{rs}': {e.detail}", result: none } }
+              }
+              out_js.push({ label: path.name(js_abs), path: js_abs, source: js_src })
+            }
+          }
+        }
+        ret { ok: true, code: "", err: "", result: { c_sources: [], include_dirs: [], link_libs: [], js_files: out_js } }
+      }
+
+      let mut out_srcs: list<str> = []
+      let mut seen_srcs: map<str, bool> = {}
+      let mut out_incs: list<str> = []
+      let mut seen_incs: map<str, bool> = {}
+      let mut out_libs: list<str> = []
+      let mut seen_libs: map<str, bool> = {}
+
+      for item in to_collect {
+        let canon_root = match dcli_realpath(str(item.root)) {
+          ok(r) => strip_win_verbatim_prefix(r),
+          err(e) => { ret { ok: false, code: "BLD003", err: f"cannot canonicalize [extern] manifest root '{item.root}': {e.detail}", result: none } }
+        }
+        for raw_src in item.cfg.c_sources ?? [] {
+          let rs = str(raw_src)
+          if has_bad_rel_components(rs) {
+            ret { ok: false, code: "BLD003", err: f"[extern] c_sources path '{rs}' must be relative and contained inside manifest root", result: none }
+          }
+          let joined = norm_path(path.join(base: canon_root, child: rs))
+          let cs = match dcli_realpath(joined) {
+            ok(r) => strip_win_verbatim_prefix(r),
+            err(e) => { ret { ok: false, code: "BLD003", err: f"[extern] c_sources path '{rs}' not found under '{canon_root}': {e.detail}", result: none } }
+          }
+          if !path_starts_with(cs, canon_root, is_win) {
+            ret { ok: false, code: "BLD003", err: f"[extern] c_sources path '{rs}' escapes manifest root '{canon_root}'", result: none }
+          }
+          let st = fs.stat(path: cs) !? { exists: false, is_dir: false, size: 0 }
+          if !st.exists || st.is_dir {
+            ret { ok: false, code: "BLD003", err: f"[extern] c_sources path '{rs}' is not a file", result: none }
+          }
+          if !(seen_srcs[cs] ?? false) {
+            seen_srcs[cs] = true
+            out_srcs.push(cs)
+          }
+        }
+        for raw_inc in item.cfg.include_dirs ?? [] {
+          let ri = str(raw_inc)
+          if has_bad_rel_components(ri) {
+            ret { ok: false, code: "BLD003", err: f"[extern] include_dirs path '{ri}' must be relative and contained inside manifest root", result: none }
+          }
+          let joined = norm_path(path.join(base: canon_root, child: ri))
+          let ci = match dcli_realpath(joined) {
+            ok(r) => strip_win_verbatim_prefix(r),
+            err(e) => { ret { ok: false, code: "BLD003", err: f"[extern] include_dirs path '{ri}' not found under '{canon_root}': {e.detail}", result: none } }
+          }
+          if !path_starts_with(ci, canon_root, is_win) {
+            ret { ok: false, code: "BLD003", err: f"[extern] include_dirs path '{ri}' escapes manifest root '{canon_root}'", result: none }
+          }
+          let st = fs.stat(path: ci) !? { exists: false, is_dir: false, size: 0 }
+          if !st.exists || !st.is_dir {
+            ret { ok: false, code: "BLD003", err: f"[extern] include_dirs path '{ri}' is not a directory", result: none }
+          }
+          if !(seen_incs[ci] ?? false) {
+            seen_incs[ci] = true
+            out_incs.push(ci)
+          }
+        }
+        for lib in item.cfg.link_libs ?? [] {
+          let ls = str(lib)
+          if !is_valid_link_lib(ls) {
+            ret { ok: false, code: "BLD003", err: f"invalid [extern] link_libs entry '{ls}': must be non-empty, not start with '-', and contain only [A-Za-z0-9_.-]", result: none }
+          }
+          if !(seen_libs[ls] ?? false) {
+            seen_libs[ls] = true
+            out_libs.push(ls)
+          }
+        }
+      }
+      ret { ok: true, code: "", err: "", result: { c_sources: out_srcs, include_dirs: out_incs, link_libs: out_libs } }
+    }
+
+    if op == "plan_fix" {
+      let modules = payload.modules ?? {}
+      let fmts = payload.formatted_modules ?? {}
+      let origs = payload.orig_sources ?? {}
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+      let is_win: bool = payload.is_win ?? false
+      let want_diff: bool = payload.want_diff ?? false
+      let mut fmt_norm: map<str, str> = {}
+      for fk in keys(fmts) {
+        fmt_norm[path_cmp_key(fk, is_win)] = str(fmts[fk])
+      }
+      let mut orig_norm: map<str, str> = {}
+      for ok_k in keys(origs) {
+        orig_norm[path_cmp_key(ok_k, is_win)] = str(origs[ok_k])
+      }
+      let mut changed_files: list<str> = []
+      let mut diffs: list<any> = []
+      for mk in keys(modules) |> sort_by(by: k => k) {
+        let canon_p = match dcli_realpath(mk) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(mk) }
+        let mut is_pkg = false
+        for alias in keys(c_roots) {
+          if path_starts_with(canon_p, c_roots[alias], is_win) {
+            is_pkg = true
+            break
+          }
+        }
+        if is_pkg { continue }
+        let src_opt = fmts[mk] ?? fmt_norm[path_cmp_key(mk, is_win)]
+        if src_opt == none {
+          ret { ok: false, code: "FIX_FMT", err: f"selfhost formatter did not emit source for '{mk}'", result: none }
+        }
+        let new_src = str(src_opt)
+        let old_src = str(origs[mk] ?? orig_norm[path_cmp_key(mk, is_win)] ?? "")
+        if old_src != new_src {
+          changed_files.push(mk)
+          if want_diff {
+            let dstr = compute_unified_diff(mk, old_src, new_src)
+            diffs.push({ file: mk, diff: dstr })
+          }
+        }
+      }
+      ret {
+        ok: true, code: "", err: "",
+        result: {
+          changed: changed_files.len > 0,
+          files: changed_files,
+          diffs: diffs
+        }
+      }
+    }
+
+    if op == "classify_pkg_files" {
+      let files: list<str> = payload.files ?? []
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+      let is_win: bool = payload.is_win ?? false
+      let mut pkg_files: map<str, bool> = {}
+      for f in files {
+        let canon_p = match dcli_realpath(f) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(f) }
+        let mut is_pkg = false
+        for alias in keys(c_roots) {
+          if path_starts_with(canon_p, c_roots[alias], is_win) {
+            is_pkg = true
+            break
+          }
+        }
+        if is_pkg { pkg_files[f] = true }
+      }
+      ret { ok: true, code: "", err: "", result: { pkg_files: pkg_files } }
+    }
+
+    if op == "prepare_move_target" {
+      let to_raw = str(payload.to_raw)
+      let cwd_s = str(payload.cwd)
+      let man_dir = str(payload.manifest_dir)
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+      let is_win: bool = payload.is_win ?? false
+      if txt.trim(to_raw) == "" {
+        ret { ok: false, code: "REF004", err: "missing --to <target_file> path", result: none }
+      }
+      let raw_target = resolve_path(cwd_s, to_raw)
+      let canon_root = match dcli_realpath(man_dir) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(man_dir) }
+      let mut canon_target = ""
+      match dcli_realpath(raw_target) {
+        ok(r) => { canon_target = strip_win_verbatim_prefix(r) },
+        err(_) => {
+          let mut cur = raw_target
+          let mut suffix_rev: list<str> = []
+          let mut hops = 0
+          let mut found_anc = ""
+          while (cur != "") && (hops < 64) {
+            let nm = path.name(cur)
+            let pd = path.dir(cur)
+            if nm != "" { suffix_rev.push(nm) }
+            if (pd == "") || (pd == cur) { break }
+            match dcli_realpath(pd) {
+              ok(rp) => {
+                found_anc = strip_win_verbatim_prefix(rp)
+                break
+              },
+              err(_) => {
+                cur = pd
+                hops = hops + 1
+              }
+            }
+          }
+          if found_anc != "" {
+            if !path_starts_with(found_anc, canon_root, is_win) {
+              ret { ok: false, code: "MOD004", err: f"move target '{to_raw}' escapes project boundary '{canon_root}'", result: none }
+            }
+            for alias in keys(c_roots) {
+              if path_starts_with(found_anc, c_roots[alias], is_win) {
+                ret { ok: false, code: "REF004", err: f"cannot move symbol into read-only @pkg root '@{alias}'", result: none }
+              }
+            }
+            let mut built = found_anc
+            let mut si = suffix_rev.len - 1
+            while si >= 0 {
+              built = path.join(base: built, child: suffix_rev[si])
+              si = si - 1
+            }
+            canon_target = norm_path(built)
+          } else {
+            ret { ok: false, code: "MOD004", err: f"cannot resolve ancestor directory for move target '{to_raw}'", result: none }
+          }
+        }
+      }
+      if !path_starts_with(canon_target, canon_root, is_win) {
+        ret { ok: false, code: "MOD004", err: f"move target '{to_raw}' escapes project boundary '{canon_root}'", result: none }
+      }
+      for alias in keys(c_roots) {
+        if path_starts_with(canon_target, c_roots[alias], is_win) {
+          ret { ok: false, code: "REF004", err: f"cannot move symbol into read-only @pkg root '@{alias}'", result: none }
+        }
+      }
+      let t_pdir = path.dir(canon_target)
+      if t_pdir != "" {
+        match dcli_realpath(t_pdir) {
+          ok(rp) => {
+            let cp = strip_win_verbatim_prefix(rp)
+            if !path_starts_with(cp, canon_root, is_win) {
+              ret { ok: false, code: "MOD004", err: f"move target parent '{t_pdir}' escapes project boundary '{canon_root}'", result: none }
+            }
+            for alias in keys(c_roots) {
+              if path_starts_with(cp, c_roots[alias], is_win) {
+                ret { ok: false, code: "REF004", err: f"cannot move symbol into read-only @pkg root '@{alias}'", result: none }
+              }
+            }
+          },
+          err(_) => {}
+        }
+      }
+      let st = fs.stat(path: canon_target) !? { exists: false, is_dir: false, size: 0 }
+      if st.exists && st.is_dir {
+        ret { ok: false, code: "REF004", err: f"move target '{to_raw}' is a directory", result: none }
+      }
+      let mut src = ""
+      if st.exists {
+        match fs.read(path: canon_target) {
+          ok(s) => { src = s },
+          err(e) => { ret { ok: false, code: "REF004", err: f"cannot read move target '{canon_target}': {e.detail}", result: none } }
+        }
+      }
+      ret { ok: true, code: "", err: "", result: { target_path: canon_target, exists: st.exists, src: src } }
+    }
+
+    if op == "discover_test_files" {
+      let path_arg = str(payload.path_arg)
+      let cwd_s = str(payload.cwd)
+      let target = resolve_path(cwd_s, path_arg)
+      let st = fs.stat(path: target) !? { exists: false, is_dir: false, size: 0 }
+      if !st.exists {
+        ret { ok: false, code: "TEST_IO", err: f"path '{path_arg}' does not exist", result: none }
+      }
+      if !st.is_dir {
+        ret { ok: true, code: "", err: "", result: { is_dir: false, files: [norm_path(target)] } }
+      }
+      let found = match fs.find(dir: target, glob: "*.dado", exclude_dirs: ["target", ".git", "node_modules"]) {
+        ok(xs) => xs,
+        err(e) => { ret { ok: false, code: "TEST_IO", err: f"failed to scan '{path_arg}': {e.detail}", result: none } }
+      }
+      let mut out_files: list<str> = []
+      for fp in found {
+        let p = norm_path(str(fp))
+        let nm = path.name(p)
+        let is_test_name = txt.ends_with(text: nm, suffix: "_test.dado") || (txt.starts_with(text: nm, prefix: "test_") && txt.ends_with(text: nm, suffix: ".dado"))
+        if is_test_name {
+          out_files.push(p)
+        }
+      }
+      let sorted_files = out_files |> sort_by(by: p => p)
+      ret { ok: true, code: "", err: "", result: { is_dir: true, files: sorted_files } }
+    }
+
+    { ok: false, code: "CLI_INTERNAL", err: f"unknown readonly op '{op}'", result: none }
+  }
+}
+
+cell cell_probe_sidecars {
+  cap fs.read, env.read, exec, cli.host
+  in  { op: str, payload: any }
+  out { ok: bool, err: str, result: any }
+  run {
+    if op == "probe_one" {
+      let bin = str(payload.bin)
+      let base_args: list<str> = payload.args ?? []
+      let mut full_args: list<str> = []
+      for a in base_args { full_args.push(a) }
+      full_args.push("--dado-manifest")
+      let cwd_p: path? = if payload["cwd"] != none { str(payload.cwd) } else { none }
+      let er = exec.run(bin: bin, args: full_args, cwd: cwd_p, timeout_ms: 5000)
+      let out = match er {
+        ok(v) => v,
+        err(e) => { ret { ok: false, err: f"failed to spawn sidecar '{bin}': {e.detail}", result: none } }
+      }
+      if out.code != 0 {
+        ret { ok: false, err: f"sidecar '{bin}' --dado-manifest exited with {out.code}: {txt.trim(out.stderr)}", result: none }
+      }
+      let exp: str? = if payload["expected_pack"] != none { str(payload.expected_pack) } else { none }
+      let vr = validate_sidecar_manifest_json(out.stdout, exp)
+      if !vr.ok { ret { ok: false, err: vr.err, result: none } }
+      ret { ok: true, err: "", result: { pack: vr.manifest.pack, ops: vr.ops, bin: bin, args: base_args, cwd: payload["cwd"] } }
+    }
+
+    if op == "probe_all" {
+      let man_dir = str(payload.manifest_dir)
+      let caps = payload.capabilities ?? {}
+      let mut loaded: list<any> = []
+      for alias in keys(caps) |> sort_by(by: k => k) {
+        let cfg = caps[alias]
+        let bin = resolve_path(man_dir, str(cfg.sidecar))
+        let base_args: list<str> = cfg.args ?? []
+        let mut full_args: list<str> = []
+        for a in base_args { full_args.push(a) }
+        full_args.push("--dado-manifest")
+        let er = exec.run(bin: bin, args: full_args, cwd: man_dir, timeout_ms: 5000)
+        let out = match er {
+          ok(v) => v,
+          err(e) => { ret { ok: false, err: f"failed to spawn sidecar '{bin}': {e.detail}", result: none } }
+        }
+        if out.code != 0 {
+          ret { ok: false, err: f"sidecar '{bin}' --dado-manifest exited with {out.code}: {txt.trim(out.stderr)}", result: none }
+        }
+        let vr = validate_sidecar_manifest_json(out.stdout, alias)
+        if !vr.ok { ret { ok: false, err: vr.err, result: none } }
+        loaded.push({
+          alias: alias,
+          pack: vr.manifest.pack,
+          bin: bin,
+          args: base_args,
+          cwd: man_dir,
+          timeout_ms: cfg["timeout_ms"],
+          ops: vr.ops
+        })
+      }
+      ret { ok: true, err: "", result: loaded }
+    }
+
+    { ok: false, err: f"unknown sidecar probe op '{op}'", result: none }
+  }
+}
+
+cell cell_edit_cmd {
+  cap fs.read, fs.write, env.read, cli.host
+  in  { op: str, payload: any }
+  out { ok: bool, code: str, err: str, result: any }
+  run {
+    if op == "write_text" {
+      let p = str(payload.path)
+      let text = str(payload.text)
+      match fs.write(path: p, text: text) {
+        ok(_) => { ret { ok: true, code: "", err: "", result: {} } },
+        err(e) => { ret { ok: false, code: "PRJ_IO", err: str(e.detail ?? "write failed"), result: none } }
+      }
+    }
+
+    if op == "init" {
+      let cwd_s = str(payload.cwd)
+      let man_p = norm_path(path.join(base: cwd_s, child: "dado.toml"))
+      if fs.exists(path: man_p) {
+        ret { ok: false, code: "PRJ_EXISTS", err: "dado.toml already exists in current directory", result: none }
+      }
+      match fs.write(path: man_p, text: str(payload.manifest_toml)) {
+        ok(_) => {},
+        err(e) => { ret { ok: false, code: "PRJ_IO", err: str(e.detail ?? "write failed"), result: none } }
+      }
+      let main_p = norm_path(path.join(base: cwd_s, child: "main.dado"))
+      let mut created_main = false
+      if !fs.exists(path: main_p) {
+        match fs.write(path: main_p, text: str(payload.starter_src)) {
+          ok(_) => { created_main = true },
+          err(_) => {}
+        }
+      }
+      ret {
+        ok: true, code: "", err: "",
+        result: {
+          ok: true,
+          op: "init",
+          name: payload.name,
+          manifest: man_p,
+          created_main: created_main
+        }
+      }
+    }
+
+    if op == "apply_fix" {
+      let modules = payload.modules ?? {}
+      let fmts = payload.formatted_modules ?? {}
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+      let is_win: bool = payload.is_win ?? false
+      let mut fmt_norm: map<str, str> = {}
+      for fk in keys(fmts) {
+        fmt_norm[path_cmp_key(fk, is_win)] = str(fmts[fk])
+      }
+      let mut written: list<str> = []
+      let mut skipped: list<str> = []
+      for mk in keys(modules) |> sort_by(by: k => k) {
+        let canon_p = match dcli_realpath(mk) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(mk) }
+        let mut is_pkg = false
+        for alias in keys(c_roots) {
+          if path_starts_with(canon_p, c_roots[alias], is_win) {
+            is_pkg = true
+            break
+          }
+        }
+        if is_pkg {
+          skipped.push(mk)
+          continue
+        }
+        let src_opt = fmts[mk] ?? fmt_norm[path_cmp_key(mk, is_win)]
+        if src_opt == none {
+          ret { ok: false, code: "FIX_FMT", err: f"selfhost formatter did not emit source for '{mk}'", result: none }
+        }
+        match fs.write(path: mk, text: str(src_opt)) {
+          ok(_) => { written.push(mk) },
+          err(e) => { ret { ok: false, code: "FIX_IO", err: str(e.detail ?? "write failed"), result: none } }
+        }
+      }
+      ret { ok: true, code: "", err: "", result: { fixed_files: written, skipped_package_files: skipped } }
+    }
+
+    if op == "apply_refactor" {
+      let upd = payload.updated_files
+      if upd == none { ret { ok: true, code: "", err: "", result: {} } }
+      let loaded_files: list<str> = payload.loaded_files ?? []
+      let c_roots: map<str, str> = payload.canon_pkg_roots ?? {}
+      let pfx = str(payload.code_prefix ?? "REF")
+      let is_win: bool = payload.is_win ?? false
+      let mut loaded_set: map<str, bool> = {}
+      for lf in loaded_files { loaded_set[path_cmp_key(lf, is_win)] = true }
+      let mut writes: list<any> = []
+      for raw_p in keys(upd) {
+        let canon_p = match dcli_realpath(raw_p) { ok(r) => strip_win_verbatim_prefix(r), err(_) => norm_path(raw_p) }
+        for alias in keys(c_roots) {
+          if path_starts_with(canon_p, c_roots[alias], is_win) {
+            ret { ok: false, code: f"{pfx}_PKG", err: f"refusing to modify read-only @pkg module '{raw_p}'", result: none }
+          }
+        }
+        if !(loaded_set[path_cmp_key(raw_p, is_win)] ?? false) {
+          ret { ok: false, code: f"{pfx}_IO", err: f"refusing to write path '{raw_p}' outside loaded program", result: none }
+        }
+        writes.push({ path: raw_p, src: str(upd[raw_p]) })
+      }
+      for w in writes {
+        let wp = str(w.path)
+        let pdir = path.dir(wp)
+        if (pdir != "") && !fs.exists(path: pdir) {
+          let _ = fs.mkdir(path: pdir)
+        }
+        if pdir != "" {
+          match dcli_realpath(pdir) {
+            ok(rp) => {
+              let cp = strip_win_verbatim_prefix(rp)
+              for alias in keys(c_roots) {
+                if path_starts_with(cp, c_roots[alias], is_win) {
+                  ret { ok: false, code: f"{pfx}_PKG", err: f"refusing to write into read-only @pkg root '@{alias}'", result: none }
+                }
+              }
+            },
+            err(_) => {}
+          }
+        }
+        match dcli_atomic_write(wp, bytes.from_str(str(w.src)), false) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: f"{pfx}_IO", err: f"failed to write {wp}: {e.detail}", result: none } }
+        }
+      }
+      ret { ok: true, code: "", err: "", result: {} }
+    }
+
+    { ok: false, code: "CLI_INTERNAL", err: f"unknown edit op '{op}'", result: none }
+  }
+}

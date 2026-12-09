@@ -1,5 +1,6 @@
 use "./codegen_types.dado" { Diag, c_safe, c_str_lit, expr_tag, stmt_tag, ty_tag, make_tparam_set, build_program_index, resolve_type_info, q_type_to_desc, type_to_desc, type_to_json_schema, prim_ty_of, analyze_unboxed_fns, emit_unboxed_gen_spec, emit_unboxed_fn_pair }
 use "./codegen_expr.dado" { mk_fn_state, intern_str, free_tmp, alloc_loc, alloc_lbl, emit_slot_decls, emit_slot_releases, emit_expr, emit_block }
+use "./desugar.dado" { desugar_program }
 
 fn expr_inline_cost(e: any) -> int {
   if e == none {
@@ -605,8 +606,9 @@ cell emit_c_program {
   in  { entry: str, modules: any, module_deps: any, extra_packs: any? }
   out { ok: bool, c_source: str, diags: list<Diag> }
   run {
-    let idx = build_program_index(entry, modules, module_deps)
-    let u_an = analyze_unboxed_fns(modules, idx)
+    let dmods = desugar_program(modules)
+    let idx = build_program_index(entry, dmods, module_deps)
+    let u_an = analyze_unboxed_fns(dmods, idx)
     let ufns: map<str, any> = u_an.ufns
     let gen_specs: map<str, any> = u_an.gen_specs
     let mut ext_fwds: list<str> = []
@@ -627,7 +629,7 @@ cell emit_c_program {
       fn_defs.push(gr.def)
     }
     for mk in idx.mod_keys {
-      let m = modules[mk]
+      let m = dmods[mk]
       let sc = idx.scopes[mk]
       for f in m.fns {
         let finfo = sc.fns[str(f.name)]
@@ -718,7 +720,7 @@ cell emit_c_program {
     if bld_diags.len > 0 {
       ret { ok: false, c_source: "", diags: bld_diags }
     }
-    let ent = emit_entry_main(entry, modules, idx, pool_list.len)
+    let ent = emit_entry_main(entry, dmods, idx, pool_list.len)
     if !ent.ok {
       ret { ok: false, c_source: "", diags: [{ code: "BLD002", file: entry, msg: ent.msg }] }
     }

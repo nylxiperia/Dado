@@ -1,4 +1,4 @@
-use "./checker_types.dado" { Span, Diag, RepairReceipt, CheckSummary, CheckOut, is_reserved_field, cap_satisfies, get_span, mk_span_diag, canon_sym_key, short_sym_name, make_tparam_set, qualify_ast_ty, ast_to_ty_in_scope, ty_tag, ty_display, ty_contains_handle, ty_contains_cont, check_assignable, check_ast_type_known, type_has_cycle }
+use "./checker_types.dado" { Span, Diag, RepairReceipt, CheckSummary, CheckOut, is_reserved_field, cap_satisfies, get_span, mk_span_diag, mk_span_diag_hint, canon_sym_key, short_sym_name, make_tparam_set, qualify_ast_ty, ast_to_ty_in_scope, ty_tag, ty_display, ty_contains_handle, ty_contains_cont, check_assignable, check_ast_type_known, type_has_cycle }
 use "./checker_expr.dado" { check_block, check_expr, rewrite_module_std_ops }
 
 fn wire_has_cycle(wname: str, graph: any, visiting0: any) -> bool {
@@ -20,7 +20,7 @@ fn scope_has_callable(sc: any, name: str) -> bool {
   ((sc.fns[name] != none) || (sc.cells[name] != none)) || (sc.wires[name] != none)
 }
 
-fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_repairs: bool) -> CheckOut {
+fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_repairs: bool, fix_mode: bool) -> CheckOut {
   let mod_keys = keys(modules)
   let mut mod_scopes = {}
   let mut raw_type_map = {}
@@ -268,13 +268,13 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
   let mut ext_sym_arity: map<str, int> = {}
   let mut wire_edges = []
   let mut wire_graph = {}
-  let mut rw_by_file: map<str, map<str, str>> = {}
+  let mut rw_by_file: map<str, map<str, any>> = {}
   for mk in mod_keys {
     let m = modules[mk]
     let file = m.file
     let sc = mod_scopes[mk]
-    let base_env = { type_map: type_map, type_params_map: type_params_map, bound_tparams: {}, effect_map: effect_map, allowed_effects: {}, fn_has_effects: false, in_handle_depth: 0, fn_map: fn_map, cell_map: cell_map, wire_map: wire_map, mod_scope: sc, extra_packs: extra_packs, allow_repairs: allow_repairs, file: file, scope: "fn", expected_ret: none, lambda_floor: 0, in_lambda: false }
-    let mut file_rw: map<str, str> = {}
+    let base_env = { type_map: type_map, type_params_map: type_params_map, bound_tparams: {}, effect_map: effect_map, allowed_effects: {}, fn_has_effects: false, in_handle_depth: 0, fn_map: fn_map, cell_map: cell_map, wire_map: wire_map, mod_scope: sc, extra_packs: extra_packs, allow_repairs: allow_repairs, fix_mode: fix_mode, file: file, scope: "fn", expected_ret: none, lambda_floor: 0, mut_autofix_floor: 0, in_lambda: false }
+    let mut file_rw: map<str, any> = {}
     for t in m.types {
       let tsp = get_span(t)
       let tkey = canon_sym_key(mk, t.name)
@@ -469,7 +469,7 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
         all_caps[req] = true
         let sat = decl_caps |> any(dc => cap_satisfies(dc, req))
         if !sat {
-          diags.push(mk_span_diag("CAP001", file, csp, f"cell '{c.name}' uses '{req}' without declaring 'cap {req}'"))
+          diags.push(mk_span_diag_hint("CAP001", file, csp, f"cell '{c.name}' uses '{req}' without declaring 'cap {req}'", f"add 'cap {req}' to cell '{c.name}'"))
         }
       }
     }
@@ -599,20 +599,20 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
 }
 
 cell check_module {
-  in  { module_ast: any, extra_packs: any?, allow_repairs: bool = true }
+  in  { module_ast: any, extra_packs: any?, allow_repairs: bool = true, fix_mode: bool = false }
   out { ok: bool, diags: list<Diag>, repairs: list<RepairReceipt>, module_ast: any, summary: CheckSummary }
   run {
     let mut mods = {}
     mods[module_ast.file] = module_ast
-    let res = check_modules_map(mods, none, extra_packs, allow_repairs)
+    let res = check_modules_map(mods, none, extra_packs, allow_repairs, fix_mode)
     { ok: res.ok, diags: res.diags, repairs: res.repairs, module_ast: res.modules[module_ast.file], summary: res.summary }
   }
 }
 
 cell check_program {
-  in  { modules: any, module_deps: any?, extra_packs: any?, allow_repairs: bool = true }
+  in  { modules: any, module_deps: any?, extra_packs: any?, allow_repairs: bool = true, fix_mode: bool = false }
   out { ok: bool, diags: list<Diag>, repairs: list<RepairReceipt>, modules: any, summary: CheckSummary }
   run {
-    check_modules_map(modules, module_deps, extra_packs, allow_repairs)
+    check_modules_map(modules, module_deps, extra_packs, allow_repairs, fix_mode)
   }
 }
