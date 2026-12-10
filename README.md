@@ -98,22 +98,22 @@ powershell -ExecutionPolicy Bypass -File scripts/dev-rebuild.ps1
 
 ```bash
 # Typecheck, preview comment-preserving autofix diffs, explain architecture, & run via the pure-Dado CEK reference interpreter
-./target/dado check examples/digest/main.dado
-./target/dado fix examples/digest/main.dado --diff
-./target/dado explain examples/digest/main.dado --format compact
-./target/dado run examples/digest/main.dado --schema
+./target/dado check examples/web_app/main.dado
+./target/dado fix examples/web_app/main.dado --diff
+./target/dado explain examples/web_app/main.dado --format compact
+./target/dado run examples/web_app/main.dado --schema
 ./target/dado test tests/
 
 # Build & expose any Dado cell/wire over MCP stdio JSON-RPC 2.0 (@mcp)
 ./target/dado build packages/mcp/mod.dado --native -o target/mcp
-./target/mcp --file examples/digest/main.dado --expose entry
+./target/mcp --file examples/web_app/main.dado --expose entry
 
 # Standalone V2 AST-bundled executable
-./target/dado build examples/digest/main.dado -o digest
+./target/dado build examples/web_app/main.dado -o web_app
 
 # Native C99 AOT compilation (requires clang / gcc / cc)
-./target/dado build examples/digest/main.dado --native -o digest_native
-./target/dado build examples/digest/main.dado --emit-c digest.c
+./target/dado build examples/web_app/main.dado --native -o web_app_native
+./target/dado build examples/web_app/main.dado --emit-c web_app.c
 
 # Zero-dependency JavaScript / ES Module compilation (runs in browsers, Bun, Node, Deno)
 ./target/dado build examples/web_app/main.dado --target js -o examples/web_app/app.mjs

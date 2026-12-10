@@ -483,11 +483,21 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
       i = i + 1
       off = off + 1
       col = col + 1
+      let mut parts: list<str> = []
+      let mut seg_start = i
       let mut s = ""
       let mut closed = false
       while i < n {
         let ch = cs[i]
         if ch == quote {
+          if parts.len == 0 {
+            s = txt.slice(text: src, start: seg_start, end: i)
+          } else {
+            if i > seg_start {
+              parts.push(txt.slice(text: src, start: seg_start, end: i))
+            }
+            s = txt.join(items: parts, sep: "")
+          }
           i = i + 1
           off = off + 1
           col = col + 1
@@ -495,13 +505,17 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
           break
         }
         if ch == "\\" && i + 1 < n {
+          if i > seg_start {
+            parts.push(txt.slice(text: src, start: seg_start, end: i))
+          }
           let nxt = cs[i + 1]
           let simple = decode_simple_esc(nxt)
           if simple != none {
-            s = s + (simple ?? "")
+            parts.push(simple ?? "")
             i = i + 2
             off = off + 2
             col = col + 2
+            seg_start = i
             continue
           }
           if nxt == "u" && i + 5 < n {
@@ -513,10 +527,11 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
               let cp = ((h0 * 16 + h1) * 16 + h2) * 16 + h3
               let uc = txt.from_char_code(code: cp) !? ""
               if uc != "" {
-                s = s + uc
+                parts.push(uc)
                 i = i + 6
                 off = off + 6
                 col = col + 6
+                seg_start = i
                 continue
               }
             }
@@ -528,8 +543,9 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
             col = col + 2
           }
           off = off + 1 + utf8_len(nxt)
-          s = s + "\\" + nxt
+          parts.push("\\" + nxt)
           i = i + 2
+          seg_start = i
           continue
         }
         if ch == "\n" {
@@ -539,7 +555,6 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
           col = col + 1
         }
         off = off + utf8_len(ch)
-        s = s + ch
         i = i + 1
       }
       if closed {

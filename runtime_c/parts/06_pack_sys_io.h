@@ -951,6 +951,16 @@ static int64_t dado_unix_ms_raw(void) {
 #endif
 }
 
+#ifndef _WIN32
+static int64_t dado_monotonic_ms_raw(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+    }
+    return dado_unix_ms_raw();
+}
+#endif
+
 static DadoVal dado_time_unix_ms(void) {
     return dado_int(dado_unix_ms_raw());
 }
@@ -1160,6 +1170,66 @@ static wchar_t* dado_win_build_env_block(const DadoRec* env_rec) {
     dado_release(merged);
     return block;
 }
+#else
+extern char** environ;
+
+static char** dado_posix_build_envp(const DadoRec* env_rec, char*** out_owned, size_t* out_owned_len) {
+    *out_owned = NULL;
+    *out_owned_len = 0u;
+    if (!env_rec || env_rec->len == 0u) return NULL;
+    size_t base_n = 0u;
+    if (environ) {
+        while (environ[base_n] != NULL) base_n++;
+    }
+    size_t add_n = (size_t)env_rec->len;
+    char** envp = (char**)dado_malloc(dado_checked_mul_sz(base_n + add_n + 1u, sizeof(char*)));
+    char** owned = (char**)dado_malloc(dado_checked_mul_sz(add_n, sizeof(char*)));
+    size_t out_n = 0u;
+    if (environ) {
+        for (size_t i = 0u; i < base_n; i++) {
+            char* e = environ[i];
+            const char* eq = strchr(e, '=');
+            size_t klen = eq ? (size_t)(eq - e) : strlen(e);
+            bool overridden = false;
+            for (uint32_t j = 0u; j < env_rec->len; j++) {
+                const DadoStr* ek = env_rec->entries[j].key;
+                if (ek->len == klen && memcmp(ek->data, e, klen) == 0) {
+                    overridden = true;
+                    break;
+                }
+            }
+            if (!overridden) {
+                envp[out_n++] = e;
+            }
+        }
+    }
+    for (uint32_t j = 0u; j < env_rec->len; j++) {
+        const DadoStr* ek = env_rec->entries[j].key;
+        const DadoStr* ev = dado_as_str(env_rec->entries[j].val);
+        size_t total = dado_checked_add_sz(dado_checked_add_sz((size_t)ek->len, (size_t)ev->len), 2u);
+        char* kv = (char*)dado_malloc(total);
+        if (ek->len > 0u) memcpy(kv, ek->data, ek->len);
+        kv[ek->len] = '=';
+        if (ev->len > 0u) memcpy(kv + ek->len + 1u, ev->data, ev->len);
+        kv[ek->len + 1u + ev->len] = '\0';
+        owned[j] = kv;
+        envp[out_n++] = kv;
+    }
+    envp[out_n] = NULL;
+    *out_owned = owned;
+    *out_owned_len = add_n;
+    return envp;
+}
+
+static void dado_posix_free_envp(char** envp, char** owned, size_t owned_len) {
+    if (owned) {
+        for (size_t i = 0u; i < owned_len; i++) {
+            dado_free(owned[i]);
+        }
+        dado_free(owned);
+    }
+    if (envp) dado_free(envp);
+}
 #endif
 
 static DadoVal dado_exec_run(DadoVal bin, DadoVal args, DadoVal cwd, DadoVal timeout_ms_v, DadoVal env_v) {
@@ -1346,8 +1416,13 @@ static DadoVal dado_exec_run(DadoVal bin, DadoVal args, DadoVal cwd, DadoVal tim
     }
     argv_c[nargs + 1] = NULL;
 
+    char** owned_env_strs = NULL;
+    size_t owned_env_len = 0u;
+    char** child_envp = dado_posix_build_envp(env_rec, &owned_env_strs, &owned_env_len);
+
     pid_t pid = fork();
     if (pid < 0) {
+        dado_posix_free_envp(child_envp, owned_env_strs, owned_env_len);
         close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
         for (uint32_t i = 0; i < nargs; i++) dado_buf_free(&arg_bufs[i]);
         dado_free(arg_bufs); dado_free(argv_c);
@@ -1362,23 +1437,22 @@ static DadoVal dado_exec_run(DadoVal bin, DadoVal args, DadoVal cwd, DadoVal tim
         if (dado_is_strlike_v(cwd)) {
             if (chdir(dado_as_str(cwd)->data) != 0) _exit(127);
         }
-        if (env_rec) {
-            for (uint32_t i = 0; i < env_rec->len; i++) {
-                setenv(env_rec->entries[i].key->data, dado_as_str(env_rec->entries[i].val)->data, 1);
-            }
+        if (child_envp != NULL) {
+            environ = child_envp;
         }
         execvp(argv_c[0], argv_c);
         _exit(127);
     }
+    dado_posix_free_envp(child_envp, owned_env_strs, owned_env_len);
     close(out_p[1]); close(err_p[1]);
     fcntl(out_p[0], F_SETFL, O_NONBLOCK);
     fcntl(err_p[0], F_SETFL, O_NONBLOCK);
     DadoBuf b_out, b_err;
     dado_buf_init(&b_out); dado_buf_init(&b_err);
-    int64_t deadline = has_timeout ? dado_unix_ms_raw() + (int64_t)timeout_ms : 0;
+    int64_t deadline = has_timeout ? dado_monotonic_ms_raw() + (int64_t)timeout_ms : 0;
     bool open_out = true, open_err = true, timed_out = false;
     while (open_out || open_err) {
-        if (has_timeout && dado_unix_ms_raw() >= deadline) {
+        if (has_timeout && dado_monotonic_ms_raw() >= deadline) {
             timed_out = true;
             kill(pid, SIGKILL);
             break;

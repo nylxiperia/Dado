@@ -10,12 +10,12 @@ fn mcp_json_kind(v: any) -> str {
   if v == none {
     ret "null"
   }
+  if (v == true) || (v == false) {
+    ret "bool"
+  }
   let j = data.to_json(value: v, pretty: false) !? ""
   if j == "" {
     ret "null"
-  }
-  if (j == "true") || (j == "false") {
-    ret "bool"
   }
   if txt.starts_with(text: j, prefix: "\"") {
     ret "string"
@@ -29,16 +29,20 @@ fn mcp_json_kind(v: any) -> str {
   "number"
 }
 
-fn mcp_has_key(obj: any, key: str) -> bool {
-  if mcp_json_kind(obj) != "object" {
-    ret false
-  }
+fn mcp_obj_has_key(obj: any, key: str) -> bool {
   for k in keys(obj) {
     if k == key {
       ret true
     }
   }
   false
+}
+
+fn mcp_has_key(obj: any, key: str) -> bool {
+  if mcp_json_kind(obj) != "object" {
+    ret false
+  }
+  mcp_obj_has_key(obj, key)
 }
 
 fn mcp_ty_tag(t: any) -> str {
@@ -62,7 +66,7 @@ fn mcp_unwrap_type_entry(entry: any) -> any {
   if entry == none {
     ret none
   }
-  if (mcp_json_kind(entry) == "object") && mcp_has_key(entry, "ty") {
+  if (mcp_json_kind(entry) == "object") && mcp_obj_has_key(entry, "ty") {
     ret { ty: entry["ty"], type_params: entry["type_params"] ?? [] }
   }
   { ty: entry, type_params: [] }
@@ -185,19 +189,15 @@ fn mcp_extract_default_lit(expr: any) -> any {
   if mcp_json_kind(k) != "object" {
     ret { has: false, val: none }
   }
-  if mcp_has_key(k, "Int") {
-    ret { has: true, val: k["Int"] }
+  let ks = keys(k)
+  if ks.len == 0 {
+    ret { has: false, val: none }
   }
-  if mcp_has_key(k, "Float") {
-    ret { has: true, val: k["Float"] }
+  let tag = ks[0]
+  if (tag == "Int") || (tag == "Float") || (tag == "Bool") || (tag == "Str") {
+    ret { has: true, val: k[tag] }
   }
-  if mcp_has_key(k, "Bool") {
-    ret { has: true, val: k["Bool"] }
-  }
-  if mcp_has_key(k, "Str") {
-    ret { has: true, val: k["Str"] }
-  }
-  if mcp_has_key(k, "Unary") {
+  if tag == "Unary" {
     let u = k["Unary"]
     if (u["op"] == "Neg") && (u["expr"] != none) {
       let inner = mcp_extract_default_lit(u["expr"])
@@ -206,13 +206,13 @@ fn mcp_extract_default_lit(expr: any) -> any {
       }
     }
   }
-  if mcp_has_key(k, "List") {
+  if tag == "List" {
     let xs: list<any> = k["List"] ?? []
     if xs.len == 0 {
       ret { has: true, val: [] }
     }
   }
-  if mcp_has_key(k, "Record") {
+  if tag == "Record" {
     let fs: list<any> = k["Record"] ?? []
     if fs.len == 0 {
       ret { has: true, val: {} }
@@ -974,7 +974,7 @@ fn mcp_route_jsonrpc(line: str, server_name: str, tools: list<any>) -> any {
     }
   }
 
-  let has_id = mcp_has_key(req, "id")
+  let has_id = mcp_obj_has_key(req, "id")
   let id = req["id"]
   if has_id {
     let id_kind = mcp_json_kind(id)

@@ -214,6 +214,9 @@ static DadoVal dado_txt_trim(DadoVal text) {
             z = prev;
         }
     }
+    if (a == 0u && z == s->len && dado_is_str(text)) {
+        return text;
+    }
     DadoVal out = dado_val_str_len(s->data + a, z - a);
     dado_release(text);
     return out;
@@ -226,14 +229,26 @@ static DadoVal dado_txt_lower(DadoVal text) {
         return dado_hard_err("ARG_ERR", "txt.lower expects text: str");
     }
     const DadoStr* s = dado_as_str(text);
+    uint32_t first_upper = s->len;
+    for (uint32_t i = 0; i < s->len; i++) {
+        unsigned char c = (unsigned char)s->data[i];
+        if (c >= 'A' && c <= 'Z') { first_upper = i; break; }
+    }
+    if (first_upper == s->len && dado_is_str(text)) {
+        return text;
+    }
     DadoBuf b;
     dado_buf_init(&b);
     dado_buf_reserve(&b, s->len);
-    for (uint32_t i = 0; i < s->len; i++) {
-        unsigned char c = (unsigned char)s->data[i];
-        if (c >= 'A' && c <= 'Z') dado_buf_push_char(&b, (char)(c + 32));
-        else dado_buf_push_char(&b, (char)c);
+    if (first_upper > 0u) {
+        memcpy(b.data, s->data, first_upper);
     }
+    for (uint32_t i = first_upper; i < s->len; i++) {
+        unsigned char c = (unsigned char)s->data[i];
+        b.data[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+    }
+    b.len = s->len;
+    b.data[s->len] = '\0';
     dado_release(text);
     return dado_val_from_str(dado_str_from_buf(&b));
 }
@@ -245,14 +260,26 @@ static DadoVal dado_txt_upper(DadoVal text) {
         return dado_hard_err("ARG_ERR", "txt.upper expects text: str");
     }
     const DadoStr* s = dado_as_str(text);
+    uint32_t first_lower = s->len;
+    for (uint32_t i = 0; i < s->len; i++) {
+        unsigned char c = (unsigned char)s->data[i];
+        if (c >= 'a' && c <= 'z') { first_lower = i; break; }
+    }
+    if (first_lower == s->len && dado_is_str(text)) {
+        return text;
+    }
     DadoBuf b;
     dado_buf_init(&b);
     dado_buf_reserve(&b, s->len);
-    for (uint32_t i = 0; i < s->len; i++) {
-        unsigned char c = (unsigned char)s->data[i];
-        if (c >= 'a' && c <= 'z') dado_buf_push_char(&b, (char)(c - 32));
-        else dado_buf_push_char(&b, (char)c);
+    if (first_lower > 0u) {
+        memcpy(b.data, s->data, first_lower);
     }
+    for (uint32_t i = first_lower; i < s->len; i++) {
+        unsigned char c = (unsigned char)s->data[i];
+        b.data[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : (char)c;
+    }
+    b.len = s->len;
+    b.data[s->len] = '\0';
     dado_release(text);
     return dado_val_from_str(dado_str_from_buf(&b));
 }

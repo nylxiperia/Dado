@@ -10,7 +10,7 @@ const dadoDom = (() => {
     "script", "iframe", "object", "embed", "applet", "style", "base"
   ]);
   const URL_ATTRS = new Set([
-    "href", "src", "action", "formaction", "xlink:href", "poster"
+    "href", "src", "srcset", "action", "formaction", "xlink:href", "poster"
   ]);
   const ALLOWED_EVENTS = new Set(["click", "input", "submit"]);
 
@@ -217,6 +217,12 @@ const dadoDom = (() => {
       } else if (BOOL_PROPS.has(k) && k in el) {
         const b = v !== "false";
         if (el[k] !== b) el[k] = b;
+        if (b) {
+          if (el.getAttribute(k) !== "") el.setAttribute(k, "");
+        } else {
+          el.removeAttribute(k);
+        }
+        continue;
       }
       if (el.getAttribute(k) !== v) el.setAttribute(k, v);
     }

@@ -155,42 +155,34 @@ static inline void dado_bytes_buf_mark_shared_ptr(DadoBytesBuf* b, DadoMarkLog* 
     (void)dado_rc_try_mark_shared(&b->rc, log);
 }
 
-/* Marks `root` and every reachable heap object as cross-thread shared.
+/* Monotonic flag indicating whether any closure has ever been marked shared via
+ * allow_pure_closure=true (used to avoid redundant pre-scans on fresh graphs). */
+static uint32_t dado_rt_shared_closures_seen = 0u;
+
+/* Marks `root` and every reachable heap object as cross-thread shared in a single pass.
  * Atomic transactional semantics: if any forbidden node is found, ALL shared
  * bits set during this call are rolled back before returning the hard fault,
  * preserving the invariant that SHARED_BIT implies a completely valid subgraph.
- * Returns DADO_VAL_NONE on success, or a hard fault DadoErr:
- *   - ISO005 if any opaque handle<Tag> is reachable
- *   - EFF003 if any one-shot effect continuation is reachable
- *   - ISO004 if any closure is reachable when !allow_pure_closure */
+ * Enforces deterministic fault priority (ISO005 > EFF003 > ISO004) without a
+ * redundant second graph traversal. */
 static DadoVal dado_mark_shared(DadoVal root, bool allow_pure_closure) {
     dado_str_ensure_ascii_table();
     if (root < DADO_RC_MIN) return DADO_VAL_NONE;
 
-    /* Enforce deterministic fault priority (ISO005 -> EFF003 -> ISO004) matching
-     * the interpreter, and prevent O(1) SHARED_BIT pruning from bypassing ISO004
-     * on containers previously marked shared with allow_pure_closure=true.
-     * Hot path with no live handles/conts/closures: 3 relaxed atomic loads. */
-    if (dado_atomic_load_u32_relaxed(&dado_rt_live_handles) > 0u &&
-        dado_contains_handle_iter(root)) {
-        return dado_hard_err("ISO005", "opaque handle cannot cross thread boundary");
-    }
-    if (dado_atomic_load_u32_relaxed(&dado_rt_live_conts) > 0u &&
-        dado_contains_cont_iter(root)) {
-        return dado_hard_err("EFF003", "effect continuation cannot cross thread boundary");
-    }
-    if (!allow_pure_closure &&
+    const bool has_live_handles = dado_atomic_load_u32_relaxed(&dado_rt_live_handles) > 0u;
+    const bool has_live_conts = dado_atomic_load_u32_relaxed(&dado_rt_live_conts) > 0u;
+    const bool check_shared_closures =
+        !allow_pure_closure &&
         dado_atomic_load_u32_relaxed(&dado_rt_live_closures) > 0u &&
-        dado_contains_closure_iter(root)) {
-        return dado_hard_err("ISO004", "closure cannot cross isolation or thread boundary");
-    }
+        dado_atomic_load_u32_relaxed(&dado_rt_shared_closures_seen) > 0u;
 
     DadoValWorkstack ws;
     DadoMarkLog log;
     dado_ws_init(&ws);
     dado_mark_log_init(&log);
     dado_ws_push(&ws, root);
-    DadoVal fault = DADO_VAL_NONE;
+    int fault_prio = 0; /* 3 = ISO005, 2 = EFF003, 1 = ISO004 */
+    bool marked_any_closure = false;
 
     while (ws.len > 0u) {
         DadoVal v = ws.data[--ws.len];
@@ -203,7 +195,12 @@ static DadoVal dado_mark_shared(DadoVal root, bool allow_pure_closure) {
             }
             case 0xFFFCu: { /* DadoList */
                 DadoList* l = dado_as_list(v);
-                if (!dado_rc_try_mark_shared(&l->rc, &log)) break; /* O(1) prune */
+                if (!dado_rc_try_mark_shared(&l->rc, &log)) {
+                    if (check_shared_closures && fault_prio < 1 && dado_contains_closure_iter(v)) {
+                        fault_prio = 1;
+                    }
+                    break;
+                }
                 for (uint32_t i = 0u; i < l->len; i++) {
                     dado_ws_push(&ws, l->items[i]);
                 }
@@ -211,7 +208,12 @@ static DadoVal dado_mark_shared(DadoVal root, bool allow_pure_closure) {
             }
             case 0xFFFDu: { /* DadoRec */
                 DadoRec* r = dado_as_rec(v);
-                if (!dado_rc_try_mark_shared(&r->rc, &log)) break; /* O(1) prune */
+                if (!dado_rc_try_mark_shared(&r->rc, &log)) {
+                    if (check_shared_closures && fault_prio < 1 && dado_contains_closure_iter(v)) {
+                        fault_prio = 1;
+                    }
+                    break;
+                }
                 for (uint32_t i = 0u; i < r->len; i++) {
                     dado_str_mark_shared_ptr(r->entries[i].key, &log);
                     dado_ws_push(&ws, r->entries[i].val);
@@ -220,7 +222,12 @@ static DadoVal dado_mark_shared(DadoVal root, bool allow_pure_closure) {
             }
             case 0xFFFEu: { /* DadoErr */
                 DadoErr* e = dado_as_err(v);
-                if (!dado_rc_try_mark_shared(&e->rc, &log)) break;
+                if (!dado_rc_try_mark_shared(&e->rc, &log)) {
+                    if (check_shared_closures && fault_prio < 1 && dado_contains_closure_iter(v)) {
+                        fault_prio = 1;
+                    }
+                    break;
+                }
                 dado_str_mark_shared_ptr(e->code, &log);
                 dado_str_mark_shared_ptr(e->msg, &log);
                 dado_ws_push(&ws, e->detail);
@@ -239,14 +246,24 @@ static DadoVal dado_mark_shared(DadoVal root, bool allow_pure_closure) {
                     }
                     case DADO_SUB_VARIANT: {
                         DadoVar* vd = dado_as_var(v);
-                        if (!dado_rc_try_mark_shared(&vd->rc, &log)) break;
+                        if (!dado_rc_try_mark_shared(&vd->rc, &log)) {
+                            if (check_shared_closures && fault_prio < 1 && dado_contains_closure_iter(v)) {
+                                fault_prio = 1;
+                            }
+                            break;
+                        }
                         dado_str_mark_shared_ptr(vd->tag, &log);
                         if (vd->has_payload != 0u) dado_ws_push(&ws, vd->payload);
                         break;
                     }
                     case DADO_SUB_OK: {
                         DadoBox* b = dado_as_ok(v);
-                        if (!dado_rc_try_mark_shared(&b->rc, &log)) break;
+                        if (!dado_rc_try_mark_shared(&b->rc, &log)) {
+                            if (check_shared_closures && fault_prio < 1 && dado_contains_closure_iter(v)) {
+                                fault_prio = 1;
+                            }
+                            break;
+                        }
                         dado_ws_push(&ws, b->val);
                         break;
                     }
@@ -258,11 +275,12 @@ static DadoVal dado_mark_shared(DadoVal root, bool allow_pure_closure) {
                     case DADO_SUB_CLOSURE: {
                         /* Always enforce ISO004 even if closure was previously marked shared */
                         if (!allow_pure_closure) {
-                            fault = dado_hard_err("ISO004", "closure cannot cross isolation or thread boundary");
+                            if (fault_prio < 1) fault_prio = 1;
                             break;
                         }
                         DadoClosure* cl = dado_as_closure(v);
                         if (!dado_rc_try_mark_shared(&cl->rc, &log)) break;
+                        marked_any_closure = true;
                         if (cl->env) {
                             for (uint32_t i = 0u; i < cl->env_len; i++) {
                                 dado_ws_push(&ws, cl->env[i]);
@@ -271,10 +289,10 @@ static DadoVal dado_mark_shared(DadoVal root, bool allow_pure_closure) {
                         break;
                     }
                     case DADO_SUB_HANDLE:
-                        fault = dado_hard_err("ISO005", "opaque handle cannot cross thread boundary");
+                        fault_prio = 3;
                         break;
                     case DADO_SUB_CONT:
-                        fault = dado_hard_err("EFF003", "effect continuation cannot cross thread boundary");
+                        if (fault_prio < 2) fault_prio = 2;
                         break;
                     default:
                         break;
@@ -282,11 +300,23 @@ static DadoVal dado_mark_shared(DadoVal root, bool allow_pure_closure) {
                 break;
             }
         }
-        if (!dado_is_none(fault)) break;
+        if (fault_prio == 3) break;
+        if (fault_prio == 2 && !has_live_handles) break;
+        if (fault_prio == 1 && !has_live_handles && !has_live_conts) break;
     }
 
-    if (!dado_is_none(fault)) {
+    DadoVal fault = DADO_VAL_NONE;
+    if (fault_prio > 0) {
         dado_mark_log_rollback(&log);
+        if (fault_prio == 3) {
+            fault = dado_hard_err("ISO005", "opaque handle cannot cross thread boundary");
+        } else if (fault_prio == 2) {
+            fault = dado_hard_err("EFF003", "effect continuation cannot cross thread boundary");
+        } else {
+            fault = dado_hard_err("ISO004", "closure cannot cross isolation or thread boundary");
+        }
+    } else if (marked_any_closure) {
+        dado_atomic_store_u32(&dado_rt_shared_closures_seen, 1u);
     }
     dado_mark_log_free(&log);
     dado_ws_free(&ws);
@@ -365,19 +395,28 @@ static int dado_par_detect_cores(void) {
 #endif
 }
 
+static uint32_t dado_par_cached_threads = 0u;
+
 static int dado_par_effective_threads(void) {
+    uint32_t cached = dado_atomic_load_u32_relaxed(&dado_par_cached_threads);
+    if (DADO_LIKELY(cached != 0u)) return (int)cached;
+    int res = 0;
     const char* env = getenv("DADO_THREADS");
     if (env && env[0]) {
         char* endp = NULL;
         long v = strtol(env, &endp, 10);
         if (endp && *endp == '\0' && v >= 1L) {
             if (v > (long)DADO_PAR_HARD_MAX_THREADS) v = (long)DADO_PAR_HARD_MAX_THREADS;
-            return (int)v;
+            res = (int)v;
         }
     }
-    int cores = dado_par_detect_cores();
-    if (cores > DADO_PAR_DEFAULT_MAX_THREADS) cores = DADO_PAR_DEFAULT_MAX_THREADS;
-    return cores > 0 ? cores : 1;
+    if (res <= 0) {
+        int cores = dado_par_detect_cores();
+        if (cores > DADO_PAR_DEFAULT_MAX_THREADS) cores = DADO_PAR_DEFAULT_MAX_THREADS;
+        res = cores > 0 ? cores : 1;
+    }
+    dado_atomic_store_u32(&dado_par_cached_threads, (uint32_t)res);
+    return res;
 }
 
 static void dado_par_worker_loop(void) {

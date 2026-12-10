@@ -436,21 +436,41 @@ static void* dado_pool_refill(int cls) {
     size_t total = sizeof(DadoPoolSlab) + count * sz;
     DadoPoolSlab* slab = (DadoPoolSlab*)malloc(total);
     if (!slab) dado_oom_abort();
-    dado_mutex_lock(&dado_pool_slab_lock);
-    slab->next = dado_pool_slabs;
-    dado_pool_slabs = slab;
-    dado_mutex_unlock(&dado_pool_slab_lock);
     char* base = (char*)(slab + 1);
     dado_check_ptr(base);
     dado_check_ptr(base + (count - 1u) * sz);
-    DadoPoolNode* head = dado_pool_heads[cls];
-    for (size_t i = count - 1u; i >= 1u; i--) {
+    /* Keep at most DADO_POOL_BATCH_NODES in TLS to avoid immediate flush churn on 32B/64B/128B slabs */
+    size_t tls_limit = (count - 1u) < (size_t)DADO_POOL_BATCH_NODES
+        ? (count - 1u)
+        : (size_t)DADO_POOL_BATCH_NODES;
+    DadoPoolNode* tls_head = dado_pool_heads[cls];
+    for (size_t i = tls_limit; i >= 1u; i--) {
         DadoPoolNode* node = (DadoPoolNode*)(base + i * sz);
-        node->next = head;
-        head = node;
+        node->next = tls_head;
+        tls_head = node;
     }
-    dado_pool_heads[cls] = head;
-    dado_pool_counts[cls] += (count - 1u);
+    dado_pool_heads[cls] = tls_head;
+    dado_pool_counts[cls] += tls_limit;
+    DadoPoolNode* central_head = NULL;
+    DadoPoolNode* central_tail = NULL;
+    if (count - 1u > tls_limit) {
+        central_tail = (DadoPoolNode*)(base + (count - 1u) * sz);
+        central_head = central_tail;
+        central_tail->next = NULL;
+        for (size_t i = count - 2u; i > tls_limit; i--) {
+            DadoPoolNode* node = (DadoPoolNode*)(base + i * sz);
+            node->next = central_head;
+            central_head = node;
+        }
+    }
+    dado_mutex_lock(&dado_pool_slab_lock);
+    slab->next = dado_pool_slabs;
+    dado_pool_slabs = slab;
+    if (central_head != NULL) {
+        central_tail->next = dado_pool_central_heads[cls];
+        dado_pool_central_heads[cls] = central_head;
+    }
+    dado_mutex_unlock(&dado_pool_slab_lock);
 #ifdef DADO_RT_DEBUG_ALLOC
     (void)dado_atomic_fetch_add_sz(&dado_debug_live_allocs, 1u);
 #endif
