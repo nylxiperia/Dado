@@ -40,7 +40,14 @@ const dadoDom = (() => {
     if (k.startsWith("on") || k === "srcdoc") return false;
     if (URL_ATTRS.has(k)) {
       const norm = String(rawVal == null ? "" : rawVal).replace(/[\u0000-\u0020]+/g, "").toLowerCase();
-      if (norm.startsWith("javascript:") || norm.startsWith("vbscript:") || norm.startsWith("data:text/html")) {
+      if (
+        norm.startsWith("javascript:") ||
+        norm.startsWith("vbscript:") ||
+        norm.startsWith("data:text/html") ||
+        norm.startsWith("data:text/javascript") ||
+        norm.startsWith("data:image/svg+xml") ||
+        norm.startsWith("data:application/xhtml+xml")
+      ) {
         return false;
       }
     }
@@ -193,17 +200,23 @@ const dadoDom = (() => {
     }
   }
 
+  const BOOL_PROPS = new Set(["checked", "disabled", "selected"]);
+
   function applyDomAttrs(el, oldAttrs, newAttrs) {
     const nextMap = new Map(newAttrs);
     for (const [k] of oldAttrs) {
       if (!nextMap.has(k)) {
         el.removeAttribute(k);
         if (k === "value" && "value" in el) el.value = "";
+        else if (BOOL_PROPS.has(k) && k in el) el[k] = false;
       }
     }
     for (const [k, v] of newAttrs) {
       if (k === "value" && "value" in el) {
         if (el.value !== v) el.value = v;
+      } else if (BOOL_PROPS.has(k) && k in el) {
+        const b = v !== "false";
+        if (el[k] !== b) el[k] = b;
       }
       if (el.getAttribute(k) !== v) el.setAttribute(k, v);
     }

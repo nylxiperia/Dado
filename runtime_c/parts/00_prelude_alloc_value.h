@@ -127,6 +127,7 @@
 #endif
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/select.h>
@@ -398,11 +399,15 @@ typedef struct DadoPoolSlab {
 
 enum {
     DADO_POOL_CLASSES = 5,
-    DADO_POOL_SLAB_BYTES = 65536
+    DADO_POOL_SLAB_BYTES = 65536,
+    DADO_POOL_TLS_MAX_NODES = 512,
+    DADO_POOL_BATCH_NODES = 256
 };
 
 static const size_t dado_pool_class_sizes[DADO_POOL_CLASSES] = { 32u, 64u, 128u, 160u, 256u };
 static DADO_TLS DadoPoolNode* dado_pool_heads[DADO_POOL_CLASSES] = { NULL, NULL, NULL, NULL, NULL };
+static DADO_TLS size_t dado_pool_counts[DADO_POOL_CLASSES] = { 0u, 0u, 0u, 0u, 0u };
+static DadoPoolNode* dado_pool_central_heads[DADO_POOL_CLASSES] = { NULL, NULL, NULL, NULL, NULL };
 static DadoPoolSlab* dado_pool_slabs = NULL;
 static DadoMutex dado_pool_slab_lock = DADO_MUTEX_INIT;
 
@@ -445,24 +450,71 @@ static void* dado_pool_refill(int cls) {
         head = node;
     }
     dado_pool_heads[cls] = head;
+    dado_pool_counts[cls] += (count - 1u);
 #ifdef DADO_RT_DEBUG_ALLOC
     (void)dado_atomic_fetch_add_sz(&dado_debug_live_allocs, 1u);
 #endif
     return (void*)base;
 }
 
+static DADO_COLD void dado_pool_flush_central(int cls) {
+    DadoPoolNode* head = dado_pool_heads[cls];
+    if (!head) return;
+    DadoPoolNode* tail = head;
+    size_t moved = 1u;
+    while (moved < (size_t)DADO_POOL_BATCH_NODES && tail->next != NULL) {
+        tail = tail->next;
+        moved++;
+    }
+    dado_pool_heads[cls] = tail->next;
+    dado_pool_counts[cls] = (dado_pool_counts[cls] >= moved) ? (dado_pool_counts[cls] - moved) : 0u;
+    dado_mutex_lock(&dado_pool_slab_lock);
+    tail->next = dado_pool_central_heads[cls];
+    dado_pool_central_heads[cls] = head;
+    dado_mutex_unlock(&dado_pool_slab_lock);
+}
+
+static DADO_COLD void* dado_pool_alloc_slow(int cls) {
+    DadoPoolNode* batch_head = NULL;
+    size_t batch_count = 0u;
+    dado_mutex_lock(&dado_pool_slab_lock);
+    DadoPoolNode* c = dado_pool_central_heads[cls];
+    if (c != NULL) {
+        batch_head = c;
+        DadoPoolNode* tail = c;
+        batch_count = 1u;
+        while (batch_count < (size_t)DADO_POOL_BATCH_NODES && tail->next != NULL) {
+            tail = tail->next;
+            batch_count++;
+        }
+        dado_pool_central_heads[cls] = tail->next;
+        tail->next = NULL;
+    }
+    dado_mutex_unlock(&dado_pool_slab_lock);
+    if (batch_head != NULL) {
+        dado_pool_heads[cls] = batch_head->next;
+        dado_pool_counts[cls] = batch_count - 1u;
+#ifdef DADO_RT_DEBUG_ALLOC
+        (void)dado_atomic_fetch_add_sz(&dado_debug_live_allocs, 1u);
+#endif
+        return (void*)batch_head;
+    }
+    return dado_pool_refill(cls);
+}
+
 static inline void* dado_pool_alloc(size_t n) {
     int cls = dado_pool_class_of(n);
     if (cls >= 0) {
         DadoPoolNode* head = dado_pool_heads[cls];
-        if (head) {
+        if (DADO_LIKELY(head != NULL)) {
             dado_pool_heads[cls] = head->next;
+            if (dado_pool_counts[cls] > 0u) dado_pool_counts[cls]--;
 #ifdef DADO_RT_DEBUG_ALLOC
             (void)dado_atomic_fetch_add_sz(&dado_debug_live_allocs, 1u);
 #endif
             return (void*)head;
         }
-        return dado_pool_refill(cls);
+        return dado_pool_alloc_slow(cls);
     }
     return dado_malloc(n);
 }
@@ -474,6 +526,10 @@ static inline void dado_pool_free(void* p, size_t n) {
         DadoPoolNode* node = (DadoPoolNode*)p;
         node->next = dado_pool_heads[cls];
         dado_pool_heads[cls] = node;
+        dado_pool_counts[cls]++;
+        if (DADO_UNLIKELY(dado_pool_counts[cls] >= (size_t)DADO_POOL_TLS_MAX_NODES)) {
+            dado_pool_flush_central(cls);
+        }
 #ifdef DADO_RT_DEBUG_ALLOC
         size_t prev = dado_atomic_fetch_sub_sz(&dado_debug_live_allocs, 1u);
         if (prev == 0u) {
@@ -530,6 +586,9 @@ static void dado_rt_shutdown_pools(void) {
     dado_mutex_lock(&dado_pool_slab_lock);
     DadoPoolSlab* slab = dado_pool_slabs;
     dado_pool_slabs = NULL;
+    for (int cls = 0; cls < DADO_POOL_CLASSES; cls++) {
+        dado_pool_central_heads[cls] = NULL;
+    }
     dado_mutex_unlock(&dado_pool_slab_lock);
     while (slab) {
         DadoPoolSlab* next = slab->next;
@@ -538,6 +597,7 @@ static void dado_rt_shutdown_pools(void) {
     }
     for (int cls = 0; cls < DADO_POOL_CLASSES; cls++) {
         dado_pool_heads[cls] = NULL;
+        dado_pool_counts[cls] = 0u;
     }
 }
 

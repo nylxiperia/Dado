@@ -150,6 +150,9 @@ fn is_safe_attr(k: str, v: str) -> bool {
     if txt.starts_with(text: norm, prefix: "javascript:") { ret false }
     if txt.starts_with(text: norm, prefix: "vbscript:") { ret false }
     if txt.starts_with(text: norm, prefix: "data:text/html") { ret false }
+    if txt.starts_with(text: norm, prefix: "data:text/javascript") { ret false }
+    if txt.starts_with(text: norm, prefix: "data:image/svg+xml") { ret false }
+    if txt.starts_with(text: norm, prefix: "data:application/xhtml+xml") { ret false }
   }
   true
 }

@@ -973,10 +973,10 @@ static DadoVal dado_time_now(void) {
     uint64_t d = doy - (153 * mp + 2) / 5 + 1;
     uint64_t m = mp < 10 ? mp + 3 : mp - 9;
     int64_t year = y + (m <= 2 ? 1 : 0);
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%04lld-%02u-%02uT%02lld:%02lld:%02lldZ",
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%04lld-%02u-%02uT%02u:%02u:%02uZ",
              (long long)year, (unsigned)m, (unsigned)d,
-             (long long)hour, (long long)min, (long long)sec);
+             (unsigned)hour, (unsigned)min, (unsigned)sec);
     return dado_val_str(buf);
 }
 
@@ -1383,21 +1383,32 @@ static DadoVal dado_exec_run(DadoVal bin, DadoVal args, DadoVal cwd, DadoVal tim
             kill(pid, SIGKILL);
             break;
         }
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        int maxfd = -1;
-        if (open_out) { FD_SET(out_p[0], &rfds); if (out_p[0] > maxfd) maxfd = out_p[0]; }
-        if (open_err) { FD_SET(err_p[0], &rfds); if (err_p[0] > maxfd) maxfd = err_p[0]; }
-        struct timeval tv = {0, 20000};
-        int ready = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        int out_idx = -1, err_idx = -1;
+        if (open_out) {
+            out_idx = (int)nfds;
+            pfds[nfds].fd = out_p[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (open_err) {
+            err_idx = (int)nfds;
+            pfds[nfds].fd = err_p[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        int ready = poll(pfds, nfds, 20);
         if (ready > 0) {
             char tmp[4096];
-            if (open_out && FD_ISSET(out_p[0], &rfds)) {
+            if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
                 ssize_t n = read(out_p[0], tmp, sizeof(tmp));
                 if (n > 0) dado_buf_push_mem(&b_out, tmp, (size_t)n);
                 else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) open_out = false;
             }
-            if (open_err && FD_ISSET(err_p[0], &rfds)) {
+            if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
                 ssize_t n = read(err_p[0], tmp, sizeof(tmp));
                 if (n > 0) dado_buf_push_mem(&b_err, tmp, (size_t)n);
                 else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) open_err = false;
@@ -1406,7 +1417,9 @@ static DadoVal dado_exec_run(DadoVal bin, DadoVal args, DadoVal cwd, DadoVal tim
     }
     close(out_p[0]); close(err_p[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        /* retry waitpid on signal interruption */
+    }
     for (uint32_t i = 0; i < nargs; i++) dado_buf_free(&arg_bufs[i]);
     dado_free(arg_bufs); dado_free(argv_c);
     if (timed_out) {

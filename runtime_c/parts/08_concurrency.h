@@ -62,9 +62,19 @@ static void dado_rt_thread_cleanup(void) {
     dado_rt_depth = 0u;
     dado_prop_err_active = false;
     dado_hof_depth = 0u;
-    /* Slabs live in global dado_pool_slabs and are freed by main after join */
+    /* Return worker TLS freelists to central cache; slabs are freed by main after join */
     for (int cls = 0; cls < DADO_POOL_CLASSES; cls++) {
-        dado_pool_heads[cls] = NULL;
+        DadoPoolNode* head = dado_pool_heads[cls];
+        if (head != NULL) {
+            DadoPoolNode* tail = head;
+            while (tail->next != NULL) tail = tail->next;
+            dado_mutex_lock(&dado_pool_slab_lock);
+            tail->next = dado_pool_central_heads[cls];
+            dado_pool_central_heads[cls] = head;
+            dado_mutex_unlock(&dado_pool_slab_lock);
+            dado_pool_heads[cls] = NULL;
+        }
+        dado_pool_counts[cls] = 0u;
     }
 }
 

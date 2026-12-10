@@ -608,6 +608,9 @@ DadoVal dcli_atomic_write(DadoVal path, DadoVal data, DadoVal executable) {
     if (write_ok && exec_flag) {
         if (fchmod(fd, 0755) != 0) write_ok = false;
     }
+    if (write_ok && fsync(fd) != 0) {
+        write_ok = false;
+    }
     if (close(fd) != 0) write_ok = false;
     if (!write_ok) {
         int e = errno;
@@ -781,9 +784,11 @@ static void dcli_sidecar_dtor(void* ptr) {
     free(st);
 }
 
+#define DCLI_SIDECAR_MAX_BUF_BYTES ((size_t)(16u * 1024u * 1024u))
+
 static bool dcli_sidecar_append_rbuf(DcliSidecarProc* st, const char* data, size_t n) {
     if (n == 0u) return true;
-    if (n > SIZE_MAX - st->rlen) return false;
+    if (n > DCLI_SIDECAR_MAX_BUF_BYTES || st->rlen > DCLI_SIDECAR_MAX_BUF_BYTES - n) return false;
     size_t need = st->rlen + n;
     if (need > st->rcap) {
         size_t ncap = st->rcap ? st->rcap : 4096u;
@@ -1549,7 +1554,7 @@ static bool dcli_inflate_stream(
             uint16_t blen = (uint16_t)((uint16_t)br->src[br->pos] | ((uint16_t)br->src[br->pos + 1u] << 8));
             uint16_t nlen = (uint16_t)((uint16_t)br->src[br->pos + 2u] | ((uint16_t)br->src[br->pos + 3u] << 8));
             br->pos += 4u;
-            if ((uint16_t)(blen ^ 0xFFFFu) != nlen) {
+            if (((uint32_t)blen ^ (uint32_t)nlen) != 0xFFFFu) {
                 *err_code = "GZIP_CORRUPT";
                 *err_msg = "stored block length complement mismatch";
                 return false;
