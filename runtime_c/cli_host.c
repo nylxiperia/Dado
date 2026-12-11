@@ -50,6 +50,7 @@
 #else
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -85,6 +86,7 @@ DadoVal dcli_sidecar_rpc(DadoVal h, DadoVal req_line, DadoVal timeout_ms);
 DadoVal dcli_sidecar_close(DadoVal h);
 DadoVal dcli_gzip_compress(DadoVal data);
 DadoVal dcli_gzip_decompress(DadoVal data, DadoVal max_bytes);
+DadoVal dcli_exec_batch(DadoVal jobs, DadoVal max_parallel);
 
 /* ============================================================================
  * Internal Utilities (UTF-16 Win32 helpers, dynamic byte buffer, mkdir -p)
@@ -2095,4 +2097,547 @@ DadoVal dcli_gzip_compress(DadoVal data) {
     DadoVal res = dado_ext_bytes(out.data, out.len);
     dcli_buf_free(&out);
     return dado_ext_ok(res);
+}
+
+/* ============================================================================
+ * 7. Parallel Process Batch Runner (`dcli_exec_batch`)
+ * ============================================================================ */
+
+#define DCLI_BATCH_MAX_CAPTURE ((size_t)(16u * 1024u * 1024u))
+
+typedef struct DcliBatchJob {
+#ifdef _WIN32
+    wchar_t* wcmd;
+    wchar_t* wcwd;
+#else
+    char** argv;
+    size_t argc;
+    char* cwd;
+#endif
+    int exit_code;
+    DcliBuf out_buf;
+    DcliBuf err_buf;
+} DcliBatchJob;
+
+static void dcli_batch_buf_append_capped(DcliBuf* b, const uint8_t* data, size_t n) {
+    if (n == 0u || b->len >= DCLI_BATCH_MAX_CAPTURE) return;
+    size_t avail = DCLI_BATCH_MAX_CAPTURE - b->len;
+    size_t take = n < avail ? n : avail;
+    (void)dcli_buf_push_bytes(b, data, take);
+}
+
+static void dcli_batch_free_jobs(DcliBatchJob* jobs, size_t count) {
+    if (!jobs) return;
+    for (size_t i = 0u; i < count; i++) {
+#ifdef _WIN32
+        free(jobs[i].wcmd);
+        free(jobs[i].wcwd);
+#else
+        if (jobs[i].argv) {
+            for (size_t a = 0u; a < jobs[i].argc; a++) {
+                free(jobs[i].argv[a]);
+            }
+            free(jobs[i].argv);
+        }
+        free(jobs[i].cwd);
+#endif
+        dcli_buf_free(&jobs[i].out_buf);
+        dcli_buf_free(&jobs[i].err_buf);
+    }
+    free(jobs);
+}
+
+#ifdef _WIN32
+typedef struct DcliWinPipeDrain {
+    HANDLE h_pipe;
+    DcliBuf* buf;
+} DcliWinPipeDrain;
+
+static void dcli_win_drain_pipe_sync(HANDLE h_pipe, DcliBuf* buf) {
+    uint8_t chunk[8192];
+    for (;;) {
+        DWORD got = 0u;
+        BOOL ok = ReadFile(h_pipe, chunk, (DWORD)sizeof(chunk), &got, NULL);
+        if (!ok || got == 0u) break;
+        dcli_batch_buf_append_capped(buf, chunk, (size_t)got);
+    }
+}
+
+static DWORD WINAPI dcli_win_drain_pipe_thread(LPVOID raw_arg) {
+    DcliWinPipeDrain* arg = (DcliWinPipeDrain*)raw_arg;
+    dcli_win_drain_pipe_sync(arg->h_pipe, arg->buf);
+    return 0u;
+}
+
+typedef struct DcliWinBatchCtx {
+    DcliBatchJob* jobs;
+    size_t njobs;
+    volatile LONG next_idx;
+    CRITICAL_SECTION spawn_lock;
+} DcliWinBatchCtx;
+
+static DWORD WINAPI dcli_win_batch_worker(LPVOID raw_ctx) {
+    DcliWinBatchCtx* ctx = (DcliWinBatchCtx*)raw_ctx;
+    for (;;) {
+        LONG raw_i = InterlockedIncrement(&ctx->next_idx) - 1;
+        if (raw_i < 0 || (size_t)raw_i >= ctx->njobs) break;
+        DcliBatchJob* job = &ctx->jobs[(size_t)raw_i];
+
+        HANDLE out_r = NULL, out_w = NULL;
+        HANDLE err_r = NULL, err_w = NULL;
+        HANDLE in_nul = INVALID_HANDLE_VALUE;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&pi, sizeof(pi));
+        BOOL spawned = FALSE;
+        DWORD spawn_err = 0u;
+
+        /* Serialize pipe creation + CreateProcessW + child-end close so concurrent
+         * workers never leak inheritable write-end handles into sibling processes. */
+        EnterCriticalSection(&ctx->spawn_lock);
+        SECURITY_ATTRIBUTES sa_inh;
+        sa_inh.nLength = sizeof(sa_inh);
+        sa_inh.lpSecurityDescriptor = NULL;
+        sa_inh.bInheritHandle = TRUE;
+
+        bool pipes_ok = CreatePipe(&out_r, &out_w, &sa_inh, 0u) &&
+                        CreatePipe(&err_r, &err_w, &sa_inh, 0u);
+        if (pipes_ok) {
+            SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0u);
+            SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0u);
+            in_nul = CreateFileW(
+                L"NUL",
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa_inh,
+                OPEN_EXISTING,
+                0u,
+                NULL
+            );
+            STARTUPINFOW si;
+            ZeroMemory(&si, sizeof(si));
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = (in_nul != INVALID_HANDLE_VALUE) ? in_nul : GetStdHandle(STD_INPUT_HANDLE);
+            si.hStdOutput = out_w;
+            si.hStdError = err_w;
+
+            spawned = CreateProcessW(
+                NULL,
+                job->wcmd,
+                NULL,
+                NULL,
+                TRUE,
+                0u,
+                NULL,
+                job->wcwd,
+                &si,
+                &pi
+            );
+            if (!spawned) spawn_err = GetLastError();
+        } else {
+            spawn_err = GetLastError();
+        }
+        if (out_w) CloseHandle(out_w);
+        if (err_w) CloseHandle(err_w);
+        if (in_nul != INVALID_HANDLE_VALUE) CloseHandle(in_nul);
+        LeaveCriticalSection(&ctx->spawn_lock);
+
+        if (!pipes_ok || !spawned) {
+            if (out_r) CloseHandle(out_r);
+            if (err_r) CloseHandle(err_r);
+            job->exit_code = -1;
+            char ebuf[160];
+            int n = snprintf(ebuf, sizeof(ebuf), "dcli_exec_batch: spawn failed (win32 err %lu)", (unsigned long)spawn_err);
+            if (n > 0) dcli_batch_buf_append_capped(&job->err_buf, (const uint8_t*)ebuf, (size_t)n);
+            continue;
+        }
+
+        DcliWinPipeDrain err_arg;
+        err_arg.h_pipe = err_r;
+        err_arg.buf = &job->err_buf;
+        HANDLE h_err_thr = CreateThread(NULL, 0u, dcli_win_drain_pipe_thread, &err_arg, 0u, NULL);
+
+        dcli_win_drain_pipe_sync(out_r, &job->out_buf);
+        if (h_err_thr) {
+            WaitForSingleObject(h_err_thr, INFINITE);
+            CloseHandle(h_err_thr);
+        } else {
+            dcli_win_drain_pipe_sync(err_r, &job->err_buf);
+        }
+        CloseHandle(out_r);
+        CloseHandle(err_r);
+
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD ec = 1u;
+        if (GetExitCodeProcess(pi.hProcess, &ec)) {
+            job->exit_code = (int)ec;
+        } else {
+            job->exit_code = -1;
+        }
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    return 0u;
+}
+#else
+typedef struct DcliPosixBatchCtx {
+    DcliBatchJob* jobs;
+    size_t njobs;
+    size_t next_idx;
+    pthread_mutex_t idx_lock;
+    pthread_mutex_t spawn_lock;
+} DcliPosixBatchCtx;
+
+static void* dcli_posix_batch_worker(void* raw_ctx) {
+    DcliPosixBatchCtx* ctx = (DcliPosixBatchCtx*)raw_ctx;
+    for (;;) {
+        pthread_mutex_lock(&ctx->idx_lock);
+        size_t idx = ctx->next_idx;
+        if (idx < ctx->njobs) ctx->next_idx++;
+        pthread_mutex_unlock(&ctx->idx_lock);
+        if (idx >= ctx->njobs) break;
+
+        DcliBatchJob* job = &ctx->jobs[idx];
+        int out_p[2] = {-1, -1};
+        int err_p[2] = {-1, -1};
+        pid_t pid = -1;
+        int spawn_errno = 0;
+
+        pthread_mutex_lock(&ctx->spawn_lock);
+        bool pipes_ok = (pipe(out_p) == 0) && (pipe(err_p) == 0);
+        if (pipes_ok) {
+            (void)fcntl(out_p[0], F_SETFD, FD_CLOEXEC);
+            (void)fcntl(err_p[0], F_SETFD, FD_CLOEXEC);
+            pid = fork();
+            if (pid < 0) {
+                spawn_errno = errno;
+            } else if (pid == 0) {
+                close(out_p[0]);
+                close(err_p[0]);
+                int devnull = open("/dev/null", O_RDONLY);
+                if (devnull >= 0) {
+                    if (devnull != STDIN_FILENO) {
+                        dup2(devnull, STDIN_FILENO);
+                        close(devnull);
+                    }
+                }
+                if (out_p[1] == STDERR_FILENO) {
+                    int moved = dup(out_p[1]);
+                    if (moved >= 0) {
+                        close(out_p[1]);
+                        out_p[1] = moved;
+                    }
+                }
+                if (err_p[1] == STDOUT_FILENO) {
+                    int moved = dup(err_p[1]);
+                    if (moved >= 0) {
+                        close(err_p[1]);
+                        err_p[1] = moved;
+                    }
+                }
+                if (out_p[1] != STDOUT_FILENO) {
+                    dup2(out_p[1], STDOUT_FILENO);
+                    close(out_p[1]);
+                }
+                if (err_p[1] != STDERR_FILENO) {
+                    dup2(err_p[1], STDERR_FILENO);
+                    close(err_p[1]);
+                }
+                if (job->cwd && job->cwd[0]) {
+                    if (chdir(job->cwd) != 0) _exit(127);
+                }
+                execvp(job->argv[0], job->argv);
+                _exit(127);
+            }
+        } else {
+            spawn_errno = errno;
+        }
+        if (out_p[1] >= 0) close(out_p[1]);
+        if (err_p[1] >= 0) close(err_p[1]);
+        pthread_mutex_unlock(&ctx->spawn_lock);
+
+        if (!pipes_ok || pid < 0) {
+            if (out_p[0] >= 0) close(out_p[0]);
+            if (err_p[0] >= 0) close(err_p[0]);
+            job->exit_code = -1;
+            const char* em = strerror(spawn_errno);
+            if (em) dcli_batch_buf_append_capped(&job->err_buf, (const uint8_t*)em, strlen(em));
+            continue;
+        }
+
+        int fl0 = fcntl(out_p[0], F_GETFL, 0);
+        if (fl0 >= 0) (void)fcntl(out_p[0], F_SETFL, fl0 | O_NONBLOCK);
+        int fl1 = fcntl(err_p[0], F_GETFL, 0);
+        if (fl1 >= 0) (void)fcntl(err_p[0], F_SETFL, fl1 | O_NONBLOCK);
+
+        int open_fds = 2;
+        struct pollfd pfds[2];
+        pfds[0].fd = out_p[0];
+        pfds[0].events = POLLIN;
+        pfds[1].fd = err_p[0];
+        pfds[1].events = POLLIN;
+
+        uint8_t chunk[8192];
+        while (open_fds > 0) {
+            int pr = poll(pfds, 2u, -1);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            for (int k = 0; k < 2; k++) {
+                if (pfds[k].fd < 0) continue;
+                if (pfds[k].revents & (POLLIN | POLLHUP | POLLERR)) {
+                    for (;;) {
+                        ssize_t n = read(pfds[k].fd, chunk, sizeof(chunk));
+                        if (n > 0) {
+                            dcli_batch_buf_append_capped(k == 0 ? &job->out_buf : &job->err_buf, chunk, (size_t)n);
+                        } else if (n == 0) {
+                            close(pfds[k].fd);
+                            pfds[k].fd = -1;
+                            open_fds--;
+                            break;
+                        } else {
+                            if (errno == EINTR) continue;
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                            close(pfds[k].fd);
+                            pfds[k].fd = -1;
+                            open_fds--;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (pfds[0].fd >= 0) close(pfds[0].fd);
+        if (pfds[1].fd >= 0) close(pfds[1].fd);
+
+        int status = 0;
+        pid_t wr;
+        do {
+            wr = waitpid(pid, &status, 0);
+        } while (wr < 0 && errno == EINTR);
+        if (wr < 0) {
+            job->exit_code = -1;
+        } else if (WIFEXITED(status)) {
+            job->exit_code = WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+            job->exit_code = 128 + WTERMSIG(status);
+        } else {
+            job->exit_code = -1;
+        }
+    }
+    return NULL;
+}
+#endif
+
+static int dcli_detect_default_parallel(void) {
+    int cores = 4;
+#ifdef _WIN32
+    SYSTEM_INFO sysi;
+    GetSystemInfo(&sysi);
+    if (sysi.dwNumberOfProcessors > 0u) {
+        cores = (int)sysi.dwNumberOfProcessors;
+    }
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n > 0) {
+        cores = (n > 16L) ? 16 : (int)n;
+    }
+#endif
+    if (cores < 1) cores = 1;
+    if (cores > 16) cores = 16;
+    return cores;
+}
+
+DadoVal dcli_exec_batch(DadoVal jobs, DadoVal max_parallel) {
+    if (!dado_ext_is_list(jobs) || !dado_ext_is_int(max_parallel)) {
+        return dado_ext_err("ARG_ERR", "dcli_exec_batch expects (list<{ bin, args, cwd }>, int)");
+    }
+    size_t njobs = dado_ext_list_len(jobs);
+    if (njobs == 0u) {
+        return dado_ext_ok(dado_ext_list_new(0u));
+    }
+
+    int64_t mp_raw = dado_ext_as_int(max_parallel);
+    int mp = (mp_raw <= 0) ? dcli_detect_default_parallel()
+                           : (mp_raw > 16 ? 16 : (int)mp_raw);
+    if (mp < 1) mp = 1;
+    if ((size_t)mp > njobs) mp = (int)njobs;
+
+    DcliBatchJob* cjobs = (DcliBatchJob*)calloc(njobs, sizeof(DcliBatchJob));
+    if (!cjobs) {
+        return dado_ext_hard_err("VM_OOM", "out of memory allocating batch jobs");
+    }
+
+    for (size_t i = 0u; i < njobs; i++) {
+        cjobs[i].exit_code = -1;
+        dcli_buf_init(&cjobs[i].out_buf);
+        dcli_buf_init(&cjobs[i].err_buf);
+
+        DadoVal jrec = dado_ext_list_get(jobs, i);
+        if (!dado_ext_is_rec(jrec)) {
+            dcli_batch_free_jobs(cjobs, njobs);
+            return dado_ext_err("ARG_ERR", "dcli_exec_batch job item must be a record");
+        }
+        DadoVal v_bin = dado_ext_rec_get(jrec, "bin");
+        DadoVal v_args = dado_ext_rec_get(jrec, "args");
+        DadoVal v_cwd = dado_ext_rec_get(jrec, "cwd");
+        if (!dado_ext_is_str(v_bin) || !dado_ext_is_list(v_args) ||
+            (!dado_ext_is_none(v_cwd) && !dado_ext_is_str(v_cwd))) {
+            dcli_batch_free_jobs(cjobs, njobs);
+            return dado_ext_err("ARG_ERR", "dcli_exec_batch job requires { bin: str, args: list<str>, cwd: str? }");
+        }
+        size_t bin_len = 0u;
+        const char* bin_s = dado_ext_as_str(v_bin, &bin_len);
+        if (!bin_s || bin_len == 0u) {
+            dcli_batch_free_jobs(cjobs, njobs);
+            return dado_ext_err("ARG_ERR", "dcli_exec_batch job has empty bin");
+        }
+        size_t cwd_len = 0u;
+        const char* cwd_s = dado_ext_is_str(v_cwd) ? dado_ext_as_str(v_cwd, &cwd_len) : NULL;
+        if (cwd_s && cwd_len == 0u) cwd_s = NULL;
+
+        size_t nargs = dado_ext_list_len(v_args);
+        for (size_t a = 0u; a < nargs; a++) {
+            if (!dado_ext_is_str(dado_ext_list_get(v_args, a))) {
+                dcli_batch_free_jobs(cjobs, njobs);
+                return dado_ext_err("ARG_ERR", "dcli_exec_batch job args must all be str");
+            }
+        }
+
+#ifdef _WIN32
+        DcliBuf cmd;
+        dcli_buf_init(&cmd);
+        bool ok_cmd = dcli_win_append_quoted_arg(&cmd, bin_s, bin_len);
+        for (size_t a = 0u; a < nargs && ok_cmd; a++) {
+            size_t alen = 0u;
+            const char* as = dado_ext_as_str(dado_ext_list_get(v_args, a), &alen);
+            ok_cmd = dcli_buf_push_byte(&cmd, ' ') && dcli_win_append_quoted_arg(&cmd, as ? as : "", alen);
+        }
+        if (!ok_cmd || !dcli_buf_push_byte(&cmd, 0u)) {
+            dcli_buf_free(&cmd);
+            dcli_batch_free_jobs(cjobs, njobs);
+            return dado_ext_hard_err("VM_OOM", "out of memory");
+        }
+        cjobs[i].wcmd = dcli_utf8_to_wide((const char*)cmd.data, cmd.len - 1u);
+        dcli_buf_free(&cmd);
+        cjobs[i].wcwd = cwd_s ? dcli_utf8_to_wide(cwd_s, cwd_len) : NULL;
+        if (!cjobs[i].wcmd || (cwd_s && !cjobs[i].wcwd)) {
+            dcli_batch_free_jobs(cjobs, njobs);
+            return dado_ext_err("ARG_ERR", "dcli_exec_batch invalid UTF-8 in command or cwd");
+        }
+#else
+        char** argv_c = (char**)calloc(nargs + 2u, sizeof(char*));
+        if (!argv_c) {
+            dcli_batch_free_jobs(cjobs, njobs);
+            return dado_ext_hard_err("VM_OOM", "out of memory");
+        }
+        cjobs[i].argv = argv_c;
+        cjobs[i].argc = nargs + 1u;
+
+        argv_c[0] = (char*)malloc(bin_len + 1u);
+        if (!argv_c[0]) {
+            dcli_batch_free_jobs(cjobs, njobs);
+            return dado_ext_hard_err("VM_OOM", "out of memory");
+        }
+        memcpy(argv_c[0], bin_s, bin_len);
+        argv_c[0][bin_len] = '\0';
+
+        for (size_t a = 0u; a < nargs; a++) {
+            size_t alen = 0u;
+            const char* as = dado_ext_as_str(dado_ext_list_get(v_args, a), &alen);
+            argv_c[a + 1u] = (char*)malloc(alen + 1u);
+            if (!argv_c[a + 1u]) {
+                dcli_batch_free_jobs(cjobs, njobs);
+                return dado_ext_hard_err("VM_OOM", "out of memory");
+            }
+            if (alen > 0u && as) memcpy(argv_c[a + 1u], as, alen);
+            argv_c[a + 1u][alen] = '\0';
+        }
+        argv_c[nargs + 1u] = NULL;
+
+        if (cwd_s) {
+            cjobs[i].cwd = (char*)malloc(cwd_len + 1u);
+            if (!cjobs[i].cwd) {
+                dcli_batch_free_jobs(cjobs, njobs);
+                return dado_ext_hard_err("VM_OOM", "out of memory");
+            }
+            memcpy(cjobs[i].cwd, cwd_s, cwd_len);
+            cjobs[i].cwd[cwd_len] = '\0';
+        }
+#endif
+    }
+
+#ifdef _WIN32
+    DcliWinBatchCtx ctx;
+    ctx.jobs = cjobs;
+    ctx.njobs = njobs;
+    ctx.next_idx = 0;
+    InitializeCriticalSection(&ctx.spawn_lock);
+
+    HANDLE threads[16];
+    int created = 0;
+    if (mp == 1) {
+        (void)dcli_win_batch_worker(&ctx);
+    } else {
+        for (int w = 0; w < mp; w++) {
+            HANDLE th = CreateThread(NULL, 0u, dcli_win_batch_worker, &ctx, 0u, NULL);
+            if (th) {
+                threads[created++] = th;
+            }
+        }
+        if (created == 0) {
+            (void)dcli_win_batch_worker(&ctx);
+        } else {
+            WaitForMultipleObjects((DWORD)created, threads, TRUE, INFINITE);
+            for (int w = 0; w < created; w++) {
+                CloseHandle(threads[w]);
+            }
+        }
+    }
+    DeleteCriticalSection(&ctx.spawn_lock);
+#else
+    DcliPosixBatchCtx ctx;
+    ctx.jobs = cjobs;
+    ctx.njobs = njobs;
+    ctx.next_idx = 0u;
+    pthread_mutex_init(&ctx.idx_lock, NULL);
+    pthread_mutex_init(&ctx.spawn_lock, NULL);
+
+    pthread_t threads[16];
+    int created = 0;
+    if (mp == 1) {
+        (void)dcli_posix_batch_worker(&ctx);
+    } else {
+        for (int w = 0; w < mp; w++) {
+            if (pthread_create(&threads[created], NULL, dcli_posix_batch_worker, &ctx) == 0) {
+                created++;
+            }
+        }
+        if (created == 0) {
+            (void)dcli_posix_batch_worker(&ctx);
+        } else {
+            for (int w = 0; w < created; w++) {
+                (void)pthread_join(threads[w], NULL);
+            }
+        }
+    }
+    pthread_mutex_destroy(&ctx.idx_lock);
+    pthread_mutex_destroy(&ctx.spawn_lock);
+#endif
+
+    DadoVal res_list = dado_ext_list_new(njobs);
+    for (size_t i = 0u; i < njobs; i++) {
+        DadoVal rec = dado_ext_rec_new();
+        dado_ext_rec_set(&rec, "code", dado_ext_int((int64_t)cjobs[i].exit_code));
+        dado_ext_rec_set(&rec, "stdout",
+            dado_ext_str(cjobs[i].out_buf.data ? (const char*)cjobs[i].out_buf.data : "",
+                         cjobs[i].out_buf.len));
+        dado_ext_rec_set(&rec, "stderr",
+            dado_ext_str(cjobs[i].err_buf.data ? (const char*)cjobs[i].err_buf.data : "",
+                         cjobs[i].err_buf.len));
+        dado_ext_list_push(&res_list, rec);
+    }
+    dcli_batch_free_jobs(cjobs, njobs);
+    return dado_ext_ok(res_list);
 }

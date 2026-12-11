@@ -17,7 +17,7 @@ use "./cli_io.dado" {
 }
 use "./cli_loader.dado" { load_project_wire }
 use "./cli_build_host.dado" { cell_build_cmd }
-use "../cells/codegen_c.dado" { emit_c_program }
+use "../cells/codegen_c.dado" { emit_c_program, emit_c_split_program }
 use "../cells/codegen_js.dado" { emit_js_program }
 use "../cells/interp_step.dado" { vm_build_program }
 
@@ -264,10 +264,8 @@ wire cmd_build_wire {
   let ba = parse_build_args(rest)
   if !ba.ok { ret cli_err(2, "CLI_ARG", ba.err) }
   let t0 = cell_build_cmd(op: "now_ms", payload: {})?
-  let want_c = ba.native_mode || (ba.emit_c_path != none)
-  let ld = load_project_wire(file: ba.entry, want_formatted: false, want_c: want_c, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
-  let t1 = cell_build_cmd(op: "now_ms", payload: {})?
-  let codegen_ms = (t1.result.ms ?? 0) - (t0.result.ms ?? 0)
+  let want_c = (ba.native_mode || (ba.emit_c_path != none)) || (ba.emit_split_dir != none)
+  let ld = load_project_wire(file: ba.entry, want_formatted: false, want_c: false, allow_repairs: true, ide_req: none, cwd: cwd, is_win: is_win)?
   if !ld.ctx_ok { ret cli_err(1, "PRJ_ERR", ld.ctx_err) }
   let diags = format_diags(ld.diags, ld.clean_file)
   if diags.len > 0 {
@@ -370,9 +368,33 @@ wire cmd_build_wire {
         })
       }
     }
-    if ld.c_source == none {
-      ret cli_err(1, "BLD003", "selfhost C99 backend did not produce C source")
+    let mod_count = keys(ld.modules).len
+    let use_split = (ba.emit_split_dir != none) || (ba.native_mode && ((mod_count >= 2) || ba.force_split))
+    let need_single_c = (ba.emit_c_path != none) || (ba.native_mode && !use_split)
+    let mut c_body_opt: str? = none
+    let mut split_c_opt: any = none
+
+    if need_single_c {
+      let cg = emit_c_program(entry: ld.entry, modules: ld.modules, module_deps: ld.module_deps, extra_packs: none)?
+      if !cg.ok {
+        let cdiags = format_diags(cg.diags, ld.clean_file)
+        let first_code = if cdiags.len > 0 { str(cdiags[0].code ?? "BLD003") } else { "BLD003" }
+        ret cli_json(1, { ok: false, code: first_code, diagnostics: cdiags })
+      }
+      c_body_opt = cg.c_source
     }
+    if use_split {
+      let sg = emit_c_split_program(entry: ld.entry, modules: ld.modules, module_deps: ld.module_deps, extra_packs: none)?
+      if !sg.ok {
+        let sdiags = format_diags(sg.diags, ld.clean_file)
+        let first_code = if sdiags.len > 0 { str(sdiags[0].code ?? "BLD003") } else { "BLD003" }
+        ret cli_json(1, { ok: false, code: first_code, diagnostics: sdiags })
+      }
+      split_c_opt = { common_h: sg.common_h, units: sg.units }
+    }
+    let t_c1 = cell_build_cmd(op: "now_ms", payload: {})?
+    let codegen_ms = (t_c1.result.ms ?? 0) - (t0.result.ms ?? 0)
+
     let ext_in = cell_readonly_io(op: "collect_extern_inputs", payload: {
       manifest_dir: ld.manifest_dir,
       manifest: ld.manifest,
@@ -384,16 +406,19 @@ wire cmd_build_wire {
     let has_extern_units = (ext_fns.len > 0) || ((ext_build.c_sources ?? []).len > 0)
 
     let br = cell_build_cmd(op: "build_native_or_emit_c", payload: {
-      c_body: str(ld.c_source),
+      c_body: c_body_opt,
+      split_c: split_c_opt,
       native_mode: ba.native_mode,
       emit_c_path: ba.emit_c_path,
+      emit_split_dir: ba.emit_split_dir,
+      jobs: ba.jobs,
       out_path: ba.out_path,
       cc_override: ba.cc_override,
       has_extern_units: has_extern_units,
       extern_build: ext_build,
       sig_name: sig.name,
       sig_kind: sig.kind,
-      module_count: keys(ld.modules).len,
+      module_count: mod_count,
       caps: ld.effective_caps,
       repairs: compact_repairs(ld.repairs),
       codegen_ms: codegen_ms,

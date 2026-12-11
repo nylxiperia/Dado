@@ -3,14 +3,15 @@
 use "./host_extern.dado" {
   dcli_realpath, dcli_temp_dir, dcli_pch_cache_dir, dcli_pid,
   dcli_atomic_write, dcli_hard_link, dcli_embedded_rt_h, dcli_embedded_extern_h,
-  dcli_gzip_compress
+  dcli_gzip_compress, dcli_exec_batch
 }
 use "./manifest.dado" {
   strip_win_verbatim_prefix, norm_path, path_cmp_key, path_starts_with
 }
 use "./builder.dado" {
   native_cc_base_flags, parse_cc_info, compute_pch_cache_key,
-  build_full_c, build_native_linker_args, encode_bundle_trailer,
+  build_full_c, split_rt_header, compute_compiler_env_key, compute_split_obj_key,
+  build_native_linker_args, encode_bundle_trailer,
   has_bundle_magic, format_embedded_rt_c
 }
 
@@ -426,17 +427,20 @@ cell cell_build_cmd {
 
     if op == "build_native_or_emit_c" {
       let rt_h = dcli_embedded_rt_h()
-      let c_body = str(payload.c_body)
+      let c_body_opt: str? = payload["c_body"]
+      let split_c: any = payload["split_c"]
       let has_ext: bool = payload.has_extern_units ?? false
       let native_mode: bool = payload.native_mode ?? false
       let emit_c_path: str? = payload["emit_c_path"]
+      let emit_split_dir: str? = payload["emit_split_dir"]
+      let jobs_req: int = payload["jobs"] ?? 0
       let started_ms: int = payload.started_ms ?? time.unix_ms()
       let codegen_ms: int = payload.codegen_ms ?? 0
       let is_win: bool = payload.is_win ?? false
 
-      if emit_c_path != none {
+      if (emit_c_path != none) && (c_body_opt != none) {
         let ep = str(emit_c_path)
-        let full_c = build_full_c(rt_h, c_body, has_ext)
+        let full_c = build_full_c(rt_h, str(c_body_opt), has_ext)
         let full_b = bytes.from_str(full_c)
         let epar = path.dir(ep)
         if epar != "" { let _ = fs.mkdir(path: epar) }
@@ -444,7 +448,7 @@ cell cell_build_cmd {
           ok(_) => {},
           err(e) => { ret { ok: false, code: "BLD_IO", err: str(e.detail ?? "emit-c write failed"), result: none } }
         }
-        if !native_mode {
+        if !native_mode && (emit_split_dir == none) {
           let mut resp: map<str, any> = {
             ok: true,
             op: "build",
@@ -459,6 +463,80 @@ cell cell_build_cmd {
             codegen_ms: codegen_ms,
             build_ms: time.unix_ms() - started_ms
           }
+          if (payload.repairs ?? []).len > 0 { resp["repairs"] = payload.repairs }
+          ret { ok: true, code: "", err: "", result: resp }
+        }
+      }
+
+      let mut cached_split_rt: any = none
+      if (emit_split_dir != none) && (split_c != none) {
+        let sdir = norm_path(str(emit_split_dir))
+        match fs.mkdir(path: sdir) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot create split output dir '{sdir}': {e.detail}", result: none } }
+        }
+        cached_split_rt = split_rt_header(rt_h)
+        let decl_p = norm_path(path.join(base: sdir, child: "dado_rt_decl.h"))
+        let impl_p = norm_path(path.join(base: sdir, child: "dado_rt_impl.c"))
+        let comm_p = norm_path(path.join(base: sdir, child: "dado_prog_common.h"))
+        match fs.write(path: decl_p, text: str(cached_split_rt.decl_h)) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot write dado_rt_decl.h: {e.detail}", result: none } }
+        }
+        match fs.write(path: impl_p, text: str(cached_split_rt.impl_c)) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot write dado_rt_impl.c: {e.detail}", result: none } }
+        }
+        match fs.write(path: comm_p, text: str(split_c.common_h)) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot write dado_prog_common.h: {e.detail}", result: none } }
+        }
+        if has_ext {
+          let ex_p = norm_path(path.join(base: sdir, child: "dado_extern.h"))
+          match fs.write(path: ex_p, text: dcli_embedded_extern_h()) {
+            ok(_) => {},
+            err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot write dado_extern.h: {e.detail}", result: none } }
+          }
+        }
+        let mut unames: list<str> = []
+        for u in split_c.units {
+          let un = str(u.name)
+          unames.push(un)
+          let up = norm_path(path.join(base: sdir, child: un))
+          match fs.write(path: up, text: str(u.source)) {
+            ok(_) => {},
+            err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot write split unit '{un}': {e.detail}", result: none } }
+          }
+        }
+        let man_obj = {
+          rt_decl: "dado_rt_decl.h",
+          rt_impl: "dado_rt_impl.c",
+          common_h: "dado_prog_common.h",
+          has_extern: has_ext,
+          units: unames
+        }
+        let man_json = data.to_json(value: man_obj, pretty: true) !? "{}"
+        let man_p = norm_path(path.join(base: sdir, child: "split_manifest.json"))
+        match fs.write(path: man_p, text: man_json) {
+          ok(_) => {},
+          err(e) => { ret { ok: false, code: "BLD_IO", err: f"cannot write split_manifest.json: {e.detail}", result: none } }
+        }
+        if !native_mode {
+          let mut resp: map<str, any> = {
+            ok: true,
+            op: "build",
+            mode: "emit-split",
+            frontend: "selfhost",
+            tool: payload.sig_name,
+            kind: payload.sig_kind,
+            split_dir: sdir,
+            modules: payload.module_count,
+            units: unames.len,
+            caps: payload.caps,
+            codegen_ms: codegen_ms,
+            build_ms: time.unix_ms() - started_ms
+          }
+          if emit_c_path != none { resp["c_output"] = str(emit_c_path) }
           if (payload.repairs ?? []).len > 0 { resp["repairs"] = payload.repairs }
           ret { ok: true, code: "", err: "", result: resp }
         }
@@ -541,178 +619,508 @@ cell cell_build_cmd {
       let ext_libs: list<str> = ext_build.link_libs ?? []
       let link_args = build_native_linker_args(compiler, ext_libs, is_win)
 
-      // Clang PCH fast path with atomic hard-link publish & fallback self-heal
+      // Split parallel C99 compilation + BLAKE3 .o incremental cache (multi-module / --split)
+      let mut split_used = false
+      let mut split_units_count = 0
+      let mut split_cache_hits = 0
+      let mut split_cache_misses = 0
       let mut pch_used: str? = none
       let mut cc_out: any = none
-      if compiler.is_clang {
+
+      if split_c != none {
+        split_used = true
+        let split_rt = if cached_split_rt != none { cached_split_rt } else { split_rt_header(rt_h) }
+        let decl_h = str(split_rt.decl_h)
+        let impl_c = str(split_rt.impl_c)
+        let common_h = str(split_c.common_h)
+        let split_units: list<any> = split_c.units ?? []
+        split_units_count = split_units.len
+
         let mut env_vars: map<str, str> = {}
         for en in ["CPATH", "C_INCLUDE_PATH", "INCLUDE", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
           let ev = env.get(en)
           if ev != none { env_vars[en] = str(ev) }
         }
-        let pch_key = compute_pch_cache_key(compiler, common_flags, env_vars, rt_h)
+        let env_key = compute_compiler_env_key(compiler, env_vars)
+        let base_flags = native_cc_base_flags()
+        let base_flags_key = txt.join(items: base_flags, sep: " ")
+        let rt_impl_flags_key = txt.join(items: common_flags, sep: " ")
+
         let cache_dir = strip_win_verbatim_prefix(dcli_pch_cache_dir())
-        let hdr_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.h"))
-        let pch_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.pch"))
-        let mut pch_ready = fs.exists(path: pch_path) && fs.exists(path: hdr_path)
-        if !fs.exists(path: hdr_path) && fs.exists(path: pch_path) {
-          let _ = fs.del(path: pch_path)
-        }
-        if !pch_ready {
-          if !fs.exists(path: hdr_path) {
-            let hdr_tmp = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}_{pid}_{ts}.h.tmp"))
-            match fs.write(path: hdr_tmp, text: rt_h) {
-              ok(_) => {
-                let hl = dcli_hard_link(hdr_tmp, hdr_path)
-                match hl {
-                  ok(_) => { let _ = fs.del(path: hdr_tmp) },
-                  err(_) => {
-                    if !fs.exists(path: hdr_path) { let _ = fs.move(from: hdr_tmp, to: hdr_path) }
-                    else { let _ = fs.del(path: hdr_tmp) }
-                  }
-                }
-              },
-              err(_) => { let _ = fs.del(path: hdr_tmp) }
-            }
+        let obj_cache_dir = norm_path(path.join(base: cache_dir, child: "obj_v1"))
+        let _ = fs.mkdir(path: obj_cache_dir)
+        let obj_ext = if compiler.is_msvc_target { ".obj" } else { ".o" }
+
+        // Build or reuse Clang PCH for split runtime declarations (dado_rt_decl.h)
+        let mut decl_pch_ready = false
+        let mut decl_pch_key = ""
+        let mut decl_pch_path = ""
+        if compiler.is_clang {
+          decl_pch_key = compute_pch_cache_key(compiler, base_flags, env_vars, "split_decl_v1\n" + decl_h)
+          let decl_hdr_path = norm_path(path.join(base: cache_dir, child: f"rt_decl_{decl_pch_key}.h"))
+          decl_pch_path = norm_path(path.join(base: cache_dir, child: f"rt_decl_{decl_pch_key}.pch"))
+          decl_pch_ready = fs.exists(path: decl_pch_path) && fs.exists(path: decl_hdr_path)
+          if !fs.exists(path: decl_hdr_path) && fs.exists(path: decl_pch_path) {
+            let _ = fs.del(path: decl_pch_path)
           }
-          if fs.exists(path: hdr_path) {
-            let pch_tmp = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}_{pid}_{ts}.pch.tmp"))
-            let mut pargs: list<str> = []
-            for fl in common_flags { pargs.push(fl) }
-            pargs.push("-x")
-            pargs.push("c-header")
-            pargs.push(hdr_path)
-            pargs.push("-o")
-            pargs.push(pch_tmp)
-            match exec.run(bin: str(compiler.path), args: pargs, timeout_ms: 120000) {
-              ok(po) => {
-                if po.code == 0 {
-                  let hl = dcli_hard_link(pch_tmp, pch_path)
-                  match hl {
-                    ok(_) => { let _ = fs.del(path: pch_tmp) },
+          if !decl_pch_ready {
+            if !fs.exists(path: decl_hdr_path) {
+              let hdr_tmp = norm_path(path.join(base: cache_dir, child: f"rt_decl_{decl_pch_key}_{pid}_{ts}.h.tmp"))
+              match fs.write(path: hdr_tmp, text: decl_h) {
+                ok(_) => {
+                  match dcli_hard_link(hdr_tmp, decl_hdr_path) {
+                    ok(_) => { let _ = fs.del(path: hdr_tmp) },
                     err(_) => {
-                      if !fs.exists(path: pch_path) { let _ = fs.move(from: pch_tmp, to: pch_path) }
-                      else { let _ = fs.del(path: pch_tmp) }
+                      if !fs.exists(path: decl_hdr_path) { let _ = fs.move(from: hdr_tmp, to: decl_hdr_path) }
+                      else { let _ = fs.del(path: hdr_tmp) }
                     }
                   }
-                  pch_ready = fs.exists(path: pch_path)
-                } else {
-                  let _ = fs.del(path: pch_tmp)
-                }
-              },
-              err(_) => { let _ = fs.del(path: pch_tmp) }
-            }
-          }
-        }
-
-        if pch_ready {
-          let tmp_body = norm_path(path.join(base: tmp_dir, child: "prog_body.c"))
-          let wr_ok = match fs.write(path: tmp_body, text: c_body) { ok(_) => true, err(_) => false }
-          if wr_ok {
-            if ext_srcs.len == 0 {
-              let mut args1: list<str> = []
-              for fl in common_flags { args1.push(fl) }
-              args1.push("-include-pch")
-              args1.push(pch_path)
-              if has_ext {
-                args1.push("-I")
-                args1.push(tmp_dir)
-              }
-              for inc in ext_incs {
-                args1.push("-I")
-                args1.push(inc)
-              }
-              args1.push("-o")
-              args1.push(tmp_bin)
-              args1.push(tmp_body)
-              for la in link_args { args1.push(la) }
-              match exec.run(bin: str(compiler.path), args: args1, timeout_ms: 180000) {
-                ok(o) => {
-                  if o.code == 0 { cc_out = o }
-                  else { pch_used = pch_path }
                 },
-                err(_) => { pch_used = pch_path }
+                err(_) => { let _ = fs.del(path: hdr_tmp) }
               }
-            } else {
-              let tmp_obj = norm_path(path.join(base: tmp_dir, child: if compiler.is_msvc_target { "prog.obj" } else { "prog.o" }))
-              let mut oargs: list<str> = []
-              for fl in common_flags { oargs.push(fl) }
-              oargs.push("-include-pch")
-              oargs.push(pch_path)
-              oargs.push("-c")
-              oargs.push("-o")
-              oargs.push(tmp_obj)
-              oargs.push(tmp_body)
-              match exec.run(bin: str(compiler.path), args: oargs, timeout_ms: 180000) {
-                ok(oo) => {
-                  if oo.code == 0 {
-                    let mut largs = native_cc_base_flags()
-                    if has_ext {
-                      largs.push("-I")
-                      largs.push(tmp_dir)
+            }
+            if fs.exists(path: decl_hdr_path) {
+              let pch_tmp = norm_path(path.join(base: cache_dir, child: f"rt_decl_{decl_pch_key}_{pid}_{ts}.pch.tmp"))
+              let mut pargs: list<str> = []
+              for fl in base_flags { pargs.push(fl) }
+              pargs.push("-x")
+              pargs.push("c-header")
+              pargs.push(decl_hdr_path)
+              pargs.push("-o")
+              pargs.push(pch_tmp)
+              match exec.run(bin: str(compiler.path), args: pargs, timeout_ms: 120000) {
+                ok(po) => {
+                  if po.code == 0 {
+                    match dcli_hard_link(pch_tmp, decl_pch_path) {
+                      ok(_) => { let _ = fs.del(path: pch_tmp) },
+                      err(_) => {
+                        if !fs.exists(path: decl_pch_path) { let _ = fs.move(from: pch_tmp, to: decl_pch_path) }
+                        else { let _ = fs.del(path: pch_tmp) }
+                      }
                     }
-                    for inc in ext_incs {
-                      largs.push("-I")
-                      largs.push(inc)
-                    }
-                    largs.push("-o")
-                    largs.push(tmp_bin)
-                    largs.push(tmp_obj)
-                    for cs in ext_srcs { largs.push(cs) }
-                    for la in link_args { largs.push(la) }
-                    match exec.run(bin: str(compiler.path), args: largs, timeout_ms: 180000) {
-                      ok(lo) => {
-                        if lo.code == 0 { cc_out = lo }
-                        else { pch_used = pch_path }
-                      },
-                      err(_) => { pch_used = pch_path }
-                    }
+                    decl_pch_ready = fs.exists(path: decl_pch_path)
                   } else {
-                    pch_used = pch_path
+                    let _ = fs.del(path: pch_tmp)
                   }
                 },
-                err(_) => { pch_used = pch_path }
+                err(_) => { let _ = fs.del(path: pch_tmp) }
               }
             }
           }
         }
-      }
 
-      // Non-PCH fallback (also heals stale PCH on success)
-      if cc_out == none {
-        let full_c_fb = build_full_c(rt_h, c_body, has_ext)
-        let tmp_c = norm_path(path.join(base: tmp_dir, child: "prog.c"))
-        match fs.write(path: tmp_c, text: full_c_fb) {
+        // Write shared headers into build scratch dir (dado_rt_decl.h needed on non-PCH / self-heal)
+        let tmp_common_h = norm_path(path.join(base: tmp_dir, child: "dado_prog_common.h"))
+        let tmp_rt_decl_h = norm_path(path.join(base: tmp_dir, child: "dado_rt_decl.h"))
+        match fs.write(path: tmp_common_h, text: common_h) {
           ok(_) => {},
           err(e) => {
             let _ = fs.del(path: tmp_dir)
-            ret { ok: false, code: "BLD_IO", err: f"cannot write temp C source: {e.detail}", result: none }
+            ret { ok: false, code: "BLD_IO", err: f"cannot write temp dado_prog_common.h: {e.detail}", result: none }
           }
         }
-        let mut args2: list<str> = []
-        for fl in common_flags { args2.push(fl) }
-        if has_ext {
-          args2.push("-I")
-          args2.push(tmp_dir)
-        }
-        for inc in ext_incs {
-          args2.push("-I")
-          args2.push(inc)
-        }
-        args2.push("-o")
-        args2.push(tmp_bin)
-        args2.push(tmp_c)
-        for cs in ext_srcs { args2.push(cs) }
-        for la in link_args { args2.push(la) }
-        cc_out = match exec.run(bin: str(compiler.path), args: args2, timeout_ms: 180000) {
-          ok(o) => o,
+        match fs.write(path: tmp_rt_decl_h, text: decl_h) {
+          ok(_) => {},
           err(e) => {
             let _ = fs.del(path: tmp_dir)
-            ret { ok: false, code: "BLD003", err: f"failed to invoke C compiler '{compiler.path}': {e.detail}", result: none }
+            ret { ok: false, code: "BLD_IO", err: f"cannot write temp dado_rt_decl.h: {e.detail}", result: none }
           }
         }
-        if (cc_out.code == 0) && (pch_used != none) {
-          let _ = fs.del(path: str(pch_used))
+
+        let rt_hash = data.hash(rt_h)
+        let common_h_hash = data.hash(common_h)
+        let unit_dep_hash = if decl_pch_ready {
+          f"pch:{decl_pch_key}|{common_h_hash}"
+        } else {
+          f"hdr:{rt_hash}|{common_h_hash}"
+        }
+
+        let mut link_objs: list<str> = []
+        let mut batch_jobs: list<{ bin: str, args: list<str>, cwd: str? }> = []
+        let mut batch_meta: list<any> = []
+        let mut miss_seq = 0
+
+        // 1) Shared runtime object (dado_rt_impl.o) cached in obj_v1
+        let rt_obj_key = compute_split_obj_key("rt", env_key, rt_impl_flags_key, rt_hash, impl_c)
+        let rt_cached_obj = norm_path(path.join(base: obj_cache_dir, child: f"rt_{rt_obj_key}{obj_ext}"))
+        let mut rt_hit = false
+        match fs.stat(path: rt_cached_obj) {
+          ok(st) => { if (st["exists"] ?? false) && ((st["size"] ?? 0) > 0) { rt_hit = true } },
+          err(_) => {}
+        }
+        if rt_hit {
+          split_cache_hits = split_cache_hits + 1
+          link_objs.push(rt_cached_obj)
+        } else {
+          split_cache_misses = split_cache_misses + 1
+          let rt_c_path = norm_path(path.join(base: tmp_dir, child: "dado_rt_impl.c"))
+          match fs.write(path: rt_c_path, text: impl_c) {
+            ok(_) => {},
+            err(e) => {
+              let _ = fs.del(path: tmp_dir)
+              ret { ok: false, code: "BLD_IO", err: f"cannot write temp dado_rt_impl.c: {e.detail}", result: none }
+            }
+          }
+          let rt_tmp_obj = norm_path(path.join(base: obj_cache_dir, child: f"tmp_rt_{rt_obj_key}_{pid}_{ts}_{miss_seq}{obj_ext}"))
+          miss_seq = miss_seq + 1
+          let mut rargs: list<str> = []
+          for fl in common_flags { rargs.push(fl) }
+          rargs.push("-c")
+          rargs.push(rt_c_path)
+          rargs.push("-o")
+          rargs.push(rt_tmp_obj)
+          let lidx = link_objs.len
+          link_objs.push(rt_cached_obj)
+          batch_jobs.push({ bin: str(compiler.path), args: rargs, cwd: none })
+          batch_meta.push({ kind: "rt", tmp_obj: rt_tmp_obj, cached_obj: rt_cached_obj, unit_c: rt_c_path, link_idx: lidx })
+        }
+
+        // 2) Per-module split units + entry_main.c
+        for u in split_units {
+          let uname = str(u.name)
+          let usrc = str(u.source)
+          let ukey = compute_split_obj_key("u", env_key, base_flags_key, unit_dep_hash, usrc)
+          let u_cached_obj = norm_path(path.join(base: obj_cache_dir, child: f"u_{ukey}{obj_ext}"))
+          let mut u_hit = false
+          match fs.stat(path: u_cached_obj) {
+            ok(st) => { if (st["exists"] ?? false) && ((st["size"] ?? 0) > 0) { u_hit = true } },
+            err(_) => {}
+          }
+          if u_hit {
+            split_cache_hits = split_cache_hits + 1
+            link_objs.push(u_cached_obj)
+          } else {
+            split_cache_misses = split_cache_misses + 1
+            let uc_path = norm_path(path.join(base: tmp_dir, child: uname))
+            match fs.write(path: uc_path, text: usrc) {
+              ok(_) => {},
+              err(e) => {
+                let _ = fs.del(path: tmp_dir)
+                ret { ok: false, code: "BLD_IO", err: f"cannot write temp split unit '{uname}': {e.detail}", result: none }
+              }
+            }
+            let u_tmp_obj = norm_path(path.join(base: obj_cache_dir, child: f"tmp_u_{ukey}_{pid}_{ts}_{miss_seq}{obj_ext}"))
+            miss_seq = miss_seq + 1
+            let mut uargs: list<str> = []
+            for fl in base_flags { uargs.push(fl) }
+            if decl_pch_ready {
+              uargs.push("-include-pch")
+              uargs.push(decl_pch_path)
+            }
+            uargs.push("-I")
+            uargs.push(tmp_dir)
+            uargs.push("-c")
+            uargs.push(uc_path)
+            uargs.push("-o")
+            uargs.push(u_tmp_obj)
+            let lidx = link_objs.len
+            link_objs.push(u_cached_obj)
+            batch_jobs.push({ bin: str(compiler.path), args: uargs, cwd: none })
+            batch_meta.push({ kind: "unit", tmp_obj: u_tmp_obj, cached_obj: u_cached_obj, unit_c: uc_path, link_idx: lidx })
+          }
+        }
+
+        // 3) External C bridge sources ([extern] c_sources) compiled in the same parallel batch
+        let mut ei = 0
+        for cs in ext_srcs {
+          let e_obj = norm_path(path.join(base: tmp_dir, child: f"ext_{ei}{obj_ext}"))
+          let mut eargs: list<str> = []
+          for fl in base_flags { eargs.push(fl) }
+          if has_ext {
+            eargs.push("-I")
+            eargs.push(tmp_dir)
+          }
+          for inc in ext_incs {
+            eargs.push("-I")
+            eargs.push(inc)
+          }
+          eargs.push("-c")
+          eargs.push(cs)
+          eargs.push("-o")
+          eargs.push(e_obj)
+          let lidx = link_objs.len
+          link_objs.push(e_obj)
+          batch_jobs.push({ bin: str(compiler.path), args: eargs, cwd: none })
+          batch_meta.push({ kind: "ext", tmp_obj: e_obj, cached_obj: "", unit_c: cs, link_idx: lidx })
+          ei = ei + 1
+        }
+
+        // Execute parallel compile batch
+        let mut batch_failed: any = none
+        if batch_jobs.len > 0 {
+          let mut bres = match dcli_exec_batch(batch_jobs, jobs_req) {
+            ok(rs) => rs,
+            err(e) => {
+              let _ = fs.del(path: tmp_dir)
+              ret { ok: false, code: "BLD003", err: f"parallel C compile batch failed: {e.detail}", result: none }
+            }
+          }
+
+          // Self-heal corrupted split PCH if any unit job failed under decl_pch_ready
+          let mut need_pch_retry = false
+          if decl_pch_ready {
+            let mut ji = 0
+            while ji < bres.len {
+              if (bres[ji].code != 0) && (str(batch_meta[ji].kind) == "unit") {
+                need_pch_retry = true
+                break
+              }
+              ji = ji + 1
+            }
+          }
+          if need_pch_retry {
+            let _ = fs.del(path: decl_pch_path)
+            let mut retry_jobs: list<{ bin: str, args: list<str>, cwd: str? }> = []
+            let mut retry_indices: list<int> = []
+            let mut ji = 0
+            while ji < bres.len {
+              if (bres[ji].code != 0) && (str(batch_meta[ji].kind) == "unit") {
+                let bm = batch_meta[ji]
+                let mut rargs: list<str> = []
+                for fl in base_flags { rargs.push(fl) }
+                rargs.push("-I")
+                rargs.push(tmp_dir)
+                rargs.push("-c")
+                rargs.push(str(bm.unit_c))
+                rargs.push("-o")
+                rargs.push(str(bm.tmp_obj))
+                retry_jobs.push({ bin: str(compiler.path), args: rargs, cwd: none })
+                retry_indices.push(ji)
+              }
+              ji = ji + 1
+            }
+            if retry_jobs.len > 0 {
+              match dcli_exec_batch(retry_jobs, jobs_req) {
+                ok(rrs) => {
+                  let mut ri = 0
+                  while ri < rrs.len {
+                    bres[retry_indices[ri]] = rrs[ri]
+                    ri = ri + 1
+                  }
+                },
+                err(_) => {}
+              }
+            }
+          }
+
+          // Inspect results and atomically publish succeeded cached .o files
+          let mut ji = 0
+          while ji < bres.len {
+            let r = bres[ji]
+            let bm = batch_meta[ji]
+            if r.code != 0 {
+              if batch_failed == none { batch_failed = r }
+              if str(bm.kind) != "ext" { let _ = fs.del(path: str(bm.tmp_obj)) }
+            } else if str(bm.kind) != "ext" {
+              let t_obj = str(bm.tmp_obj)
+              let c_obj = str(bm.cached_obj)
+              match dcli_hard_link(t_obj, c_obj) {
+                ok(_) => { let _ = fs.del(path: t_obj) },
+                err(_) => {
+                  if !fs.exists(path: c_obj) { let _ = fs.move(from: t_obj, to: c_obj) }
+                  else { let _ = fs.del(path: t_obj) }
+                }
+              }
+              if fs.exists(path: c_obj) {
+                link_objs[bm.link_idx] = c_obj
+              } else {
+                link_objs[bm.link_idx] = t_obj
+              }
+            }
+            ji = ji + 1
+          }
+        }
+
+        if batch_failed != none {
+          cc_out = batch_failed
+        } else {
+          // Single link step for all .o files
+          let mut largs: list<str> = []
+          for obj in link_objs { largs.push(obj) }
+          largs.push("-o")
+          largs.push(tmp_bin)
+          for la in link_args { largs.push(la) }
+          cc_out = match exec.run(bin: str(compiler.path), args: largs, timeout_ms: 180000) {
+            ok(o) => o,
+            err(e) => {
+              let _ = fs.del(path: tmp_dir)
+              ret { ok: false, code: "BLD003", err: f"failed to link native binary with '{compiler.path}': {e.detail}", result: none }
+            }
+          }
+        }
+      } else {
+        // Fast single-file Clang PCH path (for 1-module scripts)
+        let c_body = str(c_body_opt ?? "")
+        if compiler.is_clang {
+          let mut env_vars: map<str, str> = {}
+          for en in ["CPATH", "C_INCLUDE_PATH", "INCLUDE", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
+            let ev = env.get(en)
+            if ev != none { env_vars[en] = str(ev) }
+          }
+          let pch_key = compute_pch_cache_key(compiler, common_flags, env_vars, rt_h)
+          let cache_dir = strip_win_verbatim_prefix(dcli_pch_cache_dir())
+          let hdr_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.h"))
+          let pch_path = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}.pch"))
+          let mut pch_ready = fs.exists(path: pch_path) && fs.exists(path: hdr_path)
+          if !fs.exists(path: hdr_path) && fs.exists(path: pch_path) {
+            let _ = fs.del(path: pch_path)
+          }
+          if !pch_ready {
+            if !fs.exists(path: hdr_path) {
+              let hdr_tmp = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}_{pid}_{ts}.h.tmp"))
+              match fs.write(path: hdr_tmp, text: rt_h) {
+                ok(_) => {
+                  let hl = dcli_hard_link(hdr_tmp, hdr_path)
+                  match hl {
+                    ok(_) => { let _ = fs.del(path: hdr_tmp) },
+                    err(_) => {
+                      if !fs.exists(path: hdr_path) { let _ = fs.move(from: hdr_tmp, to: hdr_path) }
+                      else { let _ = fs.del(path: hdr_tmp) }
+                    }
+                  }
+                },
+                err(_) => { let _ = fs.del(path: hdr_tmp) }
+              }
+            }
+            if fs.exists(path: hdr_path) {
+              let pch_tmp = norm_path(path.join(base: cache_dir, child: f"rt_{pch_key}_{pid}_{ts}.pch.tmp"))
+              let mut pargs: list<str> = []
+              for fl in common_flags { pargs.push(fl) }
+              pargs.push("-x")
+              pargs.push("c-header")
+              pargs.push(hdr_path)
+              pargs.push("-o")
+              pargs.push(pch_tmp)
+              match exec.run(bin: str(compiler.path), args: pargs, timeout_ms: 120000) {
+                ok(po) => {
+                  if po.code == 0 {
+                    let hl = dcli_hard_link(pch_tmp, pch_path)
+                    match hl {
+                      ok(_) => { let _ = fs.del(path: pch_tmp) },
+                      err(_) => {
+                        if !fs.exists(path: pch_path) { let _ = fs.move(from: pch_tmp, to: pch_path) }
+                        else { let _ = fs.del(path: pch_tmp) }
+                      }
+                    }
+                    pch_ready = fs.exists(path: pch_path)
+                  } else {
+                    let _ = fs.del(path: pch_tmp)
+                  }
+                },
+                err(_) => { let _ = fs.del(path: pch_tmp) }
+              }
+            }
+          }
+
+          if pch_ready {
+            let tmp_body = norm_path(path.join(base: tmp_dir, child: "prog_body.c"))
+            let wr_ok = match fs.write(path: tmp_body, text: c_body) { ok(_) => true, err(_) => false }
+            if wr_ok {
+              if ext_srcs.len == 0 {
+                let mut args1: list<str> = []
+                for fl in common_flags { args1.push(fl) }
+                args1.push("-include-pch")
+                args1.push(pch_path)
+                if has_ext {
+                  args1.push("-I")
+                  args1.push(tmp_dir)
+                }
+                for inc in ext_incs {
+                  args1.push("-I")
+                  args1.push(inc)
+                }
+                args1.push("-o")
+                args1.push(tmp_bin)
+                args1.push(tmp_body)
+                for la in link_args { args1.push(la) }
+                match exec.run(bin: str(compiler.path), args: args1, timeout_ms: 180000) {
+                  ok(o) => {
+                    if o.code == 0 { cc_out = o }
+                    else { pch_used = pch_path }
+                  },
+                  err(_) => { pch_used = pch_path }
+                }
+              } else {
+                let tmp_obj = norm_path(path.join(base: tmp_dir, child: if compiler.is_msvc_target { "prog.obj" } else { "prog.o" }))
+                let mut oargs: list<str> = []
+                for fl in common_flags { oargs.push(fl) }
+                oargs.push("-include-pch")
+                oargs.push(pch_path)
+                oargs.push("-c")
+                oargs.push("-o")
+                oargs.push(tmp_obj)
+                oargs.push(tmp_body)
+                match exec.run(bin: str(compiler.path), args: oargs, timeout_ms: 180000) {
+                  ok(oo) => {
+                    if oo.code == 0 {
+                      let mut largs = native_cc_base_flags()
+                      if has_ext {
+                        largs.push("-I")
+                        largs.push(tmp_dir)
+                      }
+                      for inc in ext_incs {
+                        largs.push("-I")
+                        largs.push(inc)
+                      }
+                      largs.push("-o")
+                      largs.push(tmp_bin)
+                      largs.push(tmp_obj)
+                      for cs in ext_srcs { largs.push(cs) }
+                      for la in link_args { largs.push(la) }
+                      match exec.run(bin: str(compiler.path), args: largs, timeout_ms: 180000) {
+                        ok(lo) => {
+                          if lo.code == 0 { cc_out = lo }
+                          else { pch_used = pch_path }
+                        },
+                        err(_) => { pch_used = pch_path }
+                      }
+                    } else {
+                      pch_used = pch_path
+                    }
+                  },
+                  err(_) => { pch_used = pch_path }
+                }
+              }
+            }
+          }
+        }
+
+        // Non-PCH fallback (also heals stale PCH on success)
+        if cc_out == none {
+          let full_c_fb = build_full_c(rt_h, c_body, has_ext)
+          let tmp_c = norm_path(path.join(base: tmp_dir, child: "prog.c"))
+          match fs.write(path: tmp_c, text: full_c_fb) {
+            ok(_) => {},
+            err(e) => {
+              let _ = fs.del(path: tmp_dir)
+              ret { ok: false, code: "BLD_IO", err: f"cannot write temp C source: {e.detail}", result: none }
+            }
+          }
+          let mut args2: list<str> = []
+          for fl in common_flags { args2.push(fl) }
+          if has_ext {
+            args2.push("-I")
+            args2.push(tmp_dir)
+          }
+          for inc in ext_incs {
+            args2.push("-I")
+            args2.push(inc)
+          }
+          args2.push("-o")
+          args2.push(tmp_bin)
+          args2.push(tmp_c)
+          for cs in ext_srcs { args2.push(cs) }
+          for la in link_args { args2.push(la) }
+          cc_out = match exec.run(bin: str(compiler.path), args: args2, timeout_ms: 180000) {
+            ok(o) => o,
+            err(e) => {
+              let _ = fs.del(path: tmp_dir)
+              ret { ok: false, code: "BLD003", err: f"failed to invoke C compiler '{compiler.path}': {e.detail}", result: none }
+            }
+          }
+          if (cc_out.code == 0) && (pch_used != none) {
+            let _ = fs.del(path: str(pch_used))
+          }
         }
       }
 
@@ -761,7 +1169,14 @@ cell cell_build_cmd {
         cc_ms: cc_ms,
         build_ms: time.unix_ms() - started_ms
       }
+      if split_used {
+        resp["split"] = true
+        resp["units"] = split_units_count
+        resp["cache_hits"] = split_cache_hits
+        resp["cache_misses"] = split_cache_misses
+      }
       if emit_c_path != none { resp["c_output"] = str(emit_c_path) }
+      if emit_split_dir != none { resp["split_dir"] = str(emit_split_dir) }
       if (payload.repairs ?? []).len > 0 { resp["repairs"] = payload.repairs }
       ret { ok: true, code: "", err: "", result: resp }
     }

@@ -290,7 +290,41 @@ fn is_reserved_c_extern_symbol(sym: str) -> bool {
   }
 }
 
-fn emit_extern_fn(finfo: any, idx: any) -> any {
+fn strip_col0_static(code: str) -> str {
+  let lines = txt.split(text: code, sep: "\n")
+  let mut out: list<str> = []
+  for ln in lines {
+    if txt.starts_with(text: ln, prefix: "static inline ") {
+      out.push(txt.slice(text: ln, start: 14))
+    } else if txt.starts_with(text: ln, prefix: "static ") {
+      out.push(txt.slice(text: ln, start: 7))
+    } else {
+      out.push(ln)
+    }
+  }
+  txt.join(items: out, sep: "\n")
+}
+
+fn prefix_extern_fwds(fwds: str) -> str {
+  let lines = txt.split(text: fwds, sep: "\n")
+  let mut out: list<str> = []
+  for ln in lines {
+    let mut s = ln
+    if txt.starts_with(text: s, prefix: "static inline ") {
+      s = txt.slice(text: s, start: 14)
+    } else if txt.starts_with(text: s, prefix: "static ") {
+      s = txt.slice(text: s, start: 7)
+    }
+    if (s != "") && !txt.starts_with(text: s, prefix: "extern ") {
+      out.push("extern " + s)
+    } else {
+      out.push(s)
+    }
+  }
+  txt.join(items: out, sep: "\n")
+}
+
+fn emit_extern_fn(finfo: any, idx: any, is_split: bool) -> any {
   let f = finfo.decl
   let ext = f["extern_spec"]
   let sym = str(ext.symbol)
@@ -308,10 +342,11 @@ fn emit_extern_fn(finfo: any, idx: any) -> any {
   } else {
     (f"extern DadoVal {sym}(" + txt.join(items: p_decls, sep: ", ")) + ");\n"
   }
+  let qual_p = if is_split { "" } else { "static " }
   let sig = if p_decls.len == 0 {
-    f"static DadoVal {finfo.c_name}(void)"
+    f"{qual_p}DadoVal {finfo.c_name}(void)"
   } else {
-    (f"static DadoVal {finfo.c_name}(" + txt.join(items: p_decls, sep: ", ")) + ")"
+    (f"{qual_p}DadoVal {finfo.c_name}(" + txt.join(items: p_decls, sep: ", ")) + ")"
   }
   let mut body_parts: list<str> = []
   body_parts.push(f"{sig} {{\n")
@@ -370,10 +405,11 @@ fn emit_extern_fn(finfo: any, idx: any) -> any {
     body_parts.push(f"  dado_release({ps});\n")
   }
   body_parts.push("  return dado_ext_ret;\n}\n")
-  { ext_sym: sym, ext_proto: ext_proto, fwd: f"{sig};\n", def: txt.join(items: body_parts, sep: "") }
+  let fwd_line = if is_split { f"extern {sig};\n" } else { f"{sig};\n" }
+  { ext_sym: sym, ext_proto: ext_proto, fwd: fwd_line, def: txt.join(items: body_parts, sep: "") }
 }
 
-fn emit_boxed_fn(finfo: any, idx: any, ufns: map<str, any>, gen_specs: map<str, any>, next_cl: int, pool_map: map<str, int>, pool_list: list<str>) -> any {
+fn emit_boxed_fn(finfo: any, idx: any, ufns: map<str, any>, gen_specs: map<str, any>, next_cl: int, pool_map: map<str, int>, pool_list: list<str>, is_split: bool) -> any {
   let f = finfo.decl
   let mut st = mk_fn_state(next_cl, pool_map, pool_list)
   let mut vars: map<str, str> = {}
@@ -400,29 +436,41 @@ fn emit_boxed_fn(finfo: any, idx: any, ufns: map<str, any>, gen_specs: map<str, 
   let ctx = { cur_mod: str(finfo.mod), idx: idx, vars: vars, scalar_vars: scalar_vars, bound_tparams: ftp_set, ufns: ufns, gen_specs: gen_specs, err_label: "", err_base_tmps: none, loop_base_tmps: none, is_closure: false }
   let br = emit_block(f.body, ctx, st, true)
   st = br.st
-  let can_inline = ((st.closures.len == 0) && (block_inline_cost(f.body) <= 14)) && !block_calls_name(f.body, str(f.name))
-  let qual = if can_inline {
-    "static inline"
+  let can_inline = !is_split && (((st.closures.len == 0) && (block_inline_cost(f.body) <= 14)) && !block_calls_name(f.body, str(f.name)))
+  let qual_p = if is_split {
+    ""
+  } else if can_inline {
+    "static inline "
   } else {
-    "static"
+    "static "
   }
   let sig = if p_decls.len == 0 {
-    f"{qual} DadoVal {finfo.c_name}(void)"
+    f"{qual_p}DadoVal {finfo.c_name}(void)"
   } else {
-    (f"{qual} DadoVal {finfo.c_name}(" + txt.join(items: p_decls, sep: ", ")) + ")"
+    (f"{qual_p}DadoVal {finfo.c_name}(" + txt.join(items: p_decls, sep: ", ")) + ")"
   }
   let decls = emit_slot_decls(st)
-  let rels = emit_slot_releases(st, p_slots)
+  let rels = emit_slot_releases(st, [])
+  let mut void_p_parts: list<str> = []
+  for ps in p_slots {
+    void_p_parts.push(f"(void){ps};")
+  }
+  let void_p_line = if void_p_parts.len > 0 {
+    ("  " + txt.join(items: void_p_parts, sep: " ")) + "\n"
+  } else {
+    ""
+  }
   let cleanup_lbl = if txt.contains(text: br.code, sub: "goto cleanup;") {
     "cleanup: ;\n"
   } else {
     ""
   }
-  let def = f"{sig} {{\n{decls}  if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup_noframe; }}\n  if (!dado_enter_frame()) {{ d_ret = dado_depth_fault(); goto cleanup_noframe; }}\n{br.code}  d_ret = dado_move(&{br.tmp_name});\n{cleanup_lbl}  dado_leave_frame();\ncleanup_noframe: ;\n{rels}  return d_ret;\n}}\n"
-  { fwd: f"{sig};\n", def: def, cl_fwds: st.cl_fwds, closures: st.closures, next_cl: st.next_cl, str_pool_map: st.str_pool_map, str_pool_list: st.str_pool_list }
+  let def = f"{sig} {{\n{void_p_line}{decls}  if (!dado_step()) return dado_step_fault();\n  if (!dado_enter_frame()) return dado_depth_fault();\n{br.code}  d_ret = dado_move(&{br.tmp_name});\n{cleanup_lbl}  dado_leave_frame();\n{rels}  return d_ret;\n}}\n"
+  let fwd_line = if is_split { f"extern {sig};\n" } else { f"{sig};\n" }
+  { fwd: fwd_line, def: def, cl_fwds: st.cl_fwds, closures: st.closures, next_cl: st.next_cl, str_pool_map: st.str_pool_map, str_pool_list: st.str_pool_list }
 }
 
-fn emit_unit_fn(uinfo: any, body_blk: any, is_wire: bool, idx: any, ufns: map<str, any>, gen_specs: map<str, any>, next_cl: int, pool_map: map<str, int>, pool_list: list<str>) -> any {
+fn emit_unit_fn(uinfo: any, body_blk: any, is_wire: bool, idx: any, ufns: map<str, any>, gen_specs: map<str, any>, next_cl: int, pool_map: map<str, int>, pool_list: list<str>, is_split: bool) -> any {
   let cur_mod = str(uinfo.mod)
   let mut st = mk_fn_state(next_cl, pool_map, pool_list)
   let mut vars: map<str, str> = {}
@@ -486,7 +534,8 @@ fn emit_unit_fn(uinfo: any, body_blk: any, is_wire: bool, idx: any, ufns: map<st
     let out_desc = ("{" + txt.join(items: out_fields, sep: ",")) + "}"
     out_check_c = f"  if (!dado_is_err(d_ret)) {{ d_ret = dado_check_out(d_ret, {c_str_lit(out_desc)}); }}\n"
   }
-  let sig = f"static DadoVal {uinfo.c_name}(DadoVal p_in)"
+  let qual_p = if is_split { "" } else { "static " }
+  let sig = f"{qual_p}DadoVal {uinfo.c_name}(DadoVal p_in)"
   let decls = emit_slot_decls(st)
   let rels = emit_slot_releases(st, ["p_in"])
   let bind_code = txt.join(items: bind_parts, sep: "")
@@ -497,10 +546,11 @@ fn emit_unit_fn(uinfo: any, body_blk: any, is_wire: bool, idx: any, ufns: map<st
     ""
   }
   let def = f"{sig} {{\n{decls}  if (!dado_step()) {{ d_ret = dado_step_fault(); goto cleanup_noframe; }}\n  if (!dado_enter_frame()) {{ d_ret = dado_depth_fault(); goto cleanup_noframe; }}\n  dado_enter_isolation();\n{bind_code}{br.code}  d_ret = dado_move(&{br.tmp_name});\n{cleanup_lbl}  dado_set_prop_err(false);\n  if (dado_is_ok(d_ret)) {{ d_ret = dado_unwrap_ok(d_ret); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_handle(d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"ISO005\", \"opaque handle cannot cross cell/wire boundary\"); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_cont(d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"EFF003\", \"effect continuation cannot cross cell/wire boundary\"); }}\n  if (!dado_is_hard_err(d_ret) && dado_contains_closure(&d_ret)) {{ dado_release(d_ret); d_ret = dado_hard_err(\"ISO004\", \"cannot return closure across cell/wire boundary\"); }}\n{out_check_c}  dado_leave_isolation();\n  dado_leave_frame();\ncleanup_noframe: ;\n{rels}  return d_ret;\n}}\n"
-  { fwd: f"{sig};\n", def: def, cl_fwds: st.cl_fwds, closures: st.closures, next_cl: st.next_cl, str_pool_map: st.str_pool_map, str_pool_list: st.str_pool_list }
+  let fwd_line = if is_split { f"extern {sig};\n" } else { f"{sig};\n" }
+  { fwd: fwd_line, def: def, cl_fwds: st.cl_fwds, closures: st.closures, next_cl: st.next_cl, str_pool_map: st.str_pool_map, str_pool_list: st.str_pool_list }
 }
 
-fn emit_entry_main(entry: str, modules: any, idx: any, str_pool_count: int) -> any {
+fn emit_entry_main(entry: str, modules: any, idx: any, str_pool_count: int, split_init_calls: list<str>?) -> any {
   let em = modules[entry]
   if em == none {
     ret { ok: false, code: "", msg: f"entry module '{entry}' not found" }
@@ -579,7 +629,11 @@ fn emit_entry_main(entry: str, modules: any, idx: any, str_pool_count: int) -> a
   let mut parts: list<str> = []
   parts.push(f"static DadoVal d_entry_main(DadoVal p_in) {{\n  return {target_cfn}(p_in);\n}}\n\n")
   parts.push("int main(int argc, char** argv) {\n")
-  if str_pool_count > 0 {
+  if split_init_calls != none {
+    for ic in split_init_calls ?? [] {
+      parts.push(f"  {ic}();\n")
+    }
+  } else if str_pool_count > 0 {
     parts.push(f"  dado_rt_init_str_pool(d_str_pool, {str_pool_count}u);\n")
   }
   if idx.type_list.len > 0 {
@@ -656,7 +710,7 @@ cell emit_c_program {
             bld_diags.push({ code: "EXT003", file: mk, line: ln, msg: f"conflicting @extern arity for (c, '{sym_s}'): previously declared with {prev_arity} parameter(s), got {f.params.len}" })
             continue
           }
-          let er = emit_extern_fn(finfo, idx)
+          let er = emit_extern_fn(finfo, idx, false)
           if prev_arity == none {
             seen_ext_syms[sym_s] = f.params.len
             ext_fwds.push(er.ext_proto)
@@ -672,7 +726,7 @@ cell emit_c_program {
           fwds.push(r.fwd)
           fn_defs.push(r.def)
         } else {
-          let r = emit_boxed_fn(finfo, idx, ufns, gen_specs, next_cl, pool_map, pool_list)
+          let r = emit_boxed_fn(finfo, idx, ufns, gen_specs, next_cl, pool_map, pool_list, false)
           next_cl = r.next_cl
           pool_map = r.str_pool_map
           pool_list = r.str_pool_list
@@ -688,7 +742,7 @@ cell emit_c_program {
       }
       for c in m.cells {
         let cinfo = sc.cells[str(c.name)]
-        let r = emit_unit_fn(cinfo, c.run, false, idx, ufns, gen_specs, next_cl, pool_map, pool_list)
+        let r = emit_unit_fn(cinfo, c.run, false, idx, ufns, gen_specs, next_cl, pool_map, pool_list, false)
         next_cl = r.next_cl
         pool_map = r.str_pool_map
         pool_list = r.str_pool_list
@@ -703,7 +757,7 @@ cell emit_c_program {
       }
       for w in m.wires {
         let winfo = sc.wires[str(w.name)]
-        let r = emit_unit_fn(winfo, w.body, true, idx, ufns, gen_specs, next_cl, pool_map, pool_list)
+        let r = emit_unit_fn(winfo, w.body, true, idx, ufns, gen_specs, next_cl, pool_map, pool_list, false)
         next_cl = r.next_cl
         pool_map = r.str_pool_map
         pool_list = r.str_pool_list
@@ -720,7 +774,7 @@ cell emit_c_program {
     if bld_diags.len > 0 {
       ret { ok: false, c_source: "", diags: bld_diags }
     }
-    let ent = emit_entry_main(entry, dmods, idx, pool_list.len)
+    let ent = emit_entry_main(entry, dmods, idx, pool_list.len, none)
     if !ent.ok {
       ret { ok: false, c_source: "", diags: [{ code: "BLD002", file: entry, msg: ent.msg }] }
     }
@@ -771,5 +825,208 @@ cell emit_c_program {
     out_parts.push("\n/* Entrypoint */\n")
     out_parts.push(ent.code)
     { ok: true, c_source: txt.join(items: out_parts, sep: ""), diags: [] }
+  }
+}
+
+cell emit_c_split_program {
+  in  { entry: str, modules: any, module_deps: any, extra_packs: any? }
+  out { ok: bool, common_h: str, units: list<{ name: str, source: str }>, diags: list<Diag> }
+  run {
+    let dmods = desugar_program(modules)
+    let idx = build_program_index(entry, dmods, module_deps)
+    let u_an = analyze_unboxed_fns(dmods, idx)
+    let ufns: map<str, any> = u_an.ufns
+    let gen_specs: map<str, any> = u_an.gen_specs
+    let mut gen_by_mod: map<str, list<str>> = {}
+    let gen_keys = keys(gen_specs) |> sort_by(by: k => k)
+    for gk in gen_keys {
+      let gmod = str(gen_specs[gk].mod)
+      let mut gl: list<str> = gen_by_mod[gmod] ?? []
+      gl.push(gk)
+      gen_by_mod[gmod] = gl
+    }
+    let mut ext_fwds: list<str> = []
+    let mut seen_ext_syms: map<str, int> = {}
+    let mut bld_diags: list<Diag> = []
+    let mut common_fwds: list<str> = []
+    let mut init_fwds: list<str> = []
+    let mut init_calls: list<str> = []
+    let mut units: list<{ name: str, source: str }> = []
+
+    for mk in idx.mod_keys {
+      let m = dmods[mk]
+      let sc = idx.scopes[mk]
+      let mid = sc.mod_id
+      let init_fn = f"dado_mod_{mid}_init_pool"
+      init_fwds.push(f"extern void {init_fn}(void);\n")
+      init_calls.push(init_fn)
+
+      // Per-module isolated closure IDs and string pool for maximal .o cache stability
+      let mut next_cl = 0
+      let mut pool_map: map<str, int> = {}
+      let mut pool_list: list<str> = []
+      let mut mod_cl_fwds: list<str> = []
+      let mut mod_cl_defs: list<str> = []
+      let mut mod_fn_defs: list<str> = []
+      let mut mod_unit_defs: list<str> = []
+
+      for gk in gen_by_mod[mk] ?? [] {
+        let gr = emit_unboxed_gen_spec(gen_specs[gk], idx, ufns, gen_specs)
+        common_fwds.push(prefix_extern_fwds(gr.fwd))
+        mod_fn_defs.push(strip_col0_static(gr.def))
+      }
+
+      for f in m.fns {
+        let finfo = sc.fns[str(f.name)]
+        let ext = f["extern_spec"]
+        if ext != none {
+          let abi_s = str(ext.abi)
+          let sym_s = str(ext.symbol)
+          let fsp = f["span"]
+          let ln = if fsp != none { fsp["line"] } else { none }
+          if abi_s != "c" {
+            bld_diags.push({ code: "BLD005", file: mk, line: ln, msg: f"C99 backend does not support extern abi '{abi_s}' on '{f.name}'" })
+            continue
+          }
+          if is_reserved_c_extern_symbol(sym_s) {
+            bld_diags.push({ code: "EXT003", file: mk, line: ln, msg: f"reserved C extern symbol '{sym_s}' is not allowed on '{f.name}'" })
+            continue
+          }
+          let prev_arity = seen_ext_syms[sym_s]
+          if (prev_arity != none) && ((prev_arity ?? -1) != f.params.len) {
+            bld_diags.push({ code: "EXT003", file: mk, line: ln, msg: f"conflicting @extern arity for (c, '{sym_s}'): previously declared with {prev_arity} parameter(s), got {f.params.len}" })
+            continue
+          }
+          let er = emit_extern_fn(finfo, idx, true)
+          if prev_arity == none {
+            seen_ext_syms[sym_s] = f.params.len
+            ext_fwds.push(er.ext_proto)
+          }
+          common_fwds.push(er.fwd)
+          mod_fn_defs.push(er.def)
+          continue
+        }
+        let ukey = f"{mk}::{f.name}"
+        let uf = ufns[ukey]
+        if uf != none {
+          let r = emit_unboxed_fn_pair(finfo, uf, idx, ufns, gen_specs)
+          common_fwds.push(prefix_extern_fwds(r.fwd))
+          mod_fn_defs.push(strip_col0_static(r.def))
+        } else {
+          let r = emit_boxed_fn(finfo, idx, ufns, gen_specs, next_cl, pool_map, pool_list, true)
+          next_cl = r.next_cl
+          pool_map = r.str_pool_map
+          pool_list = r.str_pool_list
+          common_fwds.push(r.fwd)
+          for cf in r.cl_fwds { mod_cl_fwds.push(cf) }
+          for cd in r.closures { mod_cl_defs.push(cd) }
+          mod_fn_defs.push(r.def)
+        }
+      }
+
+      for c in m.cells {
+        let cinfo = sc.cells[str(c.name)]
+        let r = emit_unit_fn(cinfo, c.run, false, idx, ufns, gen_specs, next_cl, pool_map, pool_list, true)
+        next_cl = r.next_cl
+        pool_map = r.str_pool_map
+        pool_list = r.str_pool_list
+        common_fwds.push(r.fwd)
+        for cf in r.cl_fwds { mod_cl_fwds.push(cf) }
+        for cd in r.closures { mod_cl_defs.push(cd) }
+        mod_unit_defs.push(r.def)
+      }
+
+      for w in m.wires {
+        let winfo = sc.wires[str(w.name)]
+        let r = emit_unit_fn(winfo, w.body, true, idx, ufns, gen_specs, next_cl, pool_map, pool_list, true)
+        next_cl = r.next_cl
+        pool_map = r.str_pool_map
+        pool_list = r.str_pool_list
+        common_fwds.push(r.fwd)
+        for cf in r.cl_fwds { mod_cl_fwds.push(cf) }
+        for cd in r.closures { mod_cl_defs.push(cd) }
+        mod_unit_defs.push(r.def)
+      }
+
+      let mut mp: list<str> = []
+      mp.push(f"/* === Generated by Dado Self-Hosted C99 Backend (split unit m{mid}) === */\n")
+      mp.push("#include \"dado_prog_common.h\"\n\n")
+      if pool_list.len > 0 {
+        mp.push("/* Per-Module Immortal String Pool */\nstatic DadoStr d_str_pool[] = {\n")
+        let mut sp_rows: list<str> = []
+        for s in pool_list {
+          let lit = c_str_lit(s)
+          sp_rows.push(f"  {{ UINT32_MAX, (uint32_t)(sizeof({lit}) - 1), 0u, 0u, 1u, {lit} }}")
+        }
+        mp.push(txt.join(items: sp_rows, sep: ",\n"))
+        mp.push("\n};\n\n")
+        mp.push(f"void {init_fn}(void) {{\n  dado_rt_init_str_pool(d_str_pool, {pool_list.len}u);\n}}\n\n")
+      } else {
+        mp.push(f"void {init_fn}(void) {{\n}}\n\n")
+      }
+      if mod_cl_fwds.len > 0 {
+        mp.push("/* Module-Local Closure Forward Declarations */\n")
+        for s in mod_cl_fwds { mp.push(s) }
+        mp.push("\n")
+      }
+      if mod_cl_defs.len > 0 {
+        mp.push("/* Module-Local Closures */\n")
+        for s in mod_cl_defs { mp.push(s) }
+        mp.push("\n")
+      }
+      if mod_fn_defs.len > 0 {
+        mp.push("/* Pure Functions */\n")
+        for s in mod_fn_defs { mp.push(s) }
+        mp.push("\n")
+      }
+      if mod_unit_defs.len > 0 {
+        mp.push("/* Cells & Wires */\n")
+        for s in mod_unit_defs { mp.push(s) }
+      }
+      units.push({ name: f"mod_{mid}.c", source: txt.join(items: mp, sep: "") })
+    }
+
+    if bld_diags.len > 0 {
+      ret { ok: false, common_h: "", units: [], diags: bld_diags }
+    }
+
+    let ent = emit_entry_main(entry, dmods, idx, 0, init_calls)
+    if !ent.ok {
+      ret { ok: false, common_h: "", units: [], diags: [{ code: "BLD002", file: entry, msg: ent.msg }] }
+    }
+
+    let mut ep: list<str> = []
+    ep.push("/* === Generated by Dado Self-Hosted C99 Backend (split entrypoint) === */\n")
+    ep.push("#include \"dado_prog_common.h\"\n\n")
+    if idx.type_list.len > 0 {
+      ep.push("/* Named Type Descriptor Table ($T_<id>) */\nstatic const DadoTypeDef d_types[] = {\n")
+      let mut td_rows: list<str> = []
+      for t in idx.type_list {
+        let td_str = q_type_to_desc(t.q_ty, idx, {}, 0)
+        td_rows.push(f"  {{ {c_str_lit(td_str)} }}")
+      }
+      ep.push(txt.join(items: td_rows, sep: ",\n"))
+      ep.push("\n};\n\n")
+    }
+    ep.push("/* Entrypoint */\n")
+    ep.push(ent.code)
+    units.push({ name: "entry_main.c", source: txt.join(items: ep, sep: "") })
+
+    let mut ch: list<str> = []
+    ch.push("/* === Generated by Dado Self-Hosted C99 Backend (split common header) === */\n")
+    ch.push("#ifndef DADO_PROG_COMMON_H\n#define DADO_PROG_COMMON_H\n")
+    ch.push("#ifndef DADO_RT_H\n#include \"dado_rt_decl.h\"\n#endif\n\n")
+    if ext_fwds.len > 0 {
+      ch.push("/* External C FFI Prototypes */\n")
+      for s in ext_fwds { ch.push(s) }
+      ch.push("\n")
+    }
+    ch.push("/* Module String Pool Initializers */\n")
+    for s in init_fwds { ch.push(s) }
+    ch.push("\n/* Cross-Module Declarations */\n")
+    for s in common_fwds { ch.push(s) }
+    ch.push("\n#endif /* DADO_PROG_COMMON_H */\n")
+
+    { ok: true, common_h: txt.join(items: ch, sep: ""), units: units, diags: [] }
   }
 }

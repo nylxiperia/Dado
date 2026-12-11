@@ -221,8 +221,18 @@ static DadoVal dado_bi_flat_map(DadoVal xs, DadoVal cl) {
             return dado_hard_err("TYP006", "flat_map closure must return list");
         }
         const DadoList* rl = dado_as_list(r);
-        for (uint32_t j = 0; j < rl->len; j++) {
-            dado_list_push_raw(ol, dado_retain(rl->items[j]));
+        if (rl->len > 0u) {
+            if (ol->len > UINT32_MAX - rl->len) dado_oom_abort();
+            dado_list_grow(ol, ol->len + rl->len);
+            ol->all_non_rc &= rl->all_non_rc;
+            if (rl->all_non_rc) {
+                memcpy(&ol->items[ol->len], rl->items, (size_t)rl->len * sizeof(DadoVal));
+                ol->len += rl->len;
+            } else {
+                for (uint32_t j = 0; j < rl->len; j++) {
+                    ol->items[ol->len++] = dado_retain(rl->items[j]);
+                }
+            }
         }
         dado_release(r);
     }
@@ -497,11 +507,12 @@ static DadoVal dado_bi_sort_by(DadoVal xs, DadoVal by_cl, DadoVal desc_val) {
             return k;
         }
         pairs[i].key = k;
-        pairs[i].item = dado_retain(l->items[i]);
+        pairs[i].item = l->all_non_rc ? l->items[i] : dado_retain(l->items[i]);
     }
     dado_stable_sort_pairs(pairs, l->len, desc);
     DadoVal out = dado_val_list(l->len);
     DadoList* ol = dado_as_list(out);
+    ol->all_non_rc = l->all_non_rc;
     for (uint32_t i = 0; i < l->len; i++) {
         dado_release(pairs[i].key);
         ol->items[i] = pairs[i].item;
@@ -558,7 +569,14 @@ static DadoVal dado_bi_take(DadoVal xs, DadoVal n_val) {
     uint32_t count = (uint64_t)n < (uint64_t)l->len ? (uint32_t)n : l->len;
     DadoVal out = dado_val_list(count);
     DadoList* ol = dado_as_list(out);
-    for (uint32_t i = 0; i < count; i++) ol->items[i] = dado_retain(l->items[i]);
+    ol->all_non_rc = l->all_non_rc;
+    if (count > 0u) {
+        if (l->all_non_rc) {
+            memcpy(ol->items, l->items, (size_t)count * sizeof(DadoVal));
+        } else {
+            for (uint32_t i = 0; i < count; i++) ol->items[i] = dado_retain(l->items[i]);
+        }
+    }
     ol->len = count;
     dado_release(xs);
     return out;
@@ -575,7 +593,14 @@ static DadoVal dado_bi_skip(DadoVal xs, DadoVal n_val) {
     uint32_t count = l->len - start;
     DadoVal out = dado_val_list(count);
     DadoList* ol = dado_as_list(out);
-    for (uint32_t i = 0; i < count; i++) ol->items[i] = dado_retain(l->items[start + i]);
+    ol->all_non_rc = l->all_non_rc;
+    if (count > 0u) {
+        if (l->all_non_rc) {
+            memcpy(ol->items, &l->items[start], (size_t)count * sizeof(DadoVal));
+        } else {
+            for (uint32_t i = 0; i < count; i++) ol->items[i] = dado_retain(l->items[start + i]);
+        }
+    }
     ol->len = count;
     dado_release(xs);
     return out;
@@ -618,8 +643,15 @@ static DadoVal dado_bi_reverse(DadoVal xs) {
     }
     DadoVal out = dado_val_list(l->len);
     DadoList* ol = dado_as_list(out);
-    for (uint32_t i = 0; i < l->len; i++) {
-        ol->items[i] = dado_retain(l->items[l->len - 1u - i]);
+    ol->all_non_rc = l->all_non_rc;
+    if (l->all_non_rc) {
+        for (uint32_t i = 0; i < l->len; i++) {
+            ol->items[i] = l->items[l->len - 1u - i];
+        }
+    } else {
+        for (uint32_t i = 0; i < l->len; i++) {
+            ol->items[i] = dado_retain(l->items[l->len - 1u - i]);
+        }
     }
     ol->len = l->len;
     dado_release(xs);
@@ -656,7 +688,9 @@ static DadoVal dado_bi_keys(DadoVal rec) {
             : (const DadoRecEntry**)dado_malloc(dado_checked_mul_sz((size_t)r->len, sizeof(const DadoRecEntry*)));
         dado_rec_sorted_entries(r, sorted);
         for (uint32_t i = 0; i < r->len; i++) {
-            ol->items[i] = dado_val_from_str(dado_str_retain(sorted[i]->key));
+            DadoVal kv = dado_val_from_str(dado_str_retain(sorted[i]->key));
+            if (kv >= DADO_RC_MIN) ol->all_non_rc = 0u;
+            ol->items[i] = kv;
         }
         if (sorted != stack_ptrs) dado_free(sorted);
     }
@@ -678,7 +712,9 @@ static DadoVal dado_bi_values(DadoVal rec) {
             : (const DadoRecEntry**)dado_malloc(dado_checked_mul_sz((size_t)r->len, sizeof(const DadoRecEntry*)));
         dado_rec_sorted_entries(r, sorted);
         for (uint32_t i = 0; i < r->len; i++) {
-            ol->items[i] = dado_retain(sorted[i]->val);
+            DadoVal vv = dado_retain(sorted[i]->val);
+            if (vv >= DADO_RC_MIN) ol->all_non_rc = 0u;
+            ol->items[i] = vv;
         }
         if (sorted != stack_ptrs) dado_free(sorted);
     }
@@ -701,6 +737,7 @@ static DadoVal dado_bi_entries(DadoVal rec) {
     DadoVal out = dado_val_list(r->len);
     DadoList* ol = dado_as_list(out);
     if (r->len > 0) {
+        ol->all_non_rc = 0u;
         const DadoRecEntry* stack_ptrs[32];
         const DadoRecEntry** sorted = (r->len <= 32u)
             ? stack_ptrs
@@ -797,7 +834,15 @@ static DadoVal dado_bi_range(DadoVal start_v, DadoVal end_v) {
     if (diff > 10000000ULL) return dado_hard_err("VM005", "range size exceeds limit");
     DadoVal out = dado_val_list((uint32_t)diff);
     DadoList* ol = dado_as_list(out);
-    for (uint32_t i = 0; i < (uint32_t)diff; i++) ol->items[i] = dado_int(a + (int64_t)i);
+    if (DADO_LIKELY(a >= DADO_SINT_MIN && (b - 1) <= DADO_SINT_MAX)) {
+        for (uint32_t i = 0; i < (uint32_t)diff; i++) ol->items[i] = dado_sint(a + (int64_t)i);
+    } else {
+        for (uint32_t i = 0; i < (uint32_t)diff; i++) {
+            DadoVal iv = dado_int(a + (int64_t)i);
+            if (iv >= DADO_RC_MIN) ol->all_non_rc = 0u;
+            ol->items[i] = iv;
+        }
+    }
     ol->len = (uint32_t)diff;
     return out;
 }
@@ -808,13 +853,21 @@ static DadoVal dado_bi_sort(DadoVal xs) {
     const DadoList* l = dado_as_list(xs);
     if (l->len == 0) { dado_release(xs); return dado_val_list(0); }
     DadoSortPair* pairs = (DadoSortPair*)dado_malloc(dado_checked_mul_sz((size_t)l->len, sizeof(DadoSortPair)));
-    for (uint32_t i = 0; i < l->len; i++) {
-        pairs[i].key = dado_retain(l->items[i]);
-        pairs[i].item = pairs[i].key;
+    if (l->all_non_rc) {
+        for (uint32_t i = 0; i < l->len; i++) {
+            pairs[i].key = l->items[i];
+            pairs[i].item = l->items[i];
+        }
+    } else {
+        for (uint32_t i = 0; i < l->len; i++) {
+            pairs[i].key = dado_retain(l->items[i]);
+            pairs[i].item = pairs[i].key;
+        }
     }
     dado_stable_sort_pairs(pairs, l->len, false);
     DadoVal out = dado_val_list(l->len);
     DadoList* ol = dado_as_list(out);
+    ol->all_non_rc = l->all_non_rc;
     for (uint32_t i = 0; i < l->len; i++) ol->items[i] = pairs[i].item;
     ol->len = l->len;
     dado_free(pairs);
@@ -975,6 +1028,7 @@ static DadoVal dado_bi_zip(DadoVal a, DadoVal b) {
     uint32_t n = la->len < lb->len ? la->len : lb->len;
     DadoVal out = dado_val_list(n);
     DadoList* ol = dado_as_list(out);
+    if (n > 0u) ol->all_non_rc = 0u;
     for (uint32_t i = 0; i < n; i++) {
         DadoVal pair = dado_val_list(2);
         DadoList* pl = dado_as_list(pair);
@@ -994,6 +1048,7 @@ static DadoVal dado_bi_enumerate(DadoVal xs) {
     uint32_t n = l->len;
     DadoVal out = dado_val_list(n);
     DadoList* ol = dado_as_list(out);
+    if (n > 0u) ol->all_non_rc = 0u;
     for (uint32_t i = 0; i < n; i++) {
         DadoVal pair = dado_val_list(2);
         DadoList* pl = dado_as_list(pair);

@@ -166,7 +166,6 @@ static uint32_t dado_rt_shared_closures_seen = 0u;
  * Enforces deterministic fault priority (ISO005 > EFF003 > ISO004) without a
  * redundant second graph traversal. */
 static DadoVal dado_mark_shared(DadoVal root, bool allow_pure_closure) {
-    dado_str_ensure_ascii_table();
     if (root < DADO_RC_MIN) return DADO_VAL_NONE;
 
     const bool has_live_handles = dado_atomic_load_u32_relaxed(&dado_rt_live_handles) > 0u;
@@ -196,13 +195,15 @@ static DadoVal dado_mark_shared(DadoVal root, bool allow_pure_closure) {
             case 0xFFFCu: { /* DadoList */
                 DadoList* l = dado_as_list(v);
                 if (!dado_rc_try_mark_shared(&l->rc, &log)) {
-                    if (check_shared_closures && fault_prio < 1 && dado_contains_closure_iter(v)) {
+                    if (check_shared_closures && !l->all_non_rc && fault_prio < 1 && dado_contains_closure_iter(v)) {
                         fault_prio = 1;
                     }
                     break;
                 }
-                for (uint32_t i = 0u; i < l->len; i++) {
-                    dado_ws_push(&ws, l->items[i]);
+                if (!l->all_non_rc) {
+                    for (uint32_t i = 0u; i < l->len; i++) {
+                        dado_ws_push(&ws, l->items[i]);
+                    }
                 }
                 break;
             }
@@ -483,7 +484,6 @@ static void* dado_par_worker_entry(void* arg) {
 
 static void dado_par_pool_ensure_locked(int eff_threads) {
     if (dado_par_pool.initialized) return;
-    dado_str_ensure_ascii_table();
     int want = eff_threads - 1;
     if (want < 0) want = 0;
     if (want > DADO_PAR_MAX_WORKERS) want = DADO_PAR_MAX_WORKERS;
@@ -713,6 +713,7 @@ typedef struct DadoParMapCtx {
     uint32_t           next_chunk;
     uint32_t           min_err_idx;
     uint32_t           saw_ok;
+    uint32_t           saw_rc;
 } DadoParMapCtx;
 
 static void dado_par_map_worker(void* raw_ctx) {
@@ -732,10 +733,12 @@ static void dado_par_map_worker(void* raw_ctx) {
         if (end > len) end = len;
 
         bool local_saw_ok = false;
+        bool local_saw_rc = false;
         for (uint32_t i = start; i < end; i++) {
             if (i >= dado_atomic_load_u32_relaxed(&ctx->min_err_idx)) break;
             DadoVal r = dado_hof_call_ref(c, 1, &ctx->in_items[i]);
             if (dado_is_err(r)) {
+                local_saw_rc = true;
                 ctx->out_items[i] = r;
                 dado_atomic_min_u32(&ctx->min_err_idx, i);
                 break;
@@ -744,10 +747,14 @@ static void dado_par_map_worker(void* raw_ctx) {
                 local_saw_ok = true;
                 r = dado_unwrap_ok(r);
             }
+            if (r >= DADO_RC_MIN) local_saw_rc = true;
             ctx->out_items[i] = r;
         }
         if (local_saw_ok) {
             dado_atomic_store_u32(&ctx->saw_ok, 1u);
+        }
+        if (local_saw_rc) {
+            dado_atomic_store_u32(&ctx->saw_rc, 1u);
         }
     }
 }
@@ -814,9 +821,14 @@ static DadoVal dado_bi_par_map(DadoVal xs, DadoVal cl) {
     ctx.next_chunk = 0u;
     ctx.min_err_idx = len;
     ctx.saw_ok = 0u;
+    ctx.saw_rc = 0u;
 
     dado_par_dispatch(dado_par_map_worker, &ctx, (int)num_chunks);
     dado_eff_handler_top = saved_eff_top;
+
+    if (dado_atomic_load_u32(&ctx.saw_rc) != 0u) {
+        ol->all_non_rc = 0u;
+    }
 
     uint32_t err_idx = dado_atomic_load_u32(&ctx.min_err_idx);
     if (err_idx < len) {

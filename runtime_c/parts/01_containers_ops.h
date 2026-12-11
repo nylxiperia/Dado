@@ -8,10 +8,16 @@ static DadoList* dado_list_clone(const DadoList* src) {
     dst->rc = 1u;
     dst->len = src->len;
     dst->cap = cap;
+    dst->all_non_rc = src->all_non_rc;
     if (cap > 0) {
-        dst->items = (DadoVal*)dado_pool_alloc(dado_checked_mul_sz((size_t)cap, sizeof(DadoVal)));
-        for (uint32_t i = 0; i < src->len; i++) {
-            dst->items[i] = dado_retain(src->items[i]);
+        size_t bytes = dado_checked_mul_sz((size_t)cap, sizeof(DadoVal));
+        dst->items = (DadoVal*)dado_pool_alloc(bytes);
+        if (src->all_non_rc) {
+            memcpy(dst->items, src->items, bytes);
+        } else {
+            for (uint32_t i = 0; i < src->len; i++) {
+                dst->items[i] = dado_retain(src->items[i]);
+            }
         }
     } else {
         dst->items = NULL;
@@ -19,7 +25,7 @@ static DadoList* dado_list_clone(const DadoList* src) {
     return dst;
 }
 
-static DadoList* dado_list_make_unique(DadoVal* slot) {
+static DadoList* dado_list_make_unique_keep_flags(DadoVal* slot) {
     DadoVal old = *slot;
     DadoList* l = dado_as_list(old);
     if (dado_rc_is_unique(&l->rc)) return l;
@@ -27,6 +33,12 @@ static DadoList* dado_list_make_unique(DadoVal* slot) {
     *slot = DADO_TAG_LIST | (uint64_t)(uintptr_t)cloned;
     dado_release(old);
     return cloned;
+}
+
+static DadoList* dado_list_make_unique(DadoVal* slot) {
+    DadoList* l = dado_list_make_unique_keep_flags(slot);
+    l->all_non_rc = 0u;
+    return l;
 }
 
 static void dado_list_grow(DadoList* l, uint32_t need) {
@@ -52,6 +64,7 @@ static inline void dado_list_push_raw(DadoList* l, DadoVal item) {
         if (l->len == UINT32_MAX) dado_oom_abort();
         dado_list_grow(l, l->len + 1u);
     }
+    l->all_non_rc &= (uint8_t)(item < DADO_RC_MIN);
     l->items[l->len++] = item;
 }
 
@@ -257,7 +270,7 @@ static DadoVal dado_list_push_slow(DadoVal* slot, DadoVal item) {
         dado_release(item);
         return dado_hard_err("TYP005", "push expects list");
     }
-    DadoList* l = dado_list_make_unique(slot);
+    DadoList* l = dado_list_make_unique_keep_flags(slot);
     dado_list_push_raw(l, item);
     return DADO_VAL_NONE;
 }
@@ -267,6 +280,7 @@ static inline DadoVal dado_list_push(DadoVal* slot, DadoVal item) {
     if (DADO_LIKELY(dado_is_list(sv) && !dado_is_hard_err(item))) {
         DadoList* l = dado_as_list(sv);
         if (DADO_LIKELY(dado_rc_is_unique(&l->rc) && l->len < l->cap)) {
+            l->all_non_rc &= (uint8_t)(item < DADO_RC_MIN);
             l->items[l->len++] = item;
             return DADO_VAL_NONE;
         }
@@ -279,7 +293,7 @@ static DadoVal dado_list_pop(DadoVal* slot) {
     if (!dado_is_list(*slot)) {
         return dado_hard_err("TYP005", "pop expects list");
     }
-    DadoList* l = dado_list_make_unique(slot);
+    DadoList* l = dado_list_make_unique_keep_flags(slot);
     if (l->len == 0) return DADO_VAL_NONE;
     return l->items[--l->len];
 }
@@ -295,7 +309,8 @@ static DadoVal dado_list_set(DadoVal* slot, int64_t idx, DadoVal val) {
         dado_release(val);
         return dado_hard_err("IDX001", "index out of bounds in assignment");
     }
-    l = dado_list_make_unique(slot);
+    l = dado_list_make_unique_keep_flags(slot);
+    l->all_non_rc &= (uint8_t)(val < DADO_RC_MIN);
     dado_assign(&l->items[(uint32_t)idx], val);
     return DADO_VAL_NONE;
 }
@@ -316,13 +331,17 @@ static DadoVal dado_list_concat(DadoVal a, DadoVal b) {
     uint32_t total = la->len + lb->len;
     if (dado_rc_is_unique(&la->rc) && la != lb) {
         dado_list_grow(la, total);
+        la->all_non_rc &= lb->all_non_rc;
         if (dado_rc_is_unique(&lb->rc)) {
-            for (uint32_t i = 0; i < lb->len; i++) {
-                la->items[la->len++] = lb->items[i];
-            }
+            memcpy(&la->items[la->len], lb->items, (size_t)lb->len * sizeof(DadoVal));
+            la->len += lb->len;
             lb->len = 0;
             if (lb->items) dado_pool_free(lb->items, (size_t)lb->cap * sizeof(DadoVal));
             dado_pool_free(lb, sizeof(DadoList));
+        } else if (lb->all_non_rc) {
+            memcpy(&la->items[la->len], lb->items, (size_t)lb->len * sizeof(DadoVal));
+            la->len += lb->len;
+            dado_release(b);
         } else {
             for (uint32_t i = 0; i < lb->len; i++) {
                 la->items[la->len++] = dado_retain(lb->items[i]);
@@ -333,8 +352,19 @@ static DadoVal dado_list_concat(DadoVal a, DadoVal b) {
     }
     DadoVal out = dado_val_list(total);
     DadoList* lo = dado_as_list(out);
-    for (uint32_t i = 0; i < la->len; i++) lo->items[lo->len++] = dado_retain(la->items[i]);
-    for (uint32_t i = 0; i < lb->len; i++) lo->items[lo->len++] = dado_retain(lb->items[i]);
+    lo->all_non_rc = (uint8_t)(la->all_non_rc & lb->all_non_rc);
+    if (la->all_non_rc) {
+        memcpy(lo->items, la->items, (size_t)la->len * sizeof(DadoVal));
+        lo->len = la->len;
+    } else {
+        for (uint32_t i = 0; i < la->len; i++) lo->items[lo->len++] = dado_retain(la->items[i]);
+    }
+    if (lb->all_non_rc) {
+        memcpy(&lo->items[lo->len], lb->items, (size_t)lb->len * sizeof(DadoVal));
+        lo->len += lb->len;
+    } else {
+        for (uint32_t i = 0; i < lb->len; i++) lo->items[lo->len++] = dado_retain(lb->items[i]);
+    }
     dado_release(a);
     dado_release(b);
     return out;
@@ -786,6 +816,7 @@ static inline DadoVal dado_index_set(DadoVal* slot, DadoVal idx, DadoVal val) {
         if (DADO_LIKELY(dado_is_list(sv) && !dado_is_hard_err(val))) {
             DadoList* l = dado_as_list(sv);
             if (DADO_LIKELY(dado_rc_is_unique(&l->rc) && i >= 0 && (uint64_t)i < (uint64_t)l->len)) {
+                l->all_non_rc &= (uint8_t)(val < DADO_RC_MIN);
                 dado_assign(&l->items[(uint32_t)i], val);
                 return DADO_VAL_NONE;
             }
@@ -1870,6 +1901,13 @@ static inline DadoVal dado_index_borrow(DadoVal obj, DadoVal idx) {
             return dado_sint((int64_t)b->buf->data[b->offset + (size_t)i]);
         }
     }
+    if (dado_is_str(obj) && dado_is_sint(idx)) {
+        const DadoStr* s = dado_as_str(obj);
+        int64_t i = dado_as_sint(idx);
+        if (DADO_LIKELY(s->is_ascii == 1u && i >= 0 && (uint64_t)i < (uint64_t)s->len)) {
+            return dado_val_str_static(&dado_str_ascii_table[(uint8_t)s->data[(uint32_t)i]]);
+        }
+    }
     return dado_index_slow_borrow(obj, idx);
 }
 
@@ -1893,7 +1931,7 @@ static DadoVal dado_str_slice_impl(const DadoStr* s, bool has_start, int64_t sta
         size_t e_idx = s->len;
         if (has_end && (uint64_t)end < (uint64_t)e_idx) e_idx = (size_t)end;
         if (e_idx <= s_idx) return dado_val_str_static(dado_str_empty());
-        return dado_val_str_len(s->data + s_idx, e_idx - s_idx);
+        return dado_val_str_len_ex(s->data + s_idx, e_idx - s_idx, 1u);
     }
     size_t slen = s->len;
     const unsigned char* bytes = (const unsigned char*)s->data;
@@ -1953,15 +1991,27 @@ static DadoVal dado_slice(DadoVal obj, bool has_start, int64_t start, bool has_e
         uint32_t count = (uint32_t)(e_i - s_i);
         DadoVal out = dado_val_list(count);
         DadoList* ol = dado_as_list(out);
-        for (uint32_t i = 0; i < count; i++) {
-            ol->items[i] = dado_retain(l->items[(uint32_t)s_i + i]);
+        ol->all_non_rc = l->all_non_rc;
+        if (count > 0u) {
+            if (l->all_non_rc) {
+                memcpy(ol->items, &l->items[(uint32_t)s_i], (size_t)count * sizeof(DadoVal));
+            } else {
+                for (uint32_t i = 0; i < count; i++) {
+                    ol->items[i] = dado_retain(l->items[(uint32_t)s_i + i]);
+                }
+            }
         }
         ol->len = count;
         dado_release(obj);
         return out;
     }
     if (dado_is_strlike_v(obj)) {
-        DadoVal out = dado_str_slice_impl(dado_as_str(obj), has_start, start, has_end, end);
+        const DadoStr* s = dado_as_str(obj);
+        if (dado_is_str(obj) && (!has_start || start <= 0) &&
+            (!has_end || end >= (int64_t)s->len)) {
+            return obj;
+        }
+        DadoVal out = dado_str_slice_impl(s, has_start, start, has_end, end);
         dado_release(obj);
         return out;
     }

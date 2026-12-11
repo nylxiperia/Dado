@@ -862,6 +862,7 @@ struct DadoList {
     uint32_t rc;
     uint32_t len;
     uint32_t cap;
+    uint8_t all_non_rc; /* 1 => every item in items[0..len-1] is < DADO_RC_MIN (float/sint/none/bool/istr) */
     DadoVal* items;
 };
 
@@ -1071,49 +1072,74 @@ static inline DadoTag dado_tag(DadoVal v) {
     }
 }
 
-/* Static immortal empty string, 128 ASCII single-char strings, and compile-time string pool */
+/* Static immortal empty string, 128 compile-time pre-hashed ASCII single-char strings, and string pool */
 static DadoStr dado_str_empty_obj = {
     UINT32_MAX, 0u, 0u, 2166136261u, 1u, ""
 };
 
-static char dado_str_ascii_chars[128][2];
-static DadoStr dado_str_ascii_table[128];
-static uint32_t dado_str_ascii_inited = 0u;
-static DadoMutex dado_str_ascii_lock = DADO_MUTEX_INIT;
+static const char dado_str_ascii_chars[256] = {
+    '\x00','\0', '\x01','\0', '\x02','\0', '\x03','\0', '\x04','\0', '\x05','\0', '\x06','\0', '\x07','\0',
+    '\x08','\0', '\x09','\0', '\x0a','\0', '\x0b','\0', '\x0c','\0', '\x0d','\0', '\x0e','\0', '\x0f','\0',
+    '\x10','\0', '\x11','\0', '\x12','\0', '\x13','\0', '\x14','\0', '\x15','\0', '\x16','\0', '\x17','\0',
+    '\x18','\0', '\x19','\0', '\x1a','\0', '\x1b','\0', '\x1c','\0', '\x1d','\0', '\x1e','\0', '\x1f','\0',
+    '\x20','\0', '\x21','\0', '\x22','\0', '\x23','\0', '\x24','\0', '\x25','\0', '\x26','\0', '\x27','\0',
+    '\x28','\0', '\x29','\0', '\x2a','\0', '\x2b','\0', '\x2c','\0', '\x2d','\0', '\x2e','\0', '\x2f','\0',
+    '\x30','\0', '\x31','\0', '\x32','\0', '\x33','\0', '\x34','\0', '\x35','\0', '\x36','\0', '\x37','\0',
+    '\x38','\0', '\x39','\0', '\x3a','\0', '\x3b','\0', '\x3c','\0', '\x3d','\0', '\x3e','\0', '\x3f','\0',
+    '\x40','\0', '\x41','\0', '\x42','\0', '\x43','\0', '\x44','\0', '\x45','\0', '\x46','\0', '\x47','\0',
+    '\x48','\0', '\x49','\0', '\x4a','\0', '\x4b','\0', '\x4c','\0', '\x4d','\0', '\x4e','\0', '\x4f','\0',
+    '\x50','\0', '\x51','\0', '\x52','\0', '\x53','\0', '\x54','\0', '\x55','\0', '\x56','\0', '\x57','\0',
+    '\x58','\0', '\x59','\0', '\x5a','\0', '\x5b','\0', '\x5c','\0', '\x5d','\0', '\x5e','\0', '\x5f','\0',
+    '\x60','\0', '\x61','\0', '\x62','\0', '\x63','\0', '\x64','\0', '\x65','\0', '\x66','\0', '\x67','\0',
+    '\x68','\0', '\x69','\0', '\x6a','\0', '\x6b','\0', '\x6c','\0', '\x6d','\0', '\x6e','\0', '\x6f','\0',
+    '\x70','\0', '\x71','\0', '\x72','\0', '\x73','\0', '\x74','\0', '\x75','\0', '\x76','\0', '\x77','\0',
+    '\x78','\0', '\x79','\0', '\x7a','\0', '\x7b','\0', '\x7c','\0', '\x7d','\0', '\x7e','\0', '\x7f','\0'
+};
 
-static void dado_str_init_ascii_table(void) {
-    if (DADO_LIKELY(dado_atomic_load_u32(&dado_str_ascii_inited) != 0u)) return;
-    dado_mutex_lock(&dado_str_ascii_lock);
-    if (dado_atomic_load_u32_relaxed(&dado_str_ascii_inited) == 0u) {
-        for (uint32_t c = 0; c < 128; c++) {
-            uint32_t h = (2166136261u ^ c) * 16777619u;
-            if (h == 0u) h = 1u;
-            dado_str_ascii_chars[c][0] = (char)c;
-            dado_str_ascii_chars[c][1] = '\0';
-            dado_str_ascii_table[c].rc = UINT32_MAX;
-            dado_str_ascii_table[c].len = 1u;
-            dado_str_ascii_table[c].cap = 0u;
-            dado_str_ascii_table[c].hash = h;
-            dado_str_ascii_table[c].is_ascii = 1u;
-            dado_str_ascii_table[c].data = dado_str_ascii_chars[c];
-        }
-        dado_atomic_store_u32(&dado_str_ascii_inited, 1u);
-    }
-    dado_mutex_unlock(&dado_str_ascii_lock);
-}
+#define DADO_ASCII_STR(c, h) { UINT32_MAX, 1u, 0u, (h), 1u, &dado_str_ascii_chars[(c) * 2u] }
 
-static inline void dado_str_ensure_ascii_table(void) {
-    if (DADO_UNLIKELY(dado_atomic_load_u32(&dado_str_ascii_inited) == 0u)) {
-        dado_str_init_ascii_table();
-    }
-}
+static DadoStr dado_str_ascii_table[128] = {
+    DADO_ASCII_STR(  0u, 0x050C5D1Fu), DADO_ASCII_STR(  1u, 0x040C5B8Cu), DADO_ASCII_STR(  2u, 0x070C6045u), DADO_ASCII_STR(  3u, 0x060C5EB2u),
+    DADO_ASCII_STR(  4u, 0x010C56D3u), DADO_ASCII_STR(  5u, 0x000C5540u), DADO_ASCII_STR(  6u, 0x030C59F9u), DADO_ASCII_STR(  7u, 0x020C5866u),
+    DADO_ASCII_STR(  8u, 0x0D0C69B7u), DADO_ASCII_STR(  9u, 0x0C0C6824u), DADO_ASCII_STR( 10u, 0x0F0C6CDDu), DADO_ASCII_STR( 11u, 0x0E0C6B4Au),
+    DADO_ASCII_STR( 12u, 0x090C636Bu), DADO_ASCII_STR( 13u, 0x080C61D8u), DADO_ASCII_STR( 14u, 0x0B0C6691u), DADO_ASCII_STR( 15u, 0x0A0C64FEu),
+    DADO_ASCII_STR( 16u, 0x150C764Fu), DADO_ASCII_STR( 17u, 0x140C74BCu), DADO_ASCII_STR( 18u, 0x170C7975u), DADO_ASCII_STR( 19u, 0x160C77E2u),
+    DADO_ASCII_STR( 20u, 0x110C7003u), DADO_ASCII_STR( 21u, 0x100C6E70u), DADO_ASCII_STR( 22u, 0x130C7329u), DADO_ASCII_STR( 23u, 0x120C7196u),
+    DADO_ASCII_STR( 24u, 0x1D0C82E7u), DADO_ASCII_STR( 25u, 0x1C0C8154u), DADO_ASCII_STR( 26u, 0x1F0C860Du), DADO_ASCII_STR( 27u, 0x1E0C847Au),
+    DADO_ASCII_STR( 28u, 0x190C7C9Bu), DADO_ASCII_STR( 29u, 0x180C7B08u), DADO_ASCII_STR( 30u, 0x1B0C7FC1u), DADO_ASCII_STR( 31u, 0x1A0C7E2Eu),
+    DADO_ASCII_STR( 32u, 0x250C8F7Fu), DADO_ASCII_STR( 33u, 0x240C8DECu), DADO_ASCII_STR( 34u, 0x270C92A5u), DADO_ASCII_STR( 35u, 0x260C9112u),
+    DADO_ASCII_STR( 36u, 0x210C8933u), DADO_ASCII_STR( 37u, 0x200C87A0u), DADO_ASCII_STR( 38u, 0x230C8C59u), DADO_ASCII_STR( 39u, 0x220C8AC6u),
+    DADO_ASCII_STR( 40u, 0x2D0C9C17u), DADO_ASCII_STR( 41u, 0x2C0C9A84u), DADO_ASCII_STR( 42u, 0x2F0C9F3Du), DADO_ASCII_STR( 43u, 0x2E0C9DAAu),
+    DADO_ASCII_STR( 44u, 0x290C95CBu), DADO_ASCII_STR( 45u, 0x280C9438u), DADO_ASCII_STR( 46u, 0x2B0C98F1u), DADO_ASCII_STR( 47u, 0x2A0C975Eu),
+    DADO_ASCII_STR( 48u, 0x350CA8AFu), DADO_ASCII_STR( 49u, 0x340CA71Cu), DADO_ASCII_STR( 50u, 0x370CABD5u), DADO_ASCII_STR( 51u, 0x360CAA42u),
+    DADO_ASCII_STR( 52u, 0x310CA263u), DADO_ASCII_STR( 53u, 0x300CA0D0u), DADO_ASCII_STR( 54u, 0x330CA589u), DADO_ASCII_STR( 55u, 0x320CA3F6u),
+    DADO_ASCII_STR( 56u, 0x3D0CB547u), DADO_ASCII_STR( 57u, 0x3C0CB3B4u), DADO_ASCII_STR( 58u, 0x3F0CB86Du), DADO_ASCII_STR( 59u, 0x3E0CB6DAu),
+    DADO_ASCII_STR( 60u, 0x390CAEFBu), DADO_ASCII_STR( 61u, 0x380CAD68u), DADO_ASCII_STR( 62u, 0x3B0CB221u), DADO_ASCII_STR( 63u, 0x3A0CB08Eu),
+    DADO_ASCII_STR( 64u, 0xC50BF85Fu), DADO_ASCII_STR( 65u, 0xC40BF6CCu), DADO_ASCII_STR( 66u, 0xC70BFB85u), DADO_ASCII_STR( 67u, 0xC60BF9F2u),
+    DADO_ASCII_STR( 68u, 0xC10BF213u), DADO_ASCII_STR( 69u, 0xC00BF080u), DADO_ASCII_STR( 70u, 0xC30BF539u), DADO_ASCII_STR( 71u, 0xC20BF3A6u),
+    DADO_ASCII_STR( 72u, 0xCD0C04F7u), DADO_ASCII_STR( 73u, 0xCC0C0364u), DADO_ASCII_STR( 74u, 0xCF0C081Du), DADO_ASCII_STR( 75u, 0xCE0C068Au),
+    DADO_ASCII_STR( 76u, 0xC90BFEABu), DADO_ASCII_STR( 77u, 0xC80BFD18u), DADO_ASCII_STR( 78u, 0xCB0C01D1u), DADO_ASCII_STR( 79u, 0xCA0C003Eu),
+    DADO_ASCII_STR( 80u, 0xD50C118Fu), DADO_ASCII_STR( 81u, 0xD40C0FFCu), DADO_ASCII_STR( 82u, 0xD70C14B5u), DADO_ASCII_STR( 83u, 0xD60C1322u),
+    DADO_ASCII_STR( 84u, 0xD10C0B43u), DADO_ASCII_STR( 85u, 0xD00C09B0u), DADO_ASCII_STR( 86u, 0xD30C0E69u), DADO_ASCII_STR( 87u, 0xD20C0CD6u),
+    DADO_ASCII_STR( 88u, 0xDD0C1E27u), DADO_ASCII_STR( 89u, 0xDC0C1C94u), DADO_ASCII_STR( 90u, 0xDF0C214Du), DADO_ASCII_STR( 91u, 0xDE0C1FBAu),
+    DADO_ASCII_STR( 92u, 0xD90C17DBu), DADO_ASCII_STR( 93u, 0xD80C1648u), DADO_ASCII_STR( 94u, 0xDB0C1B01u), DADO_ASCII_STR( 95u, 0xDA0C196Eu),
+    DADO_ASCII_STR( 96u, 0xE50C2ABFu), DADO_ASCII_STR( 97u, 0xE40C292Cu), DADO_ASCII_STR( 98u, 0xE70C2DE5u), DADO_ASCII_STR( 99u, 0xE60C2C52u),
+    DADO_ASCII_STR(100u, 0xE10C2473u), DADO_ASCII_STR(101u, 0xE00C22E0u), DADO_ASCII_STR(102u, 0xE30C2799u), DADO_ASCII_STR(103u, 0xE20C2606u),
+    DADO_ASCII_STR(104u, 0xED0C3757u), DADO_ASCII_STR(105u, 0xEC0C35C4u), DADO_ASCII_STR(106u, 0xEF0C3A7Du), DADO_ASCII_STR(107u, 0xEE0C38EAu),
+    DADO_ASCII_STR(108u, 0xE90C310Bu), DADO_ASCII_STR(109u, 0xE80C2F78u), DADO_ASCII_STR(110u, 0xEB0C3431u), DADO_ASCII_STR(111u, 0xEA0C329Eu),
+    DADO_ASCII_STR(112u, 0xF50C43EFu), DADO_ASCII_STR(113u, 0xF40C425Cu), DADO_ASCII_STR(114u, 0xF70C4715u), DADO_ASCII_STR(115u, 0xF60C4582u),
+    DADO_ASCII_STR(116u, 0xF10C3DA3u), DADO_ASCII_STR(117u, 0xF00C3C10u), DADO_ASCII_STR(118u, 0xF30C40C9u), DADO_ASCII_STR(119u, 0xF20C3F36u),
+    DADO_ASCII_STR(120u, 0xFD0C5087u), DADO_ASCII_STR(121u, 0xFC0C4EF4u), DADO_ASCII_STR(122u, 0xFF0C53ADu), DADO_ASCII_STR(123u, 0xFE0C521Au),
+    DADO_ASCII_STR(124u, 0xF90C4A3Bu), DADO_ASCII_STR(125u, 0xF80C48A8u), DADO_ASCII_STR(126u, 0xFB0C4D61u), DADO_ASCII_STR(127u, 0xFA0C4BCEu)
+};
+
+#undef DADO_ASCII_STR
 
 static inline DadoStr* dado_str_empty(void) {
     return &dado_str_empty_obj;
 }
 
 static inline DadoStr* dado_str_ascii_char(uint8_t b) {
-    dado_str_ensure_ascii_table();
     return &dado_str_ascii_table[b & 0x7Fu];
 }
 
@@ -1168,7 +1194,6 @@ static inline bool dado_str_is_ascii(const DadoStr* s) {
 }
 
 static void dado_rt_init_str_pool(DadoStr* pool, size_t count) {
-    dado_str_init_ascii_table();
     for (size_t i = 0; i < count; i++) {
         pool[i].rc = UINT32_MAX;
         pool[i].cap = 0u;
@@ -1176,11 +1201,7 @@ static void dado_rt_init_str_pool(DadoStr* pool, size_t count) {
     }
 }
 
-static DadoStr* dado_str_new_len(const char* s, size_t len) {
-    if (len == 0) return dado_str_empty();
-    if (len == 1 && (unsigned char)s[0] < 128u) {
-        return dado_str_ascii_char((uint8_t)s[0]);
-    }
+static DadoStr* dado_str_alloc_uninit(size_t len, uint8_t is_ascii_hint) {
     if (len > (size_t)(UINT32_MAX - 1u)) dado_oom_abort();
     size_t raw_sz = dado_checked_add_sz(sizeof(DadoStr), dado_checked_add_sz(len, 1));
     size_t alloc_sz = dado_pool_round_size(raw_sz);
@@ -1190,12 +1211,25 @@ static DadoStr* dado_str_new_len(const char* s, size_t len) {
     ds->len = (uint32_t)len;
     size_t cap = alloc_sz - sizeof(DadoStr) - 1u;
     ds->cap = (cap > (size_t)(UINT32_MAX - 1u)) ? (UINT32_MAX - 1u) : (uint32_t)cap;
-    ds->hash = 0u;      /* lazy FNV-1a */
-    ds->is_ascii = 2u;  /* lazy ASCII check */
-    dado_safe_memcpy(buf, s, len);
+    ds->hash = 0u;
+    ds->is_ascii = is_ascii_hint;
     buf[len] = '\0';
     ds->data = buf;
     return ds;
+}
+
+static DadoStr* dado_str_new_len_ex(const char* s, size_t len, uint8_t is_ascii_hint) {
+    if (len == 0) return dado_str_empty();
+    if (len == 1 && (unsigned char)s[0] < 128u) {
+        return dado_str_ascii_char((uint8_t)s[0]);
+    }
+    DadoStr* ds = dado_str_alloc_uninit(len, is_ascii_hint);
+    dado_safe_memcpy((char*)(ds + 1), s, len);
+    return ds;
+}
+
+static DadoStr* dado_str_new_len(const char* s, size_t len) {
+    return dado_str_new_len_ex(s, len, 2u);
 }
 
 static DadoStr* dado_str_new(const char* s) {
@@ -1421,8 +1455,16 @@ static inline DadoVal dado_val_as_path_tag(DadoVal v) {
     return DADO_TAG_OTHER | (v & DADO_PTR_MASK_ALIGNED) | DADO_SUB_PATH;
 }
 
+static inline DadoVal dado_val_str_len_ex(const char* s, size_t len, uint8_t is_ascii_hint) {
+    if (len == 0) return DADO_TAG_ISTR | (uint64_t)(uintptr_t)&dado_str_empty_obj;
+    if (len == 1 && (unsigned char)s[0] < 128u) {
+        return DADO_TAG_ISTR | (uint64_t)(uintptr_t)&dado_str_ascii_table[(unsigned char)s[0]];
+    }
+    return DADO_TAG_HSTR | (uint64_t)(uintptr_t)dado_str_new_len_ex(s, len, is_ascii_hint);
+}
+
 static DadoVal dado_val_str_len(const char* s, size_t len) {
-    return dado_val_from_str(dado_str_new_len(s, len));
+    return dado_val_str_len_ex(s, len, 2u);
 }
 
 static DadoVal dado_val_str(const char* s) {
@@ -1504,6 +1546,7 @@ static DadoVal dado_val_list(uint32_t cap) {
     l->rc = 1u;
     l->len = 0u;
     l->cap = cap;
+    l->all_non_rc = 1u;
     l->items = cap > 0 ? (DadoVal*)dado_pool_alloc(dado_checked_mul_sz((size_t)cap, sizeof(DadoVal))) : NULL;
     return DADO_TAG_LIST | (uint64_t)(uintptr_t)l;
 }
@@ -1683,8 +1726,10 @@ static DADO_COLD void dado_destroy_heap(DadoVal v) {
             break;
         case 0xFFFCu: { /* DadoList */
             DadoList* l = dado_as_list(v);
-            for (uint32_t i = 0; i < l->len; i++) {
-                dado_release(l->items[i]);
+            if (!l->all_non_rc) {
+                for (uint32_t i = 0; i < l->len; i++) {
+                    dado_release(l->items[i]);
+                }
             }
             if (l->items) dado_pool_free(l->items, (size_t)l->cap * sizeof(DadoVal));
             dado_pool_free(l, sizeof(DadoList));
@@ -1850,8 +1895,10 @@ static bool dado_contains_closure_iter(DadoVal root) {
         }
         if (dado_is_list(v)) {
             const DadoList* l = dado_as_list(v);
-            for (uint32_t i = 0u; i < l->len; i++) {
-                dado_ws_push(&ws, l->items[i]);
+            if (!l->all_non_rc) {
+                for (uint32_t i = 0u; i < l->len; i++) {
+                    dado_ws_push(&ws, l->items[i]);
+                }
             }
         } else if (dado_is_rec(v)) {
             const DadoRec* r = dado_as_rec(v);
@@ -1893,8 +1940,10 @@ static bool dado_contains_handle_iter(DadoVal root) {
         }
         if (dado_is_list(v)) {
             const DadoList* l = dado_as_list(v);
-            for (uint32_t i = 0u; i < l->len; i++) {
-                dado_ws_push(&ws, l->items[i]);
+            if (!l->all_non_rc) {
+                for (uint32_t i = 0u; i < l->len; i++) {
+                    dado_ws_push(&ws, l->items[i]);
+                }
             }
         } else if (dado_is_rec(v)) {
             const DadoRec* r = dado_as_rec(v);
@@ -1943,8 +1992,10 @@ static bool dado_contains_cont_iter(DadoVal root) {
         }
         if (dado_is_list(v)) {
             const DadoList* l = dado_as_list(v);
-            for (uint32_t i = 0u; i < l->len; i++) {
-                dado_ws_push(&ws, l->items[i]);
+            if (!l->all_non_rc) {
+                for (uint32_t i = 0u; i < l->len; i++) {
+                    dado_ws_push(&ws, l->items[i]);
+                }
             }
         } else if (dado_is_rec(v)) {
             const DadoRec* r = dado_as_rec(v);
@@ -1997,8 +2048,10 @@ static const char* dado_find_closed_handle_iter(DadoVal root) {
         }
         if (dado_is_list(v)) {
             const DadoList* l = dado_as_list(v);
-            for (uint32_t i = 0u; i < l->len; i++) {
-                dado_ws_push(&ws, l->items[i]);
+            if (!l->all_non_rc) {
+                for (uint32_t i = 0u; i < l->len; i++) {
+                    dado_ws_push(&ws, l->items[i]);
+                }
             }
         } else if (dado_is_rec(v)) {
             const DadoRec* r = dado_as_rec(v);
@@ -2109,7 +2162,6 @@ static void dado_rt_reset_guards(void) {
 }
 
 static void dado_rt_init(void) {
-    dado_str_init_ascii_table();
     dado_rt_reset_guards();
 #ifdef DADO_CLI_RAW_MAIN
     dado_rt_max_steps = UINT64_MAX;

@@ -10,13 +10,16 @@ use "./manifest.dado" {
 
 fn parse_build_args(rest: list<str>) -> any {
   if rest.len == 0 {
-    ret { ok: false, err: "usage: dado build <file.dado> [-o <output>] [--native | --target js | --js] [--emit-c <out.c>] [--cc <compiler>]" }
+    ret { ok: false, err: "usage: dado build <file.dado> [-o <output>] [--native | --target js | --js] [--emit-c <out.c>] [--emit-split <dir>] [--split] [--jobs <n>] [--cc <compiler>]" }
   }
   let entry = rest[0]
   let mut out_path: str? = none
   let mut native_mode = false
   let mut js_mode = false
   let mut emit_c_path: str? = none
+  let mut emit_split_dir: str? = none
+  let mut force_split = false
+  let mut jobs = 0
   let mut cc_override: str? = none
   let mut i = 1
   while i < rest.len {
@@ -35,6 +38,8 @@ fn parse_build_args(rest: list<str>) -> any {
       native_mode = true
     } else if a == "--js" {
       js_mode = true
+    } else if a == "--split" {
+      force_split = true
     } else if a == "--target" {
       if (i + 1) >= rest.len {
         ret { ok: false, err: "missing value for '--target'" }
@@ -71,6 +76,41 @@ fn parse_build_args(rest: list<str>) -> any {
       let v = txt.slice(text: a, start: 9)
       if v == "" { ret { ok: false, err: "missing value for '--emit-c'" } }
       emit_c_path = v
+    } else if a == "--emit-split" {
+      if (i + 1) >= rest.len {
+        ret { ok: false, err: "missing value for '--emit-split'" }
+      }
+      i = i + 1
+      emit_split_dir = rest[i]
+    } else if txt.starts_with(text: a, prefix: "--emit-split=") {
+      let v = txt.slice(text: a, start: 13)
+      if v == "" { ret { ok: false, err: "missing value for '--emit-split'" } }
+      emit_split_dir = v
+    } else if (a == "-j") || (a == "--jobs") {
+      if (i + 1) >= rest.len {
+        ret { ok: false, err: f"missing value for '{a}'" }
+      }
+      i = i + 1
+      match int(rest[i]) {
+        ok(n) => {
+          if (n < 1) || (n > 16) {
+            ret { ok: false, err: "'--jobs' must be an integer in 1..=16" }
+          }
+          jobs = n
+        },
+        err(_) => { ret { ok: false, err: "'--jobs' must be an integer in 1..=16" } }
+      }
+    } else if txt.starts_with(text: a, prefix: "--jobs=") {
+      let v = txt.slice(text: a, start: 7)
+      match int(v) {
+        ok(n) => {
+          if (n < 1) || (n > 16) {
+            ret { ok: false, err: "'--jobs' must be an integer in 1..=16" }
+          }
+          jobs = n
+        },
+        err(_) => { ret { ok: false, err: "'--jobs' must be an integer in 1..=16" } }
+      }
     } else if a == "--cc" {
       if (i + 1) >= rest.len {
         ret { ok: false, err: "missing value for '--cc'" }
@@ -86,8 +126,8 @@ fn parse_build_args(rest: list<str>) -> any {
     }
     i = i + 1
   }
-  if js_mode && (native_mode || (emit_c_path != none)) {
-    ret { ok: false, err: "'--target js' / '--js' cannot be combined with '--native' or '--emit-c'" }
+  if js_mode && ((native_mode || (emit_c_path != none)) || ((emit_split_dir != none) || force_split)) {
+    ret { ok: false, err: "'--target js' / '--js' cannot be combined with '--native', '--emit-c', '--emit-split', or '--split'" }
   }
   if (cc_override != none) && !native_mode {
     ret { ok: false, err: "'--cc' can only be used together with '--native'" }
@@ -99,6 +139,9 @@ fn parse_build_args(rest: list<str>) -> any {
     native_mode: native_mode,
     js_mode: js_mode,
     emit_c_path: emit_c_path,
+    emit_split_dir: emit_split_dir,
+    force_split: force_split,
+    jobs: jobs,
     cc_override: cc_override,
     err: ""
   }
@@ -264,6 +307,136 @@ fn build_full_c(rt_h: str, c_body: str, enable_extern: bool) -> str {
     ""
   }
   prefix + rt_h + "\n" + c_body
+}
+
+fn split_rt_header(rt_h: str) -> any {
+  let norm = txt.replace(text: rt_h, from: "\r\n", to: "\n")
+  let lines = txt.split(text: norm, sep: "\n")
+  let mut decl_lines: list<str> = []
+  let mut impl_lines: list<str> = []
+  let mut i = 0
+  let n = lines.len
+  while i < n {
+    let line = lines[i]
+    let trimmed = txt.trim(line)
+    if trimmed == "#ifdef DADO_ENABLE_EXTERN" {
+      impl_lines.push(line)
+      i = i + 1
+      let mut depth = 1
+      while (i < n) && (depth > 0) {
+        let bl = lines[i]
+        let bt = txt.trim(bl)
+        impl_lines.push(bl)
+        if txt.starts_with(text: bt, prefix: "#if") {
+          depth = depth + 1
+        } else if txt.starts_with(text: bt, prefix: "#endif") {
+          depth = depth - 1
+        }
+        i = i + 1
+      }
+      continue
+    }
+    if !txt.starts_with(text: line, prefix: "static ") || txt.starts_with(text: line, prefix: "static inline ") {
+      decl_lines.push(line)
+      impl_lines.push(line)
+      i = i + 1
+      continue
+    }
+    let rest = txt.slice(text: line, start: 7)
+    if txt.starts_with(text: rest, prefix: "struct {") {
+      impl_lines.push(rest)
+      i = i + 1
+      while i < n {
+        let sl = lines[i]
+        impl_lines.push(sl)
+        i = i + 1
+        if sl == "};" { break }
+      }
+      continue
+    }
+    let lp = txt.index_of(text: rest, sub: "(")
+    let eq = txt.index_of(text: rest, sub: "=")
+    let is_fn = (lp >= 0) && ((eq < 0) || (lp < eq))
+    if is_fn {
+      if txt.ends_with(text: trimmed, suffix: ";") {
+        impl_lines.push(rest)
+        decl_lines.push("extern " + rest)
+        i = i + 1
+        continue
+      }
+      let mut hdr_parts: list<str> = [rest]
+      impl_lines.push(rest)
+      let mut cur_t = trimmed
+      while !txt.ends_with(text: cur_t, suffix: "{") && ((i + 1) < n) {
+        i = i + 1
+        let hl = lines[i]
+        hdr_parts.push(hl)
+        impl_lines.push(hl)
+        cur_t = txt.trim(hl)
+      }
+      let hdr_joined = txt.trim(txt.join(items: hdr_parts, sep: "\n"))
+      let proto_body = if txt.ends_with(text: hdr_joined, suffix: "{") {
+        txt.trim(txt.slice(text: hdr_joined, start: 0, end: hdr_joined.len - 1))
+      } else {
+        hdr_joined
+      }
+      decl_lines.push(("extern " + proto_body) + ";")
+      i = i + 1
+      while i < n {
+        let bl = lines[i]
+        impl_lines.push(bl)
+        i = i + 1
+        if bl == "}" { break }
+      }
+      continue
+    }
+    // Top-level static global variable: external definition in impl_c, extern decl in decl_h
+    impl_lines.push(rest)
+    if eq >= 0 {
+      let lhs = txt.trim(txt.slice(text: rest, start: 0, end: eq))
+      decl_lines.push(("extern " + lhs) + ";")
+    } else {
+      decl_lines.push("extern " + rest)
+    }
+    if !txt.ends_with(text: trimmed, suffix: ";") {
+      i = i + 1
+      while i < n {
+        let vl = lines[i]
+        impl_lines.push(vl)
+        i = i + 1
+        if vl == "};" { break }
+      }
+    } else {
+      i = i + 1
+    }
+  }
+  {
+    decl_h: txt.join(items: decl_lines, sep: "\n") + "\n",
+    impl_c: txt.join(items: impl_lines, sep: "\n") + "\n"
+  }
+}
+
+fn compute_compiler_env_key(compiler: any, env_vars: map<str, str>) -> str {
+  let nul = bytes.from_list([0]) !? bytes.empty()
+  let mut parts: list<bytes> = [
+    bytes.from_str("dado-cc-env-v1"), nul,
+    bytes.from_str(str(compiler.path)), nul,
+    bytes.from_str(str(compiler.version_banner)), nul
+  ]
+  for env_name in ["CPATH", "C_INCLUDE_PATH", "INCLUDE", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
+    let v = env_vars[env_name]
+    if v != none {
+      parts.push(bytes.from_str(f"{env_name}={v}"))
+      parts.push(nul)
+    }
+  }
+  let h = bytes.hash(bytes.concat(parts))
+  txt.slice(text: h, start: 0, end: 32)
+}
+
+fn compute_split_obj_key(kind: str, env_key: str, flags_key: str, dep_hash: str, source: str) -> str {
+  let h = data.hash(f"v1|{kind}|{env_key}|{flags_key}|{dep_hash}|{source}")
+  txt.slice(text: h, start: 0, end: 32)
 }
 
 fn build_native_linker_args(compiler: any, link_libs: list<str>, is_win: bool) -> list<str> {

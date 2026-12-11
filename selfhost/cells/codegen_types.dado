@@ -3548,7 +3548,7 @@ fn emit_u_expr(e: any, cur_mod: str, idx: any, pvars: map<str, any>, ufns: map<s
     let er = emit_u_block(iv.else_block, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, true, tr.ust)
     let cty = c_prim_type(tr.ty)
     let z = c_prim_zero(tr.ty)
-    let c = f"{cr.code}  {cty} {tname} = {z};\n  if ({cr.expr}) {{\n{tr.code}    {tname} = {tr.expr};\n  }} else {{\n{er.code}    {tname} = {er.expr};\n  }}\n"
+    let c = f"{cr.code}  {cty} {tname} = {z};\n  if ((bool)({cr.expr})) {{\n{tr.code}    {tname} = {tr.expr};\n  }} else {{\n{er.code}    {tname} = {er.expr};\n  }}\n"
     ret { code: c, expr: tname, ty: tr.ty, is_const: true, ust: er.ust }
   }
   if tag == "Block" {
@@ -3710,9 +3710,9 @@ fn emit_u_block(blk: any, cur_mod: str, idx: any, pvars0: map<str, any>, ufns: m
                     if iv.else_block != none {
                       let er = emit_u_block(iv.else_block, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, false, ust)
                       ust = er.ust
-                      parts.push(f"{cr.code}  if ({cr.expr}) {{\n{tr.code}  }} else {{\n{er.code}  }}\n")
+                      parts.push(f"{cr.code}  if ((bool)({cr.expr})) {{\n{tr.code}  }} else {{\n{er.code}  }}\n")
                     } else {
-                      parts.push(f"{cr.code}  if ({cr.expr}) {{\n{tr.code}  }}\n")
+                      parts.push(f"{cr.code}  if ((bool)({cr.expr})) {{\n{tr.code}  }}\n")
                     }
                   } else {
                     let vr = emit_u_expr(ev, cur_mod, idx, pvars, ufns, gen_specs, cur_tsubst, ret_ty, ust)
@@ -3804,35 +3804,24 @@ fn emit_unboxed_fn_pair(finfo: any, uf: any, idx: any, ufns: map<str, any>, gen_
   let mut wlines: list<str> = []
   wlines.push(f"{b_sig} {{\n  DadoVal d_err = DADO_VAL_NONE;\n")
   let mut call_args: list<str> = []
-  let mut rel_all: list<str> = []
-  pi = 0
-  for p in f.params {
-    let bpn = f"p_{pi}_{c_safe(str(p[0]))}"
-    rel_all.push(f"dado_release({bpn});")
-    pi = pi + 1
-  }
-  let rel_str = txt.join(items: rel_all, sep: " ")
   pi = 0
   for p in f.params {
     let bpn = f"p_{pi}_{c_safe(str(p[0]))}"
     let pt = uf.param_tys[pi]
-    wlines.push(f"  if (dado_is_err({bpn})) {{ DadoVal d_e = dado_move(&{bpn}); {rel_str} return d_e; }}\n")
+    wlines.push(f"  if (dado_is_err({bpn})) {{ return dado_retain({bpn}); }}\n")
     if pt == "int" {
-      wlines.push(f"  if (!dado_is_int({bpn})) {{ {rel_str} return dado_hard_err(\"TYP002\", \"expected int argument\"); }}\n  int64_t ua_{pi} = dado_as_int({bpn});\n")
+      wlines.push(f"  if (!dado_is_int({bpn})) {{ return dado_hard_err(\"TYP002\", \"expected int argument\"); }}\n  int64_t ua_{pi} = dado_as_int({bpn});\n")
       call_args.push(f"ua_{pi}")
     } else {
       if pt == "float" {
-        wlines.push(f"  double ua_{pi} = 0.0;\n  if (dado_is_float({bpn})) ua_{pi} = dado_as_float({bpn});\n  else if (dado_is_int({bpn})) ua_{pi} = (double)dado_as_int({bpn});\n  else {{ {rel_str} return dado_hard_err(\"TYP002\", \"expected float argument\"); }}\n")
+        wlines.push(f"  double ua_{pi} = 0.0;\n  if (dado_is_float({bpn})) ua_{pi} = dado_as_float({bpn});\n  else if (dado_is_int({bpn})) ua_{pi} = (double)dado_as_int({bpn});\n  else {{ return dado_hard_err(\"TYP002\", \"expected float argument\"); }}\n")
         call_args.push(f"ua_{pi}")
       } else {
-        wlines.push(f"  if (!dado_is_bool({bpn})) {{ {rel_str} return dado_hard_err(\"TYP002\", \"expected bool argument\"); }}\n  bool ua_{pi} = dado_as_bool({bpn});\n")
+        wlines.push(f"  if (!dado_is_bool({bpn})) {{ return dado_hard_err(\"TYP002\", \"expected bool argument\"); }}\n  bool ua_{pi} = dado_as_bool({bpn});\n")
         call_args.push(f"ua_{pi}")
       }
     }
     pi = pi + 1
-  }
-  if rel_str != "" {
-    wlines.push(f"  {rel_str}\n")
   }
   call_args.push("&d_err")
   let ca_s = txt.join(items: call_args, sep: ", ")

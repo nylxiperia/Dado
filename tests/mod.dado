@@ -1,5 +1,5 @@
 // Official Pure-Dado Comprehensive Regression Test Suite (Zero-Rust)
-// Covers all 12 thematic suites:
+// Covers all 13 thematic suites:
 //   1. core_lang
 //   2. ide_and_pkg
 //   3. bytes_bitwise
@@ -12,6 +12,7 @@
 //  10. js_backend
 //  11. ergonomics_v019
 //  12. five_view_v020
+//  13. turbo_build_rt_v021
 
 use "./cases_core.dado" {
   src_core_syntax_cow_adt, src_core_autofix, src_core_mat002, src_core_hard_faults,
@@ -63,6 +64,11 @@ use "./suite_five_view.dado" {
   src_fv_patch_pkg_mod, src_fv_patch_pkg_main, src_fv_patch_rewire_deep,
   src_fv_patch_impact_core, src_fv_patch_impact_other, src_fv_patch_impact_main,
   src_fv_mcp_e2e_wire_echo, src_fv_mcp_e2e_type_helper, src_fv_mcp_e2e_type_entry
+}
+use "./suite_turbo_v021.dado" {
+  src_turbo_split_math_v1, src_turbo_split_math_v2, src_turbo_split_eff, src_turbo_split_main,
+  src_turbo_str_helper, src_turbo_str_main,
+  src_turbo_non_rc_list, src_turbo_borrowed_uaf
 }
 
 fn list_has_str(xs: list<any>, target: str) -> bool {
@@ -4875,6 +4881,397 @@ cell run_tests {
                     }
                   }
                 }
+              }
+            }
+          }
+        }
+
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      total_passed = total_passed + sp
+      total_failed = total_failed + sf
+      suites_out.push({ name: s_name, passed: sp, failed: sf, total: sp + sf, elapsed_ms: time.unix_ms() - ts0 })
+    }
+
+    // =========================================================================
+    // Suite 13: turbo_build_rt_v021 (v0.21 Turbo Split Build & Runtime)
+    // =========================================================================
+    if should_run_suite(req: suite, name: "turbo_build_rt_v021") {
+      let s_name = "turbo_build_rt_v021"
+      let ts0 = time.unix_ms()
+      let mut sp = 0
+      let mut sf = 0
+      let d13 = path.join(base: root_dir, child: "s13_turbo")
+      let _ = fs.mkdir(d13)
+
+      // 13.1 Split parallel C99 build, --emit-split, --emit-c, byte-exact parity & incremental cache invalidation
+      {
+        let c_name = "turbo_split_parallel_build_and_cache"
+        let d_sp = path.join(base: d13, child: "split_proj")
+        let d_emit = path.join(base: d13, child: "split_emit")
+        let d_cache = path.join(base: d13, child: "split_cache")
+        let _ = fs.mkdir(d_sp)
+        let _ = fs.mkdir(d_cache)
+        let p_math = path.join(base: d_sp, child: "math_mod.dado")
+        let p_eff = path.join(base: d_sp, child: "eff_mod.dado")
+        let p_main = path.join(base: d_sp, child: "main.dado")
+        let p_bin = path.join(base: d13, child: exe_file(base: "turbo_split_bin", is_win: is_win))
+        let p_c = path.join(base: d13, child: "turbo_split_merged.c")
+        let _ = fs.write(path: p_math, text: src_turbo_split_math_v1())
+        let _ = fs.write(path: p_eff, text: src_turbo_split_eff())
+        let _ = fs.write(path: p_main, text: src_turbo_split_main())
+        let abs_cache = path.join(base: env.cwd(), child: str(d_cache))
+        let cache_env: map<str, str> = { LOCALAPPDATA: str(abs_cache), XDG_CACHE_HOME: str(abs_cache) }
+        let mut fail_msg = ""
+        let mut vm_v1_raw = ""
+        let mut vm_v1: any = none
+
+        match exec.run(bin: dado, args: ["run", str(p_main)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"v1 interp exec: {e.detail}" },
+          ok(ex) => {
+            if ex.code != 0 {
+              fail_msg = f"v1 interp exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+            } else {
+              vm_v1_raw = txt.trim(ex.stdout)
+              vm_v1 = normalize_run_json(ex.stdout)
+              if (vm_v1 == none) || (str((vm_v1["out"] ?? {})["tag"] ?? "") != "turbo_v1") {
+                fail_msg = f"v1 interp unexpected output: {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+
+        if fail_msg == "" {
+          match exec.run(
+            bin: dado,
+            args: ["build", str(p_main), "--native", "--jobs", "2", "-o", str(p_bin), "--emit-split", str(d_emit), "--emit-c", str(p_c)],
+            timeout_ms: 90000,
+            env: cache_env
+          ) {
+            err(e) => { fail_msg = f"v1 split build exec: {e.detail}" },
+            ok(ex) => {
+              let bj = parse_json_obj(ex.stdout)
+              if (ex.code != 0) || ((bj == none) || (bj["ok"] != true)) {
+                fail_msg = f"v1 split build failed (exit={ex.code}): {clip(s: ex.stdout + ex.stderr, max_len: 240)}"
+              } else if (bj["split"] != true) || ((int(bj["units"] ?? 0) !? 0) != 4) {
+                fail_msg = f"v1 split build expected split=true & units=4, got {clip(s: ex.stdout, max_len: 220)}"
+              } else if (int(bj["cache_misses"] ?? 0) !? 0) < 1 {
+                fail_msg = f"v1 cold split build expected cache_misses >= 1, got {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+
+        // Verify --emit-c and --emit-split output artifacts
+        if fail_msg == "" {
+          let p_man = path.join(base: d_emit, child: "split_manifest.json")
+          let p_comm = path.join(base: d_emit, child: "dado_prog_common.h")
+          let p_ent = path.join(base: d_emit, child: "entry_main.c")
+          if !fs.exists(p_c) {
+            fail_msg = "missing --emit-c output file"
+          } else if !fs.exists(p_man) || (!fs.exists(p_comm) || !fs.exists(p_ent)) {
+            fail_msg = "missing split_manifest.json, dado_prog_common.h, or entry_main.c"
+          } else {
+            let man_raw = fs.read(p_man) !? ""
+            let mj = parse_json_obj(man_raw)
+            let units_list: list<any> = if mj != none { mj["units"] ?? [] } else { [] }
+            let mut mod_c_count = 0
+            let mut has_entry_u = false
+            for u in units_list {
+              let un = str(u)
+              if !fs.exists(path.join(base: d_emit, child: un)) {
+                fail_msg = f"split manifest lists missing unit '{un}'"
+                break
+              }
+              if un == "entry_main.c" { has_entry_u = true }
+              if txt.starts_with(text: un, prefix: "mod_") && txt.ends_with(text: un, suffix: ".c") {
+                mod_c_count = mod_c_count + 1
+              }
+            }
+            if (fail_msg == "") && (!has_entry_u || (mod_c_count != 3)) {
+              fail_msg = f"expected entry_main.c + 3 mod_*.c units, got entry={has_entry_u} mod_c={mod_c_count}"
+            }
+          }
+        }
+
+        // Verify split native binary output matches `dado run` byte-for-byte
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"v1 split bin run exec: {e.detail}" },
+            ok(ex) => {
+              let nat_norm = normalize_run_json(ex.stdout)
+              let nat_out_s = if nat_norm != none { data.to_json(value: nat_norm["out"], pretty: false) !? "" } else { "" }
+              let vm_out_s = if vm_v1 != none { data.to_json(value: vm_v1["out"], pretty: false) !? "" } else { "" }
+              if (ex.code != 0) || ((nat_norm != vm_v1) || ((nat_out_s == "") || (nat_out_s != vm_out_s))) {
+                fail_msg = f"v1 split bin output mismatch (exit={ex.code}): nat={clip(s: nat_out_s, max_len: 160)} vm={clip(s: vm_out_s, max_len: 160)}"
+              }
+            }
+          }
+        }
+
+        // Modify 1 module (math_mod.dado -> v2), rebuild with same cache dir, verify cache reuse & updated output
+        if fail_msg == "" {
+          let _ = fs.write(path: p_math, text: src_turbo_split_math_v2())
+          let mut vm_v2_raw = ""
+          let mut vm_v2: any = none
+          match exec.run(bin: dado, args: ["run", str(p_main)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"v2 interp exec: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 {
+                fail_msg = f"v2 interp exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              } else {
+                vm_v2_raw = txt.trim(ex.stdout)
+                vm_v2 = normalize_run_json(ex.stdout)
+                if (vm_v2 == none) || ((vm_v2 == vm_v1) || (str((vm_v2["out"] ?? {})["tag"] ?? "") != "turbo_v2")) {
+                  fail_msg = f"v2 interp did not reflect module edit: {clip(s: ex.stdout, max_len: 220)}"
+                }
+              }
+            }
+          }
+          if fail_msg == "" {
+            match exec.run(
+              bin: dado,
+              args: ["build", str(p_main), "--native", "--jobs", "2", "-o", str(p_bin)],
+              timeout_ms: 90000,
+              env: cache_env
+            ) {
+              err(e) => { fail_msg = f"v2 split rebuild exec: {e.detail}" },
+              ok(ex) => {
+                let bj2 = parse_json_obj(ex.stdout)
+                if (ex.code != 0) || ((bj2 == none) || (bj2["ok"] != true)) {
+                  fail_msg = f"v2 split rebuild failed (exit={ex.code}): {clip(s: ex.stdout + ex.stderr, max_len: 240)}"
+                } else if (bj2["split"] != true) || (((int(bj2["cache_hits"] ?? 0) !? 0) < 1) || ((int(bj2["cache_misses"] ?? 0) !? 0) < 1)) {
+                  fail_msg = f"v2 incremental split rebuild expected cache_hits>=1 & cache_misses>=1, got {clip(s: ex.stdout, max_len: 220)}"
+                }
+              }
+            }
+          }
+          if fail_msg == "" {
+            match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000) {
+              err(e) => { fail_msg = f"v2 split bin run exec: {e.detail}" },
+              ok(ex) => {
+                let nat2_norm = normalize_run_json(ex.stdout)
+                let nat2_out_s = if nat2_norm != none { data.to_json(value: nat2_norm["out"], pretty: false) !? "" } else { "" }
+                let vm2_out_s = if vm_v2 != none { data.to_json(value: vm_v2["out"], pretty: false) !? "" } else { "" }
+                if (ex.code != 0) || ((nat2_norm != vm_v2) || ((nat2_out_s == "") || (nat2_out_s != vm2_out_s))) {
+                  fail_msg = f"v2 split bin mismatch (exit={ex.code}): nat={clip(s: nat2_out_s, max_len: 160)} vm={clip(s: vm2_out_s, max_len: 160)}"
+                }
+              }
+            }
+          }
+        }
+
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 13.2 Immortal empty + 128 single-byte ASCII table + multi-byte UTF-8 byte-exact parity (split binary)
+      {
+        let c_name = "turbo_immortal_ascii_and_utf8_safety"
+        let d_str = path.join(base: d13, child: "str_proj")
+        let _ = fs.mkdir(d_str)
+        let p_hlp = path.join(base: d_str, child: "str_helper.dado")
+        let p_main = path.join(base: d_str, child: "main.dado")
+        let p_bin = path.join(base: d13, child: exe_file(base: "turbo_str_bin", is_win: is_win))
+        let _ = fs.write(path: p_hlp, text: src_turbo_str_helper())
+        let _ = fs.write(path: p_main, text: src_turbo_str_main())
+        let mut fail_msg = ""
+        let mut vm_raw = ""
+        let mut vm_norm: any = none
+
+        match exec.run(bin: dado, args: ["run", str(p_main)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"str interp exec: {e.detail}" },
+          ok(ex) => {
+            if ex.code != 0 {
+              fail_msg = f"str interp exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+            } else {
+              vm_raw = txt.trim(ex.stdout)
+              vm_norm = normalize_run_json(ex.stdout)
+              let o = if vm_norm != none { vm_norm["out"] ?? {} } else { {} }
+              if (o["empty_ok"] != true) || ((o["ascii_all_ok"] != true) || (o["cross_mod_ok"] != true)) {
+                fail_msg = f"str interp invariant failed: {clip(s: ex.stdout, max_len: 240)}"
+              } else if (str(o["utf8_slice"] ?? "") != "好世界") || (str(o["utf8_idx4"] ?? "") != "🚀") {
+                fail_msg = f"str interp utf8 slice/index mismatch: {clip(s: ex.stdout, max_len: 240)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_main), "--native", "-o", str(p_bin)], timeout_ms: 60000) {
+            err(e) => { fail_msg = f"str split build exec: {e.detail}" },
+            ok(ex) => {
+              let bj = parse_json_obj(ex.stdout)
+              if (ex.code != 0) || ((bj == none) || (bj["split"] != true)) {
+                fail_msg = f"str split build failed (exit={ex.code}): {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_bin), args: [], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"str native run exec: {e.detail}" },
+            ok(ex) => {
+              let nat_norm = normalize_run_json(ex.stdout)
+              let nat_out_s = if nat_norm != none { data.to_json(value: nat_norm["out"], pretty: false) !? "" } else { "" }
+              let vm_out_s = if vm_norm != none { data.to_json(value: vm_norm["out"], pretty: false) !? "" } else { "" }
+              if (ex.code != 0) || ((nat_norm != vm_norm) || ((nat_out_s == "") || (nat_out_s != vm_out_s))) {
+                fail_msg = f"str native byte-exact mismatch (exit={ex.code}): nat={clip(s: nat_out_s, max_len: 160)} vm={clip(s: vm_out_s, max_len: 160)}"
+              }
+            }
+          }
+        }
+
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 13.3 Branchless `all_non_rc` list 1->0 transitions compiled with -Werror -DDADO_RT_DEBUG_ALLOC (0 leaks)
+      {
+        let c_name = "turbo_non_rc_list_transitions_zero_leak"
+        let p_src = path.join(base: d13, child: "non_rc_list.dado")
+        let p_c = path.join(base: d13, child: "non_rc_list.c")
+        let p_exe = path.join(base: d13, child: exe_file(base: "non_rc_list_dbg", is_win: is_win))
+        let _ = fs.write(path: p_src, text: src_turbo_non_rc_list())
+        let mut fail_msg = ""
+        let mut vm_norm: any = none
+
+        match exec.run(bin: dado, args: ["run", str(p_src)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"interp exec: {e.detail}" },
+          ok(ex) => {
+            if ex.code != 0 {
+              fail_msg = f"interp exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+            } else {
+              vm_norm = normalize_run_json(ex.stdout)
+              let o = if vm_norm != none { vm_norm["out"] ?? {} } else { {} }
+              if (o["ys_big"] != 1000000000000000000) || ((o["snap2_mid"] != 20) || (o["snap1_len"] != 4)) {
+                fail_msg = f"unexpected non_rc interp out: {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--emit-c", str(p_c)], timeout_ms: 30000) {
+            err(e) => { fail_msg = f"emit-c exec: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"emit-c exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}" } }
+          }
+        }
+        if fail_msg == "" {
+          let cc_args = build_debug_cc_args(c_path: str(p_c), exe_path: str(p_exe), is_win: is_win)
+          let mut cc_ok = false
+          let mut cc_err = ""
+          for cc_bin in ["clang", "gcc", "cc"] {
+            if cc_ok { break }
+            match exec.run(bin: cc_bin, args: cc_args, timeout_ms: 60000) {
+              ok(ex) => {
+                if ex.code == 0 { cc_ok = true }
+                else {
+                  cc_err = f"{cc_bin} -Werror failed (code={ex.code}): {clip(s: ex.stderr, max_len: 260)}"
+                  break
+                }
+              },
+              err(e) => { cc_err = f"{cc_bin}: {e.detail}" }
+            }
+          }
+          if !cc_ok { fail_msg = cc_err }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_exe), args: [], timeout_ms: 20000, env: { DADO_RT_DEBUG_ALLOC: "1" }) {
+            err(e) => { fail_msg = f"debug native run exec: {e.detail}" },
+            ok(ex) => {
+              let nat_norm = normalize_run_json(ex.stdout)
+              if ex.code != 0 {
+                fail_msg = f"debug native exited {ex.code}: stderr={clip(s: ex.stderr, max_len: 220)} stdout={clip(s: ex.stdout, max_len: 160)}"
+              } else if txt.trim(ex.stderr) != "" {
+                fail_msg = f"expected empty stderr (0 leaks/double-frees), got: {clip(s: ex.stderr, max_len: 220)}"
+              } else if nat_norm != vm_norm {
+                fail_msg = f"non_rc native JSON mismatch: {clip(s: ex.stdout, max_len: 220)}"
+              }
+            }
+          }
+        }
+
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 13.4 Borrowed params UAF & effects stress compiled with -Werror -DDADO_RT_DEBUG_ALLOC (0 leaks)
+      {
+        let c_name = "turbo_borrowed_params_uaf_and_effects_zero_leak"
+        let p_src = path.join(base: d13, child: "borrowed_uaf.dado")
+        let p_c = path.join(base: d13, child: "borrowed_uaf.c")
+        let p_exe = path.join(base: d13, child: exe_file(base: "borrowed_uaf_dbg", is_win: is_win))
+        let _ = fs.write(path: p_src, text: src_turbo_borrowed_uaf())
+        let mut fail_msg = ""
+        let mut vm_norm: any = none
+
+        match exec.run(bin: dado, args: ["run", str(p_src)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"interp exec: {e.detail}" },
+          ok(ex) => {
+            if ex.code != 0 {
+              fail_msg = f"interp exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}"
+            } else {
+              vm_norm = normalize_run_json(ex.stdout)
+              let o = if vm_norm != none { vm_norm["out"] ?? {} } else { {} }
+              if (o["same_call_res"] != 61) || ((o["eff_abort_res"] != -77) || (o["big_res"] != 3000000000000000000)) {
+                fail_msg = f"unexpected borrowed_uaf interp out: {clip(s: ex.stdout, max_len: 240)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(p_src), "--emit-c", str(p_c)], timeout_ms: 30000) {
+            err(e) => { fail_msg = f"emit-c exec: {e.detail}" },
+            ok(ex) => { if ex.code != 0 { fail_msg = f"emit-c exit {ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 220)}" } }
+          }
+        }
+        if fail_msg == "" {
+          let cc_args = build_debug_cc_args(c_path: str(p_c), exe_path: str(p_exe), is_win: is_win)
+          let mut cc_ok = false
+          let mut cc_err = ""
+          for cc_bin in ["clang", "gcc", "cc"] {
+            if cc_ok { break }
+            match exec.run(bin: cc_bin, args: cc_args, timeout_ms: 60000) {
+              ok(ex) => {
+                if ex.code == 0 { cc_ok = true }
+                else {
+                  cc_err = f"{cc_bin} -Werror failed (code={ex.code}): {clip(s: ex.stderr, max_len: 260)}"
+                  break
+                }
+              },
+              err(e) => { cc_err = f"{cc_bin}: {e.detail}" }
+            }
+          }
+          if !cc_ok { fail_msg = cc_err }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(p_exe), args: [], timeout_ms: 20000, env: { DADO_RT_DEBUG_ALLOC: "1" }) {
+            err(e) => { fail_msg = f"debug native run exec: {e.detail}" },
+            ok(ex) => {
+              let nat_norm = normalize_run_json(ex.stdout)
+              if ex.code != 0 {
+                fail_msg = f"debug native exited {ex.code}: stderr={clip(s: ex.stderr, max_len: 220)} stdout={clip(s: ex.stdout, max_len: 160)}"
+              } else if txt.trim(ex.stderr) != "" {
+                fail_msg = f"expected empty stderr (0 leaks/double-frees), got: {clip(s: ex.stderr, max_len: 220)}"
+              } else if nat_norm != vm_norm {
+                fail_msg = f"borrowed_uaf native JSON mismatch: {clip(s: ex.stdout, max_len: 220)}"
               }
             }
           }

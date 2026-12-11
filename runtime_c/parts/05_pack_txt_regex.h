@@ -48,7 +48,17 @@ static DadoVal dado_txt_count(DadoVal text, DadoVal sub) {
     int64_t cnt = 0;
     const DadoStr* ts = dado_as_str(text);
     const DadoStr* ss = dado_as_str(sub);
-    if (ss->len > 0 && ss->len <= ts->len) {
+    if (ss->len == 1u) {
+        int needle_c = (unsigned char)ss->data[0];
+        const char* p = ts->data;
+        const char* end = ts->data + ts->len;
+        while (p < end) {
+            const char* hit = (const char*)memchr(p, needle_c, (size_t)(end - p));
+            if (!hit) break;
+            cnt++;
+            p = hit + 1;
+        }
+    } else if (ss->len > 0u && ss->len <= ts->len) {
         size_t pos = 0;
         while (pos + ss->len <= ts->len) {
             const char* hit = dado_memmem(ts->data + pos, ts->len - pos, ss->data, ss->len);
@@ -72,34 +82,54 @@ static DadoVal dado_txt_replace(DadoVal text, DadoVal from, DadoVal to) {
     const DadoStr* ts = dado_as_str(text);
     const DadoStr* fs = dado_as_str(from);
     const DadoStr* tos = dado_as_str(to);
-    DadoBuf b;
-    dado_buf_init(&b);
-    if (fs->len == 0) {
-        /* Matches Rust str::replace("", to): insert `to` before each char and at end */
-        dado_buf_push_mem(&b, tos->data, tos->len);
-        size_t pos = 0;
-        while (pos < ts->len) {
-            size_t start = pos;
-            (void)dado_utf8_decode_one(ts->data, ts->len, &pos);
-            dado_buf_push_mem(&b, ts->data + start, pos - start);
-            dado_buf_push_mem(&b, tos->data, tos->len);
+    uint8_t out_ascii = (ts->is_ascii == 1u && tos->is_ascii == 1u) ? 1u : 2u;
+    if (fs->len > 0u) {
+        const char* first_hit = (fs->len == 1u)
+            ? (const char*)memchr(ts->data, (unsigned char)fs->data[0], ts->len)
+            : dado_memmem(ts->data, ts->len, fs->data, fs->len);
+        if (!first_hit) {
+            dado_release(from); dado_release(to);
+            return dado_is_str(text) ? text : dado_val_as_str_tag(text);
         }
-    } else {
+        DadoBuf b;
+        dado_buf_init(&b);
+        dado_buf_reserve(&b, ts->len);
         size_t pos = 0;
-        while (pos < ts->len) {
-            const char* hit = dado_memmem(ts->data + pos, ts->len - pos, fs->data, fs->len);
+        const char* hit = first_hit;
+        for (;;) {
+            size_t hidx = (size_t)(hit - ts->data);
+            if (hidx > pos) dado_buf_push_mem(&b, ts->data + pos, hidx - pos);
+            if (tos->len > 0u) dado_buf_push_mem(&b, tos->data, tos->len);
+            pos = hidx + fs->len;
+            if (pos >= ts->len) break;
+            hit = (fs->len == 1u)
+                ? (const char*)memchr(ts->data + pos, (unsigned char)fs->data[0], ts->len - pos)
+                : dado_memmem(ts->data + pos, ts->len - pos, fs->data, fs->len);
             if (!hit) {
                 dado_buf_push_mem(&b, ts->data + pos, ts->len - pos);
                 break;
             }
-            size_t hidx = (size_t)(hit - ts->data);
-            if (hidx > pos) dado_buf_push_mem(&b, ts->data + pos, hidx - pos);
-            dado_buf_push_mem(&b, tos->data, tos->len);
-            pos = hidx + fs->len;
         }
+        dado_release(text); dado_release(from); dado_release(to);
+        DadoStr* ds = dado_str_from_buf(&b);
+        if (out_ascii == 1u && ds->rc == 1u) ds->is_ascii = 1u;
+        return dado_val_from_str(ds);
+    }
+    DadoBuf b;
+    dado_buf_init(&b);
+    /* Matches Rust str::replace("", to): insert `to` before each char and at end */
+    dado_buf_push_mem(&b, tos->data, tos->len);
+    size_t pos = 0;
+    while (pos < ts->len) {
+        size_t start = pos;
+        (void)dado_utf8_decode_one(ts->data, ts->len, &pos);
+        dado_buf_push_mem(&b, ts->data + start, pos - start);
+        dado_buf_push_mem(&b, tos->data, tos->len);
     }
     dado_release(text); dado_release(from); dado_release(to);
-    return dado_val_from_str(dado_str_from_buf(&b));
+    DadoStr* ds = dado_str_from_buf(&b);
+    if (out_ascii == 1u && ds->rc == 1u) ds->is_ascii = 1u;
+    return dado_val_from_str(ds);
 }
 
 static DadoVal dado_txt_split(DadoVal text, DadoVal sep) {
@@ -111,10 +141,24 @@ static DadoVal dado_txt_split(DadoVal text, DadoVal sep) {
     }
     const DadoStr* ts = dado_as_str(text);
     const DadoStr* ss = dado_as_str(sep);
-    DadoVal out = dado_val_list(0);
-    DadoList* ol = dado_as_list(out);
-    if (ss->len == 0) {
+    if (ss->len == 0u) {
         /* Matches Rust str::split(""): ["", c1, c2, ..., ""] */
+        if (dado_str_is_ascii(ts)) {
+            if (ts->len > UINT32_MAX - 2u) dado_oom_abort();
+            uint32_t out_n = ts->len + 2u;
+            DadoVal out = dado_val_list(out_n);
+            DadoList* ol = dado_as_list(out);
+            ol->items[0] = dado_val_str_static(dado_str_empty());
+            for (uint32_t i = 0u; i < ts->len; i++) {
+                ol->items[i + 1u] = dado_val_str_static(&dado_str_ascii_table[(uint8_t)ts->data[i]]);
+            }
+            ol->items[ts->len + 1u] = dado_val_str_static(dado_str_empty());
+            ol->len = out_n;
+            dado_release(text); dado_release(sep);
+            return out;
+        }
+        DadoVal out = dado_val_list((uint32_t)dado_utf8_char_count(ts) + 2u);
+        DadoList* ol = dado_as_list(out);
         dado_list_push_raw(ol, dado_val_str_static(dado_str_empty()));
         size_t pos = 0;
         while (pos < ts->len) {
@@ -123,17 +167,34 @@ static DadoVal dado_txt_split(DadoVal text, DadoVal sep) {
             dado_list_push_raw(ol, dado_val_str_len(ts->data + st, pos - st));
         }
         dado_list_push_raw(ol, dado_val_str_static(dado_str_empty()));
-    } else {
-        size_t pos = 0;
-        for (;;) {
-            const char* hit = dado_memmem(ts->data + pos, ts->len - pos, ss->data, ss->len);
-            if (!hit) {
-                dado_list_push_raw(ol, dado_val_str_len(ts->data + pos, ts->len - pos));
-                break;
-            }
-            size_t hidx = (size_t)(hit - ts->data);
-            dado_list_push_raw(ol, dado_val_str_len(ts->data + pos, hidx - pos));
-            pos = hidx + ss->len;
+        dado_release(text); dado_release(sep);
+        return out;
+    }
+    const char* first_hit = (ss->len == 1u)
+        ? (const char*)memchr(ts->data, (unsigned char)ss->data[0], ts->len)
+        : dado_memmem(ts->data, ts->len, ss->data, ss->len);
+    if (!first_hit) {
+        DadoVal out = dado_val_list(1u);
+        DadoList* ol = dado_as_list(out);
+        dado_list_push_raw(ol, dado_is_str(text) ? text : dado_val_as_str_tag(text));
+        dado_release(sep);
+        return out;
+    }
+    uint8_t ascii_hint = (ts->is_ascii == 1u) ? 1u : 2u;
+    DadoVal out = dado_val_list(4u);
+    DadoList* ol = dado_as_list(out);
+    size_t pos = 0;
+    const char* hit = first_hit;
+    for (;;) {
+        size_t hidx = (size_t)(hit - ts->data);
+        dado_list_push_raw(ol, dado_val_str_len_ex(ts->data + pos, hidx - pos, ascii_hint));
+        pos = hidx + ss->len;
+        hit = (ss->len == 1u)
+            ? (const char*)memchr(ts->data + pos, (unsigned char)ss->data[0], ts->len - pos)
+            : dado_memmem(ts->data + pos, ts->len - pos, ss->data, ss->len);
+        if (!hit) {
+            dado_list_push_raw(ol, dado_val_str_len_ex(ts->data + pos, ts->len - pos, ascii_hint));
+            break;
         }
     }
     dado_release(text); dado_release(sep);
@@ -153,15 +214,62 @@ static DadoVal dado_txt_join(DadoVal items, DadoVal sep) {
         dado_release(items); dado_release(sep);
         return dado_val_str_static(dado_str_empty());
     }
+    if (l->len == 1u && dado_is_str(l->items[0])) {
+        DadoVal single = dado_retain(l->items[0]);
+        dado_release(items); dado_release(sep);
+        return single;
+    }
     size_t total = 0;
     if (l->len > 1u && ss->len > 0u) {
         total = dado_checked_mul_sz((size_t)(l->len - 1u), (size_t)ss->len);
     }
+    bool all_strlike = true;
+    bool all_ascii = (ss->len == 0u || ss->is_ascii == 1u);
     for (uint32_t i = 0; i < l->len; i++) {
         const DadoVal* el = &l->items[i];
         if (dado_val_is_strlike(el)) {
-            total = dado_checked_add_sz(total, (size_t)dado_as_str(*el)->len);
+            const DadoStr* es = dado_as_str(*el);
+            total = dado_checked_add_sz(total, (size_t)es->len);
+            if (es->is_ascii != 1u) all_ascii = false;
+        } else {
+            all_strlike = false;
+            all_ascii = false;
         }
+    }
+    if (all_strlike) {
+        if (total == 0u) {
+            dado_release(items); dado_release(sep);
+            return dado_val_str_static(dado_str_empty());
+        }
+        if (total == 1u) {
+            unsigned char ch = 0u;
+            bool found_ch = false;
+            for (uint32_t i = 0; i < l->len; i++) {
+                const DadoStr* es = dado_as_str(l->items[i]);
+                if (es->len > 0u) { ch = (unsigned char)es->data[0]; found_ch = true; break; }
+            }
+            if (!found_ch && ss->len > 0u) ch = (unsigned char)ss->data[0];
+            if (ch < 128u) {
+                dado_release(items); dado_release(sep);
+                return dado_val_str_static(&dado_str_ascii_table[ch]);
+            }
+        }
+        DadoStr* ds = dado_str_alloc_uninit(total, all_ascii ? 1u : 2u);
+        char* dst = (char*)(ds + 1);
+        size_t off = 0u;
+        for (uint32_t i = 0; i < l->len; i++) {
+            if (i > 0u && ss->len > 0u) {
+                memcpy(dst + off, ss->data, ss->len);
+                off += ss->len;
+            }
+            const DadoStr* es = dado_as_str(l->items[i]);
+            if (es->len > 0u) {
+                memcpy(dst + off, es->data, es->len);
+                off += es->len;
+            }
+        }
+        dado_release(items); dado_release(sep);
+        return DADO_TAG_HSTR | (uint64_t)(uintptr_t)ds;
     }
     DadoBuf b;
     dado_buf_init(&b);
@@ -195,7 +303,8 @@ static DadoVal dado_txt_trim(DadoVal text) {
     }
     const DadoStr* s = dado_as_str(text);
     size_t a = 0, z = s->len;
-    if (dado_str_is_ascii(s)) {
+    bool asc = dado_str_is_ascii(s);
+    if (asc) {
         while (a < z && isspace((unsigned char)s->data[a])) a++;
         while (z > a && isspace((unsigned char)s->data[z - 1])) z--;
     } else {
@@ -214,10 +323,10 @@ static DadoVal dado_txt_trim(DadoVal text) {
             z = prev;
         }
     }
-    if (a == 0u && z == s->len && dado_is_str(text)) {
-        return text;
+    if (a == 0u && z == s->len) {
+        return dado_is_str(text) ? text : dado_val_as_str_tag(text);
     }
-    DadoVal out = dado_val_str_len(s->data + a, z - a);
+    DadoVal out = dado_val_str_len_ex(s->data + a, z - a, asc ? 1u : 2u);
     dado_release(text);
     return out;
 }
@@ -234,23 +343,25 @@ static DadoVal dado_txt_lower(DadoVal text) {
         unsigned char c = (unsigned char)s->data[i];
         if (c >= 'A' && c <= 'Z') { first_upper = i; break; }
     }
-    if (first_upper == s->len && dado_is_str(text)) {
-        return text;
+    if (first_upper == s->len) {
+        return dado_is_str(text) ? text : dado_val_as_str_tag(text);
     }
-    DadoBuf b;
-    dado_buf_init(&b);
-    dado_buf_reserve(&b, s->len);
+    if (s->len == 1u) {
+        uint8_t lc = (uint8_t)((unsigned char)s->data[0] + 32u);
+        dado_release(text);
+        return dado_val_str_static(&dado_str_ascii_table[lc]);
+    }
+    DadoStr* ds = dado_str_alloc_uninit(s->len, s->is_ascii);
+    char* dst = (char*)(ds + 1);
     if (first_upper > 0u) {
-        memcpy(b.data, s->data, first_upper);
+        memcpy(dst, s->data, first_upper);
     }
     for (uint32_t i = first_upper; i < s->len; i++) {
         unsigned char c = (unsigned char)s->data[i];
-        b.data[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+        dst[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
     }
-    b.len = s->len;
-    b.data[s->len] = '\0';
     dado_release(text);
-    return dado_val_from_str(dado_str_from_buf(&b));
+    return DADO_TAG_HSTR | (uint64_t)(uintptr_t)ds;
 }
 
 static DadoVal dado_txt_upper(DadoVal text) {
@@ -265,23 +376,25 @@ static DadoVal dado_txt_upper(DadoVal text) {
         unsigned char c = (unsigned char)s->data[i];
         if (c >= 'a' && c <= 'z') { first_lower = i; break; }
     }
-    if (first_lower == s->len && dado_is_str(text)) {
-        return text;
+    if (first_lower == s->len) {
+        return dado_is_str(text) ? text : dado_val_as_str_tag(text);
     }
-    DadoBuf b;
-    dado_buf_init(&b);
-    dado_buf_reserve(&b, s->len);
+    if (s->len == 1u) {
+        uint8_t uc = (uint8_t)((unsigned char)s->data[0] - 32u);
+        dado_release(text);
+        return dado_val_str_static(&dado_str_ascii_table[uc]);
+    }
+    DadoStr* ds = dado_str_alloc_uninit(s->len, s->is_ascii);
+    char* dst = (char*)(ds + 1);
     if (first_lower > 0u) {
-        memcpy(b.data, s->data, first_lower);
+        memcpy(dst, s->data, first_lower);
     }
     for (uint32_t i = first_lower; i < s->len; i++) {
         unsigned char c = (unsigned char)s->data[i];
-        b.data[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : (char)c;
+        dst[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : (char)c;
     }
-    b.len = s->len;
-    b.data[s->len] = '\0';
     dado_release(text);
-    return dado_val_from_str(dado_str_from_buf(&b));
+    return DADO_TAG_HSTR | (uint64_t)(uintptr_t)ds;
 }
 
 static DadoVal dado_txt_lines(DadoVal text) {
@@ -291,16 +404,17 @@ static DadoVal dado_txt_lines(DadoVal text) {
         return dado_hard_err("ARG_ERR", "txt.lines expects text: str");
     }
     const DadoStr* s = dado_as_str(text);
+    uint8_t ascii_hint = (s->is_ascii == 1u) ? 1u : 2u;
     DadoVal out = dado_val_list(0);
     DadoList* ol = dado_as_list(out);
     size_t pos = 0;
     while (pos < s->len) {
-        size_t start = pos;
-        while (pos < s->len && s->data[pos] != '\n') pos++;
-        size_t end = pos;
-        if (end > start && s->data[end - 1] == '\r') end--;
-        dado_list_push_raw(ol, dado_val_str_len(s->data + start, end - start));
-        if (pos < s->len && s->data[pos] == '\n') pos++;
+        const char* nl = (const char*)memchr(s->data + pos, '\n', s->len - pos);
+        size_t end = nl ? (size_t)(nl - s->data) : (size_t)s->len;
+        size_t line_end = end;
+        if (line_end > pos && s->data[line_end - 1] == '\r') line_end--;
+        dado_list_push_raw(ol, dado_val_str_len_ex(s->data + pos, line_end - pos, ascii_hint));
+        pos = nl ? (end + 1u) : (size_t)s->len;
     }
     dado_release(text);
     return out;
@@ -315,6 +429,19 @@ static DadoVal dado_txt_words(DadoVal text) {
     const DadoStr* s = dado_as_str(text);
     DadoVal out = dado_val_list(0);
     DadoList* ol = dado_as_list(out);
+    if (dado_str_is_ascii(s)) {
+        size_t pos = 0;
+        while (pos < s->len) {
+            while (pos < s->len && isspace((unsigned char)s->data[pos])) pos++;
+            size_t start = pos;
+            while (pos < s->len && !isspace((unsigned char)s->data[pos])) pos++;
+            if (pos > start) {
+                dado_list_push_raw(ol, dado_val_str_len_ex(s->data + start, pos - start, 1u));
+            }
+        }
+        dado_release(text);
+        return out;
+    }
     size_t pos = 0;
     while (pos < s->len) {
         while (pos < s->len) {
@@ -377,7 +504,6 @@ static DadoVal dado_txt_chars(DadoVal text) {
     if (dado_str_is_ascii(s)) {
         DadoVal out = dado_val_list(s->len);
         DadoList* ol = dado_as_list(out);
-        dado_str_ensure_ascii_table();
         for (uint32_t i = 0; i < s->len; i++) {
             ol->items[i] = dado_val_str_static(&dado_str_ascii_table[(uint8_t)s->data[i]]);
         }
@@ -414,7 +540,11 @@ static DadoVal dado_txt_slice(DadoVal text, DadoVal start_v, DadoVal end_v) {
         dado_release(text); dado_release(end_v);
         return dado_hard_err("ARG_ERR", "txt.slice expects end: int");
     }
-    DadoVal out = dado_str_slice_impl(dado_as_str(text), true, start_i, has_end, end_i);
+    const DadoStr* s = dado_as_str(text);
+    if (dado_is_str(text) && start_i <= 0 && (!has_end || end_i >= (int64_t)s->len)) {
+        return text;
+    }
+    DadoVal out = dado_str_slice_impl(s, true, start_i, has_end, end_i);
     dado_release(text);
     return out;
 }
