@@ -1,0 +1,47 @@
+// Parser fixture. Deliberately uses unrelated types and pattern forms in
+// one body so the visitor test can exercise syntax independently of checking.
+fn all_nodes() -> any {
+  let mut xs: list<int> = [1, 2]
+  let { a, b: local } = { a: 1, b: 2 }
+  let schema: { p: path, h: handle<Window>, z: bytes, a: any, f: float, b: bool, opt: str?, r: int!, m: map<str, X>, app: Box<T>, e: enum("x" | "y"), v: enum(A | B(int)) } = none
+  let raw = 2.5
+  let text = f"abc{raw}"
+  let rec = { ...schema, x: -xs[0], y: xs[0..1] }
+  let fun = (p, q) => p + q
+  let handler = handle { E.go(raw) } with {
+    E.go(arg, resume) => resume(arg)
+  }
+  let choose = match raw {
+    some(z) | some(z) if z > 0 => z,
+    ok(o) => o,
+    err(e) => e,
+    T.A(variant) => variant,
+    none => 0,
+    1 => 0,
+    true => false,
+    "x" => 1,
+    name if name != none => name,
+    _ => 4
+  }
+  let scope = { let inner = a + local inner }
+  let value = if true { then_hit() } else { else_hit() }
+  for idx, item in xs {
+    if item > 0 { emit(idx, item) }
+    continue
+  }
+  for n in 1..5 {
+    xs[n] = n
+    break
+  }
+  while true {
+    xs[foo()].bar += 1
+    xs[foo()].bar.push(raw)
+    xs[foo()].bar.pop()
+    xs[foo()].bar.remove(key())
+    break
+  }
+  let got = parse<Token>(text)?
+  let other = (none ?? got) |> helper
+  if !false { ret err("bad", rec.x) }
+  scope
+}

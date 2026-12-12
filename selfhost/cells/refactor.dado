@@ -385,7 +385,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
       total = total + ra.count
       args_out.push({ ...a, value: ra.node })
     }
-    ret { node: { ...e, kind: { Call: { callee: callee_out, type_arg: ta_out, type_args: tas_out, args: args_out } } }, count: total }
+    ret { node: { ...e, kind: { Call: { ...v, callee: callee_out, type_arg: ta_out, type_args: tas_out, args: args_out } } }, count: total }
   }
   if tag == "FStr" {
     let mut parts_out: list<any> = []
@@ -458,7 +458,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
   if tag == "Index" {
     let rt = rename_in_expr(v.target, old, new, flags, shadowed, bound_tparams)
     let ri = rename_in_expr(v.index, old, new, flags, shadowed, bound_tparams)
-    ret { node: { ...e, kind: { Index: { target: rt.node, index: ri.node } } }, count: rt.count + ri.count }
+    ret { node: { ...e, kind: { Index: { ...v, target: rt.node, index: ri.node } } }, count: rt.count + ri.count }
   }
   if tag == "Slice" {
     let rt = rename_in_expr(v.target, old, new, flags, shadowed, bound_tparams)
@@ -475,7 +475,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
       en_out = re.node
       total = total + re.count
     }
-    ret { node: { ...e, kind: { Slice: { target: rt.node, start: st_out, end: en_out } } }, count: total }
+    ret { node: { ...e, kind: { Slice: { ...v, target: rt.node, start: st_out, end: en_out } } }, count: total }
   }
   if tag == "Remove" {
     let mut total = 0
@@ -488,7 +488,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
     total = total + rp.count
     let rk = rename_in_expr(v.key, old, new, flags, shadowed, bound_tparams)
     total = total + rk.count
-    ret { node: { ...e, kind: { Remove: { target: tg, "path": rp.node, key: rk.node } } }, count: total }
+    ret { node: { ...e, kind: { Remove: { ...v, target: tg, "path": rp.node, key: rk.node } } }, count: total }
   }
   if tag == "Pop" {
     let mut total = 0
@@ -499,7 +499,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
     }
     let rp = rename_in_path(v["path"], old, new, flags, shadowed, bound_tparams)
     total = total + rp.count
-    ret { node: { ...e, kind: { Pop: { target: tg, "path": rp.node } } }, count: total }
+    ret { node: { ...e, kind: { Pop: { ...v, target: tg, "path": rp.node } } }, count: total }
   }
   if tag == "ErrVal" {
     let rc = rename_in_expr(v.code, old, new, flags, shadowed, bound_tparams)
@@ -510,7 +510,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
       det_out = rd.node
       total = total + rd.count
     }
-    ret { node: { ...e, kind: { ErrVal: { code: rc.node, detail: det_out } } }, count: total }
+    ret { node: { ...e, kind: { ErrVal: { ...v, code: rc.node, detail: det_out } } }, count: total }
   }
   if tag == "Lambda" {
     let mut inner = shadowed
@@ -528,7 +528,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
       eb_out = re.node
       total = total + re.count
     }
-    ret { node: { ...e, kind: { If: { cond: rc.node, then_block: rt.node, else_block: eb_out } } }, count: total }
+    ret { node: { ...e, kind: { If: { ...v, cond: rc.node, then_block: rt.node, else_block: eb_out } } }, count: total }
   }
   if tag == "Match" {
     let rs = rename_in_expr(v.subject, old, new, flags, shadowed, bound_tparams)
@@ -548,7 +548,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
       total = total + rb.count
       arms_out.push({ ...a, pat: pr.pat, guard: g_out, body: rb.node })
     }
-    ret { node: { ...e, kind: { Match: { subject: rs.node, arms: arms_out } } }, count: total }
+    ret { node: { ...e, kind: { Match: { ...v, subject: rs.node, arms: arms_out } } }, count: total }
   }
   if tag == "Handle" {
     let rb = rename_in_block(v.body, old, new, flags, shadowed, bound_tparams)
@@ -569,7 +569,7 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
       total = total + rcb.count
       cls_out.push({ ...cl, effect: eff_out, body: rcb.node })
     }
-    ret { node: { ...e, kind: { Handle: { body: rb.node, clauses: cls_out } } }, count: total }
+    ret { node: { ...e, kind: { Handle: { ...v, body: rb.node, clauses: cls_out } } }, count: total }
   }
   if tag == "Block" {
     let rb = rename_in_block(v, old, new, flags, shadowed, bound_tparams)

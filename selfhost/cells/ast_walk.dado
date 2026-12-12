@@ -1,0 +1,419 @@
+// One child dispatch for pre-order inspection and post-order persistent edits.
+// During inspection each recursive return is the visitor's state. During editing
+// it is a replacement or none (share the entire original subtree). WALK001 is
+// propagated separately with ? and converted to an error at the public boundary.
+fn walk_ctx(mk: str, unit_kind: str, unit: str, bound: map<str, bool>) -> any {
+  { mod: mk, unit_kind:, unit:, bound:, branch: none, family: "expr", calls_only: false }
+}
+
+fn aw_unknown(family: str, tag: str) -> any! {
+  err("WALK001", f"WALK001 unknown {family} tag '{tag}'")
+}
+
+fn aw_tag(k: any) -> str {
+  if k.len != 1 { ret str(k) }
+  let ks = keys(k)
+  if ks.len == 1 { ks[0] } else { "" }
+}
+
+fn aw_branch(ctx: any, name: str) -> any {
+  if ctx.branch != none { ctx } else { { ...ctx, branch: name } }
+}
+
+fn aw_bind(ctx: any, names: any, extra: any) -> any {
+  let mut bound = ctx.bound
+  for name in names {
+    if name != "_" && name != "" { bound[name] = true }
+  }
+  if extra != none && extra != "_" && extra != "" { bound[extra] = true }
+  { ...ctx, bound: }
+}
+
+fn aw_pat_bind(p: any, bound0: any) -> any {
+  if p == "Wild" || p == "None" { ret bound0 }
+  let mut bound = bound0
+  let tag = aw_tag(p)
+  if tag == "Or" {
+    for sub in p.Or { bound = aw_pat_bind(sub, bound) }
+  } else {
+    let name = match tag {
+      "Variant" => p.Variant.bind,
+      "Ok" | "Err" | "Some" | "Bind" => p[tag],
+      _ => none
+    }
+    if name != none && name != "_" && name != "" { bound[name] = true }
+  }
+  bound
+}
+
+fn aw_finish(edit: any, tag: str, node: any, ctx: any, changed: bool) -> any {
+  let result = edit(tag, node, ctx)
+  if result == none && changed { node } else { result }
+}
+
+fn aw_pat(p: any, c: any, f: any, rw: bool, st: any) -> any! {
+  if p == none { ret st }
+  let tag = if p == "None" || p == "Wild" { str(p) } else { aw_tag(p) }
+  let ctx = { ...c, family: "pat" }
+  let mut a = if rw { none } else if c.calls_only { st } else { f(tag, p, ctx, st) }
+  if tag == "Or" {
+    a = aw_items(p.Or, "pat", c, f, rw, a)?
+  } else if !(match tag {
+    "None" | "Wild" | "Int" | "Str" | "Bool" | "Variant" | "Ok" | "Err" | "Some" | "Bind" => true,
+    _ => false
+  }) {
+    ret aw_unknown("pat", tag)
+  }
+  if !rw { ret a }
+  let node = if a == none { p } else { { ...p, Or: a } }
+  aw_finish(f, tag, node, ctx, a != none)
+}
+
+fn aw_type(t: any, c: any, f: any, rw: bool, st: any) -> any! {
+  if t == none { ret st }
+  let tag = match t {
+    "Float" | "Bool" | "Bytes" | "Path" | "Any" => str(t),
+    _ => aw_tag(t)
+  }
+  let ctx = { ...c, family: "type" }
+  let mut a = if rw { none } else if c.calls_only { st } else { f(tag, t, ctx, st) }
+  if tag == "List" || tag == "Optional" || tag == "Fallible" {
+    a = aw_type(t[tag], c, f, rw, a)?
+  } else if tag == "App" {
+    a = aw_items(t.App[1], "type", c, f, rw, a)?
+    if rw && a != none { a = [t.App[0], a] }
+  } else if tag == "Map" {
+    a = aw_items(t.Map, "type", c, f, rw, a)?
+  } else if tag == "Record" || tag == "TaggedEnum" {
+    a = aw_items(t[tag], tag, c, f, rw, a)?
+  } else if !(match tag {
+    "Float" | "Bool" | "Bytes" | "Path" | "Any" | "Int" | "Str" | "Enum" | "Named" | "Handle" => true,
+    _ => false
+  }) {
+    ret aw_unknown("type", tag)
+  }
+  if !rw { ret a }
+  let mut node = t
+  if a != none { node[tag] = a }
+  aw_finish(f, tag, node, ctx, a != none)
+}
+
+// Traverse a sequence without allocating an output list until the first edit.
+// Wrapper records retain all original spans, line ranges and extension fields.
+fn aw_items(xs: any, mode: str, c: any, f: any, rw: bool, st: any) -> any! {
+  if xs == none { ret st }
+  let mut a = st
+  let mut out = xs
+  let mut changed = false
+  for i, x in xs {
+    if mode == "expr" {
+      a = aw_expr(x, c, f, rw, a)?
+    } else if mode == "pat" {
+      a = aw_pat(x, c, f, rw, a)?
+    } else if mode == "type" {
+      a = aw_type(x, c, f, rw, a)?
+    } else if mode == "Record" {
+      a = aw_type(x[1], c, f, rw, a)?
+      if rw && a != none { a = [x[0], a] }
+    } else if mode == "TaggedEnum" {
+      a = aw_type(x.payload, c, f, rw, a)?
+      if rw && a != none { a = { ...x, payload: a } }
+    } else if mode == "arms" {
+      let p = aw_pat(x.pat, c, f, rw, a)?
+      let ctx = { ...c, bound: aw_pat_bind(x.pat, c.bound) }
+      let g = aw_expr(x["guard"], ctx, f, rw, if rw { none } else { p })?
+      a = aw_expr(x.body, ctx, f, rw, if rw { none } else { g })?
+      if rw && (p != none || g != none || a != none) {
+        let mut arm = x
+        if p != none { arm["pat"] = p }
+        if g != none { arm["guard"] = g }
+        if a != none { arm["body"] = a }
+        a = arm
+      }
+    } else if mode == "clauses" {
+      let ctx = aw_bind(c, x["params"] ?? [], x.resume)
+      a = aw_expr(x.body, ctx, f, rw, a)?
+      if rw && a != none { a = { ...x, body: a } }
+    } else {
+      let tag = aw_tag(x)
+      if (mode == "FStr" && tag == "Lit") || (mode == "path" && tag == "Field") { continue }
+      if mode == "entries" && tag == "Field" {
+        a = aw_expr(x.Field[1], c, f, rw, a)?
+        if rw && a != none { a = { ...x, Field: [x.Field[0], a] } }
+      } else if (mode == "FStr" && tag == "Expr") || (mode == "path" && tag == "Index") || (mode == "entries" && tag == "Spread") {
+        a = aw_expr(x[tag], c, f, rw, a)?
+        if rw && a != none {
+          let mut entry = x
+          entry[tag] = a
+          a = entry
+        }
+      } else {
+        ret aw_unknown(mode, tag)
+      }
+    }
+    if rw && a != none {
+      out[i] = a
+      changed = true
+      a = none
+    }
+  }
+  if changed { out } else { a }
+}
+
+fn aw_expr(e: any, c: any, f: any, rw: bool, st: any) -> any! {
+  if e == none { ret st }
+  let k = e.kind
+  let tag = if k == "None" { "None" } else if k.len == 1 { keys(k)[0] } else { ret aw_unknown("expr", str(k)) }
+  let calls = c.calls_only
+  let mut a = if rw { none } else if calls { st } else { f(tag, e, c, st) }
+  if tag == "Int" || tag == "Ident" || tag == "Str" || tag == "Float" || tag == "Bool" || tag == "None" {
+    if rw { ret f(tag, e, c) }
+    ret a
+  }
+  let mut v = k[tag]
+  let mut changed = false
+  if tag == "Binary" || tag == "Pipe" || tag == "Fallback" || tag == "Coalesce" {
+    a = aw_expr(v.left, c, f, rw, a)?
+    if rw && a != none { v["left"] = a changed = true a = none }
+    if calls && (tag == "Pipe" || (tag == "Binary" && v.op == "Pipe")) && v.right.kind != "None" && v.right.kind["Ident"] != none {
+      ret f(v.right.kind.Ident, c, a)
+    }
+    a = aw_expr(v.right, c, f, rw, a)?
+    if rw && a != none { v["right"] = a changed = true a = none }
+  } else if tag == "Call" {
+    let callee = v.callee
+    let name = if calls && callee.kind != "None" { callee.kind["Ident"] } else { none }
+    if name != none {
+      a = f(name, c, a)
+    } else {
+      a = aw_expr(v.callee, c, f, rw, a)?
+    }
+    if rw && a != none { v["callee"] = a changed = true a = none }
+    // type_arg mirrors the sole type_args element in parser output.
+    if v["type_args"] != none && v.type_args.len > 0 {
+      a = aw_items(v.type_args, "type", c, f, rw, a)?
+      if rw && a != none {
+        v["type_args"] = a
+        if a.len == 1 && v["type_arg"] != none { v["type_arg"] = a[0] }
+        changed = true
+        a = none
+      }
+    } else if v["type_arg"] != none {
+      a = aw_type(v.type_arg, c, f, rw, a)?
+      if rw && a != none { v["type_arg"] = a changed = true a = none }
+    }
+    let mut args = v.args
+    for i, arg in v.args {
+      a = aw_expr(arg.value, c, f, rw, a)?
+      if rw && a != none { args[i] = { ...arg, value: a } changed = true a = none }
+    }
+    if changed { v["args"] = args }
+  } else if tag == "Try" {
+    a = aw_expr(v, c, f, rw, a)?
+    if rw && a != none { v = a changed = true }
+  } else if tag == "Unary" {
+    a = aw_expr(v.expr, c, f, rw, a)?
+    if rw && a != none { v["expr"] = a changed = true a = none }
+  } else if tag == "Index" || tag == "Field" || tag == "Slice" {
+    a = aw_expr(v.target, c, f, rw, a)?
+    if rw && a != none { v["target"] = a changed = true a = none }
+    if tag == "Index" {
+      a = aw_expr(v.index, c, f, rw, a)?
+      if rw && a != none { v["index"] = a changed = true }
+    } else if tag == "Slice" {
+      a = aw_expr(v.start, c, f, rw, a)?
+      if rw && a != none { v["start"] = a changed = true a = none }
+      a = aw_expr(v.end, c, f, rw, a)?
+      if rw && a != none { v["end"] = a changed = true }
+    }
+  } else if tag == "Pop" || tag == "Remove" {
+    a = aw_items(v["path"], "path", c, f, rw, a)?
+    if rw && a != none { v["path"] = a changed = true a = none }
+    if tag == "Remove" {
+      a = aw_expr(v.key, c, f, rw, a)?
+      if rw && a != none { v["key"] = a changed = true }
+    }
+  } else if tag == "List" || tag == "FStr" || tag == "Record" {
+    let mode = if tag == "List" { "expr" } else if tag == "Record" { "entries" } else { "FStr" }
+    a = aw_items(v, mode, c, f, rw, a)?
+    if rw && a != none { v = a changed = true }
+  } else if tag == "ErrVal" {
+    a = aw_expr(v.code, c, f, rw, a)?
+    if rw && a != none { v["code"] = a changed = true a = none }
+    a = aw_expr(v.detail, c, f, rw, a)?
+    if rw && a != none { v["detail"] = a changed = true a = none }
+  } else if tag == "EnumLit" {
+    if v != none && v["payload"] != none {
+      a = aw_expr(v.payload, c, f, rw, a)?
+      if rw && a != none { v["payload"] = a changed = true }
+    }
+  } else if tag == "Lambda" {
+    a = aw_expr(v.body, aw_bind(c, v.params, none), f, rw, a)?
+    if rw && a != none { v["body"] = a changed = true a = none }
+  } else if tag == "If" {
+    a = aw_expr(v.cond, c, f, rw, a)?
+    if rw && a != none { v["cond"] = a changed = true a = none }
+    a = aw_block(v.then_block, aw_branch(c, "if"), f, rw, a)?
+    if rw && a != none { v["then_block"] = a changed = true a = none }
+    a = aw_block(v.else_block, aw_branch(c, "else"), f, rw, a)?
+    if rw && a != none { v["else_block"] = a changed = true a = none }
+  } else if tag == "Match" {
+    a = aw_expr(v.subject, c, f, rw, a)?
+    if rw && a != none { v["subject"] = a changed = true a = none }
+    a = aw_items(v.arms, "arms", aw_branch(c, "match"), f, rw, a)?
+    if rw && a != none { v["arms"] = a changed = true a = none }
+  } else if tag == "Handle" {
+    a = aw_block(v.body, c, f, rw, a)?
+    if rw && a != none { v["body"] = a changed = true a = none }
+    a = aw_items(v.clauses, "clauses", c, f, rw, a)?
+    if rw && a != none { v["clauses"] = a changed = true a = none }
+  } else if tag == "Block" {
+    a = aw_block(v, c, f, rw, a)?
+    if rw && a != none { v = a changed = true }
+  } else {
+    ret aw_unknown("expr", tag)
+  }
+  if !rw { ret a }
+  let mut node = e
+  if changed { node.kind[tag] = v }
+  aw_finish(f, tag, node, c, changed)
+}
+
+fn aw_stmt(s: any, c: any, f: any, rw: bool, st: any) -> any! {
+  let tag = aw_tag(s)
+  let ctx = { ...c, family: "stmt" }
+  let mut a = if rw { none } else if c.calls_only { st } else { f(tag, s, ctx, st) }
+  let mut v = s[tag]
+  let mut changed = false
+  if tag == "For" || tag == "ForRange" || tag == "While" {
+    let mut inner = aw_branch(c, "loop")
+    if tag == "For" {
+      a = aw_expr(v.iter, c, f, rw, a)?
+      if rw && a != none { v["iter"] = a changed = true a = none }
+      inner = aw_bind(inner, [v.var], v["index_var"])
+    } else if tag == "ForRange" {
+      a = aw_expr(v.start, c, f, rw, a)?
+      if rw && a != none { v["start"] = a changed = true a = none }
+      a = aw_expr(v.end, c, f, rw, a)?
+      if rw && a != none { v["end"] = a changed = true a = none }
+      inner = aw_bind(inner, [v.var], none)
+    } else {
+      a = aw_expr(v.cond, c, f, rw, a)?
+      if rw && a != none { v["cond"] = a changed = true a = none }
+    }
+    a = aw_block(v.body, inner, f, rw, a)?
+    if rw && a != none { v["body"] = a changed = true }
+  } else if tag == "Expr" {
+    a = aw_expr(v, c, f, rw, a)?
+    if rw && a != none { v = a changed = true }
+  } else if tag != "Break" && tag != "Continue" {
+    if tag == "Let" {
+      a = aw_type(v["ty"], c, f, rw, a)?
+      if rw && a != none { v["ty"] = a changed = true a = none }
+    } else if tag == "Assign" || tag == "MutPathAssign" || tag == "Push" {
+      a = aw_items(v["path"], "path", c, f, rw, a)?
+      if rw && a != none { v["path"] = a changed = true a = none }
+    } else if tag == "IndexAssign" {
+      a = aw_expr(v.index, c, f, rw, a)?
+      if rw && a != none { v["index"] = a changed = true a = none }
+    } else if tag != "LetDestr" && tag != "Ret" {
+      ret aw_unknown("stmt", tag)
+    }
+    a = aw_expr(v.value, c, f, rw, a)?
+    if rw && a != none { v["value"] = a changed = true }
+  }
+  if !rw { ret a }
+  let mut node = s
+  if changed { node[tag] = v }
+  aw_finish(f, tag, node, ctx, changed)
+}
+
+fn aw_block(b: any, c: any, f: any, rw: bool, st: any) -> any! {
+  if b == none { ret st }
+  let ctx = { ...c, family: "block" }
+  let mut a = if rw { none } else if c.calls_only { st } else { f("BlockBody", b, ctx, st) }
+  let mut inner = c
+  let mut node = b
+  let mut changed = false
+  for i, s in b.stmts ?? [] {
+    a = aw_stmt(s, inner, f, rw, a)?
+    if rw && a != none { node.stmts[i] = a changed = true a = none }
+    // Bind only after visiting the initializer. Edits always resolve against
+    // the input tree, even if a callback changes the spelling of a binder.
+    if s["Let"] != none {
+      inner = aw_bind(inner, [], s.Let.name)
+    } else if s["LetDestr"] != none {
+      for df in s.LetDestr.fields { inner = aw_bind(inner, [], df.bind) }
+    }
+  }
+  a = aw_expr(b.tail, inner, f, rw, a)?
+  if !rw { ret a }
+  if a != none { node["tail"] = a changed = true }
+  aw_finish(f, "BlockBody", node, ctx, changed)
+}
+
+fn walk_expr(e: any, ctx: any, visit: any, st: any) -> any {
+  match aw_expr(e, ctx, visit, false, st) {
+    err(e1) => { st:, error: e1.detail },
+    next => { st: next, error: none }
+  }
+}
+
+fn rewrite_expr(e: any, ctx: any, edit: any) -> any {
+  match aw_expr(e, ctx, edit, true, none) {
+    err(e1) => { node: e, error: e1.detail },
+    next => { node: next ?? e, error: none }
+  }
+}
+
+fn walk_block(b: any, ctx: any, visit: any, st: any) -> any {
+  match aw_block(b, ctx, visit, false, st) {
+    err(e1) => { st:, error: e1.detail },
+    next => { st: next, error: none }
+  }
+}
+
+fn rewrite_block(b: any, ctx: any, edit: any) -> any {
+  match aw_block(b, ctx, edit, true, none) {
+    err(e1) => { node: b, error: e1.detail },
+    next => { node: next ?? b, error: none }
+  }
+}
+
+fn walk_pat(p: any, ctx: any, visit: any, st: any) -> any {
+  match aw_pat(p, ctx, visit, false, st) {
+    err(e1) => { st:, error: e1.detail },
+    next => { st: next, error: none }
+  }
+}
+
+fn rewrite_pat(p: any, ctx: any, edit: any) -> any {
+  match aw_pat(p, ctx, edit, true, none) {
+    err(e1) => { node: p, error: e1.detail },
+    next => { node: next ?? p, error: none }
+  }
+}
+
+fn walk_type(t: any, ctx: any, visit: any, st: any) -> any {
+  match aw_type(t, ctx, visit, false, st) {
+    err(e1) => { st:, error: e1.detail },
+    next => { st: next, error: none }
+  }
+}
+
+fn rewrite_type(t: any, ctx: any, edit: any) -> any {
+  match aw_type(t, ctx, edit, true, none) {
+    err(e1) => { node: t, error: e1.detail },
+    next => { node: next ?? t, error: none }
+  }
+}
+
+// Call visitors receive (name, ctx, state) for statically named calls. For a bare pipe, visit the
+// left side first so the emitted call order follows evaluation order.
+fn walk_calls_expr(e: any, ctx: any, visit: any, st: any) -> any {
+  walk_expr(e, { ...ctx, calls_only: true }, visit, st)
+}
+
+fn walk_calls_block(b: any, ctx: any, visit: any, st: any) -> any {
+  walk_block(b, { ...ctx, calls_only: true }, visit, st)
+}

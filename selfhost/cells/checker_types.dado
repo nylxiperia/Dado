@@ -15,7 +15,7 @@ use "./std_registry.dado" {
 type Span = { line: int, col: int, offset: int, len: int }
 type Diag = { code: str, file: str, line: int, col: int?, offset: int?, len: int?, msg: str, fix_hint: str? }
 type RepairReceipt = { kind: str, file: str, line: int, from: str, to: str, reason: str? }
-type VarInfo = { ty: any, mutable: bool, is_let: bool?, decl_key: str?, unannotated_none: bool?, orig_ty: any? }
+type VarInfo = { decl_span: Span?, ty: any, mutable: bool, is_let: bool?, decl_key: str?, unannotated_none: bool?, orig_ty: any? }
 type ScopeLookup = { info: VarInfo, depth: int }
 type Side = { caps: map<str, bool>, units: list<str>, diags: list<Diag>, repairs: list<RepairReceipt>, rets: list<any>, rewrites: map<str, any> }
 type CheckRes = { ty: any, caps: map<str, bool>, units: list<str>, diags: list<Diag>, repairs: list<RepairReceipt>, rets: list<any>, rewrites: map<str, any> }
@@ -1574,7 +1574,7 @@ fn ct_can_reach_mod(src_file: str, dst_file: str, module_deps: any, ci: bool) ->
 
 fn lookup_project_export_candidates(sym: str, want_kinds: list<str>, cur_file: str, project_exports: any, module_deps: any) -> list<any> {
   if project_exports == none { ret [] }
-  let raw = project_exports[sym]
+  let raw = project_exports.symbols[sym]
   if raw == none { ret [] }
   let ci = ct_is_win_path(cur_file)
   let cur_cmp = ct_path_cmp(cur_file, ci)
@@ -1603,6 +1603,12 @@ fn lookup_project_export_candidates(sym: str, want_kinds: list<str>, cur_file: s
     seen_files[cf_cmp] = true
     let rel_spec = ct_compute_rel_import(cur_file, cf)
     out.push({ file: ct_norm_path(cf), kind: ck, rel_spec: rel_spec })
+  }
+  // A deny rule must never resolve an ambiguous import by elimination.
+  if (out.len == 1) && (project_exports.rules.deny.len > 0) {
+    let rules = project_exports.rules
+    let file = receipt_file(cur_file, rules.root, rules.pkg_roots)
+    if rules.deny[import_anchor(file, sym, str(out[0].rel_spec))] ?? false { ret [] }
   }
   out |> sort_by(by: c => str(c.rel_spec))
 }
@@ -1777,16 +1783,76 @@ fn add_span_diag_hint(side0: Side, code: str, file: str, sp: Span, msg: str, hin
   s
 }
 
-fn add_repair(side0: Side, kind: str, file: str, line: int, from: str, to: str) -> Side {
-  let mut s = side0
-  s.repairs.push({ kind: kind, file: file, line: line, from: from, to: to, reason: none })
-  s
+// Anchor text is safe to embed in TOML as well as JSON. Escape '%' first.
+fn anchor_field(s: str) -> str {
+  let mut t = txt.replace(text: s, from: "%", to: "%25")
+  t = txt.replace(text: t, from: "|", to: "%7C")
+  t = txt.replace(text: t, from: "\"", to: "%22")
+  t = txt.replace(text: t, from: "\\", to: "%5C")
+  txt.replace(text: t, from: "\n", to: "%0A")
 }
 
-fn add_repair_reason(side0: Side, kind: str, file: str, line: int, from: str, to: str, reason: str?) -> Side {
-  let mut s = side0
-  s.repairs.push({ kind: kind, file: file, line: line, from: from, to: to, reason: reason })
-  s
+fn receipt_file(file: str, root: str, pkg_roots: any) -> str {
+  if root == "" { ret file }
+  let mut best = ""
+  let mut prefix = ""
+  let ci = ct_is_win_path(file)
+  for name in keys(pkg_roots) {
+    let base = str(pkg_roots[name])
+    if (base.len > best.len) && txt.starts_with(text: ct_path_cmp(file, ci), prefix: ct_path_cmp(base, ci) + "/") {
+      best = base
+      prefix = "@" + name + "/"
+    }
+  }
+  let base = if best == "" { root } else { best }
+  let rel = ct_compute_rel_import(str(path.join(base: base, child: "dado.toml")), file)
+  prefix + if txt.starts_with(text: rel, prefix: "./") { rel[2..] } else { rel }
+}
+
+fn anchor_base(file: str, unit: str, kind: str, canon: str) -> str {
+  let short = if canon.len > 80 { "h:" + data.hash(canon)[..12] } else { canon }
+  txt.join(items: [anchor_field(file), anchor_field(unit), anchor_field(kind), anchor_field(short)], sep: "|")
+}
+
+fn import_anchor(file: str, sym: str, spec: str) -> str {
+  txt.join(items: ["use", anchor_field(file), anchor_field(sym), anchor_field(spec)], sep: "|")
+}
+
+fn guess_blocked(env: any, kind: str, canon: str) -> bool {
+  if env.deny.len == 0 { ret false }
+  env.deny[anchor_base(env.rel_file, env.unit, kind, canon)] ?? false
+}
+
+// Gate the type-checking decision, not just the final AST edit. An unaccepted
+// guess leaves both the original side effects and the caller's environment intact.
+fn try_guess(side: Side, env: any, kind: str, sp: Span, canon: str, from: str, to: str, key: str, action: any) -> any {
+  let base = anchor_base(env.rel_file, env.unit, kind, canon)
+  if env.deny[base] ?? false { ret { accepted: false, side: } }
+  if side.rewrites[key] != none { ret { accepted: true, side: } }
+  let mut next = side
+  next.rewrites[key] = action
+  next.repairs.push({
+    kind:, file: env.file, line: sp.line, from:, to:, reason: none,
+    unit: env.unit, deniable: true, base:, col: sp.col,
+    rewrite_key: f"{env.unit}/{key}"
+  })
+  { accepted: true, side: next }
+}
+
+// Repeated uses (including branches and pops) can report the same let.
+fn unique_guesses(rs: list<RepairReceipt>) -> list<RepairReceipt> {
+  let mut seen = {}
+  let mut out: list<RepairReceipt> = []
+  for r in rs {
+    let key = r["rewrite_key"]
+    if key != none {
+      let k = f"{r.file}|{key}"
+      if seen[k] ?? false { continue }
+      seen[k] = true
+    }
+    out.push(r)
+  }
+  out
 }
 
 fn add_rewrite(side0: Side, key: str, action: any) -> Side {

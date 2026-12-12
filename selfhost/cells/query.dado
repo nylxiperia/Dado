@@ -858,6 +858,21 @@ fn collect_expr_refs(e: any, sym: str, flags: RefSearchFlags, shadowed: map<str,
 }
 
 fn ide_find_refs(idx: any, symbol: str) -> any {
+  let hits = ide_find_refs_all(idx, symbol)
+  let total = hits.len
+  let truncated = if total > 50 { total - 50 } else { 0 }
+  let kept = if total > 50 { hits[0..50] } else { hits }
+  {
+    ok: true,
+    symbol:,
+    count: total,
+    truncated:,
+    refs: kept
+  }
+}
+
+// Complete, untruncated reference list (safety checks such as patch delete_unit must use this).
+fn ide_find_refs_all(idx: any, symbol: str) -> list<RefHit> {
   let modules = idx.modules
   let entry_sc = idx.scopes[idx.entry]
   let target_type_key = if entry_sc != none { entry_sc.types[symbol] } else { none }
@@ -1000,17 +1015,7 @@ fn ide_find_refs(idx: any, symbol: str) -> any {
       for h in collect_block_refs(w.body, symbol, flags, shadowed, empty_tp, f, ctx) { hits.push(h) }
     }
   }
-
-  let total = hits.len
-  let truncated = if total > 50 { total - 50 } else { 0 }
-  let kept = if total > 50 { hits[0..50] } else { hits }
-  {
-    ok: true,
-    symbol:,
-    count: total,
-    truncated:,
-    refs: kept
-  }
+  hits
 }
 
 // ---------------- Hover / Contract Introspection (`dado inspect`) ----------------

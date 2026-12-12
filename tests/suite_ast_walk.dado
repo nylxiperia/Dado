@@ -1,0 +1,150 @@
+use "../selfhost/cells/ast_walk.dado" {
+  walk_ctx, walk_block, walk_expr, walk_type, walk_pat, walk_calls_block,
+  rewrite_expr, rewrite_block, rewrite_type, rewrite_pat
+}
+use "../selfhost/cells/lexer.dado" { lex_tokens }
+use "../selfhost/cells/parser.dado" { p_block }
+use "../selfhost/cells/desugar.dado" { desugar_block, desugar_expr, desugar_init_state }
+
+fn collect_node(tag: str, node: any, c: any, st: any) -> any {
+  let mut seen = st
+  seen[c.family + "." + tag] = true
+  if c.family == "expr" && tag == "Ident" {
+    let name = node.kind.Ident
+    if c.bound[name] ?? false { seen["bound." + name] = true }
+    if c.branch != none { seen[c.branch + "." + name] = true }
+  }
+  seen
+}
+
+fn walk_fixture(block: any, ctx: any, lowered: bool) -> any {
+  let visit = (tag, node, c, st) => collect_node(tag, node, c, st)
+  let result = walk_block(block, ctx, visit, {})
+  if result.error != none { ret result.error }
+  let identity = rewrite_block(block, ctx, (tag, node, c) => none)
+  if identity.error != none || identity.node != block { ret "identity" }
+  let required = {
+    expr: "None Int Float Bool Str Ident FStr List Record Unary Binary Try Field Index Slice Call ErrVal Lambda If Match Handle Block Pop Remove",
+    stmt: "Let LetDestr Assign IndexAssign Push Ret For ForRange While Break Continue Expr",
+    pat: "None Wild Bool Int Str Bind Some Ok Err Variant",
+    type: "Float Bool Bytes Path Any Int Str Enum TaggedEnum List Map Record Optional Fallible Named App Handle",
+    block: "BlockBody",
+    bound: "xs a local inner p q idx item n z o e variant name arg resume",
+    loop: "idx item n",
+    match: "z o e variant name",
+    if: "then_hit",
+    else: "else_hit"
+  }
+  for k in keys(required) {
+    for tag in txt.words(required[k]) {
+      let key = k + "." + tag
+      if lowered && (key == "stmt.LetDestr" || key == "stmt.ForRange") { continue }
+      if !(result.st[key] ?? false) { ret key }
+    }
+  }
+  if !lowered && !(result.st["pat.Or"] ?? false) { ret "pat.Or" }
+  none
+}
+
+
+// The parser encodes these operators as Binary today. The mid-end also
+// accepts distinct tags and a legacy path assignment representation.
+fn walk_mid_end(ctx: any) -> bool {
+  let leaf = { kind: { Int: 1 }, end_line: 7 }
+  let lit = { kind: { EnumLit: { payload: leaf, end_line: 8 } }, end_line: 9 }
+  let visit = (tag, n, c, st) => st + "/" + tag
+  let edit = (tag, n, c) => if tag == "Int" { { ...n, kind: { Int: 2 } } } else { none }
+  for tag in ["Pipe", "Fallback", "Coalesce"] {
+    let mut kind: map<str, any> = {}
+    kind[tag] = { left: leaf, right: lit, end_line: 10 }
+    let e = desugar_expr({ kind:, end_line: 11 }, desugar_init_state()).expr
+    let r = walk_expr(e, ctx, visit, "")
+    if r.error != none || r.st != "/" + tag + "/Int/EnumLit/Int" { ret false }
+    let w = rewrite_expr(e, ctx, edit)
+    if w.error != none || w.node.end_line != 11 { ret false }
+    let b = w.node.kind[tag]
+    if b.left.kind.Int != 2 || b.left.end_line != 7 || b.end_line != 10 { ret false }
+    if b.right.kind.EnumLit.payload.kind.Int != 2 || b.right.kind.EnumLit.end_line != 8 { ret false }
+    if e.kind[tag].left.kind.Int != 1 { ret false }
+  }
+  let stmt = { MutPathAssign: { name: "m", path: [{ Index: leaf }], value: leaf } }
+  let block = { stmts: [stmt], tail: none }
+  let result = walk_block(block, ctx, visit, "")
+  if result.error != none || result.st != "/BlockBody/MutPathAssign/Int/Int" { ret false }
+  let w = rewrite_block(block, ctx, edit)
+  if w.error != none { ret false }
+  let v = w.node.stmts[0].MutPathAssign
+  v.path[0].Index.kind.Int == 2 && v.value.kind.Int == 2
+}
+
+fn walk_invalid(ctx: any) -> bool {
+  let visit = (t, n, c, s) => s
+  let edit = (t, n, c) => none
+  let bad = { Future: {} }
+  let expr = { kind: { Try: { kind: bad } } }
+  let stmt = { stmts: [bad], tail: none }
+  let pat = { Or: ["Wild", bad] }
+  let ty = { List: bad }
+  let errors = [
+    walk_expr(expr, ctx, visit, 0).error, rewrite_expr(expr, ctx, edit).error,
+    walk_block(stmt, ctx, visit, 0).error, rewrite_block(stmt, ctx, edit).error,
+    walk_pat(pat, ctx, visit, 0).error, rewrite_pat(pat, ctx, edit).error,
+    walk_type(ty, ctx, visit, 0).error, rewrite_type(ty, ctx, edit).error
+  ]
+  for i, family in ["expr", "stmt", "pat", "type"] {
+    let expected = f"WALK001 unknown {family} tag 'Future'"
+    if errors[i * 2] != expected || errors[i * 2 + 1] != expected { ret false }
+  }
+  true
+}
+
+fn walk_replacements(ctx: any) -> bool {
+  let before = { Named: "A" }
+  let after = { Named: "B" }
+  let edit = (tag, n, c) => if tag == "Named" { after } else { none }
+  let ty = { Record: [["key", { TaggedEnum: [{ name: "Box", payload: { App: ["T", [before]] } }] }]] }
+  let w = rewrite_type(ty, ctx, edit)
+  if w.error != none || w.node.Record[0][1].TaggedEnum[0].payload.App[1][0] != after { ret false }
+  let pat = { Or: [{ Bind: "x" }, { Bind: "x" }] }
+  let p = rewrite_pat(pat, ctx, (tag, n, c) => if tag == "Bind" { { Bind: "y" } } else { none })
+  if p.error != none || p.node != { Or: [{ Bind: "y" }, { Bind: "y" }] } { ret false }
+  let e = { kind: { Call: { callee: { kind: { Ident: "id" } }, args: [], type_arg: before, type_args: [before] } } }
+  let r = rewrite_expr(e, ctx, edit)
+  if r.error != none || r.node.kind.Call.type_arg != after || r.node.kind.Call.type_args != [after] { ret false }
+  let count = walk_expr(e, ctx, (t, n, c, s) => if t == "Named" { s + 1 } else { s }, 0)
+  count.error == none && count.st == 1
+}
+
+fn walk_shadow(ctx: any) -> bool {
+  let id = { kind: { Ident: "name" } }
+  let call = { kind: { Call: { callee: id, args: [] } } }
+  let inner = { stmts: [{ Let: { name: "name", value: call } }], tail: call }
+  let branch = { kind: { If: { cond: call, then_block: inner, else_block: none } } }
+  let block = { stmts: [{ Expr: branch }], tail: call }
+  let visit = (name, c, st) => st + "/" + (c.branch ?? "-") + str(c.bound[name] ?? false)
+  let result = walk_calls_block(block, ctx, visit, "")
+  result.error == none && result.st == "/-false/iffalse/iftrue/-false"
+}
+
+cell walk_coverage_all_tags {
+  in { fixture: str = "tests/fixtures/all_nodes.dado" }
+  out { passed: bool }
+  cap fs.read
+  run {
+    let src = fs.read(path: fixture)?
+    let lex = lex_tokens(fixture, src, false)
+    if lex.diags.len > 0 { ret err("LEX", lex.diags) }
+    let p = p_block(lex.tokens, 6, [], [], [], fixture, false)
+    if p.diags.len > 0 { ret err("PARSE", p.diags) }
+    let ctx = walk_ctx(fixture, "fn", "all_nodes", {})
+    let raw = walk_fixture(p.node, ctx, false)
+    if raw != none { ret err("RAW", raw) }
+    let low = walk_fixture(desugar_block(p.node, desugar_init_state()).block, ctx, true)
+    if low != none { ret err("LOW", low) }
+    if !walk_mid_end(ctx) { ret err("MID_END") }
+    if !walk_invalid(ctx) { ret err("UNKNOWN") }
+    if !walk_replacements(ctx) { ret err("REWRITE") }
+    if !walk_shadow(ctx) { ret err("SHADOW") }
+    { passed: true }
+  }
+}

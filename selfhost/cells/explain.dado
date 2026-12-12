@@ -1,6 +1,7 @@
 // Self-hosted Five-View Protocol (View 4): `dado explain` Mechanism Report
 // Pure zero-cap Architecture, Capability, Dataflow & Auto-DAG Parallelism Analyzer.
 
+use "./sem_graph.dado" { unit_calls, flow_calls, resolve_callable_in_scope }
 use "./index.dado" {
   short_file,
   get_line,
@@ -293,287 +294,8 @@ fn fmt_field_names(fields: any, max_n: int) -> str {
 // 2. Call-Graph & Transitive @extern Scanner
 // ============================================================================
 
-fn resolve_callable_in_scope(sc: any, nm: str) -> any {
-  if sc == none { ret none }
-  if sc.cells[nm] != none {
-    let ci = sc.cells[nm]
-    ret { kind: "cell", mod: str(ci.mod), name: str(ci.name), key: f"cell::{ci.mod}::{ci.name}" }
-  }
-  if sc.wires[nm] != none {
-    let wi = sc.wires[nm]
-    ret { kind: "wire", mod: str(wi.mod), name: str(wi.name), key: f"wire::{wi.mod}::{wi.name}" }
-  }
-  if sc.fns[nm] != none {
-    let fi = sc.fns[nm]
-    ret { kind: "fn", mod: str(fi.mod), name: str(fi.name), key: f"fn::{fi.mod}::{fi.name}" }
-  }
-  none
-}
-
-fn collect_pat_bound_names_ex(p: any, nb0: map<str, bool>) -> map<str, bool> {
-  let mut nb = nb0
-  if (p == none) || ((p == "None") || (p == "Wild")) { ret nb }
-  let pks = keys(p)
-  if pks.len == 0 { ret nb }
-  let pk = pks[0]
-  let pv = p[pk]
-  if pk == "Or" {
-    for sub in (pv ?? []) {
-      nb = collect_pat_bound_names_ex(sub, nb)
-    }
-    ret nb
-  }
-  if (((pk == "Ok") || (pk == "Err")) || (pk == "Some")) || (pk == "Bind") {
-    let bn = str(pv)
-    if (bn != "") && (bn != "_") { nb[bn] = true }
-    ret nb
-  }
-  if pk == "Variant" {
-    let vb = pv["bind"]
-    if (vb != none) && ((str(vb) != "") && (str(vb) != "_")) {
-      nb[str(vb)] = true
-    }
-  }
-  nb
-}
-
-fn scan_calls_expr(
-  e: any,
-  cur_mod: str,
-  scopes: map<str, any>,
-  bound: map<str, bool>,
-  branch: str?,
-  out0: list<any>
-) -> list<any> {
-  if e == none { ret out0 }
-  let mut out = out0
-  let tag = expr_tag(e)
-  if ((((tag == "None") || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || ((tag == "Str") || (tag == "Ident")) {
-    ret out
-  }
-  if tag == "Unary" {
-    ret scan_calls_expr(e.kind["Unary"].expr, cur_mod, scopes, bound, branch, out)
-  }
-  if tag == "Try" {
-    ret scan_calls_expr(e.kind["Try"], cur_mod, scopes, bound, branch, out)
-  }
-  if tag == "Binary" {
-    let b = e.kind["Binary"]
-    out = scan_calls_expr(b.left, cur_mod, scopes, bound, branch, out)
-    if (b.op == "Pipe") && (expr_tag(b.right) == "Ident") {
-      let rnm = str(b.right.kind["Ident"])
-      if !(bound[rnm] ?? false) {
-        let hit = resolve_callable_in_scope(scopes[cur_mod], rnm)
-        if hit != none {
-          out.push({ ...hit, branch: branch })
-        }
-      }
-      ret out
-    }
-    ret scan_calls_expr(b.right, cur_mod, scopes, bound, branch, out)
-  }
-  if tag == "Field" {
-    ret scan_calls_expr(e.kind["Field"].target, cur_mod, scopes, bound, branch, out)
-  }
-  if tag == "Index" {
-    let ix = e.kind["Index"]
-    out = scan_calls_expr(ix.target, cur_mod, scopes, bound, branch, out)
-    ret scan_calls_expr(ix.index, cur_mod, scopes, bound, branch, out)
-  }
-  if tag == "Slice" {
-    let sl = e.kind["Slice"]
-    out = scan_calls_expr(sl.target, cur_mod, scopes, bound, branch, out)
-    if sl.start != none { out = scan_calls_expr(sl.start, cur_mod, scopes, bound, branch, out) }
-    if sl.end != none { out = scan_calls_expr(sl.end, cur_mod, scopes, bound, branch, out) }
-    ret out
-  }
-  if tag == "List" {
-    for x in e.kind["List"] {
-      out = scan_calls_expr(x, cur_mod, scopes, bound, branch, out)
-    }
-    ret out
-  }
-  if tag == "FStr" {
-    for p in e.kind["FStr"] {
-      if keys(p)[0] == "Expr" {
-        out = scan_calls_expr(p["Expr"], cur_mod, scopes, bound, branch, out)
-      }
-    }
-    ret out
-  }
-  if tag == "Record" {
-    for en in e.kind["Record"] {
-      let ek = keys(en)[0]
-      if ek == "Field" {
-        out = scan_calls_expr(en["Field"][1], cur_mod, scopes, bound, branch, out)
-      } else if ek == "Spread" {
-        out = scan_calls_expr(en["Spread"], cur_mod, scopes, bound, branch, out)
-      }
-    }
-    ret out
-  }
-  if tag == "Call" {
-    let c = e.kind["Call"]
-    if expr_tag(c.callee) == "Ident" {
-      let nm = str(c.callee.kind["Ident"])
-      if !(bound[nm] ?? false) {
-        let hit = resolve_callable_in_scope(scopes[cur_mod], nm)
-        if hit != none {
-          out.push({ ...hit, branch: branch })
-        }
-      }
-    } else {
-      out = scan_calls_expr(c.callee, cur_mod, scopes, bound, branch, out)
-    }
-    for a in c.args {
-      out = scan_calls_expr(a.value, cur_mod, scopes, bound, branch, out)
-    }
-    ret out
-  }
-  if tag == "ErrVal" {
-    let ev = e.kind["ErrVal"]
-    out = scan_calls_expr(ev.code, cur_mod, scopes, bound, branch, out)
-    if ev.detail != none { out = scan_calls_expr(ev.detail, cur_mod, scopes, bound, branch, out) }
-    ret out
-  }
-  if tag == "Pop" {
-    for seg in e.kind["Pop"].path {
-      if keys(seg)[0] == "Index" {
-        out = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, branch, out)
-      }
-    }
-    ret out
-  }
-  if tag == "Remove" {
-    let r = e.kind["Remove"]
-    for seg in r.path {
-      if keys(seg)[0] == "Index" {
-        out = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, branch, out)
-      }
-    }
-    ret scan_calls_expr(r.key, cur_mod, scopes, bound, branch, out)
-  }
-  if tag == "Lambda" {
-    let l = e.kind["Lambda"]
-    let mut nb = bound
-    for p in l.params { nb[str(p)] = true }
-    ret scan_calls_expr(l.body, cur_mod, scopes, nb, branch, out)
-  }
-  if tag == "If" {
-    let iv = e.kind["If"]
-    out = scan_calls_expr(iv.cond, cur_mod, scopes, bound, branch, out)
-    let then_br = if branch != none { branch } else { "if" }
-    out = scan_calls_block(iv.then_block, cur_mod, scopes, bound, then_br, out)
-    if iv.else_block != none {
-      let else_br = if branch != none { branch } else { "else" }
-      out = scan_calls_block(iv.else_block, cur_mod, scopes, bound, else_br, out)
-    }
-    ret out
-  }
-  if tag == "Match" {
-    let mv = e.kind["Match"]
-    out = scan_calls_expr(mv.subject, cur_mod, scopes, bound, branch, out)
-    let mbr = if branch != none { branch } else { "match" }
-    for a in mv.arms {
-      let nb = collect_pat_bound_names_ex(a.pat, bound)
-      if a["guard"] != none {
-        out = scan_calls_expr(a["guard"], cur_mod, scopes, nb, mbr, out)
-      }
-      out = scan_calls_expr(a.body, cur_mod, scopes, nb, mbr, out)
-    }
-    ret out
-  }
-  if tag == "Handle" {
-    let hv = e.kind["Handle"]
-    out = scan_calls_block(hv.body, cur_mod, scopes, bound, branch, out)
-    for cl in hv.clauses {
-      let mut nb = bound
-      for p in cl["params"] ?? [] { nb[str(p)] = true }
-      if str(cl.resume) != "_" { nb[str(cl.resume)] = true }
-      out = scan_calls_expr(cl.body, cur_mod, scopes, nb, branch, out)
-    }
-    ret out
-  }
-  if tag == "Block" {
-    ret scan_calls_block(e.kind["Block"], cur_mod, scopes, bound, branch, out)
-  }
-  out
-}
-
-fn scan_calls_block(
-  blk: any,
-  cur_mod: str,
-  scopes: map<str, any>,
-  bound0: map<str, bool>,
-  branch: str?,
-  out0: list<any>
-) -> list<any> {
-  if blk == none { ret out0 }
-  let mut bound = bound0
-  let mut out = out0
-  for s in blk.stmts ?? [] {
-    let sk = stmt_tag(s)
-    if sk == "Let" {
-      let lv = s["Let"]
-      out = scan_calls_expr(lv.value, cur_mod, scopes, bound, branch, out)
-      bound[str(lv.name)] = true
-    } else if sk == "LetDestr" {
-      let ld = s["LetDestr"]
-      out = scan_calls_expr(ld.value, cur_mod, scopes, bound, branch, out)
-      for df in (ld.fields ?? []) {
-        bound[str(df.bind)] = true
-      }
-    } else if sk == "Assign" {
-      let av = s["Assign"]
-      for seg in av.path {
-        if keys(seg)[0] == "Index" {
-          out = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, branch, out)
-        }
-      }
-      out = scan_calls_expr(av.value, cur_mod, scopes, bound, branch, out)
-    } else if sk == "IndexAssign" {
-      let ia = s["IndexAssign"]
-      out = scan_calls_expr(ia.index, cur_mod, scopes, bound, branch, out)
-      out = scan_calls_expr(ia.value, cur_mod, scopes, bound, branch, out)
-    } else if sk == "Push" {
-      let pv = s["Push"]
-      for seg in pv.path {
-        if keys(seg)[0] == "Index" {
-          out = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, branch, out)
-        }
-      }
-      out = scan_calls_expr(pv.value, cur_mod, scopes, bound, branch, out)
-    } else if sk == "Ret" {
-      out = scan_calls_expr(s["Ret"].value, cur_mod, scopes, bound, branch, out)
-    } else if sk == "For" {
-      let fv = s["For"]
-      out = scan_calls_expr(fv.iter, cur_mod, scopes, bound, branch, out)
-      let mut fb = bound
-      if fv["index_var"] != none { fb[str(fv["index_var"])] = true }
-      fb[str(fv.var)] = true
-      let lbr = if branch != none { branch } else { "loop" }
-      out = scan_calls_block(fv.body, cur_mod, scopes, fb, lbr, out)
-    } else if sk == "ForRange" {
-      let fr = s["ForRange"]
-      out = scan_calls_expr(fr.start, cur_mod, scopes, bound, branch, out)
-      out = scan_calls_expr(fr.end, cur_mod, scopes, bound, branch, out)
-      let mut fb = bound
-      fb[str(fr.var)] = true
-      let lbr = if branch != none { branch } else { "loop" }
-      out = scan_calls_block(fr.body, cur_mod, scopes, fb, lbr, out)
-    } else if sk == "While" {
-      let wv = s["While"]
-      out = scan_calls_expr(wv.cond, cur_mod, scopes, bound, branch, out)
-      let lbr = if branch != none { branch } else { "loop" }
-      out = scan_calls_block(wv.body, cur_mod, scopes, bound, lbr, out)
-    } else if sk == "Expr" {
-      out = scan_calls_expr(s["Expr"], cur_mod, scopes, bound, branch, out)
-    }
-  }
-  if blk.tail != none {
-    out = scan_calls_expr(blk.tail, cur_mod, scopes, bound, branch, out)
-  }
-  out
+fn walk_failure(msg: str) -> any {
+  { ok: false, code: "WALK001", msg:, mode: "focus" }
 }
 
 fn compute_unit_graph(modules: any, scopes: map<str, any>, mod_keys: list<str>, entry: str) -> any {
@@ -587,83 +309,29 @@ fn compute_unit_graph(modules: any, scopes: map<str, any>, mod_keys: list<str>, 
     let m = modules[mk]
     let dfile = display_file(mk, entry)
 
-    for f in m.fns {
-      let uk = f"fn::{mk}::{f.name}"
-      all_keys.push(uk)
-      let mut ex_set: map<str, bool> = {}
-      let ext = f["extern_spec"]
-      if ext != none {
-        let sym = if str(ext.symbol) != "" { str(ext.symbol) } else { str(f.name) }
-        ex_set[sym] = true
-      }
-      unit_extern_sets[uk] = ex_set
-      let mut fb: map<str, bool> = {}
-      for p in f.params { fb[str(p[0])] = true }
-      let raw_calls = scan_calls_block(f.body, mk, scopes, fb, none, [])
-      direct_calls[uk] = raw_calls
-      let fline = get_line(f)
-      for rc in raw_calls {
-        let tk = str(rc.key)
-        let ckey = f"{tk}<-{uk}"
-        if !(caller_seen[ckey] ?? false) {
-          caller_seen[ckey] = true
-          let mut arr: list<any> = direct_callers[tk] ?? []
-          arr.push({ caller: str(f.name), kind: "fn", file: dfile, line: fline })
-          direct_callers[tk] = arr
+    for kind in ["fn", "cell", "wire"] {
+      for decl in m[kind + "s"] ?? [] {
+        let uk = f"{kind}::{mk}::{decl.name}"
+        all_keys.push(uk)
+        let mut ex_set: map<str, bool> = {}
+        let ext = decl["extern_spec"]
+        if ext != none {
+          let sym = if str(ext.symbol) != "" { str(ext.symbol) } else { str(decl.name) }
+          ex_set[sym] = true
         }
-      }
-    }
-
-    for c in m.cells {
-      let uk = f"cell::{mk}::{c.name}"
-      all_keys.push(uk)
-      unit_extern_sets[uk] = {}
-      let mut cb: map<str, bool> = {}
-      let mut raw_calls: list<any> = []
-      for inp in c.inputs {
-        if inp.default != none {
-          raw_calls = scan_calls_expr(inp.default, mk, scopes, cb, none, raw_calls)
-        }
-        cb[str(inp.name)] = true
-      }
-      raw_calls = scan_calls_block(c.run, mk, scopes, cb, none, raw_calls)
-      direct_calls[uk] = raw_calls
-      let cline = get_line(c)
-      for rc in raw_calls {
-        let tk = str(rc.key)
-        let ckey = f"{tk}<-{uk}"
-        if !(caller_seen[ckey] ?? false) {
-          caller_seen[ckey] = true
-          let mut arr: list<any> = direct_callers[tk] ?? []
-          arr.push({ caller: str(c.name), kind: "cell", file: dfile, line: cline })
-          direct_callers[tk] = arr
-        }
-      }
-    }
-
-    for w in m.wires {
-      let uk = f"wire::{mk}::{w.name}"
-      all_keys.push(uk)
-      unit_extern_sets[uk] = {}
-      let mut wb: map<str, bool> = {}
-      let mut raw_calls: list<any> = []
-      for inp in w.inputs {
-        if inp.default != none {
-          raw_calls = scan_calls_expr(inp.default, mk, scopes, wb, none, raw_calls)
-        }
-        wb[str(inp.name)] = true
-      }
-      raw_calls = scan_calls_block(w.body, mk, scopes, wb, none, raw_calls)
-      direct_calls[uk] = raw_calls
-      let wline = get_line(w)
-      for rc in raw_calls {
-        let tk = str(rc.key)
-        let ckey = f"{tk}<-{uk}"
-        if !(caller_seen[ckey] ?? false) {
-          caller_seen[ckey] = true
-          let mut arr: list<any> = direct_callers[tk] ?? []
-          arr.push({ caller: str(w.name), kind: "wire", file: dfile, line: wline })
-          direct_callers[tk] = arr
+        unit_extern_sets[uk] = ex_set
+        let found = unit_calls(mk, kind, decl, scopes[mk])
+        if found.error != none { ret walk_failure(found.error) }
+        direct_calls[uk] = found.st
+        for rc in found.st {
+          let tk = str(rc.key)
+          let ckey = f"{tk}<-{uk}"
+          if !(caller_seen[ckey] ?? false) {
+            caller_seen[ckey] = true
+            let mut arr: list<any> = direct_callers[tk] ?? []
+            arr.push({ caller: str(decl.name), kind:, file: dfile, line: get_line(decl) })
+            direct_callers[tk] = arr
+          }
         }
       }
     }
@@ -728,7 +396,7 @@ fn direct_call_hit_from_expr(e: any, cur_mod: str, scopes: map<str, any>, bound:
   if expr_tag(cv.callee) != "Ident" { ret none }
   let nm = str(cv.callee.kind["Ident"])
   if bound[nm] ?? false { ret none }
-  resolve_callable_in_scope(scopes[cur_mod], nm)
+  resolve_callable_in_scope(scopes[cur_mod], nm, none)
 }
 
 fn record_wire_call(
@@ -757,65 +425,6 @@ fn record_wire_call(
   }
   nc.push(rec)
   { seen: ns, calls: nc }
-}
-
-fn extract_stmt_unit_calls(s: any, cur_mod: str, scopes: map<str, any>, bound: map<str, bool>) -> list<any> {
-  let sk = stmt_tag(s)
-  let mut raw: list<any> = []
-  if sk == "Let" {
-    raw = scan_calls_expr(s["Let"].value, cur_mod, scopes, bound, none, [])
-  } else if sk == "LetDestr" {
-    raw = scan_calls_expr(s["LetDestr"].value, cur_mod, scopes, bound, none, [])
-  } else if sk == "Assign" {
-    let av = s["Assign"]
-    for seg in (av["path"] ?? []) {
-      if keys(seg)[0] == "Index" {
-        raw = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, none, raw)
-      }
-    }
-    raw = scan_calls_expr(av.value, cur_mod, scopes, bound, none, raw)
-  } else if sk == "Push" {
-    let pv = s["Push"]
-    for seg in (pv["path"] ?? []) {
-      if keys(seg)[0] == "Index" {
-        raw = scan_calls_expr(seg["Index"], cur_mod, scopes, bound, none, raw)
-      }
-    }
-    raw = scan_calls_expr(pv.value, cur_mod, scopes, bound, none, raw)
-  } else if sk == "IndexAssign" {
-    let ia = s["IndexAssign"]
-    raw = scan_calls_expr(ia.index, cur_mod, scopes, bound, none, raw)
-    raw = scan_calls_expr(ia.value, cur_mod, scopes, bound, none, raw)
-  } else if sk == "Ret" {
-    raw = scan_calls_expr(s["Ret"].value, cur_mod, scopes, bound, none, [])
-  } else if sk == "Expr" {
-    raw = scan_calls_expr(s["Expr"], cur_mod, scopes, bound, none, [])
-  } else if sk == "For" {
-    let fv = s["For"]
-    raw = scan_calls_expr(fv.iter, cur_mod, scopes, bound, none, [])
-    let mut fb = bound
-    if fv["index_var"] != none { fb[str(fv["index_var"])] = true }
-    fb[str(fv.var)] = true
-    raw = scan_calls_block(fv.body, cur_mod, scopes, fb, "loop", raw)
-  } else if sk == "ForRange" {
-    let fr = s["ForRange"]
-    raw = scan_calls_expr(fr.start, cur_mod, scopes, bound, none, [])
-    raw = scan_calls_expr(fr.end, cur_mod, scopes, bound, none, raw)
-    let mut fb = bound
-    fb[str(fr.var)] = true
-    raw = scan_calls_block(fr.body, cur_mod, scopes, fb, "loop", raw)
-  } else if sk == "While" {
-    let wv = s["While"]
-    raw = scan_calls_expr(wv.cond, cur_mod, scopes, bound, none, [])
-    raw = scan_calls_block(wv.body, cur_mod, scopes, bound, "loop", raw)
-  }
-  let mut out: list<any> = []
-  for rc in raw {
-    if (str(rc.kind) == "cell") || (str(rc.kind) == "wire") {
-      out.push(rc)
-    }
-  }
-  out
 }
 
 fn analyze_wire_flow(wire_decl: any, mk: str, cg_idx: any) -> any {
@@ -875,7 +484,9 @@ fn analyze_wire_flow(wire_decl: any, mk: str, cg_idx: any) -> any {
         call_seen = r.seen
         calls = r.calls
       } else {
-        let sub_calls = extract_stmt_unit_calls(s, mk, scopes, avail)
+        let walked = flow_calls(mk, wire_decl.name, avail, scopes[mk], s, none)
+        if walked.error != none { ret walk_failure(walked.error) }
+        let sub_calls = walked.st |> filter(hit => (hit.kind == "cell") || (hit.kind == "wire"))
         if sub_calls.len > 0 {
           let mut seen_lbl: map<str, bool> = {}
           let mut lbls: list<str> = []
@@ -940,7 +551,9 @@ fn analyze_wire_flow(wire_decl: any, mk: str, cg_idx: any) -> any {
       call_seen = r.seen
       calls = r.calls
     } else {
-      let t_calls = scan_calls_expr(wire_decl.body.tail, mk, scopes, avail, none, [])
+      let walked = flow_calls(mk, wire_decl.name, avail, scopes[mk], none, wire_decl.body.tail)
+      if walked.error != none { ret walk_failure(walked.error) }
+      let t_calls = walked.st
       let mut seen_tl: map<str, bool> = {}
       for tc in t_calls {
         if (str(tc.kind) == "cell") || (str(tc.kind) == "wire") {
@@ -1039,6 +652,7 @@ fn build_wire_card(w: any, d_w: any, mk: str, entry: str, orig_sources: any, cg_
   let dfile = display_file(mk, entry)
   let uk = f"wire::{mk}::{w.name}"
   let flow = analyze_wire_flow(d_w, mk, cg_idx)
+  if flow["code"] == "WALK001" { ret flow }
   let trans_caps = unit_real_caps(cg_idx.unit_caps[uk])
   let out_names = fmt_field_names(w.outputs, 5)
   let tcaps_csv = txt.join(items: trans_caps, sep: ", ")
@@ -1109,6 +723,7 @@ fn build_receipts(repairs: list<any>, entry: str) -> list<any> {
   let mut idx = 1
   for r in repairs {
     out.push({
+      ...r,
       id: f"#{idx}",
       kind: str(r["kind"] ?? "repair"),
       file: display_file(str(r["file"] ?? ""), entry),
@@ -1274,6 +889,8 @@ fn build_focus_report(
     { ...build_fn_card(found_decl, found_mod, entry, orig_sources), kind: "fn" }
   }
 
+  if unit_card["code"] == "WALK001" { ret unit_card }
+
   // Direct callees (deduped in call order)
   let mut seen_callee: map<str, bool> = {}
   let mut direct_callees: list<any> = []
@@ -1331,6 +948,7 @@ fn build_explain_report(
   let cg_idx = build_program_index(entry, dmods, module_deps)
   let ordered_mods = order_mod_keys_entry_first(cg_idx.mod_keys, entry)
   let graph = compute_unit_graph(modules, cg_idx.scopes, ordered_mods, entry)
+  if graph["code"] == "WALK001" { ret graph }
   let receipts = build_receipts(repairs, entry)
 
   if (focus_symbol != none) && (str(focus_symbol ?? "") != "") {
@@ -1428,6 +1046,7 @@ fn build_explain_report(
     for w in m.wires {
       let d_w = find_desugared_wire(dmods, mk, str(w.name), w)
       let wc = build_wire_card(w, d_w, mk, entry, orig_sources, cg_idx)
+      if wc["code"] == "WALK001" { ret wc }
       for tc in wc.transitive_caps { all_caps_raw.push(tc) }
       wires_out.push(wc)
     }

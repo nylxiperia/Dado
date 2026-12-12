@@ -1,0 +1,132 @@
+// Shared lexical call analysis. Resolve by module and kind, never by
+// spelling alone. A deleted symbol may exist only in the pre-edit graph.
+use "./ast_walk.dado" { walk_ctx, walk_calls_block, walk_calls_expr }
+
+fn lookup_local_callable_canon(mk: str, m: any, cname: str) -> str? {
+  if m == none { ret none }
+  for c in (m.cells ?? []) {
+    if str(c.name) == cname { ret f"{mk}::cell::{cname}" }
+  }
+  for w in (m.wires ?? []) {
+    if str(w.name) == cname { ret f"{mk}::wire::{cname}" }
+  }
+  for f in (m.fns ?? []) {
+    if str(f.name) == cname { ret f"{mk}::fn::{cname}" }
+  }
+  none
+}
+
+fn resolve_callable_canon_key(
+  mk: str,
+  cname: str,
+  post_modules: any,
+  pre_modules: any,
+  eff_deps: any
+) -> str? {
+  let pm = if post_modules != none { post_modules[mk] } else { none }
+  let local_post = lookup_local_callable_canon(mk, pm, cname)
+  if local_post != none { ret local_post }
+
+  if (eff_deps != none) && (eff_deps[mk] != none) {
+    for dep in (eff_deps[mk] ?? []) {
+      let tgt = str(dep["target"] ?? "")
+      if tgt == "" { continue }
+      let mut imported = false
+      for nm in (dep["names"] ?? []) {
+        if str(nm) == cname {
+          imported = true
+          break
+        }
+      }
+      if !imported { continue }
+      let t_post = if post_modules != none { post_modules[tgt] } else { none }
+      let hit_post = lookup_local_callable_canon(tgt, t_post, cname)
+      if hit_post != none { ret hit_post }
+      let t_pre = if pre_modules != none { pre_modules[tgt] } else { none }
+      let hit_pre = lookup_local_callable_canon(tgt, t_pre, cname)
+      if hit_pre != none { ret hit_pre }
+    }
+  }
+
+  let prem = if pre_modules != none { pre_modules[mk] } else { none }
+  lookup_local_callable_canon(mk, prem, cname)
+}
+
+fn resolve_callable_in_scope(sc: any, nm: str, branch: str?) -> any {
+  if sc == none { ret none }
+  if sc.cells[nm] != none {
+    let ci = sc.cells[nm]
+    ret { kind: "cell", mod: str(ci.mod), name: str(ci.name), branch:, key: f"cell::{ci.mod}::{ci.name}" }
+  }
+  if sc.wires[nm] != none {
+    let wi = sc.wires[nm]
+    ret { kind: "wire", mod: str(wi.mod), name: str(wi.name), branch:, key: f"wire::{wi.mod}::{wi.name}" }
+  }
+  if sc.fns[nm] != none {
+    let fi = sc.fns[nm]
+    ret { kind: "fn", mod: str(fi.mod), name: str(fi.name), branch:, key: f"fn::{fi.mod}::{fi.name}" }
+  }
+  none
+}
+
+// In diff mode keep unresolved names too so a removed target can still
+// invalidate callers. In explain mode preserve order and branch information.
+fn record_call(name: str, ctx: any, calls: any, scope: any) -> any {
+  if ctx.bound[name] ?? false { ret calls }
+  let mut next = calls
+  if scope == none {
+    next[name] = true
+  } else {
+    let hit = resolve_callable_in_scope(scope, name, ctx.branch)
+    if hit != none { next.push(hit) }
+  }
+  next
+}
+
+fn flow_calls(mk: str, unit: str, bound: map<str, bool>, scope: any, stmt: any, tail: any) -> any {
+  let ctx = walk_ctx(mk, "wire", unit, bound)
+  let visit = (name, c, st) => record_call(name, c, st, scope)
+  if stmt == none { ret walk_calls_expr(tail, ctx, visit, []) }
+  walk_calls_block({ stmts: [stmt], tail: none }, ctx, visit, [])
+}
+
+fn unit_calls(mk: str, kind: str, d: any, scope: any) -> any {
+  let mut bound: map<str, bool> = {}
+  let mut calls: any = if scope == none { {} } else { [] }
+  let visit = (name, ctx, st) => record_call(name, ctx, st, scope)
+  if kind == "fn" {
+    for pair in d.params ?? [] { bound[str(pair[0])] = true }
+  } else {
+    for inp in d.inputs ?? [] {
+      if inp["default"] != none {
+        let r = walk_calls_expr(inp["default"], walk_ctx(mk, kind, d.name, bound), visit, calls)
+        if r.error != none { ret r }
+        calls = r.st
+      }
+      bound[inp.name] = true
+    }
+  }
+  let body = if kind == "cell" { d.run } else { d.body }
+  walk_calls_block(body, walk_ctx(mk, kind, d.name, bound), visit, calls)
+}
+
+fn build_call_graph(modules: any, deps: any, previous: any) -> any {
+  let mut nodes: list<any> = []
+  for mk in keys(modules ?? {}) |> sort_by(by: k => k) {
+    let m = modules[mk]
+    if m == none { continue }
+    for kind in ["fn", "cell", "wire"] {
+      for decl in m[kind + "s"] ?? [] {
+        let found = unit_calls(mk, kind, decl, none)
+        if found.error != none { ret { error: found.error, nodes: [] } }
+        let mut callees: list<str> = []
+        for name in keys(found.st) {
+          let key = resolve_callable_canon_key(mk, name, modules, previous, deps)
+          if key != none { callees.push(str(key)) }
+        }
+        nodes.push({ key: f"{mk}::{kind}::{decl.name}", kind:, name: str(decl.name), callees: })
+      }
+    }
+  }
+  { error: none, nodes: }
+}

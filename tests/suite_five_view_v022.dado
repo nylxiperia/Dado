@@ -1,0 +1,61 @@
+// Zero-cap pure Dado test fixtures for Suite 14 (`five_view_v022`)
+// Stage 0: complete delete checks, unit-scoped rewrites and preserved inner end lines.
+
+// ============================================================================
+// 14.1 delete_unit with >= 50 self references must still see external callers
+// ============================================================================
+
+fn src_fv22_delete_selfrefs(n_self: int) -> str {
+  let mut lines: list<str> = ["fn helper(n: int) -> int {", "  if n <= 0 { ret 0 }"]
+  for i in 0..n_self {
+    lines.push(f"  let a{i} = helper(n - 1)")
+  }
+  for ln in ["  0", "}", "", "cell main {", "  in  { n: int = 0 }", "  out { v: int }", "  run {", "    { v: helper(n) }", "  }", "}", ""] {
+    lines.push(ln)
+  }
+  txt.join(items: lines, sep: "\n")
+}
+
+// ============================================================================
+// 14.2 Unit-scoped rewrite keys: host unit `fa` and patched unit `fb` share span offsets
+// ============================================================================
+
+fn src_fv22_rw_host() -> str {
+  txt.join(items: [
+    "fn fa(s: str) -> str {",
+    "  txt.lowr(text: s)",
+    "}",
+    "",
+    "cell main {",
+    "  in  { s: str = \"Ab\" }",
+    "  out { a: str }",
+    "  run {",
+    "    { a: fa(s) }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_fv22_rw_snippet() -> str {
+  "fn fb(s: str) -> str {\n  txt.uppr(text: s)\n}"
+}
+
+// 14.3 Exercise the actual AST helpers. The formatter can mask a missing
+// inner end_line by falling back to the outer expression's end_line.
+fn fv22_nested_expr(callee: str) -> any {
+  let call = { kind: { Call: { callee: { kind: { Ident: callee } }, args: [], type_arg: none, type_args: [] } } }
+  let inner = { kind: { Match: { subject: call, arms: [], end_line: 8 } }, end_line: 8 }
+  let block = { stmts: [], tail: inner, end_line: 9 }
+  { kind: { Handle: { body: block, clauses: [], end_line: 12 } }, end_line: 12 }
+}
+
+fn cases_fv22_end_lines(rename: bool) -> list<any> {
+  let mut args: list<any> = [fv22_nested_expr("old_fn"), "old_fn", "new_fn"]
+  if rename {
+    args.push({ types: false, effects: false, tagged_enum: false, callables: true })
+    args.push({})
+  }
+  args.push({})
+  [{ name: "nested_match_handle", args:, expect: { node: fv22_nested_expr("new_fn"), count: 1 } }]
+}

@@ -2,7 +2,7 @@
 
 type Token = { kind: str, val: any, line: int, end_line: int?, col: int, offset: int, len: int }
 type Diag = { code: str, file: str, line: int, col: int?, offset: int?, len: int?, msg: str }
-type RepairReceipt = { kind: str, file: str, line: int, from: str, to: str }
+type RepairReceipt = { kind: str, file: str, line: int, col: int, from: str, to: str }
 type FStrSeg = { kind: str, val: str, line: int?, col: int?, offset: int? }
 type Comment = { line: int, col: int, text: str, inline: bool }
 type LexResult = { tokens: list<Token>, diags: list<Diag>, repairs: list<RepairReceipt>, comments: list<Comment> }
@@ -126,7 +126,7 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
         let c_start = i
         let c_col = col
         let is_inline = tokens.len > 0 && ((tokens[tokens.len - 1]["end_line"] ?? tokens[tokens.len - 1].line) == line)
-        repairs.push({ kind: "comment_reflex", file:, line:, from: "#", to: "//" })
+        repairs.push({ kind: "comment_reflex", file:, line:, col:, from: "#", to: "//" })
         while i < n && cs[i] != "\n" {
           off = off + utf8_len(cs[i])
           col = col + 1
@@ -149,7 +149,7 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
 
     if c == ";" {
       if allow_repairs {
-        repairs.push({ kind: "drop_semicolon", file:, line:, from: ";", to: "" })
+        repairs.push({ kind: "drop_semicolon", file:, line:, col:, from: ";", to: "" })
       } else {
         diags.push({ code: "LEX003", file:, line:, col:, offset: off, len: 1, msg: "unexpected character ';'" })
       }
@@ -478,7 +478,7 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
     if c == "\"" || (c == "'" && allow_repairs) {
       let quote = c
       if quote == "'" {
-        repairs.push({ kind: "single_quote_str", file:, line:, from: "'...'", to: "\"...\"" })
+        repairs.push({ kind: "single_quote_str", file:, line:, col:, from: "'...'", to: "\"...\"" })
       }
       i = i + 1
       off = off + 1
@@ -668,7 +668,7 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
     if allow_repairs && i + 2 < n {
       let three = c + cs[i + 1] + cs[i + 2]
       if three == "===" {
-        repairs.push({ kind: "eq_reflex", file:, line:, from: "===", to: "==" })
+        repairs.push({ kind: "eq_reflex", file:, line:, col:, from: "===", to: "==" })
         tokens.push({ kind: "EqEq", val: "==", line:, col: start_col, offset: start_off, len: 3 })
         i = i + 3
         off = off + 3
@@ -676,7 +676,7 @@ fn lex_tokens(file: str, src: str, allow_repairs: bool) -> LexResult {
         continue
       }
       if three == "!==" {
-        repairs.push({ kind: "eq_reflex", file:, line:, from: "!==", to: "!=" })
+        repairs.push({ kind: "eq_reflex", file:, line:, col:, from: "!==", to: "!=" })
         tokens.push({ kind: "BangEq", val: "!=", line:, col: start_col, offset: start_off, len: 3 })
         i = i + 3
         off = off + 3

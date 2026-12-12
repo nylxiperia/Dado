@@ -260,7 +260,7 @@ wire cmd_patch_wire {
   // 3. Apply atomic semantic surgery ops in memory
   let pr = apply_patch_ops_wire(
     entry: ld.entry,
-    modules: ld.modules,
+    modules: ld.raw_modules,
     module_deps: ld.module_deps,
     orig_sources: ld.orig_sources,
     ops: parsed_ops.ops,
@@ -548,11 +548,12 @@ wire cmd_patch_wire {
 
   if load_diags.len > 0 {
     let sem_early = compute_semantic_diff(ld.modules, cur_modules, touched_files, cur_module_deps)
+    if sem_early["error"] != none { ret cli_json(1, { ok: false, applied: false, code: "WALK001", msg: sem_early.error }) }
     ret cli_json(1, {
       ok: false,
       applied: false,
       files: [],
-      receipts: enrich_repairs_with_ids(all_repairs),
+      receipts: enrich_repairs_with_ids(all_repairs, cur_modules, ld.manifest_dir, canon_pkg_roots),
       semantic_diff: sem_early,
       diagnostics: format_diags(load_diags, ld.clean_file)
     })
@@ -560,7 +561,9 @@ wire cmd_patch_wire {
 
   // 5. Post-patch fuzzy washing + full check_program (with safe auto_import reload, NEVER auto-adding cap)
   let extra_packs = build_extra_packs_map(ld.sidecars)
+  let deny: list<str> = if ld.manifest == none { [] } else { ld.manifest["repair_deny"] ?? [] }
   let mut ck = check_program(
+    deny:, receipt_root: ld.manifest_dir, receipt_packages: canon_pkg_roots,
     modules: cur_modules,
     module_deps: cur_module_deps,
     extra_packs: extra_packs,
@@ -580,6 +583,7 @@ wire cmd_patch_wire {
       let proj_exports = scan.result.exports
       let canon_root = str(scan.result.canon_root ?? ld.manifest_dir)
       let ck_ai = check_program(
+        deny:, receipt_root: ld.manifest_dir, receipt_packages: canon_pkg_roots,
         modules: cur_modules,
         module_deps: cur_module_deps,
         extra_packs: extra_packs,
@@ -591,14 +595,12 @@ wire cmd_patch_wire {
       for rp in ck_ai.repairs {
         if str(rp["kind"] ?? "") == "auto_import" {
           let rpf = str(rp["file"] ?? "")
-          if !(pkg_files[rpf] ?? false) && !is_path_in_pkg_roots(rpf, canon_pkg_roots, ci_paths) {
+          if (touched_files[rpf] ?? false) && !(pkg_files[rpf] ?? false) && !is_path_in_pkg_roots(rpf, canon_pkg_roots, ci_paths) {
             ai_rps.push(rp)
           }
         }
       }
-      if ai_rps.len == 0 {
-        ck = ck_ai
-      } else {
+      if ai_rps.len > 0 {
         let mut cand_modules: map<str, any> = {}
         let mut cand_origs: map<str, str> = { ...cur_origs }
         let mut cand_loaded: list<str> = []
@@ -609,7 +611,7 @@ wire cmd_patch_wire {
         let mut ai_safe_ok = true
 
         for mk in keys(cur_modules) {
-          if (pkg_files[mk] ?? false) || is_path_in_pkg_roots(mk, canon_pkg_roots, ci_paths) {
+          if !(touched_files[mk] ?? false) || (pkg_files[mk] ?? false) || is_path_in_pkg_roots(mk, canon_pkg_roots, ci_paths) {
             cand_modules[mk] = cur_modules[mk]
           } else {
             let cm = ck_ai.modules[mk]
@@ -806,11 +808,8 @@ wire cmd_patch_wire {
           cur_origs = cand_origs
           all_loaded_files = cand_loaded
           extra_ai_repairs = ai_rps
-          for rp in ai_rps {
-            let rpf = str(rp["file"] ?? "")
-            if rpf != "" { touched_files[rpf] = true }
-          }
           ck = check_program(
+            deny:, receipt_root: ld.manifest_dir, receipt_packages: canon_pkg_roots,
             modules: cur_modules,
             module_deps: cur_module_deps,
             extra_packs: extra_packs,
@@ -820,6 +819,7 @@ wire cmd_patch_wire {
           )?
         } else {
           ck = check_program(
+            deny:, receipt_root: ld.manifest_dir, receipt_packages: canon_pkg_roots,
             modules: cur_modules,
             module_deps: cur_module_deps,
             extra_packs: extra_packs,
@@ -833,17 +833,16 @@ wire cmd_patch_wire {
   }
 
   for rp in extra_ai_repairs { all_repairs.push(rp) }
+  // All raw dependencies participate in checking. Only files edited by
+  // patch ops can be washed and reported for writing.
   for rp in ck.repairs {
-    all_repairs.push(rp)
-    let rpf = str(rp["file"] ?? "")
-    if (rpf != "") && (!(pkg_files[rpf] ?? false) && !is_path_in_pkg_roots(rpf, canon_pkg_roots, ci_paths)) {
-      touched_files[rpf] = true
-    }
+    if touched_files[str(rp["file"] ?? "")] ?? false { all_repairs.push(rp) }
   }
-  let receipts = enrich_repairs_with_ids(all_repairs)
+  let receipts = enrich_repairs_with_ids(all_repairs, cur_modules, ld.manifest_dir, canon_pkg_roots)
 
   // 6. Compute `semantic_diff` comparing pre-patch vs post-patch modules
   let sem_diff = compute_semantic_diff(ld.modules, ck.modules, touched_files, cur_module_deps)
+  if sem_diff["error"] != none { ret cli_json(1, { ok: false, applied: false, code: "WALK001", msg: sem_diff.error }) }
 
   // 7. Format modified non-@pkg modules and compute unified diffs
   let mut changed_files: list<str> = []

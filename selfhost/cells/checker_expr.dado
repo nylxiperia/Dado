@@ -1,4 +1,5 @@
-use "./checker_types.dado" { Span, VarInfo, ScopeLookup, Side, CheckRes, PathIndices, PathTyRes, is_pure_builtin, all_pure_builtins, is_known_pack, is_known_op, known_ops_for_pack, lookup_std_synonym, lookup_cross_pack_synonym, lookup_builtin_spec, lookup_builtin_synonym, cap_required_for_any, std_op_sig, extra_op_sig, edit_dist, best_suggestion, get_span, short_sym_name, make_tparam_set, ast_to_ty_in_scope, ty_tag, ty_display, subst_ty, ty_contains_typevar, ty_contains_handle, ty_contains_cont, resolve_ty, is_optional_ty, is_num_or_any, is_str_like_or_any, is_bool_or_any, is_int_or_any, is_bytes_or_any, check_assignable, unify_ty, unify_generic_param, check_ast_type_known, check_ast_type_known_ext, lookup_project_export_candidates, format_auto_import_hint, empty_side, side_of, ok_res, make_res, add_span_diag, add_span_diag_hint, add_repair, add_rewrite, merge_side }
+use "./formatter.dado" { fmt_expr }
+use "./checker_types.dado" { Span, VarInfo, ScopeLookup, Side, CheckRes, PathIndices, PathTyRes, is_pure_builtin, all_pure_builtins, is_known_pack, is_known_op, known_ops_for_pack, lookup_std_synonym, lookup_cross_pack_synonym, lookup_builtin_spec, lookup_builtin_synonym, cap_required_for_any, std_op_sig, extra_op_sig, edit_dist, best_suggestion, get_span, short_sym_name, make_tparam_set, ast_to_ty_in_scope, ty_tag, ty_display, subst_ty, ty_contains_typevar, ty_contains_handle, ty_contains_cont, resolve_ty, is_optional_ty, is_num_or_any, is_str_like_or_any, is_bool_or_any, is_int_or_any, is_bytes_or_any, check_assignable, unify_ty, unify_generic_param, check_ast_type_known, check_ast_type_known_ext, lookup_project_export_candidates, format_auto_import_hint, empty_side, side_of, ok_res, make_res, add_span_diag, add_span_diag_hint, try_guess, guess_blocked, add_rewrite, merge_side }
 
 fn scope_lookup(scopes: list<any>, name: str) -> VarInfo? {
   let mut idx = scopes.len - 1
@@ -303,7 +304,7 @@ fn emit_nam001(side0: Side, name: str, scopes: list<any>, env: any, sp: Span, lo
 
 fn emit_mut001(side: Side, name: str, found: ScopeLookup, env: any, sp: Span, action: str) -> Side {
   let is_same_frame_let = ((!found.info.mutable && (found.info["is_let"] ?? false)) && ((found.info["decl_key"] ?? "") != "")) && ((found.depth >= (env["lambda_floor"] ?? 0)) && (found.depth >= (env["mut_autofix_floor"] ?? 0)))
-  let hint: str? = if is_same_frame_let {
+  let hint: str? = if is_same_frame_let && !guess_blocked(env, "add_mut", f"let {name}") {
     f"change 'let {name}' to 'let mut {name}' (or run 'dado fix')"
   } else {
     none
@@ -1089,7 +1090,7 @@ fn check_block(b: any, scopes0: list<any>, env: any, loop_depth: int, piped_ty: 
       }
       let let_key = f"let:{ssp.offset}:{ssp.len}:{p.name}"
       let unann_none = (p.ty == none) && (p.value.kind == "None")
-      scopes[scopes.len - 1][p.name] = { ty: bound_ty, mutable: p.mutable, is_let: true, decl_key: let_key, unannotated_none: unann_none }
+      scopes[scopes.len - 1][p.name] = { ty: bound_ty, mutable: p.mutable, is_let: true, decl_key: let_key, decl_span: ssp, unannotated_none: unann_none }
       continue
     }
     if sk == "LetDestr" {
@@ -1166,14 +1167,16 @@ fn check_block(b: any, scopes0: list<any>, env: any, loop_depth: int, piped_ty: 
           if !found.info.mutable && can_autofix_mut(found, env) {
             let dkey = found.info["decl_key"] ?? ""
             if dkey != "" {
-              side = add_repair(side, "add_mut", env.file, ssp.line, f"let {p.name}", f"let mut {p.name}")
-              side = add_rewrite(side, dkey, { kind: "add_mut" })
-              if found.info["unannotated_none"] ?? false {
-                var_ty = "Any"
-                orig_var_ty = "Any"
+              let guess = try_guess(side, env, "add_mut", found.info["decl_span"] ?? ssp, f"let {p.name}", f"let {p.name}", f"let mut {p.name}", dkey, { kind: "add_mut" })
+              if guess.accepted {
+                side = guess.side
+                if found.info["unannotated_none"] ?? false {
+                  var_ty = "Any"
+                  orig_var_ty = "Any"
+                }
+                scopes[found.depth][p.name] = { ty: var_ty, mutable: true, is_let: true, decl_key: dkey, unannotated_none: false, orig_ty: found.info["orig_ty"] }
+                allow_mut = true
               }
-              scopes[found.depth][p.name] = { ty: var_ty, mutable: true, is_let: true, decl_key: dkey, unannotated_none: false, orig_ty: found.info["orig_ty"] }
-              allow_mut = true
             }
           }
           if !allow_mut {
@@ -1239,11 +1242,13 @@ fn check_block(b: any, scopes0: list<any>, env: any, loop_depth: int, piped_ty: 
           if !found.info.mutable && can_autofix_mut(found, env) {
             let dkey = found.info["decl_key"] ?? ""
             if dkey != "" {
-              side = add_repair(side, "add_mut", env.file, ssp.line, f"let {p.target}", f"let mut {p.target}")
-              side = add_rewrite(side, dkey, { kind: "add_mut" })
-              if found.info["unannotated_none"] ?? false { var_ty = "Any" }
-              scopes[found.depth][p.target] = { ty: var_ty, mutable: true, is_let: true, decl_key: dkey, unannotated_none: false, orig_ty: found.info["orig_ty"] }
-              allow_mut = true
+              let guess = try_guess(side, env, "add_mut", found.info["decl_span"] ?? ssp, f"let {p.target}", f"let {p.target}", f"let mut {p.target}", dkey, { kind: "add_mut" })
+              if guess.accepted {
+                side = guess.side
+                if found.info["unannotated_none"] ?? false { var_ty = "Any" }
+                scopes[found.depth][p.target] = { ty: var_ty, mutable: true, is_let: true, decl_key: dkey, unannotated_none: false, orig_ty: found.info["orig_ty"] }
+                allow_mut = true
+              }
             }
           }
           if !allow_mut {
@@ -1352,11 +1357,13 @@ fn check_block(b: any, scopes0: list<any>, env: any, loop_depth: int, piped_ty: 
           if !found.info.mutable && can_autofix_mut(found, env) {
             let dkey = found.info["decl_key"] ?? ""
             if dkey != "" {
-              side = add_repair(side, "add_mut", env.file, ssp.line, f"let {p.target}", f"let mut {p.target}")
-              side = add_rewrite(side, dkey, { kind: "add_mut" })
-              if found.info["unannotated_none"] ?? false { var_ty = "Any" }
-              scopes[found.depth][p.target] = { ty: var_ty, mutable: true, is_let: true, decl_key: dkey, unannotated_none: false, orig_ty: found.info["orig_ty"] }
-              allow_mut = true
+              let guess = try_guess(side, env, "add_mut", found.info["decl_span"] ?? ssp, f"let {p.target}", f"let {p.target}", f"let mut {p.target}", dkey, { kind: "add_mut" })
+              if guess.accepted {
+                side = guess.side
+                if found.info["unannotated_none"] ?? false { var_ty = "Any" }
+                scopes[found.depth][p.target] = { ty: var_ty, mutable: true, is_let: true, decl_key: dkey, unannotated_none: false, orig_ty: found.info["orig_ty"] }
+                allow_mut = true
+              }
             }
           }
           if !allow_mut {
@@ -1610,10 +1617,12 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
     if !found.info.mutable && can_autofix_mut(found, env) {
       let dkey = found.info["decl_key"] ?? ""
       if dkey != "" {
-        side = add_repair(side, "add_mut", env.file, sp.line, f"let {tname}", f"let mut {tname}")
-        side = add_rewrite(side, dkey, { kind: "add_mut" })
-        if found.info["unannotated_none"] ?? false { var_ty = "Any" }
-        allow_mut = true
+        let guess = try_guess(side, env, "add_mut", found.info["decl_span"] ?? sp, f"let {tname}", f"let {tname}", f"let mut {tname}", dkey, { kind: "add_mut" })
+        if guess.accepted {
+          side = guess.side
+          if found.info["unannotated_none"] ?? false { var_ty = "Any" }
+          allow_mut = true
+        }
       }
     }
     if !allow_mut {
@@ -1660,10 +1669,12 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
     if !found.info.mutable && can_autofix_mut(found, env) {
       let dkey = found.info["decl_key"] ?? ""
       if dkey != "" {
-        side = add_repair(side, "add_mut", env.file, sp.line, f"let {tname}", f"let mut {tname}")
-        side = add_rewrite(side, dkey, { kind: "add_mut" })
-        if found.info["unannotated_none"] ?? false { var_ty = "Any" }
-        allow_mut = true
+        let guess = try_guess(side, env, "add_mut", found.info["decl_span"] ?? sp, f"let {tname}", f"let {tname}", f"let mut {tname}", dkey, { kind: "add_mut" })
+        if guess.accepted {
+          side = guess.side
+          if found.info["unannotated_none"] ?? false { var_ty = "Any" }
+          allow_mut = true
+        }
       }
     }
     if !allow_mut {
@@ -2444,7 +2455,11 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
   ok_res("Any")
 }
 
-fn check_builtin_call(name: str, args: list<any>, scopes: list<any>, env: any, loop_depth: int, piped_ty: any, sp: Span) -> CheckRes {
+fn call_text(val: any) -> str {
+  fmt_expr({ kind: { Call: val } }, 0)
+}
+
+fn check_builtin_call(name: str, call_node: any, args: list<any>, scopes: list<any>, env: any, loop_depth: int, piped_ty: any, sp: Span) -> CheckRes {
   let has_pipe = piped_ty != none
   let mut side = empty_side()
   let mut named_idx = {}
@@ -2485,14 +2500,16 @@ fn check_builtin_call(name: str, args: list<any>, scopes: list<any>, env: any, l
         let mut fi = 0
         while fi < args.len {
           let fnm = avail_order[fi]
-          named_idx[fnm] = fi
           fill_names.push(fnm)
           fi = fi + 1
         }
-        pos_idxs = []
         let fn_lbl = txt.join(items: fill_names, sep: ", ")
-        side = add_repair(side, "named_arg_fill", env.file, sp.line, f"{name}(...)", f"{name}({fn_lbl})")
-        side = add_rewrite(side, f"args:{sp.offset}:{sp.len}", { names: fill_names })
+        let guess = try_guess(side, env, "named_arg_fill", sp, call_text(call_node), f"{name}(...)", f"{name}({fn_lbl})", f"args:{sp.offset}:{sp.len}", { names: fill_names })
+        if guess.accepted {
+          side = guess.side
+          for j, nm in fill_names { named_idx[nm] = j }
+          pos_idxs = []
+        }
       }
     }
   }
@@ -3016,7 +3033,7 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
       if explicit_targs.len > 0 {
         side = add_span_diag(side, "TYP002", env.file, sp, f"function '{cname}' does not take type arguments")
       }
-      let rb = check_builtin_call(cname, val.args, scopes, env, loop_depth, piped_ty, sp)
+      let rb = check_builtin_call(cname, val, val.args, scopes, env, loop_depth, piped_ty, sp)
       side = merge_side(side, rb)
       ret make_res(rb.ty, side)
     }
@@ -3025,14 +3042,16 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
       let bsyn = lookup_builtin_synonym(cname)
       if bsyn != none {
         let target_b = bsyn ?? ""
-        side = add_repair(side, "std_synonym", env.file, sp.line, cname, target_b)
-        side = add_rewrite(side, f"callee:{sp.offset}:{sp.len}", { kind: "ident", name: target_b })
-        if explicit_targs.len > 0 {
-          side = add_span_diag(side, "TYP002", env.file, sp, f"function '{target_b}' does not take type arguments")
+        let guess = try_guess(side, env, "std_synonym", sp, fmt_expr(val.callee, 0), cname, target_b, f"callee:{sp.offset}:{sp.len}", { kind: "ident", name: target_b })
+        if guess.accepted {
+          side = guess.side
+          if explicit_targs.len > 0 {
+            side = add_span_diag(side, "TYP002", env.file, sp, f"function '{target_b}' does not take type arguments")
+          }
+          let rb = check_builtin_call(target_b, val, val.args, scopes, env, loop_depth, piped_ty, sp)
+          side = merge_side(side, rb)
+          ret make_res(rb.ty, side)
         }
-        let rb = check_builtin_call(target_b, val.args, scopes, env, loop_depth, piped_ty, sp)
-        side = merge_side(side, rb)
-        ret make_res(rb.ty, side)
       }
     }
     let mut arg_info = []
@@ -3099,10 +3118,9 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
               new_arg_info.push({ name: fnm, ty: arg_info[fi].ty, span: arg_info[fi].span })
               fi = fi + 1
             }
-            arg_info = new_arg_info
             let fn_lbl = txt.join(items: fill_names, sep: ", ")
-            side = add_repair(side, "named_arg_fill", env.file, sp.line, f"{cname}(...)", f"{cname}({fn_lbl})")
-            side = add_rewrite(side, f"args:{sp.offset}:{sp.len}", { names: fill_names })
+            let guess = try_guess(side, env, "named_arg_fill", sp, call_text(val), f"{cname}(...)", f"{cname}({fn_lbl})", f"args:{sp.offset}:{sp.len}", { names: fill_names })
+            if guess.accepted { side = guess.side arg_info = new_arg_info }
           }
         }
       }
@@ -3115,7 +3133,7 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
           for inp in usig.inputs {
             hint_ps.push(f"{inp.name}: ...")
           }
-          let hint: str? = if hint_ps.len > 0 {
+          let hint: str? = if (hint_ps.len > 0) && ((env.deny.len == 0) || !guess_blocked(env, "named_arg_fill", call_text(val))) {
             f"use named args: {cname}({txt.join(items: hint_ps, sep: ", ")}) (or run 'dado fix')"
           } else {
             none
@@ -3231,8 +3249,8 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
               fi = fi + 1
             }
             let fn_lbl = txt.join(items: fill_names, sep: ", ")
-            side = add_repair(side, "named_arg_fill", env.file, sp.line, f"{cname}(...)", f"{cname}({fn_lbl})")
-            side = add_rewrite(side, f"args:{sp.offset}:{sp.len}", { names: fill_names })
+            let guess = try_guess(side, env, "named_arg_fill", sp, call_text(val), f"{cname}(...)", f"{cname}({fn_lbl})", f"args:{sp.offset}:{sp.len}", { names: fill_names })
+            side = guess.side
           }
         }
       }
@@ -3376,7 +3394,11 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
       }
     }
     let cands = collect_ident_candidates(scopes, env, false)
-    let sug = best_suggestion(cname, cands)
+    let suggested = best_suggestion(cname, cands)
+    let sug = if (suggested != none) && (env.deny.len > 0) &&
+        (lookup_builtin_synonym(cname) == suggested) && guess_blocked(env, "std_synonym", fmt_expr(val.callee, 0)) {
+      none
+    } else { suggested }
     let msg = if sug != none {
       f"unknown function, cell, or wire '{cname}'; did you mean '{sug ?? ""}'?"
     } else {
@@ -3407,11 +3429,13 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
             some(xsyn) => {
               let target_p = str(xsyn.pack)
               let target_o = str(xsyn.op)
-              side = add_repair(side, "std_synonym", env.file, sp.line, f"{pack0}.{raw_op}", f"{target_p}.{target_o}")
-              side = add_rewrite(side, f"callee:{sp.offset}:{sp.len}", { kind: "std_op", pack: target_p, op: target_o })
-              pack = target_p
-              raw_op = target_o
-              is_pack_call = true
+              let guess = try_guess(side, env, "std_synonym", sp, fmt_expr(val.callee, 0), f"{pack0}.{raw_op}", f"{target_p}.{target_o}", f"callee:{sp.offset}:{sp.len}", { kind: "std_op", pack: target_p, op: target_o })
+              if guess.accepted {
+                side = guess.side
+                pack = target_p
+                raw_op = target_o
+                is_pack_call = true
+              }
             },
             none => {}
           }
@@ -3431,10 +3455,12 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
             let syn = lookup_std_synonym(pack, op)
             if syn != none {
               let ro = syn ?? ""
-              side = add_repair(side, "std_synonym", env.file, sp.line, f"{pack}.{op}", f"{pack}.{ro}")
-              side = add_rewrite(side, f"callee:{sp.offset}:{sp.len}", { kind: "std_op", pack: pack, op: ro })
-              op = ro
-              repaired = true
+              let guess = try_guess(side, env, "std_synonym", sp, fmt_expr(val.callee, 0), f"{pack}.{op}", f"{pack}.{ro}", f"callee:{sp.offset}:{sp.len}", { kind: "std_op", pack: pack, op: ro })
+              if guess.accepted {
+                side = guess.side
+                op = ro
+                repaired = true
+              }
             } else {
               let mut cands: list<str> = []
               for cand in known_ops_for_pack(pack, env.extra_packs) {
@@ -3444,10 +3470,12 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
               }
               if cands.len == 1 {
                 let fixed = cands[0]
-                side = add_repair(side, "std_typo", env.file, sp.line, f"{pack}.{op}", f"{pack}.{fixed}")
-                side = add_rewrite(side, f"callee:{sp.offset}:{sp.len}", { kind: "std_op", pack: pack, op: fixed })
-                op = fixed
-                repaired = true
+                let guess = try_guess(side, env, "std_typo", sp, fmt_expr(val.callee, 0), f"{pack}.{op}", f"{pack}.{fixed}", f"callee:{sp.offset}:{sp.len}", { kind: "std_op", pack: pack, op: fixed })
+                if guess.accepted {
+                  side = guess.side
+                  op = fixed
+                  repaired = true
+                }
               }
             }
           }
@@ -3531,14 +3559,16 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
                 let mut fi = 0
                 while fi < unnamed_idxs.len {
                   let fnm = avail_order[fi]
-                  filled_pos[str(unnamed_idxs[fi])] = fnm
                   fill_names.push(fnm)
                   fi = fi + 1
                 }
                 let fn_lbl = txt.join(items: fill_names, sep: ", ")
-                side = add_repair(side, "named_arg_fill", env.file, sp.line, f"{pack}.{op}(...)", f"{pack}.{op}({fn_lbl})")
-                side = add_rewrite(side, f"args:{sp.offset}:{sp.len}", { names: fill_names })
-                autofilled = true
+                let guess = try_guess(side, env, "named_arg_fill", sp, call_text(val), f"{pack}.{op}(...)", f"{pack}.{op}({fn_lbl})", f"args:{sp.offset}:{sp.len}", { names: fill_names })
+                if guess.accepted {
+                  side = guess.side
+                  for j, nm in fill_names { filled_pos[str(unnamed_idxs[j])] = nm }
+                  autofilled = true
+                }
               }
             }
             if !autofilled {
@@ -3556,7 +3586,7 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
                 }
                 hint_ps.push(f"{pns}: ...")
               }
-              let hint: str? = if hint_ps.len > 0 {
+              let hint: str? = if (hint_ps.len > 0) && ((env.deny.len == 0) || !guess_blocked(env, "named_arg_fill", call_text(val))) {
                 f"use named args: {pack}.{op}({txt.join(items: hint_ps, sep: ", ")}) (or run 'dado fix')"
               } else {
                 none
@@ -3808,7 +3838,8 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
         }
       }
     }
-    if ((env.allow_repairs ?? true) && (piped_ty == none)) && (explicit_targs.len == 0) {
+    if ((env.allow_repairs ?? true) && (piped_ty == none)) && (explicit_targs.len == 0) &&
+        ((env.deny.len == 0) || !guess_blocked(env, "method_reflex", call_text(val))) {
       let method = str(fld.field)
       let recv_res = check_expr(fld.target, scopes, env, loop_depth, none)
       let rrt = resolve_ty(recv_res.ty, env.type_map)
@@ -3834,8 +3865,7 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
             }
             ai = ai + 1
           }
-          side = add_repair(side, "method_reflex", env.file, sp.line, f".{method}(...)", f"txt.{target_op}(...)")
-          side = add_rewrite(side, f"method:{sp.offset}:{sp.len}:{method}", { kind: "std_method", pack: "txt", op: target_op, recv_param: "text", arg_names: arg_names })
+          side = try_guess(side, env, "method_reflex", sp, call_text(val), f".{method}(...)", f"txt.{target_op}(...)", f"method:{sp.offset}:{sp.len}:{method}", { kind: "std_method", pack: "txt", op: target_op, recv_param: "text", arg_names: arg_names }).side
           ret make_res(if osig != none { osig.ret_ty } else { "Any" }, side)
         }
       } else if rtag == "List" {
@@ -3851,16 +3881,14 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
           if ev_s != none {
             side = add_span_diag(side, "TYP002", env.file, get_span(val.args[0]), f"call 'txt.join' parameter 'sep': {ev_s ?? ""}")
           }
-          side = add_repair(side, "method_reflex", env.file, sp.line, ".join(...)", "txt.join(...)")
-          side = add_rewrite(side, f"method:{sp.offset}:{sp.len}:join", { kind: "std_method", pack: "txt", op: "join", recv_param: "items", arg_names: ["sep"] })
+          side = try_guess(side, env, "method_reflex", sp, call_text(val), ".join(...)", "txt.join(...)", f"method:{sp.offset}:{sp.len}:join", { kind: "std_method", pack: "txt", op: "join", recv_param: "items", arg_names: ["sep"] }).side
           ret make_res("Str", side)
         }
         if is_list_pipe_method_reflex(method, val.args.len) {
           side = merge_side(side, recv_res)
-          let rb = check_builtin_call(method, val.args, scopes, env, loop_depth, recv_res.ty, sp)
+          let rb = check_builtin_call(method, val, val.args, scopes, env, loop_depth, recv_res.ty, sp)
           side = merge_side(side, rb)
-          side = add_repair(side, "method_reflex", env.file, sp.line, f".{method}(...)", f"|> {method}(...)")
-          side = add_rewrite(side, f"method:{sp.offset}:{sp.len}:{method}", { kind: "pipe_method", op: method })
+          side = try_guess(side, env, "method_reflex", sp, call_text(val), f".{method}(...)", f"|> {method}(...)", f"method:{sp.offset}:{sp.len}:{method}", { kind: "pipe_method", op: method }).side
           ret make_res(rb.ty, side)
         }
       }
@@ -4148,18 +4176,42 @@ fn rewrite_fields_std_ops(fs: list<any>, rw: any) -> list<any> {
   res
 }
 
+// Unit-scoped rewrite key `<unit_kind>:<unit_name>/<local_key>`: span offsets are only unique
+// within one parse, so keys never leak across units (module-level `auto_import:` keys stay global).
+fn unit_rw_key(unit: str, rk: str) -> str {
+  if txt.starts_with(text: rk, prefix: "auto_import:") { rk } else { f"{unit}/{rk}" }
+}
+
+fn split_unit_rw(rw: any) -> map<str, map<str, any>> {
+  let mut groups: map<str, map<str, any>> = {}
+  for k in keys(rw) {
+    let i = txt.index_of(text: k, sub: "/")
+    if i > 0 {
+      let unit = txt.slice(text: k, start: 0, end: i)
+      if groups[unit] == none { groups[unit] = {} }
+      groups[unit][txt.slice(text: k, start: i + 1)] = rw[k]
+    }
+  }
+  groups
+}
+
 fn rewrite_module_std_ops(m: any, rw: any) -> any {
+  let groups = split_unit_rw(rw)
+  let empty: map<str, any> = {}
   let mut new_fns = []
   for f in m.fns {
-    new_fns.push({ ...f, body: rewrite_block_std_ops(f.body, rw) })
+    let urw = groups[f"fn:{f.name}"] ?? empty
+    new_fns.push({ ...f, body: rewrite_block_std_ops(f.body, urw) })
   }
   let mut new_cells = []
   for c in m.cells {
-    new_cells.push({ ...c, inputs: rewrite_fields_std_ops(c.inputs, rw), run: rewrite_block_std_ops(c.run, rw) })
+    let urw = groups[f"cell:{c.name}"] ?? empty
+    new_cells.push({ ...c, inputs: rewrite_fields_std_ops(c.inputs, urw), run: rewrite_block_std_ops(c.run, urw) })
   }
   let mut new_wires = []
   for w in m.wires {
-    new_wires.push({ ...w, inputs: rewrite_fields_std_ops(w.inputs, rw), body: rewrite_block_std_ops(w.body, rw) })
+    let urw = groups[f"wire:{w.name}"] ?? empty
+    new_wires.push({ ...w, inputs: rewrite_fields_std_ops(w.inputs, urw), body: rewrite_block_std_ops(w.body, urw) })
   }
   { ...m, fns: new_fns, cells: new_cells, wires: new_wires }
 }

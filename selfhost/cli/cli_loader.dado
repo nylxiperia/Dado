@@ -90,6 +90,7 @@ wire load_project_wire {
     entry: str,
     clean_file: str,
     modules: any,
+    raw_modules: any,
     module_deps: any,
     diags: list<any>,
     repairs: list<any>,
@@ -110,7 +111,7 @@ wire load_project_wire {
   if !disc.ok {
     ret {
       ctx_ok: false, ctx_err: disc.err, ok: false, entry: file, clean_file: file,
-      modules: {}, module_deps: {}, diags: [], repairs: [], effective_caps: [],
+      modules: {}, raw_modules: {}, module_deps: {}, diags: [], repairs: [], effective_caps: [],
       formatted_modules: none, orig_sources: {}, ide_result: none, loaded_files: [], c_source: none, token_count: 0,
       manifest: none, manifest_dir: cwd, canon_pkg_roots: {}, sidecars: []
     }
@@ -119,7 +120,7 @@ wire load_project_wire {
   if !ctx.entry_exists {
     ret {
       ctx_ok: true, ctx_err: "", ok: false, entry: file, clean_file: file,
-      modules: {}, module_deps: {},
+      modules: {}, raw_modules: {}, module_deps: {},
       diags: [{ code: "MOD002", file: file, line: 1, col: 1, msg: f"cannot read module '{file}': file does not exist" }],
       repairs: [], effective_caps: [], formatted_modules: none, orig_sources: {}, ide_result: none,
       loaded_files: [], c_source: none, token_count: 0,
@@ -133,7 +134,7 @@ wire load_project_wire {
     if !spr.ok {
       ret {
         ctx_ok: false, ctx_err: spr.err, ok: false, entry: ctx.clean_file, clean_file: ctx.clean_file,
-        modules: {}, module_deps: {}, diags: [], repairs: [], effective_caps: [],
+        modules: {}, raw_modules: {}, module_deps: {}, diags: [], repairs: [], effective_caps: [],
         formatted_modules: none, orig_sources: {}, ide_result: none, loaded_files: [], c_source: none, token_count: 0,
         manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: ctx.canon_pkg_roots, sidecars: []
       }
@@ -309,7 +310,7 @@ wire load_project_wire {
   if mod004_abort != none {
     ret {
       ctx_ok: true, ctx_err: "", ok: false, entry: entry_norm, clean_file: entry_norm,
-      modules: {}, module_deps: {},
+      modules: {}, raw_modules: {}, module_deps: {},
       diags: [{ code: "MOD004", file: entry_norm, line: 1, col: 1, msg: str(mod004_abort) }],
       repairs: [], effective_caps: [], formatted_modules: none, orig_sources: orig_sources, ide_result: none,
       loaded_files: loaded_files, c_source: none, token_count: total_tokens,
@@ -320,14 +321,16 @@ wire load_project_wire {
   if diags.len > 0 {
     ret {
       ctx_ok: true, ctx_err: "", ok: false, entry: entry_norm, clean_file: entry_norm,
-      modules: modules, module_deps: module_deps, diags: diags, repairs: enrich_repairs_with_ids(repairs),
+      modules: modules, raw_modules: modules, module_deps: module_deps, diags: diags, repairs: enrich_repairs_with_ids(repairs, modules, ctx.manifest_dir, canon_pkg_roots),
       effective_caps: [], formatted_modules: none, orig_sources: orig_sources, ide_result: none,
       loaded_files: loaded_files, c_source: none, token_count: total_tokens,
       manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars
     }
   }
 
-  let mut ck = check_program(modules: modules, module_deps: module_deps, extra_packs: extra_packs, allow_repairs: allow_repairs, fix_mode: fix_mode)?
+  let raw_modules = modules
+  let deny: list<str> = if ctx.manifest == none { [] } else { ctx.manifest["repair_deny"] ?? [] }
+  let mut ck = check_program(deny:, receipt_root: ctx.manifest_dir, receipt_packages: canon_pkg_roots, modules: modules, module_deps: module_deps, extra_packs: extra_packs, allow_repairs: allow_repairs, fix_mode: fix_mode)?
   let mut extra_ai_repairs: list<any> = []
   if (allow_repairs && !ck.ok) && has_unresolved_sym_diag(ck.diags) {
     let scan = cell_readonly_io(op: "scan_project_exports", payload: {
@@ -339,7 +342,7 @@ wire load_project_wire {
       let proj_exports = scan.result.exports
       let canon_root = str(scan.result.canon_root ?? ctx.manifest_dir)
       if !fix_mode {
-        ck = check_program(
+        ck = check_program(deny:, receipt_root: ctx.manifest_dir, receipt_packages: canon_pkg_roots,
           modules: modules,
           module_deps: module_deps,
           extra_packs: extra_packs,
@@ -348,7 +351,7 @@ wire load_project_wire {
           project_exports: proj_exports
         )?
       } else {
-        let ck_ai = check_program(
+        let ck_ai = check_program(deny:, receipt_root: ctx.manifest_dir, receipt_packages: canon_pkg_roots,
           modules: modules,
           module_deps: module_deps,
           extra_packs: extra_packs,
@@ -571,7 +574,7 @@ wire load_project_wire {
             loaded_files = cand_loaded
             total_tokens = cand_tokens
             extra_ai_repairs = ai_rps
-            ck = check_program(
+            ck = check_program(deny:, receipt_root: ctx.manifest_dir, receipt_packages: canon_pkg_roots,
               modules: modules,
               module_deps: module_deps,
               extra_packs: extra_packs,
@@ -580,7 +583,7 @@ wire load_project_wire {
               project_exports: none
             )?
           } else {
-            ck = check_program(
+            ck = check_program(deny:, receipt_root: ctx.manifest_dir, receipt_packages: canon_pkg_roots,
               modules: modules,
               module_deps: module_deps,
               extra_packs: extra_packs,
@@ -595,14 +598,14 @@ wire load_project_wire {
   }
   for rp in extra_ai_repairs { repairs.push(rp) }
   for rp in ck.repairs { repairs.push(rp) }
-  let enriched_repairs = enrich_repairs_with_ids(repairs)
+  let enriched_repairs = enrich_repairs_with_ids(repairs, modules, ctx.manifest_dir, canon_pkg_roots)
   let final_modules = ck.modules
   let eff_caps: list<str> = (ck.summary["caps"] ?? []) |> sort_by(by: c => c)
   let lenient_ok = (!ck.ok && is_lenient_ide_action(ide_action)) && !has_dup_diag(ck.diags)
   if !ck.ok && !lenient_ok {
     ret {
       ctx_ok: true, ctx_err: "", ok: false, entry: entry_norm, clean_file: entry_norm,
-      modules: final_modules, module_deps: module_deps, diags: ck.diags, repairs: enriched_repairs,
+      modules: final_modules, raw_modules:, module_deps: module_deps, diags: ck.diags, repairs: enriched_repairs,
       effective_caps: eff_caps, formatted_modules: none, orig_sources: orig_sources, ide_result: none,
       loaded_files: loaded_files, c_source: none, token_count: total_tokens,
       manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars
@@ -848,7 +851,7 @@ wire load_project_wire {
     if !cg.ok {
       ret {
         ctx_ok: true, ctx_err: "", ok: false, entry: entry_norm, clean_file: entry_norm,
-        modules: final_modules, module_deps: module_deps, diags: cg.diags, repairs: enriched_repairs,
+        modules: final_modules, raw_modules:, module_deps: module_deps, diags: cg.diags, repairs: enriched_repairs,
         effective_caps: eff_caps, formatted_modules: formatted_modules, orig_sources: orig_sources, ide_result: ide_result,
         loaded_files: loaded_files, c_source: none, token_count: total_tokens,
         manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars
@@ -859,7 +862,7 @@ wire load_project_wire {
 
   {
     ctx_ok: true, ctx_err: "", ok: true, entry: entry_norm, clean_file: entry_norm,
-    modules: final_modules, module_deps: module_deps, diags: [], repairs: enriched_repairs,
+    modules: final_modules, raw_modules:, module_deps: module_deps, diags: [], repairs: enriched_repairs,
     effective_caps: eff_caps, formatted_modules: formatted_modules, orig_sources: orig_sources, ide_result: ide_result,
     loaded_files: loaded_files, c_source: c_source, token_count: total_tokens,
     manifest: ctx.manifest, manifest_dir: ctx.manifest_dir, canon_pkg_roots: canon_pkg_roots, sidecars: sidecars

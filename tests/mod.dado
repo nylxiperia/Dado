@@ -1,5 +1,5 @@
 // Official Pure-Dado Comprehensive Regression Test Suite (Zero-Rust)
-// Covers all 13 thematic suites:
+// Covers all 14 thematic suites:
 //   1. core_lang
 //   2. ide_and_pkg
 //   3. bytes_bitwise
@@ -13,6 +13,7 @@
 //  11. ergonomics_v019
 //  12. five_view_v020
 //  13. turbo_build_rt_v021
+//  14. five_view_v022
 
 use "./cases_core.dado" {
   src_core_syntax_cow_adt, src_core_autofix, src_core_mat002, src_core_hard_faults,
@@ -69,6 +70,9 @@ use "./suite_turbo_v021.dado" {
   src_turbo_split_math_v1, src_turbo_split_math_v2, src_turbo_split_eff, src_turbo_split_main,
   src_turbo_str_helper, src_turbo_str_main,
   src_turbo_non_rc_list, src_turbo_borrowed_uaf
+}
+use "./suite_five_view_v022.dado" {
+  src_fv22_delete_selfrefs, src_fv22_rw_host, src_fv22_rw_snippet, cases_fv22_end_lines
 }
 
 fn list_has_str(xs: list<any>, target: str) -> bool {
@@ -5282,6 +5286,316 @@ cell run_tests {
         } else {
           sf = sf + 1
           failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      total_passed = total_passed + sp
+      total_failed = total_failed + sf
+      suites_out.push({ name: s_name, passed: sp, failed: sf, total: sp + sf, elapsed_ms: time.unix_ms() - ts0 })
+    }
+
+    // =========================================================================
+    // Suite 14: five_view_v022 (Stage 0 + Stage A)
+    // =========================================================================
+    if should_run_suite(req: suite, name: "five_view_v022") {
+      let s_name = "five_view_v022"
+      let ts0 = time.unix_ms()
+      let mut sp = 0
+      let mut sf = 0
+      let d14 = path.join(base: root_dir, child: "s14_fv22")
+      let _ = fs.mkdir(d14)
+
+      // 14.1 delete_unit must use the untruncated refs list (60 self refs + 1 external caller)
+      {
+        let c_name = "fv_patch_delete_many_selfrefs"
+        let d_t = path.join(base: d14, child: "t1_del_selfrefs")
+        let _ = fs.mkdir(d_t)
+        let p_m = path.join(base: d_t, child: "main.dado")
+        let p_op = path.join(base: d_t, child: "op.json")
+        let _ = fs.write(path: p_m, text: src_fv22_delete_selfrefs(60))
+        let _ = fs.write(path: p_op, text: "{\"op\":\"delete_unit\",\"unit\":\"helper\"}")
+        let before = fs.read(path: p_m) !? ""
+        let mut fail_msg = ""
+        match exec.run(bin: dado, args: ["refs", str(p_m), "helper"], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"refs exec: {e.detail}" },
+          ok(ex) => {
+            let j = parse_json_obj(ex.stdout)
+            if (ex.code != 0) || (j == none) || (j["count"] != 61) || (j["truncated"] != 11) || ((j["refs"] ?? []).len != 50) {
+              fail_msg = f"expected 61 refs, 50 displayed: {clip(s: ex.stdout, max_len: 220)}"
+            }
+          }
+        }
+        match exec.run(bin: dado, args: ["patch", str(p_m), "--ops", f"@{p_op}", "--apply"], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"patch exec: {e.detail}" },
+          ok(ex) => {
+            let j = parse_json_obj(ex.stdout)
+            let refs_l: list<any> = if j != none { j["refs"] ?? [] } else { [] }
+            let mut has_ext = false
+            for r in refs_l {
+              if str(r["context"] ?? "") == "cell:main" { has_ext = true }
+            }
+            if (ex.code == 0) || ((j == none) || (str(j["code"] ?? "") != "PAT003")) {
+              fail_msg = f"expected PAT003, got exit={ex.code} out={clip(s: ex.stdout, max_len: 220)}"
+            } else if !has_ext || (refs_l.len != 1) {
+              fail_msg = f"expected exactly the external cell:main ref, got {clip(s: ex.stdout, max_len: 220)}"
+            } else if (fs.read(path: p_m) !? "") != before {
+              fail_msg = "PAT003 delete_unit unexpectedly modified disk"
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 14.2 rewrite keys are unit-scoped: add_unit snippet offsets coincide with host unit offsets
+      {
+        let c_name = "fv_rewrite_key_unit_scoped"
+        let d_t = path.join(base: d14, child: "t2_rw_scoped")
+        let _ = fs.mkdir(d_t)
+        let p_m = path.join(base: d_t, child: "main.dado")
+        let p_op = path.join(base: d_t, child: "op.json")
+        let _ = fs.write(path: p_m, text: src_fv22_rw_host())
+        let op_json = data.to_json(value: { op: "add_unit", code: src_fv22_rw_snippet() }, pretty: false) !? "{}"
+        let _ = fs.write(path: p_op, text: op_json)
+        let mut fail_msg = ""
+        match exec.run(bin: dado, args: ["patch", str(p_m), "--ops", f"@{p_op}", "--apply"], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"patch exec: {e.detail}" },
+          ok(ex) => {
+            let j = parse_json_obj(ex.stdout)
+            let cur = txt.replace(text: fs.read(path: p_m) !? "", from: "\r\n", to: "\n")
+            let fa_ok = txt.contains(text: cur, sub: "fn fa(s: str) -> str {\n  txt.lower(text: s)")
+            let fb_ok = txt.contains(text: cur, sub: "fn fb(s: str) -> str {\n  txt.upper(text: s)")
+            if (ex.code != 0) || ((j == none) || (j["ok"] != true)) {
+              fail_msg = f"patch failed: exit={ex.code} out={clip(s: ex.stdout, max_len: 220)}"
+            } else if !fa_ok || !fb_ok {
+              fail_msg = f"rewrites leaked across units (fa_lower={fa_ok}, fb_upper={fb_ok}): {clip(s: cur, max_len: 220)}"
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["run", str(p_m)], timeout_ms: 20000) {
+            err(e) => { fail_msg = f"run exec: {e.detail}" },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              let o = if j != none { j["out"] ?? {} } else { {} }
+              if (ex.code != 0) || (str(o["a"] ?? "") != "ab") {
+                fail_msg = f"post-patch run expected a=ab, got exit={ex.code} out={clip(s: ex.stdout, max_len: 200)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 14.3 Check nested Match and Handle metadata in both rewrite paths.
+      for rename in [false, true] {
+        let op = if rename { "rename_in_expr" } else { "rewire_calls_in_expr" }
+        let src = if rename { "selfhost/cells/refactor.dado" } else { "selfhost/cells/patch.dado" }
+        let cf = path.join(base: d14, child: f"{op}.json")
+        let _ = fs.write(path: cf, text: data.to_json(value: cases_fv22_end_lines(rename)) !? "")
+        let mut fail_msg = ""
+        match exec.run(bin: dado, args: ["test", src, "--fn", op, "--cases", str(cf)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"{op} exec: {e.detail}" },
+          ok(ex) => {
+            let j = parse_json_obj(ex.stdout)
+            if (ex.code != 0) || (j == none) || (j["ok"] != true) {
+              fail_msg = f"{op} changed nested AST metadata: {clip(s: ex.stdout, max_len: 350)}"
+            }
+          }
+        }
+        if fail_msg == "" {
+          sp = sp + 1
+        } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: f"fv_{op}_end_lines", reason: fail_msg })
+        }
+      }
+
+      // 14.4 The walker checks raw and desugared shapes, scopes and persistent edits.
+      {
+        let mut fail_msg = ""
+        match exec.run(bin: dado, args: ["run", "tests/suite_ast_walk.dado"], timeout_ms: 60000) {
+          err(e) => { fail_msg = str(e.detail) },
+          ok(ex) => {
+            let j = parse_json_obj(ex.stdout)
+            if ex.code != 0 || j == none || j.out.passed != true {
+              fail_msg = clip(s: ex.stdout + ex.stderr, max_len: 320)
+            }
+          }
+        }
+        if fail_msg == "" { sp += 1 } else {
+          sf += 1
+          failures.push({ suite: s_name, test: "walk_coverage_all_tags", reason: fail_msg })
+        }
+      }
+
+      // 14.5 Three independent mutations of one let, and same-line duplicate calls.
+      {
+        let dir = path.join(base: d14, child: "receipts")
+        let _ = fs.mkdir(dir)
+        let src = path.join(base: dir, child: "main.dado")
+        let man = path.join(base: dir, child: "dado.toml")
+        let _ = fs.write(path: man, text: "[project]\nname = \"receipts\"\n")
+        let body = "cell probe {\n  out { x: str }\n  run {\n    let xs = [1, 2, 3]\n" +
+          "    let a = xs.pop()\n    let b = xs.pop()\n    let c = xs.pop()\n" +
+          "    const s = \" hi \"\n    { x: s.trim() + s.trim() }\n  }\n}\n"
+        let mut first: list<str> = []
+        let mut fail_msg = ""
+        for prefix in ["", "// shifted\nfn prior() -> int { 0 }\n\n"] {
+          let _ = fs.write(path: src, text: prefix + body)
+          match exec.run(bin: dado, args: ["fix", str(src), "--dry-run"], timeout_ms: 20000) {
+            err(e) => { fail_msg = str(e.detail) },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              let rows: list<any> = if j == none { [] } else { j["receipts"] ?? [] }
+              let expected = [
+                "main.dado|cell:probe|let_reflex|const|0",
+                "main.dado|cell:probe|add_mut|let xs|0",
+                "main.dado|cell:probe|method_reflex|s.trim()|0",
+                "main.dado|cell:probe|method_reflex|s.trim()|1"
+              ]
+              if ex.code != 0 || rows.len != expected.len {
+                fail_msg = f"expected four receipts: {clip(s: ex.stdout, max_len: 360)}"
+              } else {
+                let mut gids: list<str> = []
+                for i, r in rows {
+                  let gid = "g_" + txt.slice(text: data.hash(expected[i]), start: 0, end: 6)
+                  if r.anchor != expected[i] || r.gid != gid || r.deniable != (i != 0) {
+                    fail_msg = f"wrong anchor, producer or digest: {r.anchor} {r.gid}"
+                  }
+                  gids.push(r.gid)
+                }
+                let let_line = if prefix == "" { 4 } else { 7 }
+                if rows[1].line != let_line { fail_msg = "add_mut must cite its declaration" }
+                if first.len == 0 { first = gids } else if first != gids { fail_msg = "gid changed after insertion" }
+              }
+            }
+          }
+          if fail_msg != "" { break }
+        }
+        if fail_msg == "" { sp += 1 } else {
+          sf += 1
+          failures.push({ suite: s_name, test: "fv_receipt_anchor_stable_and_dedupe_add_mut", reason: fail_msg })
+        }
+
+        // 14.6 Deny at inference time. Invalid programs must not be written back.
+        for tc in [
+          { rule: "main.dado|cell:probe|add_mut|let xs", code: "MUT001" },
+          { rule: "main.dado|cell:probe|method_reflex|s.trim()", code: "FLD002" }
+        ] {
+          fail_msg = ""
+          let _ = fs.write(path: man, text: "[repairs]\ndeny = [\"" + tc.rule + "\"]\n")
+          let _ = fs.write(path: src, text: body)
+          match exec.run(bin: dado, args: ["fix", str(src)], timeout_ms: 20000) {
+            err(e) => { fail_msg = str(e.detail) },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              if ex.code == 0 || !diag_has_code(j, tc.code) || (fs.read(src) !? "") != body {
+                fail_msg = f"deny {tc.rule}: {clip(s: ex.stdout, max_len: 360)}"
+              }
+            }
+          }
+          if fail_msg == "" { sp += 1 } else {
+            sf += 1
+            failures.push({ suite: s_name, test: f"fv_deny_{tc.code}", reason: fail_msg })
+          }
+        }
+
+        // 14.7 Even when an export is unique, a denied use cannot be suggested or injected.
+        fail_msg = ""
+        let _ = fs.write(path: path.join(base: dir, child: "lib.dado"), text: "fn value() -> int { 1 }\n")
+        let raw = "cell c { out { v: int } run { { v: value() } } }\n"
+        let _ = fs.write(path: src, text: raw)
+        let _ = fs.write(path: man, text: "[repairs]\ndeny = [\"use|main.dado|value|./lib.dado\"]\n")
+        for cmd in ["check", "fix", "run"] {
+          match exec.run(bin: dado, args: [cmd, str(src)], timeout_ms: 20000) {
+            err(e) => { fail_msg = str(e.detail) },
+            ok(ex) => {
+              if ex.code == 0 || !diag_has_code(parse_json_obj(ex.stdout), "CAL001") ||
+                  txt.contains(text: ex.stdout, sub: "lib.dado") || (fs.read(src) !? "") != raw {
+                fail_msg = f"{cmd} ignored import deny: {clip(s: ex.stdout, max_len: 320)}"
+              }
+            }
+          }
+          if fail_msg != "" { break }
+        }
+        if fail_msg == "" { sp += 1 } else {
+          sf += 1
+          failures.push({ suite: s_name, test: "fv_deny_auto_import", reason: fail_msg })
+        }
+
+        // 14.8 Rejected builtins must not reappear as edit-distance suggestions.
+        fail_msg = ""
+        let _ = fs.write(path: man, text: "[repairs]\ndeny = [\"main.dado|fn:foo|std_synonym|uniq\"]\n")
+        let _ = fs.write(path: src, text: "fn foo() -> any { uniq([1]) }\n")
+        match exec.run(bin: dado, args: ["check", str(src)], timeout_ms: 20000) {
+          err(e) => { fail_msg = str(e.detail) },
+          ok(ex) => {
+            if ex.code == 0 || !diag_has_code(parse_json_obj(ex.stdout), "CAL001") ||
+                txt.contains(text: ex.stdout, sub: "unique") {
+              fail_msg = clip(s: ex.stdout, max_len: 360)
+            }
+          }
+        }
+        if fail_msg == "" { sp += 1 } else {
+          sf += 1
+          failures.push({ suite: s_name, test: "fv_deny_builtin_hint", reason: fail_msg })
+        }
+
+        // 14.9 The nearest declaration owns a parser repair on a shared line.
+        fail_msg = ""
+        for sep in [" ", "\n"] {
+          let _ = fs.write(path: src, text: "fn foo() -> int { 1 }" + sep + "fn bar() -> int { const y = 2 y }\n")
+          match exec.run(bin: dado, args: ["fix", str(src), "--dry-run"], timeout_ms: 20000) {
+            err(e) => { fail_msg = str(e.detail) },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              if ex.code != 0 || j == none || j.receipts.len != 1 ||
+                  j.receipts[0].anchor != "main.dado|fn:bar|let_reflex|const|0" || j.receipts[0].deniable {
+                fail_msg = clip(s: ex.stdout, max_len: 360)
+              }
+            }
+          }
+          if fail_msg != "" { break }
+        }
+        if fail_msg == "" { sp += 1 } else {
+          sf += 1
+          failures.push({ suite: s_name, test: "fv_same_line_receipt_owner", reason: fail_msg })
+        }
+
+        // 14.10 Loading a raw dependency must not turn its existing guesses into edits.
+        fail_msg = ""
+        let lib = path.join(base: d14, child: "outside.dado")
+        let external = "fn f() -> str { \" x \".trim() }\n"
+        let _ = fs.write(path: lib, text: external)
+        let _ = fs.write(path: src, text: "use \"../outside.dado\" { f }\nfn win(n: int) -> int { n }\n")
+        let ops = "[{\"op\":\"replace_unit\",\"unit\":\"win\",\"code\":\"fn win(n: int) -> int { n + 1 }\"}]"
+        for flag in ["--dry-run", "--apply"] {
+          match exec.run(bin: dado, args: ["patch", str(src), "--ops", ops, flag, "--diff"], timeout_ms: 20000) {
+            err(e) => { fail_msg = str(e.detail) },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              if ex.code != 0 || j == none || j.files.len != 1 || j.receipts.len != 0 ||
+                  (fs.read(lib) !? "") != external ||
+                  txt.contains(text: (fs.read(src) !? ""), sub: "n + 1") != (flag == "--apply") {
+                fail_msg = clip(s: ex.stdout, max_len: 400)
+              }
+            }
+          }
+          if fail_msg != "" { break }
+        }
+        if fail_msg == "" { sp += 1 } else {
+          sf += 1
+          failures.push({ suite: s_name, test: "fv_patch_leaves_dependency_untouched", reason: fail_msg })
         }
       }
 

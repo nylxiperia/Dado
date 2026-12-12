@@ -1,6 +1,7 @@
 // Self-hosted Five-View Protocol (View 5): `dado patch` Semantic Edit Engine & Impact Receipt
 // Pure zero-cap AST semantic surgery (6 atomic ops) + `semantic_diff` analyzer.
 
+use "./sem_graph.dado" { build_call_graph }
 use "./lexer.dado" { lex_source }
 use "./parser.dado" { parse_tokens, is_valid_cap_path }
 use "./index.dado" {
@@ -10,7 +11,7 @@ use "./index.dado" {
   expr_tag,
   get_line
 }
-use "./query.dado" { ide_find_refs, get_end_line }
+use "./query.dado" { ide_find_refs_all, get_end_line }
 use "./refactor.dado" {
   add_use_symbols,
   mod_declares_symbol,
@@ -1149,7 +1150,7 @@ fn rewire_calls_in_expr(e: any, from_sym: str, to_sym: str, shadowed: map<str, b
   if tag == "Index" {
     let rt = rewire_calls_in_expr(v.target, from_sym, to_sym, shadowed)
     let ri = rewire_calls_in_expr(v.index, from_sym, to_sym, shadowed)
-    ret { node: { ...e, kind: { Index: { target: rt.node, index: ri.node } } }, count: rt.count + ri.count }
+    ret { node: { ...e, kind: { Index: { ...v, target: rt.node, index: ri.node } } }, count: rt.count + ri.count }
   }
   if tag == "Slice" {
     let rt = rewire_calls_in_expr(v.target, from_sym, to_sym, shadowed)
@@ -1166,7 +1167,7 @@ fn rewire_calls_in_expr(e: any, from_sym: str, to_sym: str, shadowed: map<str, b
       en_out = re.node
       total = total + re.count
     }
-    ret { node: { ...e, kind: { Slice: { target: rt.node, start: st_out, end: en_out } } }, count: total }
+    ret { node: { ...e, kind: { Slice: { ...v, target: rt.node, start: st_out, end: en_out } } }, count: total }
   }
   if tag == "FStr" {
     let mut parts_out: list<any> = []
@@ -1230,7 +1231,7 @@ fn rewire_calls_in_expr(e: any, from_sym: str, to_sym: str, shadowed: map<str, b
       det_out = rd.node
       total = total + rd.count
     }
-    ret { node: { ...e, kind: { ErrVal: { code: rc.node, detail: det_out } } }, count: total }
+    ret { node: { ...e, kind: { ErrVal: { ...v, code: rc.node, detail: det_out } } }, count: total }
   }
   if tag == "Lambda" {
     let mut inner = shadowed
@@ -1248,7 +1249,7 @@ fn rewire_calls_in_expr(e: any, from_sym: str, to_sym: str, shadowed: map<str, b
       eb_out = re.node
       total = total + re.count
     }
-    ret { node: { ...e, kind: { If: { cond: rc.node, then_block: rt.node, else_block: eb_out } } }, count: total }
+    ret { node: { ...e, kind: { If: { ...v, cond: rc.node, then_block: rt.node, else_block: eb_out } } }, count: total }
   }
   if tag == "Match" {
     let rs = rewire_calls_in_expr(v.subject, from_sym, to_sym, shadowed)
@@ -1266,7 +1267,7 @@ fn rewire_calls_in_expr(e: any, from_sym: str, to_sym: str, shadowed: map<str, b
       total = total + rb.count
       arms_out.push({ ...a, guard: g_out, body: rb.node })
     }
-    ret { node: { ...e, kind: { Match: { subject: rs.node, arms: arms_out } } }, count: total }
+    ret { node: { ...e, kind: { Match: { ...v, subject: rs.node, arms: arms_out } } }, count: total }
   }
   if tag == "Handle" {
     let rb = rewire_calls_in_block(v.body, from_sym, to_sym, shadowed)
@@ -1282,7 +1283,7 @@ fn rewire_calls_in_expr(e: any, from_sym: str, to_sym: str, shadowed: map<str, b
       total = total + rcb.count
       cls_out.push({ ...cl, body: rcb.node })
     }
-    ret { node: { ...e, kind: { Handle: { body: rb.node, clauses: cls_out } } }, count: total }
+    ret { node: { ...e, kind: { Handle: { ...v, body: rb.node, clauses: cls_out } } }, count: total }
   }
   if tag == "Block" {
     let rb = rewire_calls_in_block(v, from_sym, to_sym, shadowed)
@@ -1514,177 +1515,6 @@ fn canonical_decl_str(kind: str, d: any) -> str {
   ""
 }
 
-fn collect_called_in_path(segs: any, shadowed: map<str, bool>, out0: map<str, bool>) -> map<str, bool> {
-  let mut out = out0
-  for seg in (segs ?? []) {
-    if keys(seg)[0] == "Index" {
-      out = collect_called_in_expr(seg["Index"], shadowed, out)
-    }
-  }
-  out
-}
-
-fn collect_called_in_block(b: any, outer_shadowed: map<str, bool>, out0: map<str, bool>) -> map<str, bool> {
-  if b == none { ret out0 }
-  let mut shadowed = outer_shadowed
-  let mut out = out0
-  for s in (b.stmts ?? []) {
-    let tag = keys(s)[0]
-    let v = s[tag]
-    if tag == "Let" {
-      out = collect_called_in_expr(v.value, shadowed, out)
-      shadowed[str(v.name)] = true
-    } else if tag == "LetDestr" {
-      out = collect_called_in_expr(v.value, shadowed, out)
-      for df in v.fields { shadowed[str(df.bind)] = true }
-    } else if (tag == "Assign") || (tag == "Push") {
-      out = collect_called_in_path(v["path"], shadowed, out)
-      out = collect_called_in_expr(v.value, shadowed, out)
-    } else if tag == "IndexAssign" {
-      out = collect_called_in_expr(v.index, shadowed, out)
-      out = collect_called_in_expr(v.value, shadowed, out)
-    } else if tag == "Ret" {
-      out = collect_called_in_expr(v.value, shadowed, out)
-    } else if tag == "For" {
-      out = collect_called_in_expr(v.iter, shadowed, out)
-      let mut inner = shadowed
-      if v["index_var"] != none { inner[str(v["index_var"])] = true }
-      inner[str(v.var)] = true
-      out = collect_called_in_block(v.body, inner, out)
-    } else if tag == "ForRange" {
-      out = collect_called_in_expr(v.start, shadowed, out)
-      out = collect_called_in_expr(v.end, shadowed, out)
-      let mut inner = shadowed
-      inner[str(v.var)] = true
-      out = collect_called_in_block(v.body, inner, out)
-    } else if tag == "While" {
-      out = collect_called_in_expr(v.cond, shadowed, out)
-      out = collect_called_in_block(v.body, shadowed, out)
-    } else if tag == "Expr" {
-      out = collect_called_in_expr(v, shadowed, out)
-    }
-  }
-  if b.tail != none {
-    out = collect_called_in_expr(b.tail, shadowed, out)
-  }
-  out
-}
-
-fn collect_called_in_expr(e: any, shadowed: map<str, bool>, out0: map<str, bool>) -> map<str, bool> {
-  if e == none { ret out0 }
-  let mut out = out0
-  let tag = expr_tag(e)
-  if ((((tag == "None") || (tag == "Int")) || (tag == "Float")) || (tag == "Bool")) || ((tag == "Str") || (tag == "Ident")) {
-    ret out
-  }
-  let v = e.kind[tag]
-  if tag == "Call" {
-    if expr_tag(v.callee) == "Ident" {
-      let nm = str(v.callee.kind["Ident"])
-      if !(shadowed[nm] ?? false) {
-        out[nm] = true
-      }
-    } else {
-      out = collect_called_in_expr(v.callee, shadowed, out)
-    }
-    for a in (v.args ?? []) {
-      out = collect_called_in_expr(a.value, shadowed, out)
-    }
-    ret out
-  }
-  if tag == "Binary" {
-    out = collect_called_in_expr(v.left, shadowed, out)
-    if (v.op == "Pipe") && (expr_tag(v.right) == "Ident") {
-      let nm = str(v.right.kind["Ident"])
-      if !(shadowed[nm] ?? false) {
-        out[nm] = true
-      }
-      ret out
-    }
-    ret collect_called_in_expr(v.right, shadowed, out)
-  }
-  if tag == "Try" { ret collect_called_in_expr(v, shadowed, out) }
-  if tag == "Unary" { ret collect_called_in_expr(v.expr, shadowed, out) }
-  if tag == "Field" { ret collect_called_in_expr(v.target, shadowed, out) }
-  if tag == "Index" {
-    out = collect_called_in_expr(v.target, shadowed, out)
-    ret collect_called_in_expr(v.index, shadowed, out)
-  }
-  if tag == "Slice" {
-    out = collect_called_in_expr(v.target, shadowed, out)
-    if v.start != none { out = collect_called_in_expr(v.start, shadowed, out) }
-    if v.end != none { out = collect_called_in_expr(v.end, shadowed, out) }
-    ret out
-  }
-  if tag == "FStr" {
-    for p in v {
-      if keys(p)[0] == "Expr" {
-        out = collect_called_in_expr(p["Expr"], shadowed, out)
-      }
-    }
-    ret out
-  }
-  if tag == "List" {
-    for x in v { out = collect_called_in_expr(x, shadowed, out) }
-    ret out
-  }
-  if tag == "Record" {
-    for entry in v {
-      let etag = keys(entry)[0]
-      if etag == "Field" {
-        out = collect_called_in_expr(entry["Field"][1], shadowed, out)
-      } else if etag == "Spread" {
-        out = collect_called_in_expr(entry["Spread"], shadowed, out)
-      }
-    }
-    ret out
-  }
-  if tag == "Remove" {
-    out = collect_called_in_path(v["path"], shadowed, out)
-    ret collect_called_in_expr(v.key, shadowed, out)
-  }
-  if tag == "Pop" { ret collect_called_in_path(v["path"], shadowed, out) }
-  if tag == "ErrVal" {
-    out = collect_called_in_expr(v.code, shadowed, out)
-    if v.detail != none { out = collect_called_in_expr(v.detail, shadowed, out) }
-    ret out
-  }
-  if tag == "Lambda" {
-    let mut inner = shadowed
-    for p in (v.params ?? []) { inner[str(p)] = true }
-    ret collect_called_in_expr(v.body, inner, out)
-  }
-  if tag == "If" {
-    out = collect_called_in_expr(v.cond, shadowed, out)
-    out = collect_called_in_block(v.then_block, shadowed, out)
-    if v.else_block != none { out = collect_called_in_block(v.else_block, shadowed, out) }
-    ret out
-  }
-  if tag == "Match" {
-    out = collect_called_in_expr(v.subject, shadowed, out)
-    for a in (v.arms ?? []) {
-      let inner = collect_pat_bound_names(a.pat, shadowed)
-      if a["guard"] != none { out = collect_called_in_expr(a["guard"], inner, out) }
-      out = collect_called_in_expr(a.body, inner, out)
-    }
-    ret out
-  }
-  if tag == "Handle" {
-    out = collect_called_in_block(v.body, shadowed, out)
-    for cl in (v.clauses ?? []) {
-      let mut inner = shadowed
-      for p in (cl["params"] ?? []) {
-        if str(p) != "_" { inner[str(p)] = true }
-      }
-      if str(cl.resume) != "_" { inner[str(cl.resume)] = true }
-      out = collect_called_in_expr(cl.body, inner, out)
-    }
-    ret out
-  }
-  if tag == "Block" { ret collect_called_in_block(v, shadowed, out) }
-  out
-}
-
 fn collect_mod_units_map(m: any) -> map<str, any> {
   let mut out: map<str, any> = {}
   if m == none { ret out }
@@ -1716,56 +1546,6 @@ fn dedup_sorted(xs: list<str>) -> list<str> {
     }
   }
   out |> sort_by(by: s => s)
-}
-
-fn lookup_local_callable_canon(mk: str, m: any, cname: str) -> str? {
-  if m == none { ret none }
-  for c in (m.cells ?? []) {
-    if str(c.name) == cname { ret f"{mk}::cell::{cname}" }
-  }
-  for w in (m.wires ?? []) {
-    if str(w.name) == cname { ret f"{mk}::wire::{cname}" }
-  }
-  for f in (m.fns ?? []) {
-    if str(f.name) == cname { ret f"{mk}::fn::{cname}" }
-  }
-  none
-}
-
-fn resolve_callable_canon_key(
-  mk: str,
-  cname: str,
-  post_modules: any,
-  pre_modules: any,
-  eff_deps: any
-) -> str? {
-  let pm = if post_modules != none { post_modules[mk] } else { none }
-  let local_post = lookup_local_callable_canon(mk, pm, cname)
-  if local_post != none { ret local_post }
-
-  if (eff_deps != none) && (eff_deps[mk] != none) {
-    for dep in (eff_deps[mk] ?? []) {
-      let tgt = str(dep["target"] ?? "")
-      if tgt == "" { continue }
-      let mut imported = false
-      for nm in (dep["names"] ?? []) {
-        if str(nm) == cname {
-          imported = true
-          break
-        }
-      }
-      if !imported { continue }
-      let t_post = if post_modules != none { post_modules[tgt] } else { none }
-      let hit_post = lookup_local_callable_canon(tgt, t_post, cname)
-      if hit_post != none { ret hit_post }
-      let t_pre = if pre_modules != none { pre_modules[tgt] } else { none }
-      let hit_pre = lookup_local_callable_canon(tgt, t_pre, cname)
-      if hit_pre != none { ret hit_pre }
-    }
-  }
-
-  let prem = if pre_modules != none { pre_modules[mk] } else { none }
-  lookup_local_callable_canon(mk, prem, cname)
 }
 
 fn compute_semantic_diff(
@@ -1884,61 +1664,9 @@ fn compute_semantic_diff(
     {}
   }
 
-  let mut graph_nodes: list<any> = []
-  if post_modules != none {
-    for mk in keys(post_modules) |> sort_by(by: k => k) {
-      let pm = post_modules[mk]
-      if pm == none { continue }
-
-      for f in (pm.fns ?? []) {
-        let mut sh: map<str, bool> = {}
-        for pair in (f.params ?? []) { sh[str(pair[0])] = true }
-        let raw_called = collect_called_in_block(f.body, sh, {})
-        let mut callees: list<str> = []
-        for cname in keys(raw_called) {
-          let ck = resolve_callable_canon_key(mk, cname, post_modules, pre_modules, eff_deps)
-          if ck != none { callees.push(str(ck)) }
-        }
-        graph_nodes.push({ key: f"{mk}::fn::{f.name}", kind: "fn", name: str(f.name), callees: callees })
-      }
-
-      for c in (pm.cells ?? []) {
-        let mut sh: map<str, bool> = {}
-        let mut raw_called: map<str, bool> = {}
-        for inp in (c.inputs ?? []) {
-          if inp["default"] != none {
-            raw_called = collect_called_in_expr(inp["default"], sh, raw_called)
-          }
-          sh[str(inp.name)] = true
-        }
-        raw_called = collect_called_in_block(c.run, sh, raw_called)
-        let mut callees: list<str> = []
-        for cname in keys(raw_called) {
-          let ck = resolve_callable_canon_key(mk, cname, post_modules, pre_modules, eff_deps)
-          if ck != none { callees.push(str(ck)) }
-        }
-        graph_nodes.push({ key: f"{mk}::cell::{c.name}", kind: "cell", name: str(c.name), callees: callees })
-      }
-
-      for w in (pm.wires ?? []) {
-        let mut sh: map<str, bool> = {}
-        let mut raw_called: map<str, bool> = {}
-        for inp in (w.inputs ?? []) {
-          if inp["default"] != none {
-            raw_called = collect_called_in_expr(inp["default"], sh, raw_called)
-          }
-          sh[str(inp.name)] = true
-        }
-        raw_called = collect_called_in_block(w.body, sh, raw_called)
-        let mut callees: list<str> = []
-        for cname in keys(raw_called) {
-          let ck = resolve_callable_canon_key(mk, cname, post_modules, pre_modules, eff_deps)
-          if ck != none { callees.push(str(ck)) }
-        }
-        graph_nodes.push({ key: f"{mk}::wire::{w.name}", kind: "wire", name: str(w.name), callees: callees })
-      }
-    }
-  }
+  let graph = build_call_graph(post_modules, eff_deps, pre_modules)
+  if graph.error != none { ret { error: graph.error } }
+  let graph_nodes = graph.nodes
 
   // Reverse transitive closure over wire -> cell -> fn call graph
   let mut changed_loop = true
@@ -2117,9 +1845,8 @@ wire apply_patch_ops_wire {
       let self_ctx = f"{existing.kind}:{unit_name}"
       let fresh_deps = rebuild_cur_module_deps(cur_modules, module_deps, is_win)
       let idx = build_program_index(target_file, cur_modules, fresh_deps)
-      let ref_res = ide_find_refs(idx, unit_name)
       let mut blocking: list<any> = []
-      for r in (ref_res.refs ?? []) {
+      for r in ide_find_refs_all(idx, unit_name) {
         let rf = str(r.file)
         let rc = str(r.context)
         let is_self = (rf_path_key(rf, is_win) == rf_path_key(target_file, is_win)) && (rc == self_ctx)

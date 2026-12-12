@@ -1,3 +1,4 @@
+use "../cells/checker_types.dado" { receipt_file, anchor_base }
 // Shared Pure CLI Types, Formatting, Argument Parsing & Schema Synthesis (0 cap)
 
 use "./manifest.dado" {
@@ -1040,28 +1041,72 @@ fn repair_reason_for_kind(kind: str) -> str {
   }
 }
 
-fn enrich_repairs_with_ids(repairs: list<any>) -> list<any> {
-  let mut out: list<any> = []
-  let mut idx = 1
-  for r in repairs {
-    let kind = str(r["kind"] ?? "repair")
-    let raw_reason = r["reason"]
-    let reason = if (raw_reason != none) && (str(raw_reason) != "") {
-      str(raw_reason)
-    } else {
-      repair_reason_for_kind(kind)
+// Lexer and parser repairs lack checker context. Declaration groups are not
+// in source order, so find the closest preceding start on a shared line.
+// Positions only disambiguate ownership and never enter the anchor itself.
+fn repair_unit(m: any, line: int, col: int) -> str {
+  if m == none { ret "-" }
+  let mut unit = "-"
+  let mut best_line = -1
+  let mut best_col = -1
+  for group in ["types", "effects", "fns", "cells", "wires"] {
+    for d in m[group] ?? [] {
+      let sp = d["span"] ?? {}
+      let start = sp["line"] ?? 0
+      if (start > line) || (line > (d["end_line"] ?? start)) { continue }
+      let start_col = sp["col"] ?? 0
+      if (start == line) && (col > 0) && (start_col > col) { continue }
+      if (start > best_line) || ((start == best_line) && (start_col > best_col)) {
+        unit = txt.slice(text: group, start: 0, end: group.len - 1) + ":" + str(d.name)
+        if col == 0 { ret unit }
+        best_line = start
+        best_col = start_col
+      }
     }
+  }
+  unit
+}
+
+fn enrich_repairs_with_ids(repairs: list<any>, modules: any, root: str, pkg_roots: any) -> list<any> {
+  if repairs.len == 0 { ret [] }
+  let mut groups = {}
+  let mut out: list<any> = []
+  for i, r in repairs {
+    let kind = str(r["kind"] ?? "repair")
+    let file = str(r["file"] ?? "")
+    let line = r["line"] ?? 1
+    let unit = if r["unit"] != none { str(r.unit) } else { repair_unit(modules[file], line, r["col"] ?? 0) }
+    let from = str(r["from"] ?? "")
+    let base = if r["base"] != none { str(r.base) } else {
+      anchor_base(receipt_file(file, root, pkg_roots), unit, kind, from)
+    }
+    let raw_reason = str(r["reason"] ?? "")
+    let reason = if raw_reason != "" { raw_reason } else { repair_reason_for_kind(kind) }
     out.push({
-      ...r,
-      id: f"#{idx}",
-      kind: kind,
-      file: str(r["file"] ?? ""),
-      line: r["line"] ?? 1,
-      from: str(r["from"] ?? ""),
-      to: str(r["to"] ?? ""),
-      reason: reason
+      id: f"#{i + 1}", kind:, file:, unit:, line:, from:, to: str(r["to"] ?? ""), reason:,
+      deniable: r["deniable"] ?? false
     })
-    idx = idx + 1
+    if groups[base] == none { groups[base] = [] }
+    groups[base].push({ idx: i, line:, col: r["col"] ?? 0 })
+  }
+  // Assign occurrences in source order while preserving legacy report order.
+  let mut counts = {}
+  let mut digests = {}
+  for base in keys(groups) {
+    let rows = groups[base] |> sort_by(by: row => row.col) |> sort_by(by: row => row.line)
+    for occ, row in rows {
+      let anchor = if txt.starts_with(text: base, prefix: "use|") { base } else { f"{base}|{occ}" }
+      let digest = data.hash(anchor)
+      let short = txt.slice(text: digest, start: 0, end: 6)
+      counts[short] = (counts[short] ?? 0) + 1
+      digests[anchor] = digest
+      out[row.idx] = { ...out[row.idx], anchor:, gid: "g_" + short }
+    }
+  }
+  for i, r in out {
+    if counts[txt.slice(text: r.gid, start: 2)] > 1 {
+      out[i].gid = "g_" + txt.slice(text: digests[r.anchor], start: 0, end: 10)
+    }
   }
   out
 }
