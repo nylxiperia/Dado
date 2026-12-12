@@ -11,7 +11,7 @@ use "./codegen_expr.dado" {
   expr_has_try, collect_free_in_expr, collect_free_in_block
 }
 use "./codegen_js_rt.dado" { js_runtime_prelude_for }
-use "./desugar.dado" { desugar_program }
+use "./desugar.dado" { desugar_program_deps }
 
 // ============================================================================
 // 1. JS Escaping, Literal Formatting & Symbol Security Validation
@@ -2118,7 +2118,7 @@ cell emit_js_program {
   in  { entry: str, modules: any, module_deps: any, extra_js: list<any>?, caps: list<str>? }
   out { ok: bool, js_source: str, diags: list<Diag> }
   run {
-    let dmods = desugar_program(modules)
+    let dmods = desugar_program_deps(modules, module_deps)
     let idx = build_program_index(entry, dmods, module_deps)
     let js_list: list<any> = extra_js ?? []
     let features = scan_js_features(entry, dmods, idx, js_list)

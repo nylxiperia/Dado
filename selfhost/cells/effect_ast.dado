@@ -1,0 +1,23 @@
+// Normalize pre-Phase-1 string references and split clauses at AST boundaries.
+fn effect_ref(ref: any) -> any {
+  if ref == str(ref) { ret { name: ref, type_args: [] } }
+  ref
+}
+
+fn clause_bindings(cl: any) -> list<str> {
+  if cl["raw_params"] != none { ret cl["raw_params"] }
+  let mut ps: list<str> = cl["params"] ?? []
+  if cl["resume"] != none { ps.push(str(cl["resume"])) }
+  ps
+}
+
+// Only pre-Phase-1 declarations (no is_ctl field) default to ctl. A surplus
+// source parameter never changes an operation's declared control flow.
+fn split_clause(cl: any, op: any) -> any {
+  let ps = clause_bindings(cl)
+  let ctl = (op == none) || (op["is_ctl"] ?? true)
+  if ctl && (ps.len > 0) {
+    ret { ...cl, is_ctl: true, params: ps[..ps.len - 1], resume: ps[ps.len - 1] }
+  }
+  { ...cl, is_ctl: ctl, params: ps, resume: "_" }
+}

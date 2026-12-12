@@ -1,3 +1,4 @@
+use "./effect_ast.dado" { split_clause }
 // Shared Mid-End Desugar Pass (0 cap, pure AST walker)
 // Produces fresh immutable AST copies without mutating caller inputs,
 // so formatter / query / refactor continue observing the untouched AST.
@@ -325,7 +326,19 @@ fn desugar_expr(expr: any, st0: any) -> any {
     for cl in v.clauses {
       let cr = desugar_expr(cl.body, st)
       st = cr.st
-      new_clauses.push({ ...cl, body: cr.expr })
+      let ops = st["effect_ops"] ?? {}
+      let split = split_clause(cl, ops[f"{cl.effect}.{cl.op}"])
+      if split.is_ctl {
+        new_clauses.push({ ...split, body: cr.expr })
+      } else {
+        // Use a name outside the source identifier grammar, so captures cannot collide.
+        let k = "$dado_resume"
+        let sp = cl.span
+        let callee = { kind: { Ident: k }, span: sp }
+        let args = [{ name: none, value: cr.expr, span: sp }]
+        let call = { kind: { Call: { callee:, type_arg: none, type_args: [], args: } }, span: sp }
+        new_clauses.push({ ...split, resume: k, body: call })
+      }
     }
     ret { expr: { ...expr, kind: { Handle: { ...v, body: br.block, clauses: new_clauses } } }, st: }
   }
@@ -616,8 +629,26 @@ fn desugar_fields(fs: list<any>, st0: any) -> any {
 }
 
 fn desugar_module(m: any) -> any {
+  desugar_module_deps(m, {}, [])
+}
+
+fn desugar_module_deps(m: any, modules: any, deps: list<any>) -> any {
   if m == none { ret m }
-  let mut st = desugar_init_state()
+  let mut effect_ops = {}
+  for dep in deps {
+    let imported = modules[dep.target]
+    if imported == none { continue }
+    for e in imported["effects"] ?? [] {
+      for sym in dep.names {
+        if sym != e.name { continue }
+        for op in e.ops { effect_ops[f"{e.name}.{op.name}"] = op }
+      }
+    }
+  }
+  for e in m["effects"] ?? [] {
+    for op in e.ops { effect_ops[f"{e.name}.{op.name}"] = op }
+  }
+  let mut st: any = { ...desugar_init_state(), effect_ops: }
 
   let mut new_fns: list<any> = []
   for f in (m.fns ?? []) {
@@ -652,11 +683,15 @@ fn desugar_module(m: any) -> any {
 }
 
 fn desugar_program(modules: map<str, any>) -> map<str, any> {
+  desugar_program_deps(modules, {})
+}
+
+fn desugar_program_deps(modules: map<str, any>, module_deps: any) -> map<str, any> {
   let mut out: map<str, any> = {}
   for mk in keys(modules) {
     let m = modules[mk]
     if m != none {
-      out[mk] = desugar_module(m)
+      out[mk] = desugar_module_deps(m, modules, (module_deps ?? {})[mk] ?? [])
     } else {
       out[mk] = m
     }

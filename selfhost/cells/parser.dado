@@ -199,7 +199,7 @@ fn shift_expr_spans(e: any, delta_line: int, ecol: int, eoff: int) -> any {
     let hv = e.kind["Handle"]
     let mut clauses = []
     for cl in hv.clauses {
-      clauses.push({ effect: cl.effect, op: cl.op, params: cl.params, resume: cl.resume, body: shift_expr_spans(cl.body, delta_line, ecol, eoff), span: shift_span(cl.span, delta_line, ecol, eoff) })
+      clauses.push({ ...cl, end_line: (cl["end_line"] ?? cl.span.line) + delta_line, body: shift_expr_spans(cl.body, delta_line, ecol, eoff), span: shift_span(cl.span, delta_line, ecol, eoff) })
     }
     ret { kind: { Handle: { body: shift_block_spans(hv.body, delta_line, ecol, eoff), clauses: } }, span: sp }
   }
@@ -1897,6 +1897,13 @@ fn p_prefix(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>
         }
         let eff_name = str(ct.val)
         pos = pos + 1
+        let mut cl_targs: list<any> = []
+        if tok_at(tokens, pos).kind == "Lt" {
+          let ta_r = p_effect_type_args(tokens, pos, diags, file)
+          pos = ta_r.pos
+          diags = ta_r.diags
+          cl_targs = ta_r.type_args
+        }
         let dot_r = expect_tok(tokens, pos, "Dot", diags, file, "'.' after effect name in handle clause")
         pos = dot_r.pos
         diags = dot_r.diags
@@ -1927,18 +1934,6 @@ fn p_prefix(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>
         let rp_r = expect_tok(tokens, pos, "RParen", diags, file, "')' closing handle clause parameters")
         pos = rp_r.pos
         diags = rp_r.diags
-        let mut cl_params: list<str> = []
-        let mut resume_name = "_"
-        if raw_params.len == 0 {
-          diags.push(mk_diag("SYN005", file, ct, "handle clause must declare at least a continuation parameter (e.g. Eff.op(..., resume) => ...)"))
-        } else {
-          let mut pi = 0
-          while pi < raw_params.len - 1 {
-            cl_params.push(raw_params[pi])
-            pi = pi + 1
-          }
-          resume_name = raw_params[raw_params.len - 1]
-        }
         if allow_repairs && tok_at(tokens, pos).kind == "Arrow" {
           repairs.push({ kind: "fat_arrow_reflex", file:, line: tok_at(tokens, pos).line, from: "->", to: "=>" })
           pos = pos + 1
@@ -1948,16 +1943,15 @@ fn p_prefix(tokens: list<any>, pos0: int, scopes0: list<any>, diags0: list<Diag>
           diags = fa_r.diags
         }
         scopes.push({})
-        for cp in cl_params {
+        for cp in raw_params {
           if cp != "_" { scopes[scopes.len - 1][cp] = true }
         }
-        if resume_name != "_" { scopes[scopes.len - 1][resume_name] = true }
         let er = p_expr(tokens, pos, scopes, diags, repairs, file, allow_repairs)
         pos = er.pos
         scopes = scope_pop(er.scopes)
         diags = er.diags
         repairs = er.repairs
-        clauses.push({ effect: eff_name, op: op_name, params: cl_params, resume: resume_name, body: er.node, span: mk_span(ct), end_line: tok_end_line(tokens, er.pos - 1) })
+        clauses.push({ effect: eff_name, type_args: cl_targs, op: op_name, raw_params: raw_params, body: er.node, span: mk_span(ct), end_line: tok_end_line(tokens, er.pos - 1) })
         if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
         if pos <= before {
           if diags.len == before_diags {
@@ -2222,6 +2216,32 @@ fn p_type_params(tokens: list<any>, pos0: int, diags0: list<Diag>, file: str) ->
   { pos: gt.pos, diags: gt.diags, type_params: tparams }
 }
 
+// Parses `<T1, T2, ...>` effect type arguments (`with Yield<int>`, `Yield<int>.emit(...)` handle clauses).
+fn p_effect_type_args(tokens: list<any>, pos0: int, diags0: list<Diag>, file: str) -> any {
+  let mut pos = pos0 + 1
+  let mut diags = diags0
+  let mut targs: list<any> = []
+  if tok_at(tokens, pos).kind == "Gt" {
+    diags.push(mk_diag("SYN005", file, tok_at(tokens, pos0), "empty effect type argument list '<>' is not allowed"))
+    ret { pos: pos + 1, diags:, type_args: targs }
+  }
+  while tok_at(tokens, pos).kind != "Gt" && tok_at(tokens, pos).kind != "Eof" {
+    let before = pos
+    let tr = p_type_expr(tokens, pos, diags, file)
+    pos = tr.pos
+    diags = tr.diags
+    targs.push(tr.node)
+    if tok_at(tokens, pos).kind == "Comma" {
+      pos = pos + 1
+    } else {
+      break
+    }
+    if pos <= before { pos = before + 1 }
+  }
+  let gt = expect_tok(tokens, pos, "Gt", diags, file, "'>' closing effect type arguments")
+  { pos: gt.pos, diags: gt.diags, type_args: targs }
+}
+
 fn skip_bad_type_params(tokens: list<any>, pos0: int) -> int {
   let mut pos = pos0
   if tok_at(tokens, pos).kind != "Lt" { ret pos }
@@ -2335,9 +2355,12 @@ cell parse_tokens {
           diags.push(mk_diag("SYN005", file, nt, f"effect name '{ename}' cannot shadow built-in type name"))
         }
         pos = pos + 1
+        let mut etparams: list<str> = []
         if tok_at(tokens, pos).kind == "Lt" {
-          diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "effect declarations do not support generic type parameters"))
-          pos = skip_bad_type_params(tokens, pos)
+          let etpr = p_type_params(tokens, pos, diags, file)
+          pos = etpr.pos
+          diags = etpr.diags
+          etparams = etpr.type_params
         }
         let lb = expect_tok(tokens, pos, "LBrace", diags, file, "'{' opening effect declaration")
         pos = lb.pos
@@ -2352,7 +2375,14 @@ cell parse_tokens {
             pos = pos + 1
             continue
           }
-          let op_name = str(ot.val)
+          let mut op_tok = ot
+          let mut op_is_ctl = false
+          if (ot.kind == "Ident") && (str(ot.val) == "ctl") && (tok_at(tokens, pos + 1).kind != "LParen") && is_ident_or_ctx(tok_at(tokens, pos + 1).kind) {
+            op_is_ctl = true
+            pos = pos + 1
+            op_tok = tok_at(tokens, pos)
+          }
+          let op_name = str(op_tok.val)
           pos = pos + 1
           if tok_at(tokens, pos).kind == "Lt" {
             diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), "effect operations do not support generic type parameters"))
@@ -2401,7 +2431,7 @@ cell parse_tokens {
           } else {
             diags.push(mk_diag("SYN005", file, tok_at(tokens, pos), f"effect operation '{op_name}' requires an explicit return type '-> RetTy'"))
           }
-          ops.push({ name: op_name, params: op_params, ret_ty: op_ret_ty, span: mk_span(ot), end_line: tok_end_line(tokens, pos - 1) })
+          ops.push({ name: op_name, is_ctl: op_is_ctl, params: op_params, ret_ty: op_ret_ty, span: mk_span(ot), end_line: tok_end_line(tokens, pos - 1) })
           if tok_at(tokens, pos).kind == "Comma" { pos = pos + 1 }
           if pos <= before {
             if diags.len == before_diags {
@@ -2414,7 +2444,7 @@ cell parse_tokens {
         let rb = expect_tok(tokens, pos, "RBrace", diags, file, "'}' closing effect declaration")
         pos = rb.pos
         diags = rb.diags
-        effects.push({ name: ename, ops:, span: mk_span(tok), end_line: tok_end_line(tokens, pos - 1) })
+        effects.push({ name: ename, type_params: etparams, ops:, span: mk_span(tok), end_line: tok_end_line(tokens, pos - 1) })
         continue
       }
 
@@ -2659,7 +2689,7 @@ cell parse_tokens {
           diags = tr.diags
           ret_ty = tr.node
         }
-        let mut fn_effects: list<str> = []
+        let mut fn_effects: list<any> = []
         if tok_at(tokens, pos).kind == "Ident" && str(tok_at(tokens, pos).val) == "with" {
           pos = pos + 1
           while tok_at(tokens, pos).kind != "LBrace" && tok_at(tokens, pos).kind != "Eof" {
@@ -2669,8 +2699,20 @@ cell parse_tokens {
               diags.push(mk_diag("SYN002", file, et, "expected effect name after 'with'"))
               break
             }
-            fn_effects.push(str(et.val))
+            let mut ename_s = str(et.val)
             pos = pos + 1
+            while (tok_at(tokens, pos).kind == "Dot") && is_ident_or_ctx(tok_at(tokens, pos + 1).kind) {
+              ename_s = ename_s + "." + str(tok_at(tokens, pos + 1).val)
+              pos = pos + 2
+            }
+            let mut e_targs: list<any> = []
+            if tok_at(tokens, pos).kind == "Lt" {
+              let eta = p_effect_type_args(tokens, pos, diags, file)
+              pos = eta.pos
+              diags = eta.diags
+              e_targs = eta.type_args
+            }
+            fn_effects.push({ name: ename_s, type_args: e_targs })
             if tok_at(tokens, pos).kind == "Comma" {
               pos = pos + 1
             } else {

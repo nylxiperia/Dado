@@ -1,3 +1,4 @@
+use "./effect_ast.dado" { effect_ref, clause_bindings }
 // Self-hosted Headless Agent IDE — Semantic Refactoring & Cell Hot-Swap (written 100% in Dado!)
 // Pure zero-cap AST rewrite computation for `refactor rename` and `refactor swap`.
 
@@ -561,13 +562,20 @@ fn rename_in_expr(e: any, old: str, new: str, flags: RenameFlags, shadowed: map<
         total = total + 1
       }
       let mut inner = shadowed
-      for p in (cl["params"] ?? []) {
+      for p in clause_bindings(cl) {
         if str(p) != "_" { inner[str(p)] = true }
       }
-      if str(cl.resume) != "_" { inner[str(cl.resume)] = true }
       let rcb = rename_in_expr(cl.body, old, new, flags, inner, bound_tparams)
       total = total + rcb.count
-      cls_out.push({ ...cl, effect: eff_out, body: rcb.node })
+      let mut args: list<any> = []
+      for ta in cl["type_args"] ?? [] {
+        if flags.types {
+          let rr = rename_in_type(ta, old, new, bound_tparams)
+          args.push(rr.node)
+          total = total + rr.count
+        } else { args.push(ta) }
+      }
+      cls_out.push({ ...cl, effect: eff_out, type_args: args, body: rcb.node })
     }
     ret { node: { ...e, kind: { Handle: { body: rb.node, clauses: cls_out } } }, count: total }
   }
@@ -927,12 +935,13 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
         ename = new
         count = count + 1
       }
+      let e_tp = make_tparam_set(e["type_params"])
       let mut out_ops: list<any> = []
       for op in (e["ops"] ?? []) {
         let mut op_ps: list<any> = []
         for pair in op.params {
           if flags.types {
-            let rp = rename_in_type(pair[1], old, new, empty_tp)
+            let rp = rename_in_type(pair[1], old, new, e_tp)
             count = count + rp.count
             op_ps.push([pair[0], rp.node])
           } else {
@@ -941,7 +950,7 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
         }
         let mut op_ret = op.ret_ty
         if flags.types {
-          let rr = rename_in_type(op.ret_ty, old, new, empty_tp)
+          let rr = rename_in_type(op.ret_ty, old, new, e_tp)
           op_ret = rr.node
           count = count + rr.count
         }
@@ -977,15 +986,23 @@ fn ide_rename_symbol(idx: any, old: str, new: str, apply: bool) -> RefactorOutco
         ret_out = rr.node
         count = count + rr.count
       }
-      let mut effs_out: list<str> = []
+      let mut effs_out: list<any> = []
       for en in (f["effects"] ?? []) {
-        let ens = str(en)
+        let ref = effect_ref(en)
+        let mut ens = str(ref.name)
         if flags.effects && ens == old {
-          effs_out.push(new)
+          ens = new
           count = count + 1
-        } else {
-          effs_out.push(ens)
         }
+        let mut args: list<any> = []
+        for ta in ref.type_args {
+          if flags.types {
+            let rr = rename_in_type(ta, old, new, f_tp)
+            args.push(rr.node)
+            count = count + rr.count
+          } else { args.push(ta) }
+        }
+        effs_out.push({ ...ref, name: ens, type_args: args })
       }
       let rb = rename_in_block(f.body, old, new, flags, shadowed, f_tp)
       count = count + rb.count
@@ -1715,16 +1732,13 @@ fn collect_used_syms_in_expr(e: any, shadowed: map<str, bool>, bound_tparams: ma
   if tag == "Handle" {
     out = collect_used_syms_in_block(v.body, shadowed, bound_tparams, out)
     for cl in (v.clauses ?? []) {
+      for ta in cl["type_args"] ?? [] { out = collect_used_syms_in_ty(ta, bound_tparams, out) }
       let eff_nm = str(cl.effect)
       if eff_nm != "" { out[eff_nm] = true }
       let mut inner = { ...shadowed }
-      for pn in (cl.params ?? []) {
+      for pn in clause_bindings(cl) {
         let pns = str(pn)
         if pns != "" && pns != "_" { inner[pns] = true }
-      }
-      if cl["resume"] != none {
-        let rn = str(cl["resume"])
-        if rn != "" && rn != "_" { inner[rn] = true }
       }
       out = collect_used_syms_in_expr(cl.body, inner, bound_tparams, out)
     }
@@ -1743,11 +1757,12 @@ fn collect_used_syms_in_decl(kind: str, decl: any, out0: map<str, bool>) -> map<
     ret collect_used_syms_in_ty(decl.ty, btp, out)
   }
   if kind == "effect" {
+    let btp = make_tparam_set(decl["type_params"])
     for op in (decl["ops"] ?? []) {
       for pair in (op.params ?? []) {
-        out = collect_used_syms_in_ty(pair[1], {}, out)
+        out = collect_used_syms_in_ty(pair[1], btp, out)
       }
-      out = collect_used_syms_in_ty(op.ret_ty, {}, out)
+      out = collect_used_syms_in_ty(op.ret_ty, btp, out)
     }
     ret out
   }
@@ -1762,7 +1777,9 @@ fn collect_used_syms_in_decl(kind: str, decl: any, out0: map<str, bool>) -> map<
       out = collect_used_syms_in_ty(decl.ret_ty, btp, out)
     }
     for eff in (decl["effects"] ?? []) {
-      out[str(eff)] = true
+      let ref = effect_ref(eff)
+      out[str(ref.name)] = true
+      for ta in ref.type_args { out = collect_used_syms_in_ty(ta, btp, out) }
     }
     if decl["extern_spec"] == none {
       out = collect_used_syms_in_block(decl.body, sh, btp, out)
@@ -2084,13 +2101,9 @@ fn walk_locals_expr(e: any, scopes: list<map<str, int>>, st0: any) -> any {
       let mut inner_scopes: list<map<str, int>> = []
       for sc in scopes { inner_scopes.push(sc) }
       let mut csc: map<str, int> = {}
-      for pn in (cl.params ?? []) {
+      for pn in clause_bindings(cl) {
         let pns = str(pn)
         if pns != "" && pns != "_" { csc[pns] = -1 }
-      }
-      if cl["resume"] != none {
-        let rn = str(cl["resume"])
-        if rn != "" && rn != "_" { csc[rn] = -1 }
       }
       inner_scopes.push(csc)
       st = walk_locals_expr(cl.body, inner_scopes, st)

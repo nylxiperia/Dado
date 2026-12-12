@@ -36,7 +36,7 @@ fn src_aot_nanbox_and_leak() -> str {
     "    let eff_v = handle {",
     "      Calc.offset() + 5",
     "    } with {",
-    "      Calc.offset(resume) => resume(37)",
+    "      Calc.offset() => 37",
     "    }",
     "    let mut b = bytes.from_str(\"hello-native-aot\")",
     "    let sub = b[0..5]",

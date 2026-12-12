@@ -1,3 +1,4 @@
+use "./effect_ast.dado" { effect_ref }
 use "./checker_types.dado" { Span, Diag, RepairReceipt, CheckSummary, CheckOut, is_reserved_field, cap_satisfies, get_span, mk_span_diag, mk_span_diag_hint, canon_sym_key, short_sym_name, make_tparam_set, qualify_ast_ty, ast_to_ty_in_scope, ty_tag, ty_display, ty_contains_handle, ty_contains_cont, check_assignable, check_ast_type_known, check_ast_type_known_ext, lookup_project_export_candidates, format_auto_import_hint, ct_is_win_path, ct_path_cmp, type_has_cycle }
 use "./checker_expr.dado" { check_block, check_expr, rewrite_module_std_ops }
 
@@ -240,6 +241,8 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
     for e in m["effects"] ?? [] {
       let ck = canon_sym_key(mk, e.name)
       if effect_map[ck] == none {
+        let etps = e["type_params"] ?? []
+        let etp_set = make_tparam_set(etps)
         let mut ops_map = {}
         for op in e["ops"] ?? [] {
           if ops_map[op.name] != none {
@@ -248,12 +251,12 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
           }
           let mut op_ps = []
           for pair in op.params {
-            op_ps.push({ name: pair[0], ty: ast_to_ty_in_scope(pair[1], sc.types, {}) })
+            op_ps.push({ name: pair[0], ty: ast_to_ty_in_scope(pair[1], sc.types, etp_set) })
           }
-          let op_rty = ast_to_ty_in_scope(op.ret_ty, sc.types, {})
-          ops_map[op.name] = { name: op.name, params: op_ps, ret_ty: op_rty }
+          let op_rty = ast_to_ty_in_scope(op.ret_ty, sc.types, etp_set)
+          ops_map[op.name] = { name: op.name, is_ctl: op["is_ctl"] ?? true, params: op_ps, ret_ty: op_rty }
         }
-        effect_map[ck] = { name: e.name, canon: ck, ops: ops_map }
+        effect_map[ck] = { name: e.name, canon: ck, type_params: etps, ops: ops_map }
       }
     }
     for f in m.fns {
@@ -271,15 +274,16 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
           none
         }
         let mut fn_effs: list<str> = []
-        for en in f["effects"] ?? [] {
-          let eck = sc.effects[str(en)]
-          if eck != none {
-            fn_effs.push(str(eck))
-          } else {
-            fn_effs.push(str(en))
-          }
+        let mut effect_args = {}
+        for raw in f["effects"] ?? [] {
+          let ref = effect_ref(raw)
+          let key = str(sc.effects[ref.name] ?? ref.name)
+          fn_effs.push(key)
+          let mut args: list<any> = []
+          for ta in ref.type_args { args.push(ast_to_ty_in_scope(ta, sc.types, ftp_set)) }
+          effect_args[key] = args
         }
-        fn_map[ck] = { type_params: ftps, params: ps, ret_ty: rty, effects: fn_effs, extern_spec: f["extern_spec"] }
+        fn_map[ck] = { type_params: ftps, params: ps, ret_ty: rty, effects: fn_effs, effect_args:, extern_spec: f["extern_spec"] }
       }
     }
     for c in m.cells {
@@ -339,10 +343,11 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       }
     }
     for e in m["effects"] ?? [] {
+      let etp_set = make_tparam_set(e["type_params"])
       for op in e["ops"] ?? [] {
         let osp = get_span(op)
         for pair in op.params {
-          let tk = check_ast_type_known_ext(pair[1], sc.types, type_params_map, {}, file, osp, project_exports, module_deps, fix_mode)
+          let tk = check_ast_type_known_ext(pair[1], sc.types, type_params_map, etp_set, file, osp, project_exports, module_deps, fix_mode)
           for d in tk.diags {
             diags.push(d)
           }
@@ -350,7 +355,7 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
             file_rw[f"auto_import:{ai.sym}"] = { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line }
           }
         }
-        let tk_r = check_ast_type_known_ext(op.ret_ty, sc.types, type_params_map, {}, file, osp, project_exports, module_deps, fix_mode)
+        let tk_r = check_ast_type_known_ext(op.ret_ty, sc.types, type_params_map, etp_set, file, osp, project_exports, module_deps, fix_mode)
         for d in tk_r.diags {
           diags.push(d)
         }
@@ -405,8 +410,15 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       }
       let mut fn_allowed_effs = {}
       let fn_eff_list = f["effects"] ?? []
-      for en in fn_eff_list {
-        let eck = sc.effects[str(en)]
+      let mut effect_insts = {}
+      for raw in fn_eff_list {
+        let ref = effect_ref(raw)
+        let en = str(ref.name)
+        let eck = sc.effects[en]
+        if txt.contains(text: en, sub: ".") {
+          diags.push(mk_span_diag("EFF001", file, fsp, f"dotted effect '{en}' is reserved for built-in capabilities"))
+          continue
+        }
         if eck == none {
           let pcands = lookup_project_export_candidates(str(en), ["effect"], file, project_exports, module_deps)
           if pcands.len > 0 {
@@ -419,10 +431,27 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
             diags.push(mk_span_diag("EFF001", file, fsp, f"unknown effect '{en}' in fn '{f.name}' 'with' clause"))
           }
         } else {
-          fn_allowed_effs[str(eck)] = true
+          let key = str(eck)
+          if fn_allowed_effs[key] ?? false {
+            diags.push(mk_span_diag("DUP001", file, fsp, f"duplicate effect '{en}' in 'with' clause"))
+            continue
+          }
+          fn_allowed_effs[key] = true
+          let etps = effect_map[key].type_params
+          if etps.len != ref.type_args.len {
+            diags.push(mk_span_diag("TYP002", file, fsp, f"effect '{en}' expects {etps.len} type argument(s), got {ref.type_args.len}"))
+          }
+          for ta in ref.type_args {
+            let tk = check_ast_type_known_ext(ta, sc.types, type_params_map, ftp_set, file, fsp, project_exports, module_deps, fix_mode)
+            for d in tk.diags { diags.push(d) }
+            for ai in tk.auto_imports {
+              file_rw[f"auto_import:{ai.sym}"] = { kind: "auto_import", sym: str(ai.sym), target_file: str(ai.target_file), rel_spec: str(ai.rel_spec), line: ai.line }
+            }
+          }
+          effect_insts[key] = fn_map[canon_sym_key(mk, f.name)].effect_args[key]
         }
       }
-      let fenv = { ...base_env, bound_tparams: ftp_set, scope: "fn", expected_ret: want_ret, allowed_effects: fn_allowed_effs, fn_has_effects: fn_eff_list.len > 0 }
+      let fenv = { ...base_env, bound_tparams: ftp_set, scope: "fn", expected_ret: want_ret, allowed_effects: fn_allowed_effs, effect_insts:, fn_has_effects: fn_eff_list.len > 0 }
       let r = check_block(f.body, [fframe], fenv, 0, none)
       for d in r.diags {
         diags.push(d)
@@ -515,7 +544,11 @@ fn check_modules_map(modules: any, module_deps: any, extra_packs: any, allow_rep
       for dc in decl_caps {
         let eck = sc.effects[dc]
         if eck != none {
-          cell_allowed_effs[str(eck)] = true
+          if effect_map[eck].type_params.len > 0 {
+            diags.push(mk_span_diag("TYP002", file, csp, f"generic effect '{dc}' requires explicit type arguments; use a typed handle clause instead of 'cap {dc}'"))
+          } else {
+            cell_allowed_effs[str(eck)] = true
+          }
         } else {
           all_caps[dc] = true
         }

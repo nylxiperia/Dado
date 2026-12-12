@@ -1,3 +1,5 @@
+use "./effect_ast.dado" { split_clause, clause_bindings }
+use "./query.dado" { collect_expr_refs }
 use "./checker_types.dado" { Span, VarInfo, ScopeLookup, Side, CheckRes, PathIndices, PathTyRes, is_pure_builtin, all_pure_builtins, is_known_pack, is_known_op, known_ops_for_pack, lookup_std_synonym, lookup_cross_pack_synonym, lookup_builtin_spec, lookup_builtin_synonym, cap_required_for_any, std_op_sig, extra_op_sig, edit_dist, best_suggestion, get_span, short_sym_name, make_tparam_set, ast_to_ty_in_scope, ty_tag, ty_display, subst_ty, ty_contains_typevar, ty_contains_handle, ty_contains_cont, resolve_ty, is_optional_ty, is_num_or_any, is_str_like_or_any, is_bool_or_any, is_int_or_any, is_bytes_or_any, check_assignable, unify_ty, unify_generic_param, check_ast_type_known, check_ast_type_known_ext, lookup_project_export_candidates, format_auto_import_hint, empty_side, side_of, ok_res, make_res, add_span_diag, add_span_diag_hint, add_repair, add_rewrite, merge_side }
 
 fn scope_lookup(scopes: list<any>, name: str) -> VarInfo? {
@@ -356,6 +358,69 @@ fn is_list_pipe_method_reflex(method: str, argc: int) -> bool {
   false
 }
 
+// A v0.20 continuation may only disappear if the final call is to the
+// original binding. Reject shadowed tails, discarded/stored continuations,
+// callbacks, and additional calls, including uses in the final argument.
+fn unwrap_resume_tail(e: any, k: str) -> any {
+  if (e == none) || (e.kind == "None") { ret none }
+  let b = e.kind["Block"]
+  if b != none {
+    for st in b.stmts {
+      if (st["Let"] != none) && (st["Let"].name == k) { ret none }
+      if st["LetDestr"] != none {
+        for df in st["LetDestr"].fields { if df.bind == k { ret none } }
+      }
+    }
+    let tail = unwrap_resume_tail(b.tail, k)
+    if tail == none { ret none }
+    ret { ...e, kind: { Block: { ...b, tail: } } }
+  }
+  let c = e.kind["Call"]
+  if (c == none) || (c.callee.kind != { Ident: k }) || (c.args.len != 1) { ret none }
+  if (c.args[0].name != none) || (c["type_arg"] != none) || ((c["type_args"] ?? []).len != 0) { ret none }
+  c.args[0].value
+}
+
+fn migrate_op_clause(cl: any, env: any) -> any {
+  let ps = cl.raw_params
+  let k = str(ps[ps.len - 1])
+  let params = ps[..ps.len - 1]
+  if (k == "_") || is_pure_builtin(k) { ret none }
+  if (env.mod_scope.fns[k] != none) || (env.mod_scope.cells[k] != none) || (env.mod_scope.wires[k] != none) { ret none }
+  for p in params { if p == k { ret none } }
+  let body = unwrap_resume_tail(cl.body, k)
+  if body == none { ret none }
+  // The refs walker follows lexical scopes, including nested handlers.
+  let flags = { types: false, effects: false, callables: true, is_tagged_enum: true }
+  if collect_expr_refs(body, k, flags, {}, {}, env.file, "").len != 0 { ret none }
+  { ...cl, raw_params: params, body: }
+}
+
+fn op_rewrite_key(cl: any) -> str {
+  let sp = get_span(cl)
+  // Patch snippets restart offsets, but their lines are remapped per unit.
+  f"opclause:{sp.offset}:{sp.len}:{sp.line}:{cl.effect}.{cl.op}"
+}
+
+fn same_effect_args(a: list<any>, b: list<any>, types: any) -> bool {
+  if a.len != b.len { ret false }
+  for i, ty in a {
+    if (ty != b[i]) && (resolve_ty(ty, types) != resolve_ty(b[i], types)) { ret false }
+  }
+  true
+}
+
+fn instantiate_effect_op(edef: any, op: any, args: list<any>) -> any {
+  if (op == none) || (edef.type_params.len == 0) { ret op }
+  let mut bindings = {}
+  for i, tp in edef.type_params {
+    bindings[tp] = if i < args.len { args[i] } else { "Any" }
+  }
+  let mut ps: list<any> = []
+  for p in op.params { ps.push({ ...p, ty: subst_ty(p.ty, bindings, 0) }) }
+  { ...op, params: ps, ret_ty: subst_ty(op.ret_ty, bindings, 0) }
+}
+
 fn is_effect_op_allowed(allowed: any, eff_canon: str, op_name: str) -> bool {
   if allowed == none {
     ret false
@@ -390,6 +455,36 @@ fn is_effect_allowed_all_ops(allowed: any, eff_canon: str, effect_map: any) -> b
     }
   }
   true
+}
+
+fn reject_suspending_op(side: Side, env: any, sp: Span, effect_name: str, op_name: str) -> Side {
+  let label = str(env["op_clause"])
+  let msg = f"must-resume 'op' handler clause for '{label}' cannot perform suspending 'ctl' effect '{effect_name}.{op_name}'"
+  add_span_diag_hint(side, "EFF004", env.file, sp, msg, f"declare '{label}' as 'ctl' instead")
+}
+
+fn reject_op_resume(side: Side, env: any, sp: Span, name: str) -> Side {
+  let label = str(env.op_clause)
+  let msg = f"must-resume 'op' handler clause for '{label}' cannot use a 'ctl' continuation through '{name}'"
+  add_span_diag_hint(side, "EFF004", env.file, sp, msg, f"declare '{label}' as 'ctl' instead")
+}
+
+// A let annotation of 'any' or an untyped lambda erases Cont. Remember
+// direct aliases and lexical captures as long as their binding is in scope.
+fn captures_resume(e: any, scopes: list<any>, env: any) -> bool {
+  if !(env["inside_ctl"] ?? false) || (e.kind == "None") { ret false }
+  let kind = keys(e.kind)[0]
+  if (kind != "Lambda") && (kind != "Ident") && (kind != "Record") && (kind != "List") { ret false }
+  let flags = { types: false, effects: false, callables: true, is_tagged_enum: true }
+  for frame in scopes {
+    for name in keys(frame) {
+      if !(frame[name]["captures_resume"] ?? false) { continue }
+      let current = scope_lookup(scopes, name)
+      if (current != none) && (current["captures_resume"] ?? false) &&
+          (collect_expr_refs(e, name, flags, {}, {}, env.file, "").len > 0) { ret true }
+    }
+  }
+  false
 }
 
 fn emit_unhandled_effect(side: Side, env: any, sp: Span, label: str) -> Side {
@@ -1089,7 +1184,8 @@ fn check_block(b: any, scopes0: list<any>, env: any, loop_depth: int, piped_ty: 
       }
       let let_key = f"let:{ssp.offset}:{ssp.len}:{p.name}"
       let unann_none = (p.ty == none) && (p.value.kind == "None")
-      scopes[scopes.len - 1][p.name] = { ty: bound_ty, mutable: p.mutable, is_let: true, decl_key: let_key, unannotated_none: unann_none }
+      let captures = captures_resume(p.value, scopes, env)
+      scopes[scopes.len - 1][p.name] = { ty: bound_ty, mutable: p.mutable, is_let: true, decl_key: let_key, unannotated_none: unann_none, captures_resume: captures }
       continue
     }
     if sk == "LetDestr" {
@@ -1584,6 +1680,9 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
     let name = str(val)
     match scope_lookup(scopes, name) {
       some(info) => {
+        if (env["op_clause"] != none) && ((info["captures_resume"] ?? false) || ty_contains_cont(info.ty, env.type_map, 0, {})) {
+          ret make_res(info.ty, reject_op_resume(empty_side(), env, sp, name))
+        }
         ret ok_res(info.ty)
       },
       none => {}
@@ -2315,9 +2414,39 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
   if tag == "Handle" {
     let mut side = empty_side()
     let mut seen_cl: map<str, bool> = {}
-    let mut body_allowed = {}
-    for ak in keys(env.allowed_effects ?? {}) {
-      body_allowed[ak] = true
+    let mut body_allowed = env.allowed_effects ?? {}
+    let mut insts = env["effect_insts"] ?? {}
+    let mut explicit = {}
+    // Collect first so an unannotated sibling can inherit a later annotation.
+    for cl in val.clauses {
+      let key = env.mod_scope.effects[cl.effect]
+      let targs = cl["type_args"] ?? []
+      if (key == none) || (targs.len == 0) { continue }
+      let etps = env.effect_map[key].type_params
+      let csp = get_span(cl)
+      if targs.len != etps.len {
+        side = add_span_diag(side, "TYP002", env.file, csp, f"effect '{cl.effect}' expects {etps.len} type argument(s), got {targs.len}")
+      }
+      let mut args: list<any> = []
+      for ta in targs {
+        let tk = check_ast_type_known_ext(ta, env.mod_scope.types, env.type_params_map, env.bound_tparams, env.file, csp, env["project_exports"], env["module_deps"], env["fix_mode"] ?? false)
+        for d in tk.diags { side.diags.push(d) }
+        for ai in tk.auto_imports { side = add_rewrite(side, f"auto_import:{ai.sym}", { ...ai, kind: "auto_import" }) }
+        args.push(ast_to_ty_in_scope(ta, env.mod_scope.types, env.bound_tparams))
+      }
+      if (explicit[key] != none) && !same_effect_args(explicit[key], args, env.type_map) {
+        side = add_span_diag(side, "DUP001", env.file, csp, f"conflicting instantiations of '{cl.effect}' in handle")
+      }
+      // A partial handler may forward to an outer handler only when both
+      // use the same instantiation. The runtime dispatch key erases types.
+      if (insts[key] != none) && !same_effect_args(insts[key], args, env.type_map) {
+        body_allowed[key] = false
+        for on in keys(env.effect_map[key].ops) {
+          body_allowed[f"{key}::{on}"] = false
+        }
+      }
+      explicit[key] = args
+      insts[key] = args
     }
     let mut resolved_clauses = []
     for cl in val.clauses {
@@ -2336,19 +2465,23 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
         } else {
           side = add_span_diag(side, "EFF001", env.file, csp, f"unknown effect '{eff_name}' in handle clause")
         }
-        resolved_clauses.push({ cl: cl, op_sig: none, eff_canon: none })
+        resolved_clauses.push({ cl: split_clause(cl, none), op_sig: none, eff_canon: none })
         continue
       }
       let eff_canon = str(eck)
       let edef = env.effect_map[eff_canon]
+      if (edef != none) && (edef.type_params.len > 0) && (insts[eff_canon] == none) {
+        side = add_span_diag(side, "TYP002", env.file, csp, f"cannot infer type arguments for effect '{eff_name}'; specify them explicitly on a handler clause")
+        insts[eff_canon] = []
+      }
       let op_sig = if edef != none {
-        edef.ops[op_name]
+        instantiate_effect_op(edef, edef.ops[op_name], insts[eff_canon] ?? [])
       } else {
         none
       }
       if op_sig == none {
         side = add_span_diag(side, "EFF001", env.file, csp, f"effect '{eff_name}' has no operation '{op_name}'")
-        resolved_clauses.push({ cl: cl, op_sig: none, eff_canon: eff_canon })
+        resolved_clauses.push({ cl: split_clause(cl, none), op_sig: none, eff_canon: eff_canon })
         continue
       }
       let cl_key = f"{eff_canon}::{op_name}"
@@ -2358,14 +2491,32 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
         seen_cl[cl_key] = true
       }
       body_allowed[cl_key] = true
-      let cl_params = cl["params"] ?? []
-      if cl_params.len != op_sig.params.len {
-        side = add_span_diag(side, "TYP002", env.file, csp, f"handle clause '{eff_name}.{op_name}' expects {op_sig.params.len} operation parameter(s) plus resume, got {cl_params.len}")
+      let expected = op_sig.params.len + if op_sig.is_ctl { 1 } else { 0 }
+      let actual = clause_bindings(cl).len
+      let mut candidate = none
+      if actual != expected {
+        let legacy = !op_sig.is_ctl && (actual == expected + 1) && (cl["raw_params"] != none)
+        let mut hint: str? = none
+        if legacy {
+          candidate = migrate_op_clause(cl, env)
+          if candidate == none {
+            hint = f"declare '{op_name}' as 'ctl' in effect '{eff_name}'"
+          } else if !(env.allow_repairs ?? false) && !(env["fix_mode"] ?? false) {
+            hint = "run 'dado fix' to drop the trailing resume parameter and call"
+            candidate = none
+          }
+        }
+        if candidate == none {
+          let suffix = if op_sig.is_ctl { " including resume" } else { "" }
+          side = add_span_diag_hint(side, "TYP002", env.file, csp, f"handle clause '{eff_name}.{op_name}' expects {expected} parameter(s){suffix}, got {actual}", hint)
+          continue
+        }
       }
-      resolved_clauses.push({ cl: cl, op_sig: op_sig, eff_canon: eff_canon })
+      let split = split_clause(candidate ?? cl, op_sig)
+      resolved_clauses.push({ cl: split, op_sig:, eff_canon:, candidate:, original: cl })
     }
     let handle_scopes = strip_mut_narrowings(scopes)
-    let body_env = { ...env, allowed_effects: body_allowed, lambda_floor: scopes.len, mut_autofix_floor: scopes.len, in_lambda: true, expected_ret: none, in_handle_depth: (env.in_handle_depth ?? 0) + 1 }
+    let body_env = { ...env, allowed_effects: body_allowed, effect_insts: insts, lambda_floor: scopes.len, mut_autofix_floor: scopes.len, in_lambda: true, expected_ret: none, in_handle_depth: (env.in_handle_depth ?? 0) + 1 }
     let rb = check_block(val.body, handle_scopes, body_env, 0, none)
     let mut body_ty = rb.ty
     for rt in rb.rets {
@@ -2414,14 +2565,40 @@ fn check_expr(e: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: an
         } else {
           body_ty
         }
-        cframe[rname] = { ty: { Cont: [resume_in_ty, resume_out_ty] }, mutable: false }
+        cframe[rname] = { ty: { Cont: [resume_in_ty, resume_out_ty] }, mutable: false, captures_resume: true }
       }
-      let r_cl = check_expr(cl.body, scope_push(handle_scopes, cframe), clause_env, 0, none)
+      let local_env = if cl.is_ctl {
+        { ...clause_env, inside_ctl: true }
+      } else {
+        { ...clause_env, op_clause: f"{cl.effect}.{cl.op}" }
+      }
+      let r_cl = check_expr(cl.body, scope_push(handle_scopes, cframe), local_env, 0, none)
       let mut cl_ty = r_cl.ty
       for rt in r_cl.rets {
         cl_ty = unify_ty(cl_ty, rt, env.type_map, 0)
       }
       side = merge_side(side, { ...r_cl, rets: [] })
+      if (op_sig != none) && !cl.is_ctl {
+        // An uncaught '?' exits before the synthesized resume. The same
+        // boundary rules as callback inference skip lambdas and caught !?.
+        if (r_cl.rets.len > 0) || expr_contains_try(cl.body) {
+          side = add_span_diag_hint(side, "TYP002", env.file, csp, f"must-resume operation '{cl.effect}.{cl.op}' cannot return early", f"declare '{cl.op}' as 'ctl' in effect '{cl.effect}'")
+          continue
+        }
+        let ev = check_assignable(cl_ty, op_sig.ret_ty, env.type_map, 0)
+        if ev != none {
+          side = add_span_diag(side, "TYP002", env.file, csp, f"operation '{cl.effect}.{cl.op}' return type mismatch: {ev ?? ""}")
+        } else if (rc_item.candidate != none) && (r_cl.diags.len == 0) {
+          let orig = rc_item.original
+          let k = orig.raw_params[orig.raw_params.len - 1]
+          let prefix = f"{cl.effect}.{cl.op}"
+          let before = txt.join(items: orig.raw_params, sep: ", ")
+          let after = txt.join(items: cl.raw_params, sep: ", ")
+          side = add_repair(side, "op_drop_resume", env.file, csp.line, f"{prefix}({before}) => {k}(...)", f"{prefix}({after}) => ...")
+          side = add_rewrite(side, op_rewrite_key(orig), { original: orig, migrated: rc_item.candidate })
+        }
+        continue
+      }
       if (ty_tag(body_ty) != "Never") && (ty_tag(cl_ty) != "Never") {
         let ev = check_assignable(cl_ty, body_ty, env.type_map, 0)
         if ev != none {
@@ -3171,7 +3348,18 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
       let req_effs = fsig["effects"] ?? []
       for reff in req_effs {
         let reff_s = str(reff)
-        if !is_effect_allowed_all_ops(env.allowed_effects, reff_s, env.effect_map) {
+        let required_effect = env.effect_map[reff_s]
+        let mut blocked = false
+        if (env["op_clause"] != none) && (required_effect != none) {
+          for on in keys(required_effect.ops) {
+            if required_effect.ops[on].is_ctl {
+              side = reject_suspending_op(side, env, sp, required_effect.name, on)
+              blocked = true
+              break
+            }
+          }
+        }
+        if !blocked && !is_effect_allowed_all_ops(env.allowed_effects, reff_s, env.effect_map) {
           side = emit_unhandled_effect(side, env, sp, short_sym_name(reff_s))
         }
       }
@@ -3282,6 +3470,17 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
             }
             pidx = pidx + 1
           }
+          // A type variable may occur only in the effect signature, e.g.
+          // fn read<T>() -> T with State<T>.
+          for key in req_effs {
+            let active = (env["effect_insts"] ?? {})[key]
+            let required = fsig.effect_args[key] ?? []
+            if (active != none) && (active.len == required.len) {
+              for i, ta in required {
+                bindings = unify_generic_param(ta, active[i], tp_set, bindings, env.type_map, 0)
+              }
+            }
+          }
           for tp in ftps {
             let tps = str(tp)
             if bindings[tps] == none {
@@ -3313,6 +3512,18 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
         }
         pidx = pidx + 1
       }
+      for key in req_effs {
+        let active = (env["effect_insts"] ?? {})[key]
+        let required = fsig.effect_args[key] ?? []
+        if (active != none) && (active.len == required.len) {
+          for i, ta in required {
+            if !same_effect_args([active[i]], [subst_ty(ta, subst, 0)], env.type_map) {
+              side = add_span_diag(side, "TYP002", env.file, sp, f"fn '{cname}' requires a different instantiation of '{short_sym_name(key)}'")
+              break
+            }
+          }
+        }
+      }
       let out_ret = if fsig.ret_ty != none {
         if ftps.len > 0 {
           subst_ty(fsig.ret_ty, subst, 0)
@@ -3330,6 +3541,9 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
           side = add_span_diag(side, "TYP002", env.file, sp, f"function '{cname}' does not take type arguments")
         }
         let lrt = resolve_ty(lvar.ty, env.type_map)
+        if (env["op_clause"] != none) && ((lvar["captures_resume"] ?? false) || (ty_tag(lrt) == "Cont")) {
+          side = reject_op_resume(side, env, sp, cname)
+        }
         if ty_tag(lrt) == "Cont" {
           let cont_pair = lrt["Cont"]
           let total = arg_info.len + if piped_ty != none {
@@ -3636,7 +3850,7 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
         }
         let edef = env.effect_map[eff_canon]
         let op_sig = if edef != none {
-          edef.ops[op_name]
+          instantiate_effect_op(edef, edef.ops[op_name], (env["effect_insts"] ?? {})[eff_canon] ?? [])
         } else {
           none
         }
@@ -3644,8 +3858,14 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
           side = add_span_diag(side, "EFF001", env.file, sp, f"effect '{pack}' has no operation '{op_name}'")
           ret make_res("Any", side)
         }
-        if !is_effect_op_allowed(env.allowed_effects, eff_canon, op_name) {
-          side = emit_unhandled_effect(side, env, sp, f"{pack}.{op_name}")
+        if (env["op_clause"] != none) && op_sig.is_ctl {
+          side = reject_suspending_op(side, env, sp, pack, op_name)
+        } else if !is_effect_op_allowed(env.allowed_effects, eff_canon, op_name) {
+          if env.allowed_effects[f"{eff_canon}::{op_name}"] == false {
+            side = add_span_diag(side, "TYP002", env.file, sp, f"operation '{pack}.{op_name}' cannot use an outer handler with a different instantiation")
+          } else {
+            side = emit_unhandled_effect(side, env, sp, f"{pack}.{op_name}")
+          }
         }
         let total = arg_info.len + if piped_ty != none {
           1
@@ -3876,6 +4096,9 @@ fn check_call(val: any, scopes: list<any>, env: any, loop_depth: int, piped_ty: 
   }
   let rct = resolve_ty(rc.ty, env.type_map)
   if ty_tag(rct) == "Cont" {
+    if (env["op_clause"] != none) && (rc.diags.len == 0) {
+      side = reject_op_resume(side, env, sp, "indirect call")
+    }
     let cont_pair = rct["Cont"]
     let total = dyn_args.len + if piped_ty != none {
       1
@@ -4126,7 +4349,9 @@ fn rewrite_expr_std_ops(e: any, rw: any) -> any {
   if tag == "Handle" {
     let mut clauses = []
     for cl in v.clauses {
-      clauses.push({ ...cl, body: rewrite_expr_std_ops(cl.body, rw) })
+      let action = rw[op_rewrite_key(cl)]
+      let fixed = if (action != none) && (action.original == cl) { action.migrated } else { cl }
+      clauses.push({ ...fixed, body: rewrite_expr_std_ops(fixed.body, rw) })
     }
     ret { ...e, kind: { Handle: { ...v, body: rewrite_block_std_ops(v.body, rw), clauses: clauses } } }
   }

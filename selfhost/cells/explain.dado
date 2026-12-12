@@ -1,3 +1,5 @@
+use "./formatter.dado" { fmt_effect_ref, fmt_op_head }
+use "./effect_ast.dado" { clause_bindings }
 // Self-hosted Five-View Protocol (View 4): `dado explain` Mechanism Report
 // Pure zero-cap Architecture, Capability, Dataflow & Auto-DAG Parallelism Analyzer.
 
@@ -18,7 +20,7 @@ use "./query.dado" {
   slice_source_lines
 }
 use "./desugar.dado" {
-  desugar_program
+  desugar_program_deps
 }
 
 // ============================================================================
@@ -488,8 +490,7 @@ fn scan_calls_expr(
     out = scan_calls_block(hv.body, cur_mod, scopes, bound, branch, out)
     for cl in hv.clauses {
       let mut nb = bound
-      for p in cl["params"] ?? [] { nb[str(p)] = true }
-      if str(cl.resume) != "_" { nb[str(cl.resume)] = true }
+      for p in clause_bindings(cl) { nb[str(p)] = true }
       out = scan_calls_expr(cl.body, cur_mod, scopes, nb, branch, out)
     }
     ret out
@@ -1075,7 +1076,7 @@ fn build_fn_card(f: any, mk: str, entry: str, orig_sources: any) -> any {
   let ret_s = if f.ret_ty != none { f" -> {display_compact_ty(f.ret_ty)}" } else { "" }
   let effs_raw = f["effects"] ?? []
   let mut effs: list<str> = []
-  for ef in effs_raw { effs.push(str(ef)) }
+  for ef in effs_raw { effs.push(fmt_effect_ref(ef)) }
   let effs_csv = txt.join(items: effs, sep: ", ")
   let with_s = if effs.len > 0 { f" with {effs_csv}" } else { "" }
   let ext = f["extern_spec"]
@@ -1327,7 +1328,7 @@ fn build_explain_report(
   effective_caps_in: list<str>,
   focus_symbol: str?
 ) -> any {
-  let dmods = desugar_program(modules)
+  let dmods = desugar_program_deps(modules, module_deps)
   let cg_idx = build_program_index(entry, dmods, module_deps)
   let ordered_mods = order_mod_keys_entry_first(cg_idx.mod_keys, entry)
   let graph = compute_unit_graph(modules, cg_idx.scopes, ordered_mods, entry)
@@ -1390,13 +1391,14 @@ fn build_explain_report(
         let mut ps: list<str> = []
         for pair in op.params { ps.push(f"{pair[0]}: {display_compact_ty(pair[1])}") }
         let ps_s = txt.join(items: ps, sep: ", ")
-        ops_s.push(f"{op.name}({ps_s}) -> {display_compact_ty(op.ret_ty)}")
+        ops_s.push(f"{fmt_op_head(op)}({ps_s}) -> {display_compact_ty(op.ret_ty)}")
       }
       let ops_joined = txt.join(items: ops_s, sep: "; ")
-      let sig = str(e.name) + " { " + ops_joined + " }"
+      let sig = str(e.name) + fmt_tparams(e["type_params"]) + " { " + ops_joined + " }"
       all_effects_raw.push(str(e.name))
       effects_out.push({
         name: str(e.name),
+        type_params: e["type_params"] ?? [],
         file: dfile,
         line: get_line(e),
         end_line: get_end_line(e),

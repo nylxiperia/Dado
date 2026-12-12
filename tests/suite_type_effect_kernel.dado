@@ -1,0 +1,90 @@
+// Run with: target/dado.exe run tests/suite_type_effect_kernel.dado
+// Exercise the frontend directly, including reserved dotted references which
+// intentionally do not pass the Phase 1 semantic checker.
+use "../selfhost/cells/lexer.dado" { lex_source }
+use "../selfhost/cells/parser.dado" { parse_tokens }
+use "../selfhost/cells/formatter.dado" { format_module, fmt_with_suffix, fmt_clause_head }
+use "../selfhost/cells/checker.dado" { check_module }
+use "../selfhost/cells/desugar.dado" { desugar_module }
+
+// Construct the v0.20 shape without relying on a separately installed seed.
+fn as_legacy_module(m: any) -> any {
+  let e = m.effects[0]
+  let op = e.ops[0]
+  let old_op = { name: op.name, params: op.params, ret_ty: op.ret_ty, span: op.span, end_line: op.end_line }
+  let old_eff = { name: e.name, ops: [old_op], span: e.span, end_line: e.end_line }
+  let g = m.fns[1]
+  let h = g.body.tail.kind["Handle"]
+  let c = h.clauses[0]
+  let old_cl = { effect: c.effect, op: c.op, params: [], resume: "k", body: c.body, span: c.span, end_line: c.end_line }
+  let tail = { ...g.body.tail, kind: { Handle: { ...h, clauses: [old_cl] } } }
+  let old_g = { ...g, body: { ...g.body, tail: } }
+  { ...m, effects: [old_eff], fns: [{ ...m.fns[0], effects: ["Ask"] }, old_g] }
+}
+
+fn verify_shapes(m: any) -> bool {
+  let e = m.effects[0]
+  let f = m.fns[0]
+  let cs = m.fns[1].body.tail.kind["Handle"].clauses
+  e.type_params == ["T"] && !e.ops[0].is_ctl && !e.ops[1].is_ctl &&
+    e.ops[1].name == "ctl" && e.ops[2].is_ctl && e.ops[2].name == "send" &&
+    f.effects[0].name == "Box" && f.effects[0].type_args.len == 1 &&
+    f.effects[1].name == "fs.read" && f.effects[1].type_args == [] &&
+    cs[0].raw_params == [] && cs[0].type_args.len == 1 &&
+    cs[1].raw_params == ["x"] && cs[2].raw_params == ["x", "k"] &&
+    cs[2]["params"] == none && cs[2]["resume"] == none
+}
+
+wire regression {
+  out { passed: bool }
+  let src = "effect Box<T> { get() -> T ctl(x: T) -> T ctl send(x: T) -> T }\n" +
+    "fn f<T>(x: T) -> T with Box<T>, fs.read { x }\n" +
+    "fn g() -> int { handle { 42 } with { Box<int>.get() => 1, Box<int>.ctl(x) => x, Box<int>.send(x,k) => k(x) } }\n"
+  let l1 = lex_source(src: src)?
+  let p1 = parse_tokens(tokens: l1.tokens)?
+  let plain = format_module(module_ast: p1.module_ast)?
+  let l2 = lex_source(src: "// preserved\n" + plain.source)?
+  let p2 = parse_tokens(tokens: l2.tokens, comments: l2.comments)?
+  let annotated = format_module(module_ast: p2.module_ast)?
+  let l3 = lex_source(src: annotated.source)?
+  let p3 = parse_tokens(tokens: l3.tokens, comments: l3.comments)?
+  let again = format_module(module_ast: p3.module_ast)?
+  let old_head = fmt_clause_head({ effect: "Log", op: "emit", params: ["msg"], resume: "k" })
+  let passed = (l1.diags + l2.diags + l3.diags + p1.diags + p2.diags + p3.diags).len == 0 &&
+    verify_shapes(p1.module_ast) && verify_shapes(p2.module_ast) && verify_shapes(p3.module_ast) &&
+    annotated.source == "// preserved\n" + plain.source && annotated.source == again.source &&
+    old_head == "Log.emit(msg, k)" && fmt_with_suffix(["Log", "Ask"]) == " with Log, Ask"
+  if !passed { ret err("KERNEL_ROUNDTRIP", { plain:, annotated:, again: }) }
+  let decl = "effect Ask { get() -> int }\nfn read() -> int with Ask { Ask.get() }\n"
+  let head = decl + "fn use_ask() -> int { handle { read() + 1 } with { Ask.get(k) => "
+  let lx = lex_source(src: head + "k(41) } }")?
+  let ps = parse_tokens(tokens: lx.tokens)?
+  let strict = check_module(module_ast: ps.module_ast, allow_repairs: false)?
+  let fixed = check_module(module_ast: ps.module_ast)?
+  let clean = check_module(module_ast: fixed.module_ast, allow_repairs: false)?
+  let c = fixed.module_ast.fns[1].body.tail.kind["Handle"].clauses[0]
+  if strict.ok || strict.diags[0].code != "TYP002" || !fixed.ok || !clean.ok ||
+      fixed.repairs.len != 1 || fixed.repairs[0].kind != "op_drop_resume" ||
+      c.raw_params != [] || c.body.kind != { Int: 41 } || clean.repairs.len != 0 {
+    ret err("KERNEL_MIGRATION", { strict: strict.diags, fixed: fixed.diags, clean: clean.diags, c: })
+  }
+  let legacy = as_legacy_module(ps.module_ast)
+  let old = check_module(module_ast: legacy, allow_repairs: false)?
+  let printed = format_module(module_ast: legacy)?
+  let lowered = desugar_module(old.module_ast).fns[1].body.tail.kind["Handle"].clauses[0]
+  if !old.ok || old.repairs.len != 0 || !lowered.is_ctl || lowered.resume != "k" ||
+      !txt.contains(text: printed.source, sub: "ctl get()") || !txt.contains(text: printed.source, sub: "Ask.get(k) => k(41)") {
+    ret err("KERNEL_LEGACY_AST", { diagnostics: old.diags, printed:, lowered: })
+  }
+  for body in ["{ let k = x => x k(41) }", "{ let saved = x => k(x) k(41) }",
+      "k(k(41))", "k(value: 41)", "k<int>(41)", "{ if true { ret 1 } k(41) }"] {
+    let l = lex_source(src: head + body + " } }")?
+    let p = parse_tokens(tokens: l.tokens)?
+    let checked = check_module(module_ast: p.module_ast, fix_mode: true)?
+    if l.diags.len + p.diags.len != 0 || checked.ok || checked.repairs.len != 0 ||
+        checked.diags[0].code != "TYP002" || !txt.contains(text: checked.diags[0].fix_hint ?? "", sub: "ctl") {
+      ret err("KERNEL_UNSAFE_MIGRATION", { body:, syntax: l.diags + p.diags, diagnostics: checked.diags })
+    }
+  }
+  { passed: }
+}

@@ -1018,6 +1018,7 @@ fn repair_reason_for_kind(kind: str) -> str {
     "named_arg_fill" => "filled missing parameter names from signature",
     "method_reflex" => "rewrote OOP method call to Dado std/pipe",
     "add_mut" => "added mut to same-frame local binding",
+    "op_drop_resume" => "removed the sole tail resume call from a must-resume operation clause",
     "std_synonym" => "rewrote synonym to canonical Dado std/builtin",
     "std_typo" => "corrected std operation typo to unique match",
     "comment_reflex" => "rewrote '#' comment to '//'",

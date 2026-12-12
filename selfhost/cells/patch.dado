@@ -1,3 +1,4 @@
+use "./effect_ast.dado" { clause_bindings }
 // Self-hosted Five-View Protocol (View 5): `dado patch` Semantic Edit Engine & Impact Receipt
 // Pure zero-cap AST semantic surgery (6 atomic ops) + `semantic_diff` analyzer.
 
@@ -21,7 +22,7 @@ use "./refactor.dado" {
 }
 use "./formatter.dado" {
   format_module,
-  fmt_type,
+  fmt_type, fmt_with_suffix, fmt_op_head,
   fmt_fields,
   fmt_block_lines,
   escape_str
@@ -1274,10 +1275,9 @@ fn rewire_calls_in_expr(e: any, from_sym: str, to_sym: str, shadowed: map<str, b
     let mut cls_out: list<any> = []
     for cl in (v.clauses ?? []) {
       let mut inner = shadowed
-      for p in (cl["params"] ?? []) {
+      for p in clause_bindings(cl) {
         if str(p) != "_" { inner[str(p)] = true }
       }
-      if str(cl.resume) != "_" { inner[str(cl.resume)] = true }
       let rcb = rewire_calls_in_expr(cl.body, from_sym, to_sym, inner)
       total = total + rcb.count
       cls_out.push({ ...cl, body: rcb.node })
@@ -1420,7 +1420,7 @@ fn fmt_fn_contract_sig(f: any) -> str {
     ret f"@extern({ext.abi}:{ext.symbol}, cap:{ext.cap}) ({txt.join(items: ps, sep: ", ")}){ret_s}"
   }
   let effs = f["effects"] ?? []
-  let eff_s = if effs.len > 0 { " with " + txt.join(items: effs, sep: ", ") } else { "" }
+  let eff_s = fmt_with_suffix(effs)
   f"{tp_s}({txt.join(items: ps, sep: ", ")}){ret_s}{eff_s}"
 }
 
@@ -1441,9 +1441,9 @@ fn fmt_decl_contract(kind: str, d: any) -> str {
       for pair in (op.params ?? []) {
         ps.push(f"{pair[0]}: {display_compact_ty(pair[1])}")
       }
-      ops_s.push(f"{op.name}({txt.join(items: ps, sep: ", ")}) -> {display_compact_ty(op.ret_ty)}")
+      ops_s.push(f"{fmt_op_head(op)}({txt.join(items: ps, sep: ", ")}) -> {display_compact_ty(op.ret_ty)}")
     }
-    ret "{ " + txt.join(items: ops_s, sep: "; ") + " }"
+    ret fmt_tparams(d["type_params"]) + "{ " + txt.join(items: ops_s, sep: "; ") + " }"
   }
   ""
 }
@@ -1455,11 +1455,11 @@ fn canonical_decl_str(kind: str, d: any) -> str {
     ret f"type {d.name}{tp_s} = {fmt_type(d.ty)}"
   }
   if kind == "effect" {
-    let mut el: list<str> = ["effect " + str(d.name) + " {"]
+    let mut el: list<str> = ["effect " + str(d.name) + fmt_tparams(d["type_params"]) + " {"]
     for op in (d["ops"] ?? []) {
       let mut ps: list<str> = []
       for pair in (op.params ?? []) { ps.push(f"{pair[0]}: {fmt_type(pair[1])}") }
-      el.push("  " + str(op.name) + "(" + txt.join(items: ps, sep: ", ") + ") -> " + fmt_type(op.ret_ty))
+      el.push("  " + fmt_op_head(op) + "(" + txt.join(items: ps, sep: ", ") + ") -> " + fmt_type(op.ret_ty))
     }
     el.push("}")
     ret txt.join(items: el, sep: "\n")
@@ -1477,7 +1477,7 @@ fn canonical_decl_str(kind: str, d: any) -> str {
       ret hdr + "fn " + str(d.name) + "(" + p_str + ")" + ret_s
     }
     let effs = d["effects"] ?? []
-    let eff_s = if effs.len > 0 { " with " + txt.join(items: effs, sep: ", ") } else { "" }
+    let eff_s = fmt_with_suffix(effs)
     let b_str = txt.join(items: fmt_block_lines(d.body, 1), sep: "\n")
     ret "fn " + str(d.name) + tp_s + "(" + p_str + ")" + ret_s + eff_s + " {\n" + b_str + "\n}"
   }
@@ -1673,10 +1673,9 @@ fn collect_called_in_expr(e: any, shadowed: map<str, bool>, out0: map<str, bool>
     out = collect_called_in_block(v.body, shadowed, out)
     for cl in (v.clauses ?? []) {
       let mut inner = shadowed
-      for p in (cl["params"] ?? []) {
+      for p in clause_bindings(cl) {
         if str(p) != "_" { inner[str(p)] = true }
       }
-      if str(cl.resume) != "_" { inner[str(cl.resume)] = true }
       out = collect_called_in_expr(cl.body, inner, out)
     }
     ret out

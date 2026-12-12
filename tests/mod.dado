@@ -1,5 +1,5 @@
 // Official Pure-Dado Comprehensive Regression Test Suite (Zero-Rust)
-// Covers all 13 thematic suites:
+// Covers all 14 thematic suites:
 //   1. core_lang
 //   2. ide_and_pkg
 //   3. bytes_bitwise
@@ -13,6 +13,7 @@
 //  11. ergonomics_v019
 //  12. five_view_v020
 //  13. turbo_build_rt_v021
+//  14. type_effect_kernel
 
 use "./cases_core.dado" {
   src_core_syntax_cow_adt, src_core_autofix, src_core_mat002, src_core_hard_faults,
@@ -29,6 +30,7 @@ use "./cases_features.dado" {
   src_extern_iso005, src_extern_mock_cell,
   src_effects_parity, src_effects_raii_abort, src_effects_eff001,
   src_effects_eff002, src_effects_eff003,
+  src_kernel_parity, src_kernel_legacy, kernel_receipts_ok, kernel_ctl_hint,
   src_concurrency_par_map, src_concurrency_par_map_eff001,
   src_concurrency_wire_auto_dag, src_concurrency_wire_write_barrier,
   src_concurrency_p0_utf8_aba, src_concurrency_p0_shared_closure_iso004,
@@ -5285,6 +5287,211 @@ cell run_tests {
         }
       }
 
+      total_passed = total_passed + sp
+      total_failed = total_failed + sf
+      suites_out.push({ name: s_name, passed: sp, failed: sf, total: sp + sf, elapsed_ms: time.unix_ms() - ts0 })
+    }
+
+    if should_run_suite(req: suite, name: "type_effect_kernel") {
+      let s_name = "type_effect_kernel"
+      let ts0 = time.unix_ms()
+      let mut sp = 0
+      let mut sf = 0
+      let p = path.join(base: root_dir, child: "kernel.dado")
+      let decl = "effect State<T> { get() -> T ctl(x: T) -> T ctl give(x: T) -> T }\n"
+      let pause = "effect Pause { ctl stop() -> int }\nfn wait() -> int with Pause { Pause.stop() }\n"
+      let bad = "fn bad() -> int with Pause { handle { State.get() } with { State<int>.get() => "
+      // The default clause is nested inside a control clause with a live continuation.
+      let nested_op = "effect A { ctl ask() -> int }\neffect B { get() -> int }\n" +
+        "fn use_k(k: any) -> int { k(1) }\ncell main { out { n: int } run {\n" +
+        "  let n = handle { A.ask() + 100 } with { A.ask(k) => handle { B.get() + 10 } with { B.get() => "
+      let nested_end = " } }\n  { n: }\n} }"
+      let reads = "effect State<T> { get() -> T }\nfn a() -> int with State<int> { State.get() }\n" +
+        "fn b() -> str with State<str> { State.get() }\n"
+      let cases = [
+        { name: "roundtrip", src: "", code: "" },
+        { name: "mixed", src: decl + "fn work<T>(x: T) -> T with State<T> { State.give(State.ctl(x)) }\n" +
+          "cell main { out { n: int } run { let n = handle { work(State.get()) + 1 } with { State<int>.get() => 40, State<int>.ctl(x) => x + 1, State<int>.give(x, k) => k(x) } { n: } } }", code: "" },
+        { name: "dotted_reserved", src: "fn load() -> int with fs.read { 1 }", code: "EFF001" },
+        { name: "duplicate", src: decl + "fn f() -> int with State<int>, State<str> { 1 }", code: "DUP001" },
+        { name: "bad_result", src: decl + "fn f() -> int { handle { 1 } with { State<int>.get() => false } }", code: "TYP002" },
+        { name: "shadow", src: decl + "fn f() -> int with State<int> { handle { State.ctl(1) } with { State<str>.ctl(x) => x } }", code: "TYP002" },
+        { name: "legacy_wrong_result", src: decl + "fn f() -> int { handle { 1 } with { State<int>.get(k) => k(false) } }", code: "TYP002" },
+        { name: "op_missing", src: decl + "fn f() -> int { handle { 1 } with { State<int>.ctl() => 1 } }", code: "TYP002" },
+        { name: "op_extra", src: decl + "fn f() -> int { handle { 1 } with { State<int>.get(x, k) => 1 } }", code: "TYP002" },
+        { name: "ctl_missing", src: decl + "fn f() -> int { handle { 1 } with { State<int>.give(x) => 1 } }", code: "TYP002" },
+        { name: "ctl_extra", src: decl + "fn f() -> int { handle { 1 } with { State<int>.give(x, y, k) => 1 } }", code: "TYP002" },
+        { name: "ctl_wrong_output", src: decl + "fn f() -> int { handle { 1 } with { State<int>.give(x, k) => false } }", code: "TYP002" },
+        { name: "with_type_arity", src: decl + "fn f() -> int with State<int, str> { 1 }", code: "TYP002" },
+        { name: "clause_type_arity", src: decl + "fn f() -> int { handle { 1 } with { State<int, str>.get() => 1 } }", code: "TYP002" },
+        { name: "conflicting_clauses", src: decl + "fn f() -> int { handle { 1 } with { State<int>.get() => 1, State<str>.ctl(x) => x } }", code: "DUP001" },
+        { name: "call_instantiation", src: decl + "fn get() -> int with State<int> { State.get() }\nfn f() -> int with State<str> { get() }", code: "TYP002" },
+        { name: "unbound_clause", src: decl + "fn f() -> int { handle { State.get() } with { State.get() => 1 } }", code: "TYP002" },
+        { name: "partial_shadow", src: decl + "fn f() -> str with State<int> { handle { State.ctl(\"x\") } with { State<str>.get() => \"y\" } }", code: "TYP002" },
+        { name: "same_instance_forward", src: decl +
+          "fn f() -> int with State<int> { handle { State.ctl(20) } with { State<int>.get() => 0 } }\n" +
+          "fn g() -> int with State<int> { handle { State.ctl(20) } with { State.get() => 0 } }\n" +
+          "cell main { out { n: int } run { let n = handle { f() + g() } with { State<int>.get() => 0, State.ctl(x) => x + 1, State.give(x, k) => k(x) } { n: } } }", code: "" },
+        { name: "outer_resume", src: decl + pause +
+          "fn f() -> int { handle { Pause.stop() } with { Pause.stop(k) => handle { State.get() } with { State<int>.get() => k(42) } } }", code: "EFF004" },
+        { name: "resume_via_index", src: nested_op + "[k][0](1)" + nested_end, code: "EFF004" },
+        { name: "resume_via_field", src: nested_op + "{ let box = { f: k } box.f(1) }" + nested_end, code: "EFF004" },
+        { name: "resume_via_any", src: nested_op + "use_k(k)" + nested_end, code: "EFF004" },
+        { name: "pure_callbacks_in_op", src: nested_op +
+          "{ let f = x => x + 1\n let box = { run: f }\n [f][0](8) + box.run(20) + use_k(f) }" + nested_end, code: "" },
+        { name: "op_propagation", src: "effect B { get() -> int }\ncell main { out { n: int } run {\n" +
+          "  let n = handle { B.get() + 10 } with { B.get() => { err(\"oops\")? 4 } }\n  { n: }\n} }", code: "TYP002" },
+        { name: "monomorphic_cap_and_fallback", src: "effect Read { get() -> int }\ncell main { cap Read out { n: int } run {\n" +
+          "  let n = handle { Read.get() + 10 } with { Read.get() => err(\"oops\") !? 32 }\n  { n: }\n} }", code: "" },
+        { name: "unbound_generic_cap", src: reads +
+          "cell main { out { n: int } cap State run { let s = b() { n: a() } } }", code: "TYP002" },
+        { name: "separate_generic_handlers", src: reads + "cell main { out { n: int } run {\n" +
+          "  let n = handle { a() } with { State<int>.get() => 40 }\n" +
+          "  let s = handle { b() } with { State<str>.get() => \"ok\" }\n  { n: n + s.len }\n} }", code: "" },
+        { name: "direct_ctl", src: decl + pause + bad + "Pause.stop() } }", code: "EFF004" },
+        { name: "indirect_ctl", src: decl + pause + bad + "wait() } }", code: "EFF004" }
+      ]
+      for tc in cases {
+        let file = if tc.src == "" { "tests/suite_type_effect_kernel.dado" } else { str(p) }
+        if tc.src != "" { let _ = fs.write(path: p, text: tc.src) }
+        let cmd = if tc.code == "" { "run" } else { "check" }
+        let mut failure = ""
+        match exec.run(bin: dado, args: [cmd, file], timeout_ms: 20000) {
+          err(e) => { failure = str(e.detail) },
+          ok(ex) => {
+            let j = parse_json_obj(ex.stdout)
+            let good = if tc.code != "" {
+              ex.code != 0 && diag_has_code(j, tc.code)
+            } else {
+              ex.code == 0 && j != none && if tc.src == "" { j.out.passed == true } else { j.out.n == 42 }
+            }
+            if !good { failure = "unexpected result: " + clip(s: ex.stdout + ex.stderr, max_len: 300) }
+          }
+        }
+        if failure == "" { sp = sp + 1 } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: tc.name, reason: failure })
+        }
+      }
+
+      // Check both the successful value and a hard fault after the inner handler exits.
+      {
+        let lib = path.join(base: root_dir, child: "effects.dado")
+        let _ = fs.write(path: lib, text: decl + "fn work<T>(x: T) -> T with State<T> { State.give(State.ctl(x)) }\n")
+        let _ = fs.write(path: p, text: src_kernel_parity())
+        let native = exe_file(base: str(path.join(base: root_dir, child: "kernel")), is_win: is_win)
+        let js = str(path.join(base: root_dir, child: "kernel.mjs"))
+        let mut failure = ""
+        for args in [["build", str(p), "--native", "-o", native], ["build", str(p), "--js", "-o", js]] {
+          match exec.run(bin: dado, args: args, timeout_ms: 60000) {
+            err(e) => { failure = str(e.detail) },
+            ok(ex) => { if ex.code != 0 { failure = clip(s: ex.stdout + ex.stderr, max_len: 300) } }
+          }
+          if failure != "" { break }
+        }
+        for eng in [{ bin: dado, args: ["run", str(p)] }, { bin: native, args: [] }, { bin: "bun", args: [js] }] {
+          for fault in [false, true] {
+            if failure != "" { break }
+            match exec.run(bin: eng.bin, args: eng.args + ["--fault", str(fault)], timeout_ms: 20000) {
+              err(e) => { failure = str(e.detail) },
+              ok(ex) => {
+                let j = parse_json_obj(ex.stdout)
+                let good = if fault {
+                  ex.code != 0 && err_code_of(j) == "EFF003"
+                } else {
+                  ex.code == 0 && j != none && j.out == { n: 42, words: "ok2" }
+                }
+                if !good { failure = f"{eng.bin} fault={fault}: " + clip(s: ex.stdout + ex.stderr, max_len: 300) }
+              }
+            }
+          }
+        }
+        if failure == "" { sp = sp + 1 } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: "imported_three_engine_parity", reason: failure })
+        }
+      }
+
+      // Preview, execute in memory, rewrite, then verify a second pass is a no-op.
+      {
+        let original = src_kernel_legacy()
+        let _ = fs.write(path: p, text: original)
+        let mut fixed = ""
+        let mut failure = ""
+        for step in ["check", "preview", "run", "fix", "again", "rerun"] {
+          let cmd = match step { "preview" | "again" => "fix", "rerun" => "run", _ => step }
+          let args = if step == "preview" { [cmd, str(p), "--dry-run", "--diff"] } else { [cmd, str(p)] }
+          match exec.run(bin: dado, args: args, timeout_ms: 20000) {
+            err(e) => { failure = str(e.detail) },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              let disk = fs.read(path: p) !? ""
+              if ex.code != 0 || j == none || j.ok != true {
+                failure = clip(s: ex.stdout + ex.stderr, max_len: 300)
+              } else if cmd == "run" {
+                if j.out != { n: 42, count: 1 } { failure = ex.stdout }
+              } else if step == "again" {
+                if j.receipts != [] || j.repairs != [] { failure = ex.stdout }
+              } else if !kernel_receipts_ok(j) || j.repairs.len != 2 {
+                failure = "wrong migration receipts: " + ex.stdout
+              } else if step == "preview" && (!j.changed || !j.dry_run || j.diffs.len == 0) {
+                failure = "missing preview: " + ex.stdout
+              }
+              if step == "fix" {
+                fixed = disk
+                if failure == "" && (!txt.contains(text: fixed, sub: "Read<int>.get() => 40") ||
+                    !txt.contains(text: fixed, sub: "Read<int>.bump(x) =>") ||
+                    txt.contains(text: fixed, sub: "resume") || txt.count(text: fixed, sub: "// count each bump") != 1) {
+                  failure = "bad rewrite: " + fixed
+                }
+              } else if disk != (if fixed == "" { original } else { fixed }) {
+                failure = "unexpected change on disk"
+              }
+            }
+          }
+          if failure != "" {
+            failure = step + ": " + failure
+            break
+          }
+        }
+        if failure == "" { sp = sp + 1 } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: "op_drop_resume_receipts_idempotence", reason: failure })
+        }
+      }
+
+      // Never erase a continuation that escapes, is rebound, or is not a sole tail call.
+      for tc in [
+        { name: "abort", body: "42" },
+        { name: "propagation", body: "{ err(\"oops\")? k(4) }" },
+        { name: "early_return", body: "{ if false { ret 0 }\n k(42) }" },
+        { name: "stored", body: "{ let saved = k\n saved(42) }" },
+        { name: "around", body: "k(41) + 1" },
+        { name: "twice", body: "{ let first = k(1)\n k(first) }" },
+        { name: "nested", body: "k(k(42))" },
+        { name: "captured", body: "{ let f = x => k(x)\n k(42) }" },
+        { name: "shadowed", body: "{ let k = x => x\n k(42) }" }
+      ] {
+        let src = "effect Read { get() -> int }\nfn f() -> int { handle { Read.get() } with { Read.get(k) => " + tc.body + " } }"
+        let _ = fs.write(path: p, text: src)
+        let mut failure = ""
+        for cmd in ["check", "fix"] {
+          match exec.run(bin: dado, args: [cmd, str(p)], timeout_ms: 20000) {
+            err(e) => { failure = str(e.detail) },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              if ex.code == 0 || j == none || !kernel_ctl_hint(j) || (j["receipts"] ?? []) != [] {
+                failure = "expected TYP002 + ctl hint: " + clip(s: ex.stdout + ex.stderr, max_len: 300)
+              } else if (fs.read(path: p) !? "") != src { failure = "unsafe migration modified source" }
+            }
+          }
+          if failure != "" { break }
+        }
+        if failure == "" { sp = sp + 1 } else {
+          sf = sf + 1
+          failures.push({ suite: s_name, test: "no_rewrite_" + tc.name, reason: failure })
+        }
+      }
       total_passed = total_passed + sp
       total_failed = total_failed + sf
       suites_out.push({ name: s_name, passed: sp, failed: sf, total: sp + sf, elapsed_ms: time.unix_ms() - ts0 })

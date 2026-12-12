@@ -1,3 +1,4 @@
+use "./effect_ast.dado" { clause_bindings }
 type Diag = { code: str, file: str, line: int?, col: int?, offset: int?, len: int?, msg: str }
 
 fn c_safe(name: str) -> str {
@@ -1260,11 +1261,8 @@ fn dag_scan_caps_expr(e: any, cur_mod: str, scopes: map<str, any>, bound: map<st
     acc = dag_scan_caps_block(hv.body, cur_mod, scopes, bound, acc)
     for cl in hv.clauses {
       let mut nb = bound
-      for p in cl["params"] ?? [] {
+      for p in clause_bindings(cl) {
         nb[str(p)] = true
-      }
-      if str(cl.resume) != "_" {
-        nb[str(cl.resume)] = true
       }
       acc = dag_scan_caps_expr(cl.body, cur_mod, scopes, nb, acc)
     }
@@ -3104,10 +3102,9 @@ fn scan_generic_cands_expr(e: any, cur_mod: str, idx: any, svars: map<str, str>,
     gen_cands = scan_generic_cands_block(v.body, cur_mod, idx, svars, ufns, gen_cands, cur_tsubst)
     for cl in v.clauses {
       let mut csv = svars
-      for p in cl["params"] ?? [] {
+      for p in clause_bindings(cl) {
         csv.remove(str(p))
       }
-      csv.remove(str(cl.resume))
       gen_cands = scan_generic_cands_expr(cl.body, cur_mod, idx, csv, ufns, gen_cands, cur_tsubst)
     }
     ret gen_cands

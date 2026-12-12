@@ -325,7 +325,8 @@ fn src_effects_parity() -> str {
   txt.join(items: [
     "effect Log { emit(msg: str) -> any }",
     "effect Ask { get() -> int }",
-    "effect Yield { pause(tag: str) -> int }",
+    "effect Around { ctl get() -> int }",
+    "effect Yield { ctl pause(tag: str) -> int }",
     "",
     "fn work_nested(x: int) -> int with Log, Ask {",
     "  let _ = Log.emit(f\"start:{x}\")",
@@ -356,19 +357,19 @@ fn src_effects_parity() -> str {
     "      handle {",
     "        work_nested(5)",
     "      } with {",
-    "        Ask.get(resume) => resume(37)",
+    "        Ask.get() => 37",
     "      }",
     "    } with {",
-    "      Log.emit(msg, resume) => {",
+    "      Log.emit(msg) => {",
     "        logs.push(msg)",
-    "        resume(none)",
+    "        none",
     "      }",
     "    }",
     "    let around_res = handle {",
-    "      let a = Ask.get()",
+    "      let a = Around.get()",
     "      a + 2",
     "    } with {",
-    "      Ask.get(resume) => {",
+    "      Around.get(resume) => {",
     "        let r = resume(10)",
     "        r * 3 + 1",
     "      }",
@@ -377,9 +378,9 @@ fn src_effects_parity() -> str {
     "      let v = may_fail(true)?",
     "      v + 1",
     "    } with {",
-    "      Log.emit(msg, resume) => {",
+    "      Log.emit(msg) => {",
     "        logs.push(msg)",
-    "        resume(none)",
+    "        none",
     "      }",
     "    } !? 777",
     "    let mut queue: list<any> = []",
@@ -390,9 +391,9 @@ fn src_effects_parity() -> str {
     "      let b = Yield.pause(\"T1_p2\")",
     "      a + b",
     "    } with {",
-    "      Log.emit(msg, resume) => {",
+    "      Log.emit(msg) => {",
     "        logs.push(msg)",
-    "        resume(none)",
+    "        none",
     "      },",
     "      Yield.pause(tag, resume) => {",
     "        sched_trace.push(tag)",
@@ -422,7 +423,7 @@ fn src_effects_raii_abort() -> str {
     "@extern(abi: \"c\", symbol: \"test_res_dtor_count\", cap: \"res.io\")",
     "fn res_dtor_count() -> int",
     "",
-    "effect Abort { stop(code: int) -> int }",
+    "effect Abort { ctl stop(code: int) -> int }",
     "",
     "cell abort_raii {",
     "  cap res.io",
@@ -453,7 +454,7 @@ fn src_effects_eff001() -> str {
 
 fn src_effects_eff002() -> str {
   txt.join(items: [
-    "effect Step { ask() -> int }",
+    "effect Step { ctl ask() -> int }",
     "cell c {",
     "  in {}",
     "  out { x: int }",
@@ -475,7 +476,7 @@ fn src_effects_eff002() -> str {
 
 fn src_effects_eff003() -> str {
   txt.join(items: [
-    "effect Esc { capture() -> int }",
+    "effect Esc { ctl capture() -> int }",
     "cell c {",
     "  in {}",
     "  out { x: int }",
@@ -828,7 +829,7 @@ fn src_concurrency_p0_par_map_handle_eff001() -> str {
     "      let cb = x => Ping.hit(x)",
     "      [1, 2, 3, 4] |> par_map(cb)",
     "    } with {",
-    "      Ping.hit(x, resume) => resume(x + 10)",
+    "      Ping.hit(x) => x + 10",
     "    }",
     "    { ys: ys }",
     "  }",
@@ -948,7 +949,7 @@ fn src_js_p0_cow_hof_extern() -> str {
     "    let var_first = match v {",
     "      Box.Wrap(xs) => xs[0]",
     "    }",
-    "    let hof_handled = [1, 2, 3] |> map(x => handle { Ask.get() + x } with { Ask.get(r) => r(10) })",
+    "    let hof_handled = [1, 2, 3] |> map(x => handle { Ask.get() + x } with { Ask.get() => 10 })",
     "    let floored = js_floor(3.9)",
     "    { ok_first: ok_first, err_first: err_first, var_first: var_first, hof_handled: hof_handled, floored: floored }",
     "  }",
@@ -959,8 +960,8 @@ fn src_js_p0_cow_hof_extern() -> str {
 
 fn src_js_p0_dangling_owner() -> str {
   txt.join(items: [
-    "effect Inner { op() -> int }",
-    "effect Outer { steal(k: any) -> int }",
+    "effect Inner { ctl op() -> int }",
+    "effect Outer { ctl steal(k: any) -> int }",
     "",
     "cell js_p0_dangling_owner {",
     "  in  {}",
@@ -1008,7 +1009,7 @@ fn src_js_p0_cell_isolation_barrier() -> str {
     "      let r = inner_cell()?",
     "      r.v",
     "    } with {",
-    "      Ping.op(r) => r(7)",
+    "      Ping.op() => 7",
     "    }",
     "    { v: v }",
     "  }",
@@ -1133,4 +1134,82 @@ fn src_js_bld005_c_abi() -> str {
     "}",
     ""
   ], sep: "\n")
+}
+
+// Imported mixed handler with lexical shadowing and forwarding to an outer op.
+fn src_kernel_parity() -> str {
+  txt.join(items: [
+    "use \"./effects.dado\" { State, work }",
+    "effect Clock { now() -> int }",
+    "cell main {",
+    "  in { fault: bool = false }",
+    "  out { n: int, words: str }",
+    "  run {",
+    "    let words = handle {",
+    "      let s = handle { State.get() } with { State<str>.get() => \"ok\" }",
+    "      s + str(State.get())",
+    "    } with { State<int>.get() => 2 }",
+    "    let n = handle {",
+    "      let mut saved: any = none",
+    "      let result = handle { work(State.get()) + 1 } with {",
+    "        State.get() => Clock.now(),",
+    "        State<int>.ctl(x) => x + 1,",
+    "        State<int>.give(x, k) => {",
+    "          if fault {",
+    "            saved = k",
+    "            0",
+    "          } else {",
+    "            k(x)",
+    "          }",
+    "        }",
+    "      }",
+    "      if fault { saved(10) !? 999 } else { result }",
+    "    } with { Clock.now() => 40 }",
+    "    { n:, words: }",
+    "  }",
+    "}"
+  ], sep: "\n")
+}
+
+// Pre-Phase-1 source. Keep both a bare call and a block with leading statements.
+fn src_kernel_legacy() -> str {
+  txt.join(items: [
+    "effect Read<T> { get() -> T bump(x: T) -> T }",
+    "cell main {",
+    "  out { n: int, count: int }",
+    "  run {",
+    "    let mut count = 0",
+    "    let n = handle { Read.bump(Read.get()) + 1 } with {",
+    "      Read<int>.get(k) => k(40),",
+    "      Read<int>.bump(x, resume) => {",
+    "        // count each bump",
+    "        count += 1",
+    "        resume(x + 1)",
+    "      }",
+    "    }",
+    "    { n:, count: }",
+    "  }",
+    "}"
+  ], sep: "\n")
+}
+
+fn kernel_receipts_ok(j: any) -> bool {
+  let receipts = j["receipts"] ?? []
+  if receipts.len != 2 { ret false }
+  for i, r in receipts {
+    if r.kind != "op_drop_resume" || r.id != f"#{i + 1}" || r.reason.len == 0 ||
+        r.from == r.to || r.file.len == 0 || r.line != 7 + i { ret false }
+  }
+  true
+}
+
+fn kernel_ctl_hint(j: any) -> bool {
+  for d in j["diagnostics"] ?? [] {
+    let hint = str(d["fix_hint"] ?? "")
+    if d.code == "TYP002" && txt.contains(text: hint, sub: "ctl") &&
+        txt.contains(text: hint, sub: "get") && txt.contains(text: hint, sub: "Read") {
+      ret true
+    }
+  }
+  false
 }

@@ -17,7 +17,7 @@ use "./interp_ops.dado" {
   eval_simple_builtin, is_builtin_pack, pack_op_spec, bind_pack_args, eval_pure_pack,
   cap_allows, mock_invoke_pack, mock_invoke_extern
 }
-use "./desugar.dado" { desugar_program }
+use "./desugar.dado" { desugar_program_deps }
 
 fn vm_default_config() -> any {
   {
@@ -32,7 +32,7 @@ fn vm_default_config() -> any {
 }
 
 fn vm_build_program(entry: str, modules: any, module_deps: any) -> any {
-  let dmods = desugar_program(modules)
+  let dmods = desugar_program_deps(modules, module_deps)
   let idx = build_program_index(entry, dmods, module_deps)
   let em = dmods[entry]
   let mut default_unit = ""

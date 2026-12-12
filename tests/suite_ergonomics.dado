@@ -222,7 +222,7 @@ fn src_erg_syntax_parity() -> str {
     "    let eg = handle {",
     "      bind_guard(9) + bind_guard(2)",
     "    } with {",
-    "      Gate.allow(n, resume) => resume(n > 5)",
+    "      Gate.allow(n) => n > 5",
     "    }",
     "    {",
     "      comp: acc,",
@@ -364,7 +364,7 @@ fn src_erg_narrow_neg_p0_3_and() -> str {
 
 fn src_erg_ide_helper() -> str {
   txt.join(items: [
-    "effect Ping { ping() -> int }",
+    "effect Ping { ctl ping() -> int }",
     "fn used_h(x: int) -> int { x + 1 }",
     "fn unused_h(x: int) -> int { x + 2 }",
     "fn resume(x: int) -> int { x }",

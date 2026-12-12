@@ -8,18 +8,18 @@ use "./rng.dado" { rng_seed, rng_bound, rng_pct, canonical_trace_hash }
 // ============================================================================
 
 effect Async {
-  yield_now() -> bool
-  sleep_ms(ms: int) -> bool
-  send(chan: str, msg: any) -> bool
-  recv(chan: str) -> any
-  now_ms() -> int
-  rand_int(bound: int) -> int
+  ctl yield_now() -> bool
+  ctl sleep_ms(ms: int) -> bool
+  ctl send(chan: str, msg: any) -> bool
+  ctl recv(chan: str) -> any
+  ctl now_ms() -> int
+  ctl rand_int(bound: int) -> int
 }
 
 // Private bootstrap effect used internally to mount N task fibers inside live handle scopes
 // on the main stack (owner_fiber == NULL) before entering the O(1)-depth scheduler loop.
 effect TaskBoot {
-  mounted() -> bool
+  ctl mounted() -> bool
 }
 
 type TaskSpec = {

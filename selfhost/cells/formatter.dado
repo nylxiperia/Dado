@@ -1,3 +1,4 @@
+use "./effect_ast.dado" { effect_ref, clause_bindings }
 // Self-hosted Canonical Dado Source Formatter (written 100% in Dado!)
 
 fn make_indent(n: int) -> str {
@@ -110,6 +111,45 @@ fn fmt_type(ty: any) -> str {
   if tag == "Fallible" { ret f"{fmt_type(v)}!" }
   if tag == "Handle" { ret f"handle<{v}>" }
   "any"
+}
+
+fn fmt_tparams_suffix(tps: list<any>) -> str {
+  if tps.len == 0 { ret "" }
+  "<" + txt.join(items: tps |> map(t => str(t)), sep: ", ") + ">"
+}
+
+fn fmt_targs_suffix(targs: list<any>) -> str {
+  if targs.len == 0 { ret "" }
+  "<" + txt.join(items: targs |> map(t => fmt_type(t)), sep: ", ") + ">"
+}
+
+// Effect operation head inside `effect E { ... }`: contextual `ctl` modifier for suspending ops.
+fn fmt_op_head(op: any) -> str {
+  if op["is_ctl"] ?? true { ret "ctl " + str(op.name) }
+  str(op.name)
+}
+
+fn fmt_effect_ref(ref: any) -> str {
+  let e = effect_ref(ref)
+  str(e.name) + fmt_targs_suffix(e["type_args"] ?? [])
+}
+
+// `with E1, E2<T>` suffix from structured EffectRef list.
+fn fmt_with_suffix(effs: list<any>) -> str {
+  if effs.len == 0 { ret "" }
+  let mut parts: list<str> = []
+  for e in effs {
+    parts.push(fmt_effect_ref(e))
+  }
+  " with " + txt.join(items: parts, sep: ", ")
+}
+
+// Lossless handle clause head `Eff<T>.op(p1, ..., k)` printed from `raw_params` (no resume split).
+fn fmt_clause_head(cl: any) -> str {
+  let ps = clause_bindings(cl)
+  let p_str = txt.join(items: ps, sep: ", ")
+  let ta_s = fmt_targs_suffix(cl["type_args"] ?? [])
+  str(cl.effect) + ta_s + "." + str(cl.op) + "(" + p_str + ")"
 }
 
 fn fmt_binop(op: str) -> str {
@@ -409,11 +449,7 @@ fn fmt_expr(e: any, indent: int) -> str {
     let b_block = if body_lines.len == 0 { "{}" } else { "{\n" + body_s + "\n" + pad + "}" }
     let mut cl_lines = []
     for cl in v.clauses {
-      let mut ps = []
-      for p in (cl["params"] ?? []) { ps.push(str(p)) }
-      ps.push(str(cl.resume))
-      let p_str = txt.join(items: ps, sep: ", ")
-      cl_lines.push(f"{inner}{cl.effect}.{cl.op}({p_str}) => {fmt_expr(cl.body, indent + 1)}")
+      cl_lines.push(f"{inner}{fmt_clause_head(cl)} => {fmt_expr(cl.body, indent + 1)}")
     }
     let cls_s = txt.join(items: cl_lines, sep: ",\n")
     ret "handle " + b_block + " with {\n" + cls_s + "\n" + pad + "}"
@@ -965,14 +1001,11 @@ fn fmt_expr_c(e: any, indent: int, cs: any) -> any {
       let c_end = node_end_line(cl)
       let lead = take_leading(cur_cs, prev_line, c_start, indent + 1)
       cur_cs = lead.cs
-      let mut ps = []
-      for p in (cl["params"] ?? []) { ps.push(str(p)) }
-      ps.push(str(cl.resume))
-      let p_str = txt.join(items: ps, sep: ", ")
+      let cl_head = fmt_clause_head(cl)
       let cbr = fmt_expr_c(cl.body, indent + 1, cur_cs)
       cur_cs = cbr.cs
       let comma = if ci + 1 < v.clauses.len { "," } else { "" }
-      let mut cl_str = f"{inner}{cl.effect}.{cl.op}({p_str}) => {cbr.text}{comma}"
+      let mut cl_str = f"{inner}{cl_head} => {cbr.text}{comma}"
       let inl = take_inline_on(cur_cs, c_end)
       cur_cs = inl.cs
       cl_str = append_inline(cl_str, inl.text)
@@ -1262,7 +1295,7 @@ fn format_module_with_comments(module_ast: any, comments: list<any>) -> str {
     let lead = take_leading(cur_cs, min_l, e_start, 0)
     cur_cs = lead.cs
     let mut el: list<str> = []
-    let mut hdr = "effect " + e.name + " {"
+    let mut hdr = "effect " + e.name + fmt_tparams_suffix(e["type_params"] ?? []) + " {"
     if e_end > e_start {
       let hi = take_inline_on(cur_cs, e_start)
       cur_cs = hi.cs
@@ -1277,7 +1310,7 @@ fn format_module_with_comments(module_ast: any, comments: list<any>) -> str {
       cur_cs = olead.cs
       let ps = op.params |> map(pair => f"{pair[0]}: {fmt_type(pair[1])}")
       let p_str = txt.join(items: ps, sep: ", ")
-      let mut op_s = "  " + op.name + "(" + p_str + ") -> " + fmt_type(op.ret_ty)
+      let mut op_s = "  " + fmt_op_head(op) + "(" + p_str + ") -> " + fmt_type(op.ret_ty)
       let oin = take_inline_on(cur_cs, o_end)
       cur_cs = oin.cs
       op_s = append_inline(op_s, oin.text)
@@ -1328,7 +1361,7 @@ fn format_module_with_comments(module_ast: any, comments: list<any>) -> str {
       body_text = append_inline(hdr + "fn " + f.name + "(" + p_str + ")" + ret_s, inl.text)
     } else {
       let fn_effs = f["effects"] ?? []
-      let eff_s = if fn_effs.len > 0 { " with " + txt.join(items: fn_effs, sep: ", ") } else { "" }
+      let eff_s = fmt_with_suffix(fn_effs)
       let b_start = node_start_line(f.body)
       let b_end = node_end_line(f.body)
       let mut open_hdr = "fn " + f.name + tp_s + "(" + p_str + ")" + ret_s + eff_s + " {"
@@ -1577,11 +1610,11 @@ cell format_module {
 
     for e in (module_ast["effects"] ?? []) {
       let mut el = []
-      el.push("effect " + e.name + " {")
+      el.push("effect " + e.name + fmt_tparams_suffix(e["type_params"] ?? []) + " {")
       for op in (e["ops"] ?? []) {
         let ps = op.params |> map(pair => f"{pair[0]}: {fmt_type(pair[1])}")
         let p_str = txt.join(items: ps, sep: ", ")
-        el.push("  " + op.name + "(" + p_str + ") -> " + fmt_type(op.ret_ty))
+        el.push("  " + fmt_op_head(op) + "(" + p_str + ") -> " + fmt_type(op.ret_ty))
       }
       el.push("}")
       blocks.push(txt.join(items: el, sep: "\n"))
@@ -1602,7 +1635,7 @@ cell format_module {
         blocks.push(hdr + "fn " + f.name + "(" + p_str + ")" + ret_s)
       } else {
         let fn_effs = f["effects"] ?? []
-        let eff_s = if fn_effs.len > 0 { " with " + txt.join(items: fn_effs, sep: ", ") } else { "" }
+        let eff_s = fmt_with_suffix(fn_effs)
         let b_lines = fmt_block_lines(f.body, 1)
         let b_str = txt.join(items: b_lines, sep: "\n")
         blocks.push("fn " + f.name + tp_s + "(" + p_str + ")" + ret_s + eff_s + " {\n" + b_str + "\n}")

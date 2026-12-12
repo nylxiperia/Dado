@@ -72,9 +72,9 @@ fn src_turbo_split_eff() -> str {
     "  let total = handle {",
     "    emit_sum(xs, bias)",
     "  } with {",
-    "    Emit.emit(tag, n, resume) => {",
+    "    Emit.emit(tag, n) => {",
     "      if seen == \"\" { seen = tag }",
-    "      resume(n + scale_unboxed(3))",
+    "      n + scale_unboxed(3)",
     "    }",
     "  }",
     "  let ip = wrap_pair<int>(total, scale_unboxed(4))",
@@ -326,7 +326,7 @@ fn src_turbo_non_rc_list() -> str {
 
 fn src_turbo_borrowed_uaf() -> str {
   txt.join(items: [
-    "effect Tick { bump(msg: str) -> int }",
+    "effect Tick { ctl bump(msg: str) -> int }",
     "",
     "fn take_list_and_n(xs: list<int>, n: int) -> int {",
     "  let mut s = n",

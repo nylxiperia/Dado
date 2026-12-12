@@ -1,6 +1,6 @@
 use "./codegen_types.dado" { Diag, c_safe, c_str_lit, expr_tag, stmt_tag, ty_tag, make_tparam_set, build_program_index, resolve_type_info, q_type_to_desc, type_to_desc, type_to_json_schema, prim_ty_of, analyze_unboxed_fns, emit_unboxed_gen_spec, emit_unboxed_fn_pair }
 use "./codegen_expr.dado" { mk_fn_state, intern_str, free_tmp, alloc_loc, alloc_lbl, emit_slot_decls, emit_slot_releases, emit_expr, emit_block }
-use "./desugar.dado" { desugar_program }
+use "./desugar.dado" { desugar_program_deps }
 
 fn expr_inline_cost(e: any) -> int {
   if e == none {
@@ -660,7 +660,7 @@ cell emit_c_program {
   in  { entry: str, modules: any, module_deps: any, extra_packs: any? }
   out { ok: bool, c_source: str, diags: list<Diag> }
   run {
-    let dmods = desugar_program(modules)
+    let dmods = desugar_program_deps(modules, module_deps)
     let idx = build_program_index(entry, dmods, module_deps)
     let u_an = analyze_unboxed_fns(dmods, idx)
     let ufns: map<str, any> = u_an.ufns
@@ -832,7 +832,7 @@ cell emit_c_split_program {
   in  { entry: str, modules: any, module_deps: any, extra_packs: any? }
   out { ok: bool, common_h: str, units: list<{ name: str, source: str }>, diags: list<Diag> }
   run {
-    let dmods = desugar_program(modules)
+    let dmods = desugar_program_deps(modules, module_deps)
     let idx = build_program_index(entry, dmods, module_deps)
     let u_an = analyze_unboxed_fns(dmods, idx)
     let ufns: map<str, any> = u_an.ufns
