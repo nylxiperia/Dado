@@ -275,11 +275,14 @@ static DadoVal dado_mark_shared(DadoVal root, bool allow_pure_closure) {
                     }
                     case DADO_SUB_CLOSURE: {
                         /* Always enforce ISO004 even if closure was previously marked shared */
+                        DadoClosure* cl = dado_as_closure(v);
                         if (!allow_pure_closure) {
                             if (fault_prio < 1) fault_prio = 1;
-                            break;
+                            if (!has_live_handles && !has_live_conts) break;
                         }
-                        DadoClosure* cl = dado_as_closure(v);
+                        /* On rejection, still walk captures for ISO005/EFF003. Use
+                         * the transactional bit as a visited set for aliased closures.
+                         * A fault rolls back every new mark before returning. */
                         if (!dado_rc_try_mark_shared(&cl->rc, &log)) break;
                         marked_any_closure = true;
                         if (cl->env) {

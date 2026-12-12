@@ -483,3 +483,404 @@ fn src_turbo_borrowed_uaf() -> str {
     ""
   ], sep: "\n")
 }
+
+// ============================================================================
+// 13.5 Isolation Priority Through Closure Captures (ISO005 > EFF003 > ISO004)
+//      + `all_non_rc` safety scan after 1->0 degradation (push / nested index)
+// ============================================================================
+
+fn src_turbo_iso_bridge_c() -> str {
+  txt.join(items: [
+    "#include \"dado_extern.h\"",
+    "#include <stdlib.h>",
+    "",
+    "typedef struct { int64_t val; } TurboIsoRes;",
+    "",
+    "static void turbo_iso_dtor(void* ptr) {",
+    "    if (ptr) free(ptr);",
+    "}",
+    "",
+    "DadoVal turbo_iso_open(DadoVal v) {",
+    "    TurboIsoRes* r = (TurboIsoRes*)malloc(sizeof(TurboIsoRes));",
+    "    if (!r) return dado_ext_hard_err(\"EXT_OOM\", \"oom\");",
+    "    r->val = dado_ext_as_int(v);",
+    "    return dado_ext_handle_new(\"Res\", r, turbo_iso_dtor);",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_turbo_iso_toml() -> str {
+  txt.join(items: [
+    "[project]",
+    "name = \"turbo-iso\"",
+    "entry = \"main.dado\"",
+    "",
+    "[extern]",
+    "c_sources = [\"bridge.c\"]",
+    ""
+  ], sep: "\n")
+}
+
+fn src_turbo_iso_main() -> str {
+  txt.join(items: [
+    "@extern(abi: \"c\", symbol: \"turbo_iso_open\", cap: \"res.io\")",
+    "fn res_open(v: int) -> handle<Res>",
+    "",
+    "effect Tick { bump(n: int) -> int }",
+    "",
+    "fn wrap_closure(f: any) -> any {",
+    "  y => f(y)",
+    "}",
+    "",
+    "fn alias_pair(a: any, b: any) -> any {",
+    "  x => if x == 0 { a(x) } else { b(x) }",
+    "}",
+    "",
+    "cell iso_prio {",
+    "  cap res.io",
+    "  in { mode: str = \"plain\" }",
+    "  out { n: int }",
+    "  run {",
+    "    if mode == \"plain\" {",
+    "      let f = x => x + 1",
+    "      let ys = [f, f] |> par_map(g => 1)",
+    "      ret { n: ys.len }",
+    "    }",
+    "    if mode == \"cont\" {",
+    "      let r = handle {",
+    "        Tick.bump(1)",
+    "      } with {",
+    "        Tick.bump(n, resume) => {",
+    "          let k = v => resume(v)",
+    "          let plain = z => z + n",
+    "          let ys = [[plain], [k]] |> par_map(g => 1)",
+    "          ys.len",
+    "        }",
+    "      }",
+    "      ret { n: r }",
+    "    }",
+    "    if mode == \"nonrc_closure\" {",
+    "      let f = x => x * 2",
+    "      let mut xs: list<any> = [1, 2, 3]",
+    "      xs.push(f)",
+    "      let ys = xs |> par_map(g => 1)",
+    "      ret { n: ys.len }",
+    "    }",
+    "    let h = res_open(7)",
+    "    let fh = x => if h == h { x } else { 0 }",
+    "    if mode == \"aliased\" {",
+    "      let mut chain: any = z => z",
+    "      for i in 0..36 { chain = alias_pair(a: chain, b: chain) }",
+    "      let ys = [fh, chain] |> par_map(g => 1)",
+    "      ret { n: ys.len }",
+    "    }",
+    "    if mode == \"h_direct\" {",
+    "      let ys = [fh] |> par_map(g => 1)",
+    "      ret { n: ys.len }",
+    "    }",
+    "    if mode == \"h_nested\" {",
+    "      let outer = y => fh(y) + 1",
+    "      let plain = z => z",
+    "      let ys = [[plain], [outer]] |> par_map(g => 1)",
+    "      ret { n: ys.len }",
+    "    }",
+    "    if mode == \"h_over_cont\" {",
+    "      let r = handle {",
+    "        Tick.bump(2)",
+    "      } with {",
+    "        Tick.bump(n, resume) => {",
+    "          let k = v => resume(v + n)",
+    "          // LIFO visits the continuation before the higher-priority handle.",
+    "          let ys = [wrap_closure(fh), k] |> par_map(g => 1)",
+    "          ys.len",
+    "        }",
+    "      }",
+    "      ret { n: r }",
+    "    }",
+    "    if mode == \"nonrc_push_handle\" {",
+    "      let mut xs: list<any> = [10, 20]",
+    "      xs.push(h)",
+    "      let ys = xs |> par_map(g => 1)",
+    "      ret { n: ys.len }",
+    "    }",
+    "    if mode == \"nonrc_nested_index\" {",
+    "      let mut grid: list<any> = [[1, 2], [3, 4]]",
+    "      grid[1][0] = fh",
+    "      let ys = grid |> par_map(g => 1)",
+    "      ret { n: ys.len }",
+    "    }",
+    "    { n: 0 }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 13.6 `all_non_rc` Degradation Edges (nested index writes, pop, flat_map,
+//      sort_by, range crossing the 48-bit inline-int / BIGINT threshold)
+// ============================================================================
+
+fn src_turbo_non_rc_edges() -> str {
+  txt.join(items: [
+    "cell turbo_non_rc_edges {",
+    "  in  {}",
+    "  out {",
+    "    grid: list<any>,",
+    "    grid_snap: list<any>,",
+    "    p_xs: list<any>,",
+    "    recs: list<any>,",
+    "    popped: list<any>,",
+    "    st_after: list<any>,",
+    "    fm_ints: list<int>,",
+    "    fm_big: list<int>,",
+    "    fm_str: list<str>,",
+    "    so_ints: list<int>,",
+    "    so_big: list<int>,",
+    "    rng: list<int>,",
+    "    rng_rel: list<int>,",
+    "    rng_cat_len: int",
+    "  }",
+    "  run {",
+    "    // 1. Nested in-place index writes into all_non_rc inner lists (COW snapshot kept intact)",
+    "    let mut grid: list<any> = [[1, 2], [3, 4]]",
+    "    let grid_snap = grid",
+    "    grid[0][1] = \"heap_\" + str(5)",
+    "    grid[1][0] = 1000000000000000007",
+    "    let mut p: { xs: list<any> } = { xs: [1, 2, 3] }",
+    "    p.xs[1] = \"s_\" + str(2)",
+    "    let mut recs: list<any> = [{ k: 1 }, { k: 2 }]",
+    "    recs[0].k = \"rk_\" + str(1)",
+    "    recs[1].k = 1000000000000000011",
+    "",
+    "    // 2. pop across non-RC / RC / BIGINT items",
+    "    let mut st: list<any> = [1, 2]",
+    "    st.push(\"p_\" + str(3))",
+    "    let a = st.pop()",
+    "    let b = st.pop()",
+    "    st.push(1000000000000000009)",
+    "    let c = st.pop()",
+    "    st.push(\"tail_\" + str(4))",
+    "",
+    "    // 3. flat_map / sort_by producing non-RC, BIGINT and heap-string lists",
+    "    let fm_ints = [1, 2, 3] |> flat_map(x => [x, x * 10])",
+    "    let fm_big = [1, 2] |> flat_map(x => [x, 1000000000000000000 + x])",
+    "    let fm_str = [1, 2] |> flat_map(x => [f\"s{x}\", \"t_\" + str(x)])",
+    "    let so_ints = [3, 1, 2] |> sort_by(by: x => x)",
+    "    let so_big = [1000000000000000003, 5, 1000000000000000001, -1000000000000000000] |> sort_by(by: x => x, desc: true)",
+    "",
+    "    // 4. Range crossing 2^47 (inline small-int -> heap BIGINT)",
+    "    let base = 140737488355326",
+    "    let mut rng: list<int> = []",
+    "    for i in base..(base + 4) { rng.push(i) }",
+    "    let rng_rel = rng |> map(x => x - base)",
+    "    let rng_cat = rng + [1, 2]",
+    "",
+    "    {",
+    "      grid: grid,",
+    "      grid_snap: grid_snap,",
+    "      p_xs: p.xs,",
+    "      recs: recs,",
+    "      popped: [a, b, c],",
+    "      st_after: st,",
+    "      fm_ints: fm_ints,",
+    "      fm_big: fm_big,",
+    "      fm_str: fm_str,",
+    "      so_ints: so_ints,",
+    "      so_big: so_big,",
+    "      rng: rng,",
+    "      rng_rel: rng_rel,",
+    "      rng_cat_len: rng_cat.len",
+    "    }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_turbo_range_probe() -> str {
+  txt.join(items: [
+    "#define main turbo_entry",
+    "#include \"turbo_non_rc_edges.c\"",
+    "#undef main",
+    "int main(int argc, char** argv) {",
+    "    dado_rt_init();",
+    "    DadoVal lo = dado_bi_range(dado_int(0), dado_int(4));",
+    "    DadoVal hi = dado_bi_range(dado_int(DADO_SINT_MAX - 1), dado_int(DADO_SINT_MAX + 3));",
+    "    if (!dado_is_list(lo) || !dado_as_list(lo)->all_non_rc) return 91;",
+    "    if (!dado_is_list(hi) || dado_as_list(hi)->all_non_rc || dado_as_list(hi)->len != 4) return 92;",
+    "    for (int i = 0; i < 4; i++) {",
+    "        if (dado_as_int(dado_as_list(hi)->items[i]) != DADO_SINT_MAX - 1 + i) return 93;",
+    "    }",
+    "    dado_release(lo); dado_release(hi);",
+    "    dado_rt_shutdown_pools();",
+    "    if (dado_debug_live_allocs != 0) return 94;",
+    "    return turbo_entry(argc, argv);",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 13.7 `txt.*` Fast-Path Edges + Immortal Single-Byte Strings (RC safety)
+// ============================================================================
+
+fn src_turbo_txt_edges() -> str {
+  txt.join(items: [
+    "cell turbo_txt_edges {",
+    "  in  {}",
+    "  out {",
+    "    split_empty_empty: list<str>,",
+    "    split_ascii_empty: list<str>,",
+    "    split_utf8_empty: list<str>,",
+    "    rep_empty_from: str,",
+    "    rep_empty_from_utf8: str,",
+    "    rep_overlap: str,",
+    "    rep_overlap2: str,",
+    "    sl_neg: str,",
+    "    sl_past_end: str,",
+    "    sl_neg_both: str,",
+    "    sl_utf8: str,",
+    "    sl_empty: str,",
+    "    join_one: str,",
+    "    join_empty_parts: str,",
+    "    join_none: str,",
+    "    immortal_ok: bool,",
+    "    immortal_list: list<str>,",
+    "    immortal_par: list<str>",
+    "  }",
+    "  run {",
+    "    let split_empty_empty = txt.split(text: \"\", sep: \"\")",
+    "    let split_ascii_empty = txt.split(text: \"ab\", sep: \"\")",
+    "    let split_utf8_empty = txt.split(text: \"hé你\", sep: \"\")",
+    "    let rep_empty_from = txt.replace(text: \"abc\", from: \"\", to: \"-\")",
+    "    let rep_empty_from_utf8 = txt.replace(text: \"éx\", from: \"\", to: \"|\")",
+    "    let rep_overlap = txt.replace(text: \"aaa\", from: \"aa\", to: \"b\")",
+    "    let rep_overlap2 = txt.replace(text: \"aaaa\", from: \"aa\", to: \"a\")",
+    "    let sl_neg = txt.slice(text: \"hello\", start: -2)",
+    "    let sl_past_end = txt.slice(text: \"hello\", start: 1, end: 99)",
+    "    let sl_neg_both = txt.slice(text: \"hello\", start: -99, end: -3)",
+    "    let sl_utf8 = txt.slice(text: \"héllo你\", start: -3, end: 100)",
+    "    let sl_empty = txt.slice(text: \"hello\", start: 4, end: 2)",
+    "",
+    "    // Single ASCII byte results hit the immortal table: retain/release storms must stay safe",
+    "    let join_one = txt.join(items: [\"Q\"], sep: \",\")",
+    "    let join_empty_parts = txt.join(items: [\"\", \"Z\", \"\"], sep: \"\")",
+    "    let join_none = txt.join(items: [], sep: \"-\")",
+    "    let mut hold: list<str> = []",
+    "    for i in 0..64 {",
+    "      hold.push(join_one)",
+    "      hold.push(join_empty_parts)",
+    "      hold.push(txt.join(items: [txt.from_char_code(65 + (i % 26)) !? \"?\"], sep: \"\"))",
+    "    }",
+    "    let mut drained = 0",
+    "    while hold.len > 3 {",
+    "      let _ = hold.pop()",
+    "      drained = drained + 1",
+    "    }",
+    "    let q2 = txt.from_char_code(81) !? \"\"",
+    "    let immortal_ok = (join_one == q2) && ((join_one + join_empty_parts == \"QZ\") && ((join_none == \"\") && (drained == 189)))",
+    "    let immortal_par = [join_one, join_empty_parts, \"q\", q2] |> par_map(s => txt.join(items: [s], sep: \"\"))",
+    "    {",
+    "      split_empty_empty: split_empty_empty,",
+    "      split_ascii_empty: split_ascii_empty,",
+    "      split_utf8_empty: split_utf8_empty,",
+    "      rep_empty_from: rep_empty_from,",
+    "      rep_empty_from_utf8: rep_empty_from_utf8,",
+    "      rep_overlap: rep_overlap,",
+    "      rep_overlap2: rep_overlap2,",
+    "      sl_neg: sl_neg,",
+    "      sl_past_end: sl_past_end,",
+    "      sl_neg_both: sl_neg_both,",
+    "      sl_utf8: sl_utf8,",
+    "      sl_empty: sl_empty,",
+    "      join_one: join_one,",
+    "      join_empty_parts: join_empty_parts,",
+    "      join_none: join_none,",
+    "      immortal_ok: immortal_ok,",
+    "      immortal_list: hold,",
+    "      immortal_par: immortal_par",
+    "    }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// ============================================================================
+// 13.8 Split Build + `[extern]` c_sources/include_dirs + Same-Named Modules
+// ============================================================================
+
+fn src_turbo_splitext_toml() -> str {
+  txt.join(items: [
+    "[project]",
+    "name = \"turbo-split-ext\"",
+    "entry = \"main.dado\"",
+    "",
+    "[extern]",
+    "c_sources = [\"native/bridge.c\"]",
+    "include_dirs = [\"native/include\"]",
+    ""
+  ], sep: "\n")
+}
+
+fn src_turbo_splitext_header(bias: int) -> str {
+  txt.join(items: [
+    "#ifndef TURBO_EXT_H",
+    "#define TURBO_EXT_H",
+    f"#define TURBO_EXT_BIAS {bias}",
+    "#endif",
+    ""
+  ], sep: "\n")
+}
+
+fn src_turbo_splitext_bridge_c() -> str {
+  txt.join(items: [
+    "#include \"dado_extern.h\"",
+    "#include \"turbo_ext.h\"",
+    "",
+    "DadoVal turbo_ext_add(DadoVal a) {",
+    "    return dado_ext_int(dado_ext_as_int(a) + TURBO_EXT_BIAS);",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+// Same file name `mod.dado` in `a/` and `b/`, both with a private same-named `helper`.
+fn src_turbo_splitext_mod(prefix: str, mul: int, add: int, tag: str) -> str {
+  txt.join(items: [
+    "fn helper(n: int) -> int {",
+    f"  n * {mul} + {add}",
+    "}",
+    "",
+    f"fn {prefix}_calc(n: int) -> int {{",
+    "  helper(n) + 100",
+    "}",
+    "",
+    f"fn {prefix}_tag() -> str {{",
+    f"  \"{tag}\"",
+    "}",
+    ""
+  ], sep: "\n")
+}
+
+fn src_turbo_splitext_main() -> str {
+  txt.join(items: [
+    "use \"./a/mod.dado\" { a_calc, a_tag }",
+    "use \"./b/mod.dado\" { b_calc, b_tag }",
+    "",
+    "@extern(abi: \"c\", symbol: \"turbo_ext_add\", cap: \"ext.calc\")",
+    "fn ext_add(n: int) -> int",
+    "",
+    "cell split_ext_entry {",
+    "  cap ext.calc",
+    "  in { n: int = 5 }",
+    "  out { a: int, b: int, ext: int, tags: str }",
+    "  run {",
+    "    { a: a_calc(n), b: b_calc(n), ext: ext_add(n), tags: a_tag() + \"/\" + b_tag() }",
+    "  }",
+    "}",
+    ""
+  ], sep: "\n")
+}

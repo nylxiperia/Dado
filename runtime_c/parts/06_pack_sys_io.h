@@ -1477,19 +1477,26 @@ static DadoVal dado_exec_run(DadoVal bin, DadoVal args, DadoVal cwd, DadoVal tim
         int ready = poll(pfds, nfds, 20);
         if (ready > 0) {
             char tmp[4096];
-            if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (out_idx >= 0 && (pfds[out_idx].revents & POLLNVAL)) {
+                out_p[0] = -1;
+                open_out = false;
+            } else if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
                 ssize_t n = read(out_p[0], tmp, sizeof(tmp));
                 if (n > 0) dado_buf_push_mem(&b_out, tmp, (size_t)n);
                 else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) open_out = false;
             }
-            if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (err_idx >= 0 && (pfds[err_idx].revents & POLLNVAL)) {
+                err_p[0] = -1;
+                open_err = false;
+            } else if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
                 ssize_t n = read(err_p[0], tmp, sizeof(tmp));
                 if (n > 0) dado_buf_push_mem(&b_err, tmp, (size_t)n);
                 else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) open_err = false;
             }
         }
     }
-    close(out_p[0]); close(err_p[0]);
+    if (out_p[0] >= 0) close(out_p[0]);
+    if (err_p[0] >= 0) close(err_p[0]);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         /* retry waitpid on signal interruption */

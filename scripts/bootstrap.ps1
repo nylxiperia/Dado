@@ -235,13 +235,32 @@ function Invoke-ParallelCcJobs {
         $psi.CreateNoWindow = $true
         $quoted = New-Object System.Collections.Generic.List[string]
         foreach ($a in $ArgList) {
+            # MSVCRT / CommandLineToArgvW-compliant quoting: backslash runs are literal
+            # unless they precede a '"' (or the closing quote), where they are doubled.
             $s = [string]$a
-            if ($s.Length -eq 0 -or $s.IndexOfAny(@(' ', "`t", '"')) -ge 0) {
-                $escaped = $s.Replace('"', '\"')
-                $quoted.Add('"' + $escaped + '"')
-            } else {
+            if ($s.Length -gt 0 -and $s.IndexOfAny([char[]]@(' ', "`t", "`n", "`v", '"')) -lt 0) {
                 $quoted.Add($s)
+                continue
             }
+            $sb = New-Object System.Text.StringBuilder
+            [void]$sb.Append([char]34)
+            $bs = 0
+            foreach ($ch in $s.ToCharArray()) {
+                if ($ch -eq [char]92) {
+                    $bs++
+                } elseif ($ch -eq [char]34) {
+                    [void]$sb.Append([char]92, (2 * $bs) + 1)
+                    [void]$sb.Append([char]34)
+                    $bs = 0
+                } else {
+                    if ($bs -gt 0) { [void]$sb.Append([char]92, $bs) }
+                    $bs = 0
+                    [void]$sb.Append($ch)
+                }
+            }
+            if ($bs -gt 0) { [void]$sb.Append([char]92, 2 * $bs) }
+            [void]$sb.Append([char]34)
+            $quoted.Add($sb.ToString())
         }
         $psi.Arguments = [string]::Join(" ", $quoted)
         $proc = [System.Diagnostics.Process]::Start($psi)
@@ -279,6 +298,46 @@ function Invoke-ParallelCcJobs {
     }
 }
 
+function Test-CacheFile {
+    param([string]$Path)
+    $item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    return ($item -is [System.IO.FileInfo] -and $item.Length -gt 0)
+}
+
+# Atomically publishes $Tmp as $Dst in a content-addressed cache shared by concurrent
+# builds: never overwrites an existing entry another process may be reading. Returns
+# $true when $Dst is nonempty afterwards (published by us or by a concurrent builder; $Tmp
+# is removed), $false when publishing failed and $Tmp is left for the caller.
+function Publish-CacheFile {
+    param([string]$Tmp, [string]$Dst)
+    try {
+        [System.IO.File]::Move($Tmp, $Dst)
+        return $true
+    } catch {
+        if (Test-CacheFile -Path $Dst) {
+            Remove-Item -LiteralPath $Tmp -Force -ErrorAction SilentlyContinue
+            return $true
+        }
+        return $false
+    }
+}
+# Serialize builds that share generated files in the same checkout. Other
+# checkouts can still build concurrently and publish to the same cache.
+function Enter-BootstrapLock {
+    param([string]$Path)
+    $key = Get-Sha256Hex32 -Text ($Path.ToLowerInvariant())
+    $mutex = [System.Threading.Mutex]::new($false, "dado_bootstrap_$key")
+    try {
+        [void]$mutex.WaitOne()
+    } catch [System.Threading.AbandonedMutexException] {
+        # The previous builder exited. WaitOne transferred ownership to us.
+    }
+    return $mutex
+}
+
+$PrivateObjects = New-Object System.Collections.Generic.List[string]
+$BuildLock = Enter-BootstrapLock -Path $TargetDir
+try {
 # Step 1: Generate target/embedded_rt.c
 $SwGen = [System.Diagnostics.Stopwatch]::StartNew()
 $EmbeddedRtC = Join-Path $TargetDir "embedded_rt.c"
@@ -416,24 +475,43 @@ if ($UseSplitSource) {
         $DeclPchKey = Get-Sha256Hex32 -Text ("boot-decl-pch-v1|" + $CcIdHash + "|" + $UnitFlagsKey + "|" + $SplitRt.DeclH)
         $DeclHdrPath = Join-Path $PchCacheDir ("rt_decl_cli_" + $DeclPchKey + ".h")
         $DeclPchPath = Join-Path $PchCacheDir ("rt_decl_cli_" + $DeclPchKey + ".pch")
-        $DeclPchReady = (Test-Path -LiteralPath $DeclPchPath) -and (Test-Path -LiteralPath $DeclHdrPath)
-        if (-not $DeclPchReady) {
-            if (-not (Test-Path -LiteralPath $DeclHdrPath)) {
-                $hdrTmp = Join-Path $PchCacheDir ("rt_decl_cli_" + $DeclPchKey + "_" + $PID + ".h.tmp")
-                [System.IO.File]::WriteAllText($hdrTmp, $SplitRt.DeclH, $Utf8NoBom)
-                try { Move-Item -LiteralPath $hdrTmp -Destination $DeclHdrPath -Force } catch { Remove-Item -LiteralPath $hdrTmp -Force -ErrorAction SilentlyContinue }
+        # Keep orphan detection, header recreation and PCH publication together.
+        $PchLock = Enter-BootstrapLock -Path $DeclPchPath
+        try {
+            if ((-not (Test-Path -LiteralPath $DeclHdrPath)) -and (Test-Path -LiteralPath $DeclPchPath)) {
+                # Orphan PCH whose paired header vanished: drop it so it is rebuilt consistently.
+                Remove-Item -LiteralPath $DeclPchPath -Force -ErrorAction SilentlyContinue
             }
-            if (Test-Path -LiteralPath $DeclHdrPath) {
-                $pchTmp = Join-Path $PchCacheDir ("rt_decl_cli_" + $DeclPchKey + "_" + $PID + ".pch.tmp")
-                $pArgs = $UnitFlags + @("-x", "c-header", $DeclHdrPath, "-o", $pchTmp)
-                & $Cc @pArgs
-                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $pchTmp)) {
-                    try { Move-Item -LiteralPath $pchTmp -Destination $DeclPchPath -Force } catch { Remove-Item -LiteralPath $pchTmp -Force -ErrorAction SilentlyContinue }
-                    $DeclPchReady = Test-Path -LiteralPath $DeclPchPath
-                } else {
-                    Remove-Item -LiteralPath $pchTmp -Force -ErrorAction SilentlyContinue
+            $DeclPchReady = (Test-Path -LiteralPath $DeclPchPath) -and (Test-Path -LiteralPath $DeclHdrPath)
+            # A locked orphan cannot safely be paired with a newly generated header.
+            if (-not (Test-Path -LiteralPath $DeclPchPath)) {
+                if (-not (Test-Path -LiteralPath $DeclHdrPath)) {
+                    $hdrTmp = Join-Path $PchCacheDir ("rt_decl_cli_" + $DeclPchKey + "_" + $PID + ".h.tmp")
+                    [System.IO.File]::WriteAllText($hdrTmp, $SplitRt.DeclH, $Utf8NoBom)
+                    if (-not (Publish-CacheFile -Tmp $hdrTmp -Dst $DeclHdrPath)) {
+                        Remove-Item -LiteralPath $hdrTmp -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                if (Test-Path -LiteralPath $DeclHdrPath) {
+                    $pchTmp = Join-Path $PchCacheDir ("rt_decl_cli_" + $DeclPchKey + "_" + $PID + ".pch.tmp")
+                    $pArgs = $UnitFlags + @("-x", "c-header", $DeclHdrPath, "-o", $pchTmp)
+                    & $Cc @pArgs
+                    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $pchTmp)) {
+                        if (-not (Publish-CacheFile -Tmp $pchTmp -Dst $DeclPchPath)) {
+                            Remove-Item -LiteralPath $pchTmp -Force -ErrorAction SilentlyContinue
+                        }
+                        $DeclPchReady = Test-Path -LiteralPath $DeclPchPath
+                    } else {
+                        Remove-Item -LiteralPath $pchTmp -Force -ErrorAction SilentlyContinue
+                    }
                 }
             }
+            if ($DeclPchReady) {
+                $PchGeneration = (Get-Item -LiteralPath $DeclPchPath).LastWriteTimeUtc.Ticks
+            }
+        } finally {
+            $PchLock.ReleaseMutex()
+            $PchLock.Dispose()
         }
     }
 
@@ -458,12 +536,7 @@ if ($UseSplitSource) {
             [bool]$IsSplitUnit
         )
         $cached = Join-Path $ObjCacheDir ($Prefix + "_" + $CacheKey + $ObjExt)
-        $hit = $false
-        if (Test-Path -LiteralPath $cached) {
-            $fi = Get-Item -LiteralPath $cached -ErrorAction SilentlyContinue
-            if ($null -ne $fi -and $fi.Length -gt 0) { $hit = $true }
-        }
-        if ($hit) {
+        if (Test-CacheFile -Path $cached) {
             $script:Hits++
             $LinkObjs.Add($cached)
         } else {
@@ -529,7 +602,17 @@ if ($UseSplitSource) {
             }
         }
         if ($needPchRetry) {
-            Remove-Item -LiteralPath $DeclPchPath -Force -ErrorAction SilentlyContinue
+            # A different checkout may already have rebuilt this PCH.
+            $PchLock = Enter-BootstrapLock -Path $DeclPchPath
+            try {
+                $current = Get-Item -LiteralPath $DeclPchPath -ErrorAction SilentlyContinue
+                if ($current -and $current.LastWriteTimeUtc.Ticks -eq $PchGeneration) {
+                    Remove-Item -LiteralPath $DeclPchPath -Force -ErrorAction SilentlyContinue
+                }
+            } finally {
+                $PchLock.ReleaseMutex()
+                $PchLock.Dispose()
+            }
             $retryJobs = New-Object System.Collections.Generic.List[object]
             $retryIdx = New-Object System.Collections.Generic.List[int]
             for ($k = 0; $k -lt $resList.Count; $k++) {
@@ -560,18 +643,10 @@ if ($UseSplitSource) {
                 Remove-Item -LiteralPath $j.TmpObj -Force -ErrorAction SilentlyContinue
                 if ($null -eq $firstFail) { $firstFail = "Unit '$($j.SrcPath)' failed (exit $($r.Code)):`n$($r.Stderr)" }
             } else {
-                try {
-                    if (-not (Test-Path -LiteralPath $j.CachedObj)) {
-                        Move-Item -LiteralPath $j.TmpObj -Destination $j.CachedObj -Force
-                    } else {
-                        Remove-Item -LiteralPath $j.TmpObj -Force -ErrorAction SilentlyContinue
-                    }
-                } catch {
-                    if (-not (Test-Path -LiteralPath $j.CachedObj)) {
-                        $LinkObjs[$j.LinkIdx] = $j.TmpObj
-                    } else {
-                        Remove-Item -LiteralPath $j.TmpObj -Force -ErrorAction SilentlyContinue
-                    }
+                if (-not (Publish-CacheFile -Tmp $j.TmpObj -Dst $j.CachedObj)) {
+                    # Could not publish (e.g. transient sharing violation): link the private temp object.
+                    $LinkObjs[$j.LinkIdx] = $j.TmpObj
+                    $PrivateObjects.Add($j.TmpObj)
                 }
             }
         }
@@ -640,3 +715,10 @@ $SizeMB = [Math]::Round($Info.Length / 1048576.0, 2)
 $ModeTag = if ($UseSplitSource) { "from-source-split" } elseif ($FromSource) { "from-source" } else { "cold-start" }
 Write-Host ("Built {0} [{1}] ({2} bytes / {3} KB / {4} MB) in {5} ms (gen={6} ms, prep={7} ms, cc={8} ms{9})" -f `
     $FinalOut, $ModeTag, $Info.Length, $SizeKB, $SizeMB, $SwTotal.ElapsedMilliseconds, $SwGen.ElapsedMilliseconds, $SwPrep.ElapsedMilliseconds, $SwCc.ElapsedMilliseconds, $CacheNote)
+} finally {
+    foreach ($obj in $PrivateObjects) {
+        Remove-Item -LiteralPath $obj -Force -ErrorAction SilentlyContinue
+    }
+    $BuildLock.ReleaseMutex()
+    $BuildLock.Dispose()
+}

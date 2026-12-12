@@ -68,7 +68,11 @@ use "./suite_five_view.dado" {
 use "./suite_turbo_v021.dado" {
   src_turbo_split_math_v1, src_turbo_split_math_v2, src_turbo_split_eff, src_turbo_split_main,
   src_turbo_str_helper, src_turbo_str_main,
-  src_turbo_non_rc_list, src_turbo_borrowed_uaf
+  src_turbo_non_rc_list, src_turbo_borrowed_uaf,
+  src_turbo_iso_main, src_turbo_iso_toml, src_turbo_iso_bridge_c,
+  src_turbo_non_rc_edges, src_turbo_range_probe, src_turbo_txt_edges,
+  src_turbo_splitext_toml, src_turbo_splitext_header, src_turbo_splitext_bridge_c,
+  src_turbo_splitext_mod, src_turbo_splitext_main
 }
 
 fn list_has_str(xs: list<any>, target: str) -> bool {
@@ -5281,6 +5285,177 @@ cell run_tests {
           sp = sp + 1
         } else {
           sf = sf + 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 13.5 Capture paths must not hide higher-priority isolation faults.
+      {
+        let c_name = "turbo_closure_capture_fault_priority"
+        let dir = path.join(base: d13, child: "iso")
+        let _ = fs.mkdir(dir)
+        let src = path.join(base: dir, child: "main.dado")
+        let bin = path.join(base: dir, child: exe_file(base: "iso", is_win: is_win))
+        let _ = fs.write(path: path.join(base: dir, child: "dado.toml"), text: src_turbo_iso_toml())
+        let _ = fs.write(path: path.join(base: dir, child: "bridge.c"), text: src_turbo_iso_bridge_c())
+        let _ = fs.write(path: src, text: src_turbo_iso_main())
+        let mut fail_msg = ""
+        match exec.run(bin: dado, args: ["build", str(src), "--native", "-o", str(bin)], timeout_ms: 60000) {
+          err(e) => { fail_msg = f"build: {e.detail}" },
+          ok(ex) => {
+            if ex.code != 0 { fail_msg = clip(s: ex.stdout + ex.stderr, max_len: 300) }
+          }
+        }
+        for pair in [
+          { mode: "plain", want: "ISO004" },
+          { mode: "nonrc_closure", want: "ISO004" },
+          { mode: "cont", want: "EFF003" },
+          { mode: "h_direct", want: "ISO005" },
+          { mode: "h_nested", want: "ISO005" },
+          { mode: "h_over_cont", want: "ISO005" },
+          { mode: "aliased", want: "ISO005" },
+          { mode: "nonrc_push_handle", want: "ISO005" },
+          { mode: "nonrc_nested_index", want: "ISO005" }
+        ] {
+          if fail_msg != "" { break }
+          match exec.run(bin: str(bin), args: ["--mode", pair.mode], timeout_ms: 10000) {
+            err(e) => { fail_msg = f"{pair.mode}: {e.detail}" },
+            ok(ex) => {
+              if (ex.code == 0) || (err_code_of(parse_json_obj(ex.stdout)) != pair.want) {
+                fail_msg = f"{pair.mode} expected {pair.want}, exit={ex.code}: {clip(s: ex.stdout + ex.stderr, max_len: 240)}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" { sp += 1 } else {
+          sf += 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 13.6–7 Check reference results first, then require full native parity and clean RC.
+      for c_name in ["turbo_non_rc_edges", "turbo_txt_edges"] {
+        let lists = c_name == "turbo_non_rc_edges"
+        let src = path.join(base: d13, child: c_name + ".dado")
+        let c = path.join(base: d13, child: c_name + ".c")
+        let bin = path.join(base: d13, child: exe_file(base: c_name, is_win: is_win))
+        let _ = fs.write(path: src, text: if lists { src_turbo_non_rc_edges() } else { src_turbo_txt_edges() })
+        let mut fail_msg = ""
+        let mut vm: any = none
+        match exec.run(bin: dado, args: ["run", str(src)], timeout_ms: 20000) {
+          err(e) => { fail_msg = f"interp: {e.detail}" },
+          ok(ex) => {
+            vm = normalize_run_json(ex.stdout)
+            if (ex.code != 0) || (vm == none) {
+              fail_msg = f"interp: {clip(s: ex.stdout + ex.stderr, max_len: 320)}"
+            } else {
+              let o = vm["out"] ?? {}
+              if lists {
+                if (o["grid_snap"] != [[1, 2], [3, 4]]) || (o["grid"] != [[1, "heap_5"], [1000000000000000007, 4]]) ||
+                    (o["popped"] != ["p_3", 2, 1000000000000000009]) || (o["rng_rel"] != [0, 1, 2, 3]) ||
+                    (o["fm_big"] != [1, 1000000000000000001, 2, 1000000000000000002]) ||
+                    (o["so_big"] != [1000000000000000003, 1000000000000000001, 5, -1000000000000000000]) {
+                  fail_msg = f"unexpected list result: {ex.stdout}"
+                }
+              } else if (o["split_empty_empty"] != ["", ""]) || (o["split_utf8_empty"] != ["", "h", "é", "你", ""]) ||
+                  (o["rep_empty_from"] != "-a-b-c-") || (o["rep_overlap"] != "ba") || (o["sl_neg"] != "hello") ||
+                  (o["sl_past_end"] != "ello") || (o["immortal_ok"] != true) || (o["immortal_par"] != ["Q", "Z", "q", "Q"]) {
+                fail_msg = f"unexpected text result: {ex.stdout}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: dado, args: ["build", str(src), "--emit-c", str(c)], timeout_ms: 30000) {
+            err(e) => { fail_msg = f"emit-c: {e.detail}" },
+            ok(ex) => {
+              if ex.code != 0 { fail_msg = f"emit-c: {clip(s: ex.stdout + ex.stderr, max_len: 240)}" }
+            }
+          }
+        }
+        if fail_msg == "" {
+          let mut cc_path = str(c)
+          if lists {
+            // Dado for-ranges lower to a loop. Exercise the C helper directly too.
+            let probe = path.join(base: d13, child: "range_probe.c")
+            let _ = fs.write(path: probe, text: src_turbo_range_probe())
+            cc_path = str(probe)
+          }
+          let args = build_debug_cc_args(c_path: cc_path, exe_path: str(bin), is_win: is_win)
+          for compiler in ["clang", "gcc", "cc"] {
+            match exec.run(bin: compiler, args: args, timeout_ms: 60000) {
+              err(e) => { fail_msg = f"{compiler}: {e.detail}" },
+              ok(ex) => {
+                fail_msg = if ex.code == 0 { "" } else { f"{compiler} exit={ex.code}: {clip(s: ex.stderr, max_len: 320)}" }
+                if ex.code != 127 { break }
+              }
+            }
+          }
+        }
+        if fail_msg == "" {
+          match exec.run(bin: str(bin), args: [], timeout_ms: 20000, env: { DADO_RT_DEBUG_ALLOC: "1" }) {
+            err(e) => { fail_msg = f"native: {e.detail}" },
+            ok(ex) => {
+              if (ex.code != 0) || (txt.trim(ex.stderr) != "") || (normalize_run_json(ex.stdout) != vm) {
+                fail_msg = f"native exit={ex.code} stderr={clip(s: ex.stderr, max_len: 240)} out={ex.stdout}"
+              }
+            }
+          }
+        }
+        if fail_msg == "" { sp += 1 } else {
+          sf += 1
+          failures.push({ suite: s_name, test: c_name, reason: fail_msg })
+        }
+      }
+
+      // 13.8 Same-named modules must link independently. A header-only edit must
+      // change the extern result while the generated objects stay cached.
+      {
+        let c_name = "turbo_split_extern_header_and_same_named_modules"
+        let dir = path.join(base: d13, child: "split_ext")
+        let _ = fs.mkdir(dir)
+        for sub in ["a", "b", "native", "native/include", "cache"] {
+          let _ = fs.mkdir(path.join(base: dir, child: sub))
+        }
+        let cache = str(path.join(base: env.cwd(), child: str(path.join(base: dir, child: "cache"))))
+        let cache_env: map<str, str> = { LOCALAPPDATA: cache, XDG_CACHE_HOME: cache }
+        let src = path.join(base: dir, child: "main.dado")
+        let bin = path.join(base: dir, child: exe_file(base: "split_ext", is_win: is_win))
+        let hdr = path.join(base: dir, child: "native/include/turbo_ext.h")
+        let _ = fs.write(path: path.join(base: dir, child: "dado.toml"), text: src_turbo_splitext_toml())
+        let _ = fs.write(path: path.join(base: dir, child: "native/bridge.c"), text: src_turbo_splitext_bridge_c())
+        let _ = fs.write(path: path.join(base: dir, child: "a/mod.dado"), text: src_turbo_splitext_mod(prefix: "a", mul: 2, add: 1, tag: "A"))
+        let _ = fs.write(path: path.join(base: dir, child: "b/mod.dado"), text: src_turbo_splitext_mod(prefix: "b", mul: 3, add: 4, tag: "B"))
+        let _ = fs.write(path: src, text: src_turbo_splitext_main())
+        let mut fail_msg = ""
+        for bias in [10, 42] {
+          let _ = fs.write(path: hdr, text: src_turbo_splitext_header(bias))
+          match exec.run(bin: dado, args: ["build", str(src), "--native", "--jobs", "2", "-o", str(bin)], timeout_ms: 90000, env: cache_env) {
+            err(e) => { fail_msg = f"build: {e.detail}" },
+            ok(ex) => {
+              let info = parse_json_obj(ex.stdout)
+              if (ex.code != 0) || (info == none) || (info["split"] != true) || (info["units"] != 4) {
+                fail_msg = f"split build: {clip(s: ex.stdout + ex.stderr, max_len: 360)}"
+              } else if (bias == 42) && ((info["cache_hits"] != 5) || (info["cache_misses"] != 0)) {
+                fail_msg = f"expected cached runtime, entry and 3 module objects: {ex.stdout}"
+              }
+            }
+          }
+          if fail_msg != "" { break }
+          match exec.run(bin: str(bin), args: [], timeout_ms: 15000) {
+            err(e) => { fail_msg = f"run: {e.detail}" },
+            ok(ex) => {
+              let j = parse_json_obj(ex.stdout)
+              let o = if j == none { {} } else { j["out"] ?? {} }
+              if (ex.code != 0) || (o["a"] != 111) || (o["b"] != 119) || (o["tags"] != "A/B") || (o["ext"] != 5 + bias) {
+                fail_msg = f"bias={bias}, unexpected split output: {clip(s: ex.stdout + ex.stderr, max_len: 320)}"
+              }
+            }
+          }
+          if fail_msg != "" { break }
+        }
+        if fail_msg == "" { sp += 1 } else {
+          sf += 1
           failures.push({ suite: s_name, test: c_name, reason: fail_msg })
         }
       }

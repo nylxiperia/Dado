@@ -157,7 +157,9 @@ static DadoVal dado_txt_split(DadoVal text, DadoVal sep) {
             dado_release(text); dado_release(sep);
             return out;
         }
-        DadoVal out = dado_val_list((uint32_t)dado_utf8_char_count(ts) + 2u);
+        size_t char_cnt = (size_t)dado_utf8_char_count(ts);
+        if (char_cnt > (size_t)(UINT32_MAX - 2u)) dado_oom_abort();
+        DadoVal out = dado_val_list((uint32_t)char_cnt + 2u);
         DadoList* ol = dado_as_list(out);
         dado_list_push_raw(ol, dado_val_str_static(dado_str_empty()));
         size_t pos = 0;

@@ -2163,6 +2163,41 @@ static void dcli_win_drain_pipe_sync(HANDLE h_pipe, DcliBuf* buf) {
     }
 }
 
+/* Fallback when the stderr drain thread cannot be created: alternately polls BOTH
+ * pipes with PeekNamedPipe and only reads bytes already available, so a child that
+ * fills one pipe while we wait on the other can never deadlock. A pipe is finished
+ * once PeekNamedPipe/ReadFile fails (ERROR_BROKEN_PIPE: all write ends closed and
+ * the buffer fully drained). */
+static void dcli_win_drain_two_pipes_polled(HANDLE h_out, DcliBuf* out_buf, HANDLE h_err, DcliBuf* err_buf) {
+    HANDLE hs[2];
+    DcliBuf* bufs[2];
+    bool open_p[2] = { true, true };
+    uint8_t chunk[8192];
+    hs[0] = h_out; hs[1] = h_err;
+    bufs[0] = out_buf; bufs[1] = err_buf;
+    while (open_p[0] || open_p[1]) {
+        bool progressed = false;
+        for (int k = 0; k < 2; k++) {
+            if (!open_p[k]) continue;
+            DWORD avail = 0u;
+            if (!PeekNamedPipe(hs[k], NULL, 0u, NULL, &avail, NULL)) {
+                open_p[k] = false;
+                continue;
+            }
+            if (avail == 0u) continue;
+            DWORD want = (avail < (DWORD)sizeof(chunk)) ? avail : (DWORD)sizeof(chunk);
+            DWORD got = 0u;
+            if (!ReadFile(hs[k], chunk, want, &got, NULL) || got == 0u) {
+                open_p[k] = false;
+                continue;
+            }
+            dcli_batch_buf_append_capped(bufs[k], chunk, (size_t)got);
+            progressed = true;
+        }
+        if (!progressed && (open_p[0] || open_p[1])) Sleep(1u);
+    }
+}
+
 static DWORD WINAPI dcli_win_drain_pipe_thread(LPVOID raw_arg) {
     DcliWinPipeDrain* arg = (DcliWinPipeDrain*)raw_arg;
     dcli_win_drain_pipe_sync(arg->h_pipe, arg->buf);
@@ -2257,12 +2292,13 @@ static DWORD WINAPI dcli_win_batch_worker(LPVOID raw_ctx) {
         err_arg.buf = &job->err_buf;
         HANDLE h_err_thr = CreateThread(NULL, 0u, dcli_win_drain_pipe_thread, &err_arg, 0u, NULL);
 
-        dcli_win_drain_pipe_sync(out_r, &job->out_buf);
         if (h_err_thr) {
+            dcli_win_drain_pipe_sync(out_r, &job->out_buf);
             WaitForSingleObject(h_err_thr, INFINITE);
             CloseHandle(h_err_thr);
         } else {
-            dcli_win_drain_pipe_sync(err_r, &job->err_buf);
+            /* Never serially block on one pipe: poll both until EOF. */
+            dcli_win_drain_two_pipes_polled(out_r, &job->out_buf, err_r, &job->err_buf);
         }
         CloseHandle(out_r);
         CloseHandle(err_r);
@@ -2386,6 +2422,12 @@ static void* dcli_posix_batch_worker(void* raw_ctx) {
             }
             for (int k = 0; k < 2; k++) {
                 if (pfds[k].fd < 0) continue;
+                if (pfds[k].revents & POLLNVAL) {
+                    /* fd is not open: never poll it again (avoids a 100% CPU spin). */
+                    pfds[k].fd = -1;
+                    open_fds--;
+                    continue;
+                }
                 if (pfds[k].revents & (POLLIN | POLLHUP | POLLERR)) {
                     for (;;) {
                         ssize_t n = read(pfds[k].fd, chunk, sizeof(chunk));
