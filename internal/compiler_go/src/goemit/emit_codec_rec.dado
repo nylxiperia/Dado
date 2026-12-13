@@ -1,0 +1,82 @@
+pack goemit.emit_codec_rec "生成具名记录或匿名记录的静态强类型 Codec 函数"
+  in (d: ir.CodecDecl)
+  out str
+{
+  let n = "U_stdlib__core_dNode"
+  let c = "U_stdlib__core_dCodec"
+  let v = "V_U_stdlib__core_dNode__"
+  let tp_decl = goemit.type_params_decl(d.type_params)
+  let tgt = goemit.emit_type_ref(d.target_ty)
+  let mut ps: list[str] = list { "ctx context.Context" }
+  for sp in d.sub_params {
+    let st = goemit.emit_type_ref(sp.ty)
+    list.push(mut items: ps, val: f"{sp.go_name} {c}[{st}]")
+  }
+  let pstr = str.join(items: ps, sep: ", ")
+  let qtn = goemit.quote(d.type_name)
+  let mut buf: list[str] = list {
+    f"func {d.go_name}{tp_decl}({pstr}) {c}[{tgt}] {{",
+    "\t_ = ctx",
+    f"\treturn {c}[{tgt}]{{",
+    f"\t\tF_to_unode: func(c context.Context, x {tgt}) {n} {{",
+    "\t\t\t_ = c; _ = x",
+    f"\t\t\tvar fs dado_rt.List[Rec_name__val[string, {n}]]",
+  }
+  for fld in d.fields {
+    let qf = goemit.quote(fld.name)
+    let fc = goemit.emit_codec_expr(ce: fld.codec, ctx_var: "c")
+    list.push(
+      mut items: buf,
+      val: f"\t\t\tdado_rt.ListPush(c, &fs, Rec_name__val[string, {n}]{{F_name: {qf}, F_val: {fc}.F_to_unode(c, x.{fld.go_name})}})",
+    )
+  }
+  list.push(
+    mut items: buf,
+    val: f"\t\t\treturn {v}Record{{F_type_uname: {qtn}, F_fields: fs}}",
+  )
+  list.push(mut items: buf, val: "\t\t},")
+  list.push(
+    mut items: buf,
+    val: f"\t\tF_from_unode: func(c context.Context, nd {n}) dado_rt.Res[{tgt}, dado_rt.CoreFail] {{",
+  )
+  list.push(mut items: buf, val: "\t\t\t_ = c")
+  list.push(mut items: buf, val: "\t\t\tfm, fe := C__extract_fields(nd)")
+  list.push(
+    mut items: buf,
+    val: f"\t\t\tif fe != nil {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](*fe) }}",
+  )
+  list.push(mut items: buf, val: f"\t\t\tvar res {tgt}")
+  let mut i = 0
+  while i < list.len(d.fields) {
+    let fld = list.at(items: d.fields, at: i)
+    let qf = goemit.quote(fld.name)
+    let qmsg = goemit.quote(f"解码 {d.type_name} 缺少必填字段 {fld.name}")
+    let fc = goemit.emit_codec_expr(ce: fld.codec, ctx_var: "c")
+    list.push(mut items: buf, val: f"\t\t\tfn_{i}, ok_{i} := fm[{qf}]")
+    list.push(
+      mut items: buf,
+      val: f"\t\t\tif !ok_{i} {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_FIELD\", {qmsg}, dado_rt.None[dado_rt.CoreFail]())) }}",
+    )
+    list.push(
+      mut items: buf,
+      val: f"\t\t\tfr_{i} := {fc}.F_from_unode(c, fn_{i})",
+    )
+    list.push(
+      mut items: buf,
+      val: f"\t\t\tif !fr_{i}.IsOk() {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](fr_{i}.UnwrapErr()) }}",
+    )
+    list.push(
+      mut items: buf,
+      val: f"\t\t\tres.{fld.go_name} = fr_{i}.UnwrapOk()",
+    )
+    i = i + 1
+  }
+  list.push(
+    mut items: buf,
+    val: f"\t\t\treturn dado_rt.Ok[{tgt}, dado_rt.CoreFail](res)",
+  )
+  list.push(mut items: buf, val: "\t\t},")
+  list.push(mut items: buf, val: "\t}")
+  list.push(mut items: buf, val: "}")
+  str.join(items: buf, sep: "\n")
+}

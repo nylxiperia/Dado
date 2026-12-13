@@ -1,0 +1,3 @@
+bridge int.to_float "将 64 位整数显式转换为浮点数"
+  in  (val: int)
+  out float

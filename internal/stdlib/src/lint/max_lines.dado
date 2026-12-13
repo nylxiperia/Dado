@@ -1,0 +1,46 @@
+pack lint.max_lines "检查单个单元源码行数是否超过软上限（默认 warn=100, error=150，默认跳过 test）"
+  in  (unit: dado.UnitInfo, cfg: map[str, str])
+  out list[dado.LintIssue]
+{
+  let inc_test = (map.get(items: cfg, key: "include_test") ?? "false") == "true"
+  if unit.kind == "test" && !inc_test {
+    ret list[dado.LintIssue] {}
+  }
+  let warn_limit = match (map.get(items: cfg, key: "warn")) {
+    some(let s) => match (str.to_int(s)) {
+      ok(let n) => n,
+      err(_)    => 100,
+    },
+    none => 100,
+  }
+  let err_limit = match (map.get(items: cfg, key: "error")) {
+    some(let s) => match (str.to_int(s)) {
+      ok(let n) => n,
+      err(_)    => 150,
+    },
+    none => 150,
+  }
+  if unit.lines > err_limit {
+    list {
+      dado.LintIssue {
+        severity: dado.LintSeverity.Error,
+        code: "MAX_LINES",
+        file: unit.file,
+        line: 1,
+        msg: f"单元 {unit.name} 共 {unit.lines} 行，超过错误上限 {err_limit} 行，请拆分为更小的单一职责包",
+      },
+    }
+  } else if unit.lines > warn_limit {
+    list {
+      dado.LintIssue {
+        severity: dado.LintSeverity.Warn,
+        code: "MAX_LINES",
+        file: unit.file,
+        line: 1,
+        msg: f"单元 {unit.name} 共 {unit.lines} 行，超过告警上限 {warn_limit} 行，建议拆分为更小单元",
+      },
+    }
+  } else {
+    list[dado.LintIssue] {}
+  }
+}

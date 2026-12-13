@@ -1,0 +1,9 @@
+type eval.Err "迷你脚本求值阶段业务错误"
+enum {
+  UndefinedVar(str),
+  DivByZero,
+  TypeMismatch { op: str, detail: str },
+  ArityMismatch { name: str, expect: int, actual: int },
+  NotCallable(str),
+  DepthLimit(int),
+}

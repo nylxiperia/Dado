@@ -1,0 +1,66 @@
+pack goemit.emit_expr_enum "转译枚举变体构造表达式（严格从左到右求值）"
+  in (mut ctx: goemit.Ctx, expr: ir.Expr)
+  out goemit.ExprOut
+{
+  match expr {
+    .EnumUnit { let variant_go, let type_args, let ty } => {
+      let ta = goemit.emit_type_args(type_args)
+      let ts = goemit.emit_type_ref(ty)
+      goemit.ExprOut { prelude: list {}, expr: f"{ts}({variant_go}{ta}{{}})" }
+    },
+    .EnumTuple { let variant_go, let type_args, let val, let needs_freeze, let ty } => {
+      let ta = goemit.emit_type_args(type_args)
+      let ts = goemit.emit_type_ref(ty)
+      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
+      if vo.expr == "" {
+        ret vo
+      }
+      let mut pre = vo.prelude
+      let mut vexpr = vo.expr
+      if needs_freeze && !goemit.is_fresh_val(val) {
+        let id = goemit.next_id(mut ctx: ctx)
+        let tmp = f"_et_{id}"
+        list.push(mut items: pre, val: f"{tmp} := {vo.expr}")
+        list.push(mut items: pre, val: f"dado_rt.FreezeVal({tmp})")
+        vexpr = tmp
+      }
+      goemit.ExprOut {
+        prelude: pre,
+        expr: f"{ts}({variant_go}{ta}{{V: {vexpr}}})",
+      }
+    },
+    .EnumTupleCtor { let variant_go, let type_args, let param_ty, let ret_ty } => {
+      let ta = goemit.emit_type_args(type_args)
+      let pt = goemit.emit_type_ref(param_ty)
+      let rt = goemit.emit_type_ref(ret_ty)
+      let fn_s = f"func(_ context.Context, _v {pt}) {rt} {{ dado_rt.FreezeVal(_v); return {variant_go}{ta}{{V: _v}} }}"
+      goemit.ExprOut { prelude: list {}, expr: fn_s }
+    },
+    .EnumRecord { let variant_go, let type_args, let fields, let ty } => {
+      let ta = goemit.emit_type_args(type_args)
+      let ts = goemit.emit_type_ref(ty)
+      let mut items: list[rec { expr: ir.Expr, needs_freeze: bool }] = list {}
+      for fld in fields {
+        list.push(mut items: items, val: rec { expr: fld.val, needs_freeze: fld.needs_freeze })
+      }
+      let ev = goemit.eval_ordered(mut ctx: ctx, items: items)
+      if ev.diverged {
+        ret goemit.ExprOut { prelude: ev.prelude, expr: "" }
+      }
+      let mut ps: list[str] = list {}
+      let mut i = 0
+      while i < list.len(fields) {
+        let fld = list.at(items: fields, at: i)
+        let ve = list.at(items: ev.exprs, at: i)
+        list.push(mut items: ps, val: f"{fld.go_name}: {ve}")
+        i = i + 1
+      }
+      let pstr = str.join(items: ps, sep: ", ")
+      goemit.ExprOut {
+        prelude: ev.prelude,
+        expr: f"{ts}({variant_go}{ta}{{{pstr}}})",
+      }
+    },
+    _ => goemit.ExprOut { prelude: list {}, expr: "dado_rt.Unit{}" },
+  }
+}

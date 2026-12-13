@@ -1,0 +1,4 @@
+sealed type sync.Chan[T] "带取消响应的排队信箱队列句柄"
+{
+  id: str,
+}

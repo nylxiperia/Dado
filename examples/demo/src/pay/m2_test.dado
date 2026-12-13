@@ -1,0 +1,51 @@
+test pay.m2_test "验证带数据 enum、原生递归、深度 match 拆包、泛型 [T]、第 3 阶 fn[T]、标准库平权与规矩 C 扩充" {
+  // 1. 带数据 enum + 深度嵌套 match 拆包 + 开放字段 + if 守卫
+  let s1: pay.Status?! = ok(some(pay.Status.Paid { amount: 250, tx_id: "TX01" }))
+  let s2: pay.Status?! = ok(some(pay.Status.Paid { amount: 0, tx_id: "FREE" }))
+  let s3: pay.Status?! = ok(some(pay.Status.Paid { amount: 50, tx_id: "TX02" }))
+  let s4: pay.Status?! = ok(some(pay.Status.Paid { amount: 50, tx_id: "" }))
+  let s5: pay.Status?! = ok(some(pay.Status.Failed("余额不足")))
+  let s6: pay.Status?! = ok(none)
+  let s7: pay.Status?! = err(core.Fail { code: "NET_ERR", msg: "timeout", cause: none })
+
+  assert.eq(actual: pay.describe(s1), expect: "大额已付:250")
+  assert.eq(actual: pay.describe(s2), expect: "零元订单")
+  assert.eq(actual: pay.describe(s3), expect: "已付 50 #TX02")
+  assert.eq(actual: pay.describe(s4), expect: "其他已付")
+  assert.eq(actual: pay.describe(s5), expect: "失败: 余额不足")
+  assert.eq(actual: pay.describe(s6), expect: "无订单")
+  assert.eq(actual: pay.describe(s7), expect: "系统错误:NET_ERR")
+
+  // 2. 原生有出口递归表达式树求值
+  let tree = calc.Expr.Add {
+    left: calc.Expr.Num(10),
+    right: calc.Expr.Add { left: calc.Expr.Num(20), right: calc.Expr.Num(12) },
+  }
+  assert.eq(actual: calc.eval(tree), expect: 42)
+
+  // 3. 标准库泛型 + |> 流水线 + 一等包名片 + 规矩 C 扩充包 list.sum
+  let nums = list { 1, 2, 3, 4 }
+  let evens = nums |> list.filter(pred: fn(x: int) -> bool { x % 2 == 0 })
+  let labels = list.map(items: evens, f: int.to_str)
+  assert.eq(actual: labels, expect: list { "2", "4" })
+  assert.eq(actual: list.sum(nums), expect: 10)
+  assert.eq(actual: bool.to_str(true), expect: "true")
+  assert.eq(actual: list.first[int](nums), expect: some(1))
+
+  // 4. 第 3 阶显式 fn[T] 名片传递与多类型调用
+  let picker: pay.Picker = list.first
+  assert.eq(actual: picker(nums), expect: some(1))
+  assert.eq(actual: picker(list { "a", "b" }), expect: some("a"))
+  assert.eq(actual: picker[str](list {}), expect: none)
+
+  // 5. stdlib bytes + opt + res
+  let raw = bytes.from_str("Dado")
+  assert.eq(actual: bytes.len(raw), expect: 4)
+  assert.eq(actual: bytes.to_str(raw)?, expect: "Dado")
+  assert.eq(
+    actual: opt.map(val: some(3), f: fn(n: int) -> int { n * 2 }),
+    expect: some(6),
+  )
+  let ok_r: int! = ok(5)
+  assert.true(res.is_ok(ok_r))
+}

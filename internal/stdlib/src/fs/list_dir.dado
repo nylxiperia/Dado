@@ -1,0 +1,3 @@
+bridge fs.list_dir "列出目录下的全部条目名（按字典序稳定返回）"
+  in  (path: str)
+  out list[str]!

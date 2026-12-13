@@ -1,0 +1,48 @@
+pack ddon.parse_val "从指定位置递归解析单个 DDON 节点"
+  in  (text: str, pos: int)
+  out rec { val: core.Node, next: int }!
+{
+  let n = str.len_chars(text)
+  let i = json.skip_ws(text: text, pos: pos)
+  if i >= n {
+    ret err(core.Fail { code: "DDON_PARSE", msg: "DDON 意外结束", cause: none })
+  }
+  let ch = str.char_at(text: text, at: i) ?? ""
+  if ch == "\"" {
+    let ps = json.parse_str(text: text, pos: i)?
+    ret ok(rec { val: core.Node.Str(ps.val), next: ps.next })
+  }
+  if ch == "-" || (ch >= "0" && ch <= "9") {
+    ret json.parse_num(text: text, pos: i)
+  }
+  if ch == "." {
+    ret ddon.parse_variant(text: text, pos: i)
+  }
+  let word = ddon.parse_ident(text: text, pos: i)?
+  match word.val {
+    "null"  => ok(rec { val: core.Node.Null, next: word.next }),
+    "true"  => ok(rec { val: core.Node.Bool(true), next: word.next }),
+    "false" => ok(rec { val: core.Node.Bool(false), next: word.next }),
+    "none"  => ok(rec { val: core.Node.None, next: word.next }),
+    "some"  => {
+      let cur = json.skip_ws(text: text, pos: word.next)
+      if (str.char_at(text: text, at: cur) ?? "") != "(" {
+        ret err(core.Fail { code: "DDON_PARSE", msg: "some 后期望 '('", cause: none })
+      }
+      let inner = ddon.parse_val(text: text, pos: cur + 1)?
+      let end_p = json.skip_ws(text: text, pos: inner.next)
+      if (str.char_at(text: text, at: end_p) ?? "") != ")" {
+        ret err(core.Fail { code: "DDON_PARSE", msg: "some(...) 缺少闭合 ')'", cause: none })
+      }
+      ok(rec { val: core.Node.Some(inner.val), next: end_p + 1 })
+    },
+    "list"  => ddon.parse_list(text: text, pos: word.next),
+    "bytes" => ddon.parse_bytes(text: text, pos: word.next),
+    "map"   => ddon.parse_map(text: text, pos: word.next),
+    "rec"   => {
+      let fs = ddon.parse_fields(text: text, pos: word.next)?
+      ok(rec { val: core.Node.Record { type_name: "", fields: fs.fields }, next: fs.next })
+    },
+    _       => err(core.Fail { code: "DDON_PARSE", msg: "无法识别的 DDON 标记: " + word.val, cause: none }),
+  }
+}

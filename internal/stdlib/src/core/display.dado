@@ -1,0 +1,4 @@
+type core.Display[T] "将值转为人类可读展示文本"
+{
+  to_str: fn(T) -> str,
+}

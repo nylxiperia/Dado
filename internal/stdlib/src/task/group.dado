@@ -1,0 +1,4 @@
+sealed type task.Group "结构化并发任务组句柄"
+{
+  id: str,
+}

@@ -1,0 +1,52 @@
+test mini.lex_parse_test "验证词法分析、行列报错、递归下降解析、AST 编解码往返与纯度守卫" {
+  // 1. 纯度守卫：全部词法、语法与 AST 导出包均为纯计算
+  assert.is_pure(lex.tokenize)
+  assert.is_pure(lex.skip_ignored)
+  assert.is_pure(lex.scan_number)
+  assert.is_pure(lex.scan_string)
+  assert.is_pure(lex.scan_op)
+  assert.is_pure(parse.parse_program)
+  assert.is_pure(parse.parse_stmt)
+  assert.is_pure(parse.parse_block)
+  assert.is_pure(parse.parse_expr)
+  assert.is_pure(parse.parse_primary)
+  assert.is_pure(runner.export_ast)
+
+  // 2. 词法分析：注释、字符串转义、关键字与精确行列号
+  let src = "// header comment\nlet s = \"hi\\n\\t\\\"ok\\\"\"\nlet x = 42 >= 10"
+  let toks = lex.tokenize(src)?
+  assert.eq(actual: list.at(items: toks, at: 0), expect: lex.Token { kind: lex.TokKind.KwLet, line: 2, col: 1 })
+  assert.eq(actual: list.at(items: toks, at: 3), expect: lex.Token { kind: lex.TokKind.Str("hi\n\t\"ok\""), line: 2, col: 9 })
+  assert.eq(actual: list.at(items: toks, at: 8), expect: lex.Token { kind: lex.TokKind.GtEq, line: 3, col: 12 })
+
+  // 3. 词法精确报错
+  assert.is_err(
+    result: lex.tokenize("let a = \"unclosed"),
+    code: "LEX_UNTERMINATED_STR",
+  )
+  assert.is_err(result: lex.tokenize("let a = \"bad\\q\""), code: "LEX_BAD_ESCAPE")
+  assert.is_err(result: lex.tokenize("let a = @"), code: "LEX_UNEXPECTED_CHAR")
+
+  // 4. 语法解析报错
+  assert.is_err(
+    result: parse.parse_program("let 123 = 1"),
+    code: "PARSE_EXPECT_IDENT",
+  )
+  assert.is_err(
+    result: parse.parse_program("if true { 1"),
+    code: "PARSE_UNCLOSED_BLOCK",
+  )
+  assert.is_err(
+    result: parse.parse_program("let x = (1 + 2"),
+    code: "PARSE_UNEXPECTED_TOKEN",
+  )
+
+  // 5. 递归 AST 端到端 JSON 与 DDON 编解码无损往返
+  let prog_src = "fn inc(n) { if n > 0 { n + 1 } else if n == 0 { 1 } else { -n } }\ninc(5)"
+  let prog = parse.parse_program(prog_src)?
+  let exported = runner.export_ast(prog)
+  let from_json = json.decode[parse.Program](exported.ast_json)?
+  let from_ddon = ddon.decode[parse.Program](exported.ast_ddon)?
+  assert.eq(actual: from_json, expect: prog)
+  assert.eq(actual: from_ddon, expect: prog)
+}

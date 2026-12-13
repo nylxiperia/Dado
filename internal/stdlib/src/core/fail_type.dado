@@ -1,0 +1,6 @@
+type core.Fail "标准结构化错误卡片"
+{
+  code: str,
+  msg: str,
+  cause: core.Fail?,
+}

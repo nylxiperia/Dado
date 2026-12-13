@@ -1,0 +1,4 @@
+type cart.QuotaErr "购物车配额领域错误枚举"
+enum {
+  TooManyItems,
+}

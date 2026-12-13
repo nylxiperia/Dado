@@ -1,0 +1,74 @@
+pack json.parse_str "从指定位置解析 JSON 双引号字符串"
+  in  (text: str, pos: int)
+  out rec { val: str, next: int }!
+{
+  let n = str.len_chars(text)
+  let first = str.char_at(text: text, at: pos) ?? ""
+  if first != "\"" {
+    ret err(core.Fail { code: "JSON_PARSE", msg: "期望字符串起始双引号", cause: none })
+  }
+  let mut i = pos + 1
+  let mut buf = ""
+  while i < n {
+    let ch = str.char_at(text: text, at: i) ?? ""
+    if ch == "\"" {
+      ret ok(rec { val: buf, next: i + 1 })
+    }
+    let ch_code = str.code_at(text: text, at: i) ?? 0
+    if ch_code >= 0 && ch_code < 32 {
+      ret err(core.Fail { code: "JSON_PARSE", msg: "字符串内禁止未转义控制字符", cause: none })
+    }
+    if ch == "\\" {
+      i = i + 1
+      if i >= n {
+        ret err(core.Fail { code: "JSON_PARSE", msg: "字符串转义意外结束", cause: none })
+      }
+      let esc = str.char_at(text: text, at: i) ?? ""
+      if esc == "\"" {
+        buf = buf + "\""
+      } else if esc == "\\" {
+        buf = buf + "\\"
+      } else if esc == "/" {
+        buf = buf + "/"
+      } else if esc == "b" {
+        buf = buf + str.from_code(8)?
+      } else if esc == "f" {
+        buf = buf + str.from_code(12)?
+      } else if esc == "n" {
+        buf = buf + "\n"
+      } else if esc == "r" {
+        buf = buf + "\r"
+      } else if esc == "t" {
+        buf = buf + "\t"
+      } else if esc == "u" {
+        let code = json.parse_hex4(text: text, pos: i + 1)?
+        if code >= 55296 && code <= 56319 {
+          let next_bs = str.char_at(text: text, at: i + 5) ?? ""
+          let next_u = str.char_at(text: text, at: i + 6) ?? ""
+          if next_bs != "\\" || next_u != "u" {
+            ret err(core.Fail { code: "JSON_PARSE", msg: "孤立 UTF-16 高代理项缺少配对低代理项", cause: none })
+          }
+          let low = json.parse_hex4(text: text, pos: i + 7)?
+          if low < 56320 || low > 57343 {
+            ret err(core.Fail { code: "JSON_PARSE", msg: "非法 UTF-16 低代理项", cause: none })
+          }
+          let cp = 65536 + (code - 55296) * 1024 + (low - 56320)
+          buf = buf + str.from_code(cp)?
+          i = i + 10
+        } else if code >= 56320 && code <= 57343 {
+          ret err(core.Fail { code: "JSON_PARSE", msg: "非法孤立 UTF-16 低代理项", cause: none })
+        } else {
+          buf = buf + str.from_code(code)?
+          i = i + 4
+        }
+      } else {
+        ret err(core.Fail { code: "JSON_PARSE", msg: "未知字符串转义 \\" + esc, cause: none })
+      }
+      i = i + 1
+    } else {
+      buf = buf + ch
+      i = i + 1
+    }
+  }
+  err(core.Fail { code: "JSON_PARSE", msg: "字符串缺少闭合双引号", cause: none })
+}

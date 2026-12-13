@@ -1,0 +1,29 @@
+pack str.split "按分隔符拆分字符串（sep 为空串时按单字符拆分，空串返回空列表）"
+  in  (text: str, sep: str)
+  out list[str]
+{
+  let tn = str.len_chars(text)
+  let sn = str.len_chars(sep)
+  let mut parts: list[str] = list {}
+  if sn == 0 {
+    let mut i = 0
+    while i < tn {
+      list.push(mut items: parts, val: str.slice_chars(text:, start: i, end: i + 1))
+      i = i + 1
+    }
+    ret parts
+  }
+  let mut start = 0
+  let mut i = 0
+  while i <= (tn - sn) {
+    if str.slice_chars(text:, start: i, end: i + sn) == sep {
+      list.push(mut items: parts, val: str.slice_chars(text:, start:, end: i))
+      i = i + sn
+      start = i
+    } else {
+      i = i + 1
+    }
+  }
+  list.push(mut items: parts, val: str.slice_chars(text:, start:, end: tn))
+  parts
+}

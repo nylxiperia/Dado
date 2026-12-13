@@ -1,0 +1,114 @@
+pack goemit.emit_call_args "按严格源码求值序转译调用实参（含 mut 取址、COW 冻结与发散短路）"
+  in (mut ctx: goemit.Ctx, args: list[ir.CallArg], eval_order: list[int])
+  out rec { prelude: list[str], args: list[str], diverged: bool }
+{
+  let n = list.len(args)
+  let mut order: list[int] = list {}
+  let mut reordered = false
+  let mut i = 0
+  while i < n {
+    let slot = if list.len(eval_order) == n {
+      list.at(items: eval_order, at: i)
+    } else {
+      i
+    }
+    if slot != i {
+      reordered = true
+    }
+    list.push(mut items: order, val: slot)
+    i = i + 1
+  }
+  let mut eos: list[goemit.ExprOut] = list {}
+  let mut div_step = -1
+  i = 0
+  while i < n {
+    let a = list.at(items: args, at: list.at(items: order, at: i))
+    let eo = if a.is_mut && a.is_direct_ptr {
+      match a.val {
+        .Local { let go_name } => goemit.ExprOut { prelude: list {}, expr: go_name },
+        _ => goemit.emit_expr(mut ctx: ctx, expr: a.val),
+      }
+    } else {
+      goemit.emit_expr(mut ctx: ctx, expr: a.val)
+    }
+    list.push(mut items: eos, val: eo)
+    if eo.expr == "" {
+      div_step = i
+      break
+    }
+    i = i + 1
+  }
+  if div_step >= 0 {
+    let mut pre: list[str] = list {}
+    let mut k = 0
+    while k < div_step {
+      let a = list.at(items: args, at: list.at(items: order, at: k))
+      let eo = list.at(items: eos, at: k)
+      goemit.push_all(mut dst: pre, src: eo.prelude)
+      if !a.is_mut && !goemit.is_pure_atom(a.val) {
+        list.push(mut items: pre, val: f"_ = {eo.expr}")
+      }
+      k = k + 1
+    }
+    let deo = list.at(items: eos, at: div_step)
+    goemit.push_all(mut dst: pre, src: deo.prelude)
+    ret rec { prelude: pre, args: list {}, diverged: true }
+  }
+  let mut later_pre: list[bool] = list {}
+  let mut slots: list[str] = list {}
+  i = 0
+  while i < n {
+    list.push(mut items: later_pre, val: false)
+    list.push(mut items: slots, val: "")
+    i = i + 1
+  }
+  let mut seen = reordered
+  i = n - 1
+  while i >= 0 {
+    list.set(mut items: later_pre, at: i, val: seen)
+    let a = list.at(items: args, at: list.at(items: order, at: i))
+    let eo = list.at(items: eos, at: i)
+    let own_frz = !a.is_mut && a.needs_freeze && !goemit.is_fresh_val(a.val)
+    if list.len(eo.prelude) > 0 || own_frz {
+      seen = true
+    }
+    i = i - 1
+  }
+  let mut pre: list[str] = list {}
+  i = 0
+  while i < n {
+    let slot = list.at(items: order, at: i)
+    let a = list.at(items: args, at: slot)
+    let eo = list.at(items: eos, at: i)
+    goemit.push_all(mut dst: pre, src: eo.prelude)
+    if a.is_mut {
+      let ptr_s = if a.is_direct_ptr {
+        match a.val {
+          .Local { let go_name } => go_name,
+          _ => f"&({eo.expr})",
+        }
+      } else {
+        f"&({eo.expr})"
+      }
+      list.set(mut items: slots, at: slot, val: ptr_s)
+    } else {
+      let need_frz = a.needs_freeze && !goemit.is_fresh_val(a.val)
+      let need_hoist = (reordered || list.at(items: later_pre, at: i)) && !goemit.is_pure_atom(a.val)
+      if need_frz || need_hoist {
+        let id = goemit.next_id(mut ctx: ctx)
+        let tmp = f"_arg_{id}"
+        list.push(mut items: pre, val: f"{tmp} := {eo.expr}")
+        if need_frz {
+          list.push(mut items: pre, val: f"dado_rt.FreezeVal({tmp})")
+        }
+        list.set(mut items: slots, at: slot, val: tmp)
+      } else {
+        list.set(mut items: slots, at: slot, val: eo.expr)
+      }
+    }
+    i = i + 1
+  }
+  let mut out_args: list[str] = list { "ctx" }
+  goemit.push_all(mut dst: out_args, src: slots)
+  rec { prelude: pre, args: out_args, diverged: false }
+}

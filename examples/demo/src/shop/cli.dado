@@ -1,0 +1,7 @@
+app shop.cli "商店结算命令行入口"
+  in (amount: int, level: shop.Level)
+  out rec { final_price: int }!
+{
+  let price = billing.calc_discount(amount:, level:)?
+  ok(rec { final_price: price })
+}

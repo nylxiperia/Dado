@@ -1,0 +1,11 @@
+pack assert.is_err_eq[T, E] "断言 T ! E 结果为 err 且领域错误值相等"
+  in  (result: T ! E, expect: E)
+  out ()
+{
+  match result {
+    ok(let v)  => assert.fail("断言失败 assert.is_err_eq: 期望 err(" + core.debug_str(expect) + ")，实际为 ok(" + core.debug_str(v) + ")"),
+    err(let e) => if e != expect {
+      assert.fail("断言失败 assert.is_err_eq:\n  actual = " + core.debug_str(e) + "\n  expect = " + core.debug_str(expect))
+    },
+  }
+}

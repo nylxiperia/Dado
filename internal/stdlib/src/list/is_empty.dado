@@ -1,0 +1,6 @@
+pack list.is_empty[T] "判断列表是否为空"
+  in  (items: list[T])
+  out bool
+{
+  list.len(items) == 0
+}

@@ -1,0 +1,11 @@
+type dado.UnitInfo "第 2 层质检包接收的单元元信息"
+{
+  name: str,
+  kind: str,
+  file: str,
+  doc: str,
+  lines: int,
+  params: list[str],
+  is_pure: bool,
+  source: str,
+}

@@ -1,0 +1,4 @@
+sealed type task.Job[T] "结构化并发子任务句柄"
+{
+  id: str,
+}

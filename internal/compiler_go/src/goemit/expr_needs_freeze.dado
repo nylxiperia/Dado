@@ -1,0 +1,30 @@
+pack goemit.expr_needs_freeze "判断表达式结果是否需要 COW 冻结（基本类型与全新构造值均免装箱）"
+  in (expr: ir.Expr)
+  out bool
+{
+  if goemit.is_fresh_val(expr) {
+    ret false
+  }
+  match expr {
+    .Local { let ty } => goemit.needs_freeze_ty(ty),
+    .DataRef { let ty } => goemit.needs_freeze_ty(ty),
+    .FnRef {} => false,
+    .Field { let ty } => goemit.needs_freeze_ty(ty),
+    .Unary { let ty } => goemit.needs_freeze_ty(ty),
+    .Binary { let ty } => goemit.needs_freeze_ty(ty),
+    .Coalesce { let ty } => goemit.needs_freeze_ty(ty),
+    .Try { let out_ty } => goemit.needs_freeze_ty(out_ty),
+    .Call { let ty } => goemit.needs_freeze_ty(ty),
+    .Rank3Call { let ty } => goemit.needs_freeze_ty(ty),
+    .Rank3Wrap {} => false,
+    .Rank3MethodRef {} => false,
+    .FnLit {} => false,
+    .AdaptedFn(_) => false,
+    .BlockExpr(let blk) => goemit.needs_freeze_ty(blk.ty),
+    .IfExpr { let ty } => goemit.needs_freeze_ty(ty),
+    .MatchExpr { let ty } => goemit.needs_freeze_ty(ty),
+    .WhileExpr {} => false,
+    .ForExpr {} => false,
+    _ => true,
+  }
+}

@@ -1,0 +1,9 @@
+pack cart.check_quota "检查单品数量是否超出限额，超限时返回领域错误"
+  in (count: int, limit: int)
+  out () ! cart.QuotaErr
+{
+  if count > limit {
+    ret err(cart.QuotaErr.TooManyItems)
+  }
+  ok(())
+}

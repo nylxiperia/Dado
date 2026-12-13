@@ -1,0 +1,3 @@
+bridge float.to_int "将浮点数截断转换为 64 位整数（NaN/Inf 硬中止）"
+  in  (val: float)
+  out int

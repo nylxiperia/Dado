@@ -1,0 +1,3 @@
+bridge sys.eprint "向标准错误打印一行文本"
+  in  (text: str)
+  out ()

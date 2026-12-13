@@ -1,0 +1,18 @@
+type parse.Expr "迷你脚本语言表达式树（与 parse.Stmt 原生互递归）"
+enum {
+  IntLit(int),
+  BoolLit(bool),
+  StrLit(str),
+  Var(str),
+  Neg(parse.Expr),
+  Not(parse.Expr),
+  Binary { op: parse.BinOp, left: parse.Expr, right: parse.Expr },
+  If {
+    cond: parse.Expr,
+    then_body: list[parse.Stmt],
+    else_body: list[parse.Stmt]?,
+  },
+  Block(list[parse.Stmt]),
+  FnLit { params: list[str], body: list[parse.Stmt] },
+  Call { callee: parse.Expr, args: list[parse.Expr] },
+}

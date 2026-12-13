@@ -1,0 +1,6 @@
+pack parse.peek "读取当前（或向前偏移 offset 个）词法单元，越界时返回合成 Eof"
+  in (cur: parse.Cursor, offset: int = 0)
+  out lex.Token
+{
+  list.get(items: cur.tokens, at: cur.pos + offset) ?? lex.Token { kind: lex.TokKind.Eof, line: 0, col: 0 }
+}

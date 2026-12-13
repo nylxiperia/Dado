@@ -1,0 +1,10 @@
+data dado.manifest "Dado v2 演示项目清单与多宿主 bridge 接线表"
+dado.Manifest {
+  name: "dado-demo",
+  version: "0.4.0",
+  deps: map[str, str] {},
+  aliases: map[str, str] {},
+  bridges: map[str, map[str, str]] {},
+  linters: list { "lint.max_lines" },
+  linter_config: map { "lint.max_lines": map { "warn": "100", "error": "150" } },
+}

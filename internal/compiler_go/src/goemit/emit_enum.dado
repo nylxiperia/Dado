@@ -1,0 +1,13 @@
+pack goemit.emit_enum "生成枚举 Go 接口与全部变体结构体"
+  in (d: ir.TypeDecl)
+  out str
+{
+  let tp_decl = goemit.type_params_decl(d.type_params)
+  let mut parts: list[str] = list {
+    f"type {d.go_name}{tp_decl} interface {{\n\tdado_rt.DadoValue\n\tis_{d.go_name}()\n}}",
+  }
+  for v in d.variants {
+    list.push(mut items: parts, val: goemit.emit_enum_variant(d: d, v: v))
+  }
+  str.join(items: parts, sep: "\n\n")
+}

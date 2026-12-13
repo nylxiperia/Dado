@@ -1,0 +1,7 @@
+pack list.last[T] "安全读取列表末尾元素"
+  in  (items: list[T])
+  out T?
+{
+  let n = list.len(items)
+  if n == 0 { none } else { some(list.at(items:, at: n - 1)) }
+}

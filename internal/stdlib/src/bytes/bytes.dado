@@ -1,0 +1,4 @@
+sealed type bytes.Bytes "不可变字节序列（仅标准库 bytes.* 内部可拆封）"
+{
+  raw: list[int]
+}

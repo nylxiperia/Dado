@@ -1,0 +1,101 @@
+pack goemit.emit_expr_bin "转译一元与二元运算表达式（含溢出/除零保真与短路求值）"
+  in (mut ctx: goemit.Ctx, expr: ir.Expr)
+  out goemit.ExprOut
+{
+  match expr {
+    .Unary { let op, let val, let ty } => {
+      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
+      if vo.expr == "" {
+        ret vo
+      }
+      if op == "!" {
+        ret goemit.ExprOut { prelude: vo.prelude, expr: f"(!({vo.expr}))" }
+      }
+      let out_e = match ty {
+        .Int => f"dado_rt.NegInt({vo.expr})",
+        _ => f"(-({vo.expr}))",
+      }
+      goemit.ExprOut { prelude: vo.prelude, expr: out_e }
+    },
+    .Binary { let op, let left, let right, let operand_ty } => {
+      let lo = goemit.emit_expr(mut ctx: ctx, expr: left)
+      if lo.expr == "" {
+        ret lo
+      }
+      if op == "&&" || op == "||" {
+        let ro = goemit.emit_expr(mut ctx: ctx, expr: right)
+        if list.len(ro.prelude) == 0 && ro.expr != "" {
+          ret goemit.ExprOut {
+            prelude: lo.prelude,
+            expr: f"(({lo.expr}) {op} ({ro.expr}))",
+          }
+        }
+        let id = goemit.next_id(mut ctx: ctx)
+        let tmp = f"_log_{id}"
+        let mut pre = lo.prelude
+        list.push(mut items: pre, val: f"var {tmp} bool")
+        let head = if op == "&&" {
+          f"if {lo.expr} {{"
+        } else {
+          f"if {lo.expr} {{ {tmp} = true }} else {{"
+        }
+        list.push(mut items: pre, val: head)
+        for ln in ro.prelude {
+          list.push(mut items: pre, val: f"\t{ln}")
+        }
+        if ro.expr != "" {
+          list.push(mut items: pre, val: f"\t{tmp} = {ro.expr}")
+        }
+        list.push(mut items: pre, val: "}")
+        ret goemit.ExprOut { prelude: pre, expr: tmp }
+      }
+      let ro = goemit.emit_expr(mut ctx: ctx, expr: right)
+      let mut pre = lo.prelude
+      let mut lexpr = lo.expr
+      if ro.expr == "" {
+        if !goemit.is_pure_atom(left) {
+          list.push(mut items: pre, val: f"_ = {lexpr}")
+        }
+        goemit.push_all(mut dst: pre, src: ro.prelude)
+        ret goemit.ExprOut { prelude: pre, expr: "" }
+      }
+      if list.len(ro.prelude) > 0 && !goemit.is_pure_atom(left) {
+        let id = goemit.next_id(mut ctx: ctx)
+        let ltmp = f"_bl_{id}"
+        list.push(mut items: pre, val: f"{ltmp} := {lexpr}")
+        lexpr = ltmp
+      }
+      goemit.push_all(mut dst: pre, src: ro.prelude)
+      if op == "==" {
+        ret goemit.ExprOut {
+          prelude: pre,
+          expr: f"dado_rt.Equal({lexpr}, {ro.expr})",
+        }
+      }
+      if op == "!=" {
+        ret goemit.ExprOut {
+          prelude: pre,
+          expr: f"(!dado_rt.Equal({lexpr}, {ro.expr}))",
+        }
+      }
+      let res_expr = match operand_ty {
+        .Int => match op {
+          "+" => f"dado_rt.AddInt({lexpr}, {ro.expr})",
+          "-" => f"dado_rt.SubInt({lexpr}, {ro.expr})",
+          "*" => f"dado_rt.MulInt({lexpr}, {ro.expr})",
+          "/" => f"dado_rt.DivInt({lexpr}, {ro.expr})",
+          "%" => f"dado_rt.ModInt({lexpr}, {ro.expr})",
+          _ => f"(({lexpr}) {op} ({ro.expr}))",
+        },
+        .Float => if op == "/" {
+          f"dado_rt.DivFloat({lexpr}, {ro.expr})"
+        } else {
+          f"(({lexpr}) {op} ({ro.expr}))"
+        },
+        _ => f"(({lexpr}) {op} ({ro.expr}))",
+      }
+      goemit.ExprOut { prelude: pre, expr: res_expr }
+    },
+    _ => goemit.emit_expr_try(mut ctx: ctx, expr: expr),
+  }
+}

@@ -1,0 +1,21 @@
+pack task.all[T] "一错即停并行执行全部任务，全部成功时按序返回结果列表"
+  in  (works: list[fn() -> T!], timeout_ms: int = 0)
+  out list[T]!
+{
+  task.scope(
+    body: fn(g: task.Group) -> list[T]! {
+      let mut jobs: list[task.Job[T]] = list {}
+      for w in works {
+        let j = task.spawn(group: g, work: w, fail_fast: true)
+        list.push(mut items: jobs, val: j)
+      }
+      let mut results: list[T] = list {}
+      for j in jobs {
+        let v = task.await(j)?
+        list.push(mut items: results, val: v)
+      }
+      ok(results)
+    },
+    timeout_ms: timeout_ms,
+  )
+}

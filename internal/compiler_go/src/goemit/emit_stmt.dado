@@ -1,0 +1,59 @@
+pack goemit.emit_stmt "将单条 ir.Stmt 转译为 Go 语句行列表"
+  in (mut ctx: goemit.Ctx, st: ir.Stmt)
+  out list[str]
+{
+  match st {
+    .Let { let go_name, let ty, let val, let is_discard } => {
+      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
+      let mut buf = vo.prelude
+      if is_discard {
+        if vo.expr != "" {
+          list.push(mut items: buf, val: f"_ = {vo.expr}")
+        }
+        ret buf
+      }
+      let ts = goemit.emit_type_ref(ty)
+      if vo.expr == "" {
+        list.push(mut items: buf, val: f"var {go_name} {ts}")
+        list.push(mut items: buf, val: f"_ = {go_name}")
+        ret buf
+      }
+      list.push(mut items: buf, val: f"var {go_name} {ts} = {vo.expr}")
+      if goemit.needs_freeze_ty(ty) && !goemit.is_fresh_val(val) {
+        list.push(mut items: buf, val: f"dado_rt.FreezeVal({go_name})")
+      }
+      list.push(mut items: buf, val: f"_ = {go_name}")
+      buf
+    },
+    .Assign { let target, let val } => {
+      let to = goemit.emit_expr(mut ctx: ctx, expr: target)
+      let mut buf = to.prelude
+      if to.expr == "" {
+        ret buf
+      }
+      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
+      goemit.push_all(mut dst: buf, src: vo.prelude)
+      if vo.expr == "" {
+        ret buf
+      }
+      if !goemit.expr_needs_freeze(val) {
+        list.push(mut items: buf, val: f"{to.expr} = {vo.expr}")
+      } else {
+        let id = goemit.next_id(mut ctx: ctx)
+        let tmp = f"_asgn_{id}"
+        list.push(mut items: buf, val: f"{tmp} := {vo.expr}")
+        list.push(mut items: buf, val: f"dado_rt.FreezeVal({tmp})")
+        list.push(mut items: buf, val: f"{to.expr} = {tmp}")
+      }
+      buf
+    },
+    .Expr(let e) => {
+      let eo = goemit.emit_expr(mut ctx: ctx, expr: e)
+      let mut buf = eo.prelude
+      if eo.expr != "" {
+        list.push(mut items: buf, val: f"_ = {eo.expr}")
+      }
+      buf
+    },
+  }
+}

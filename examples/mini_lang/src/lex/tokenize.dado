@@ -1,0 +1,49 @@
+pack lex.tokenize "将迷你脚本源码扫描为带精确行列号的词法单元序列"
+  in (src: str)
+  out list[lex.Token]!
+{
+  let mut cur = lex.Cursor { src: src, len: str.len_chars(src), idx: 0, line: 1, col: 1 }
+  let mut tokens: list[lex.Token] = list {}
+
+  while true {
+    lex.skip_ignored(mut cur)
+    if cur.idx >= cur.len {
+      list.push(mut items: tokens, val: lex.Token { kind: lex.TokKind.Eof, line: cur.line, col: cur.col })
+      break
+    }
+
+    let code = str.code_at(text: cur.src, at: cur.idx) ?? -1
+    let ch = str.char_at(text: cur.src, at: cur.idx) ?? ""
+    let is_digit = code >= 48 && code <= 57
+    let is_ident_start = code >= 65 && code <= 90 || code >= 97 && code <= 122 || code == 95
+
+    let tok = if is_digit {
+      lex.scan_number(mut cur)?
+    } else if ch == "\"" {
+      lex.scan_string(mut cur)?
+    } else if is_ident_start {
+      let start_idx = cur.idx
+      let start_line = cur.line
+      let start_col = cur.col
+      while cur.idx < cur.len {
+        let c = str.code_at(text: cur.src, at: cur.idx) ?? -1
+        let ok_ch = c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95
+        if ok_ch {
+          cur.idx = cur.idx + 1
+          cur.col = cur.col + 1
+        } else {
+          break
+        }
+      }
+      let word = str.slice_chars(text: cur.src, start: start_idx, end: cur.idx)
+      let kind = map.get(items: lex.keywords, key: word) ?? lex.TokKind.Ident(word)
+      lex.Token { kind: kind, line: start_line, col: start_col }
+    } else {
+      lex.scan_op(mut cur)?
+    }
+
+    list.push(mut items: tokens, val: tok)
+  }
+
+  ok(tokens)
+}

@@ -1,0 +1,73 @@
+pack lex.scan_string "从当前游标位置扫描双引号字符串（支持 \\n \\t \\\" \\\\ 转义）"
+  in (mut cur: lex.Cursor)
+  out lex.Token!
+{
+  let start_line = cur.line
+  let start_col = cur.col
+  // 跳过起始双引号
+  cur.idx = cur.idx + 1
+  cur.col = cur.col + 1
+
+  let mut parts: list[str] = list {}
+  let mut closed = false
+
+  while cur.idx < cur.len {
+    let ch = str.char_at(text: cur.src, at: cur.idx) ?? ""
+    if ch == "\"" {
+      cur.idx = cur.idx + 1
+      cur.col = cur.col + 1
+      closed = true
+      break
+    } else if ch == "\n" {
+      ret err(core.Fail {
+        code: "LEX_UNTERMINATED_STR",
+        msg: "第 " + int.to_str(start_line) + " 行第 " + int.to_str(start_col) + " 列字符串未闭合即遇到换行",
+        cause: none,
+      })
+    } else if ch == "\\" {
+      cur.idx = cur.idx + 1
+      cur.col = cur.col + 1
+      if cur.idx >= cur.len {
+        ret err(core.Fail {
+          code: "LEX_UNTERMINATED_STR",
+          msg: "第 " + int.to_str(start_line) + " 行第 " + int.to_str(start_col) + " 列转义序列未完整结束",
+          cause: none,
+        })
+      }
+      let esc = str.char_at(text: cur.src, at: cur.idx) ?? ""
+      let mapped = if esc == "n" {
+        "\n"
+      } else if esc == "t" {
+        "\t"
+      } else if esc == "\"" {
+        "\""
+      } else if esc == "\\" {
+        "\\"
+      } else {
+        ret err(core.Fail {
+          code: "LEX_BAD_ESCAPE",
+          msg: "第 " + int.to_str(cur.line) + " 行第 " + int.to_str(cur.col) + " 列未知转义符: \\" + esc,
+          cause: none,
+        })
+      }
+      list.push(mut items: parts, val: mapped)
+      cur.idx = cur.idx + 1
+      cur.col = cur.col + 1
+    } else {
+      list.push(mut items: parts, val: ch)
+      cur.idx = cur.idx + 1
+      cur.col = cur.col + 1
+    }
+  }
+
+  if !closed {
+    ret err(core.Fail {
+      code: "LEX_UNTERMINATED_STR",
+      msg: "第 " + int.to_str(start_line) + " 行第 " + int.to_str(start_col) + " 列字符串缺少闭合双引号",
+      cause: none,
+    })
+  }
+
+  let text = str.join(items: parts, sep: "")
+  ok(lex.Token { kind: lex.TokKind.Str(text), line: start_line, col: start_col })
+}

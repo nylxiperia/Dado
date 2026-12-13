@@ -1,0 +1,37 @@
+pack ddon.parse_fields "解析 DDON 花括号记录字段列表 { k: v, ... }"
+  in  (text: str, pos: int)
+  out rec { fields: list[rec { name: str, val: core.Node }], next: int }!
+{
+  let n = str.len_chars(text)
+  let mut cur = json.skip_ws(text: text, pos: pos)
+  if (str.char_at(text: text, at: cur) ?? "") != "{" {
+    ret err(core.Fail { code: "DDON_PARSE", msg: "记录字段列表期望 '{'", cause: none })
+  }
+  cur = json.skip_ws(text: text, pos: cur + 1)
+  let mut fields: list[rec { name: str, val: core.Node }] = list {}
+  if cur < n && (str.char_at(text: text, at: cur) ?? "") == "}" {
+    ret ok(rec { fields: fields, next: cur + 1 })
+  }
+  while cur < n {
+    let fk = ddon.parse_ident(text: text, pos: cur)?
+    cur = json.skip_ws(text: text, pos: fk.next)
+    if (str.char_at(text: text, at: cur) ?? "") != ":" {
+      ret err(core.Fail { code: "DDON_PARSE", msg: "记录字段名后期望 ':'", cause: none })
+    }
+    let fv = ddon.parse_val(text: text, pos: cur + 1)?
+    list.push(mut items: fields, val: rec { name: fk.val, val: fv.val })
+    cur = json.skip_ws(text: text, pos: fv.next)
+    let sep = str.char_at(text: text, at: cur) ?? ""
+    if sep == "," {
+      cur = json.skip_ws(text: text, pos: cur + 1)
+      if cur < n && (str.char_at(text: text, at: cur) ?? "") == "}" {
+        ret ok(rec { fields: fields, next: cur + 1 })
+      }
+    } else if sep == "}" {
+      ret ok(rec { fields: fields, next: cur + 1 })
+    } else {
+      ret err(core.Fail { code: "DDON_PARSE", msg: "记录字段期望 ',' 或 '}'", cause: none })
+    }
+  }
+  err(core.Fail { code: "DDON_PARSE", msg: "记录字段缺少闭合 '}'", cause: none })
+}

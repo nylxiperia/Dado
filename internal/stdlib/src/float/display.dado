@@ -1,0 +1,4 @@
+data float.display "浮点数默认展示转接头"
+core.Display[float] {
+  to_str: float.to_str,
+}

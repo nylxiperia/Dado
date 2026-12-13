@@ -1,0 +1,9 @@
+pack res.map[T, U, E] "对 ok 中的值应用映射函数，err 原样透传"
+  in  (result: T ! E, f: fn(T) -> U)
+  out U ! E
+{
+  match result {
+    ok(let v)  => ok(f(v)),
+    err(let e) => err(e),
+  }
+}

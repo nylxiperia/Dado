@@ -1,0 +1,13 @@
+type eval.Value "迷你脚本运行时求值结果（含词法闭包快照）"
+enum {
+  Int(int),
+  Bool(bool),
+  Str(str),
+  Unit,
+  Closure {
+    self_name: str?,
+    params: list[str],
+    body: list[parse.Stmt],
+    captured: eval.Env,
+  },
+}

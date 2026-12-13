@@ -1,0 +1,17 @@
+test router.dispatch_test "验证包名片入表路由分发、流水线、单参省名、文件读取 bridge 与 404 兜底" {
+  let r1 = router.dispatch(path: "  ping  ", payload: "dado")?
+  assert.eq(actual: r1, expect: "pong:dado")
+
+  // 传 1 个实参或走 |> 时允许省名绑定第 1 形参（payload 走默认值）
+  let r1_default = ("  ping  " |> router.dispatch)?
+  assert.eq(actual: r1_default, expect: "pong:guest")
+
+  let r2 = router.dispatch(path: "banner", payload: "v2")?
+  assert.eq(actual: r2, expect: "Welcome to Dado v2! [v2]")
+
+  let r3 = router.dispatch(path: "now", payload: "utc")?
+  assert.true(str.contains(text: r3, sub: "utc@"))
+
+  let miss = router.dispatch("unknown")
+  assert.is_err(result: miss, code: "NOT_FOUND")
+}

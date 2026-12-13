@@ -1,0 +1,3 @@
+bridge str.from_code "将 Unicode 码点转为单字符字符串"
+  in  (code: int)
+  out str!

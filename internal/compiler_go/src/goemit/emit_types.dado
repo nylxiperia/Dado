@@ -1,0 +1,25 @@
+pack goemit.emit_types "生成 types.go 完整源码"
+  in (prog: ir.Program)
+  out str
+{
+  let mut parts: list[str] = list {
+    "package main\n\nimport (\n\t\"context\"\n\t\"strings\"\n\t\"dado_gen/dado_rt\"\n)\n\nvar (\n\t_ context.Context\n\t_ strings.Builder\n\t_ dado_rt.Unit\n)",
+  }
+  for td in prog.types {
+    if td.kind == "record" {
+      list.push(mut items: parts, val: goemit.emit_record(td))
+    } else if td.kind == "handle" {
+      list.push(mut items: parts, val: goemit.emit_handle(td))
+    } else {
+      list.push(mut items: parts, val: goemit.emit_enum(td))
+    }
+  }
+  for ar in prog.anon_recs {
+    list.push(mut items: parts, val: goemit.emit_anon_rec(ar))
+  }
+  let r3 = goemit.emit_rank3(ifaces: prog.rank3_ifaces, adapters: prog.rank3_adapters)
+  if r3 != "" {
+    list.push(mut items: parts, val: r3)
+  }
+  str.join(items: parts, sep: "\n\n") + "\n"
+}

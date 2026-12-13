@@ -1,0 +1,20 @@
+type ir.Program "Dado 前端导出的完整带类型中间表示"
+{
+  app_name: str,
+  app_go_name: str,
+  app_params: list[ir.ParamDecl],
+  app_ret_type: ir.TypeRef,
+  has_core_node: bool,
+  has_codecs: bool,
+  has_node_bridge: bool,
+  is_test_runner: bool,
+  tests: list[ir.TestEntry],
+  types: list[ir.TypeDecl],
+  anon_recs: list[ir.AnonRecDecl],
+  rank3_ifaces: list[ir.Rank3Iface],
+  rank3_adapters: list[ir.Rank3Adapter],
+  codecs: list[ir.CodecDecl],
+  bridge_imports: list[ir.BridgeImport],
+  bridges: list[ir.BridgeDecl],
+  units: list[ir.UnitDecl],
+}

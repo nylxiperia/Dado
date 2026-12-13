@@ -1,0 +1,2 @@
+data sys.real_clock "真实系统时钟服务实例"
+sys.Clock { is_weekend: sys.is_weekend_now }

@@ -1,0 +1,7 @@
+type ir.CodecField "Codec 记录字段配方"
+{
+  name: str,
+  go_name: str,
+  ty: ir.TypeRef,
+  codec: ir.CodecExpr,
+}

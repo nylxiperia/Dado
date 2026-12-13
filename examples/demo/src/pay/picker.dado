@@ -1,0 +1,2 @@
+type pay.Picker "第 3 阶显式泛型名片图纸示例"
+fn[T](list[T]) -> T?

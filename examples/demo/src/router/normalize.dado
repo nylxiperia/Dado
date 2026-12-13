@@ -1,0 +1,6 @@
+pack router.normalize "清洗路由路径首尾空白"
+  in (path: str)
+  out str
+{
+  str.trim(path)
+}

@@ -1,0 +1,6 @@
+pack router.not_found "默认 404 兜底路由处理器"
+  in (req: str)
+  out str!
+{
+  err(core.Fail { code: "NOT_FOUND", msg: "未匹配路由: " + req, cause: none })
+}

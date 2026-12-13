@@ -1,0 +1,61 @@
+test mini.runner_test "验证并发批量运行器、错误隔离、sync.Box 统计、JSON/DDON 汇总及 CLI 入口" {
+  let jobs = list {
+    runner.ScriptJob {
+      name: "fib9",
+      source: "fn fib(n) { if n <= 1 { n } else { fib(n - 1) + fib(n - 2) } }\nfib(9)",
+    },
+    runner.ScriptJob {
+      name: "fact6",
+      source: "fn fact(n) { if n <= 1 { 1 } else { n * fact(n - 1) } }\nfact(6)",
+    },
+    runner.ScriptJob {
+      name: "greeting",
+      source: "fn greet(who) { \"hello, \" + who + \"!\" }\ngreet(\"dado\")",
+    },
+    runner.ScriptJob { name: "bad_syntax", source: "if true { 1" },
+    runner.ScriptJob { name: "undef_var", source: "missing_var + 10" },
+    runner.ScriptJob { name: "div_zero", source: "42 / (2 - 2)" },
+  }
+
+  let batch = runner.run_batch(jobs)?
+  assert.eq(actual: batch.report.total, expect: 6)
+  assert.eq(actual: batch.report.succeeded, expect: 3)
+  assert.eq(actual: batch.report.failed, expect: 3)
+  assert.eq(actual: list.len(batch.report.items), expect: 6)
+
+  // 验证成功项与失败项互不拖垮且错误码前缀完整
+  let i0 = list.at(items: batch.report.items, at: 0)
+  assert.eq(actual: i0.name, expect: "fib9")
+  assert.true(i0.passed)
+  assert.eq(actual: i0.value, expect: "34")
+  assert.true(str.contains(text: i0.ast_json, sub: "FnDef"))
+  assert.true(str.contains(text: i0.ast_ddon, sub: ".FnDef"))
+
+  let i1 = list.at(items: batch.report.items, at: 1)
+  assert.eq(actual: i1.value, expect: "720")
+
+  let i2 = list.at(items: batch.report.items, at: 2)
+  assert.eq(actual: i2.value, expect: "hello, dado!")
+
+  let i3 = list.at(items: batch.report.items, at: 3)
+  assert.eq(actual: i3.passed, expect: false)
+  assert.eq(actual: i3.error_code, expect: "PARSE_UNCLOSED_BLOCK")
+
+  let i4 = list.at(items: batch.report.items, at: 4)
+  assert.eq(actual: i4.passed, expect: false)
+  assert.eq(actual: i4.error_code, expect: "eval.Err.UndefinedVar")
+
+  let i5 = list.at(items: batch.report.items, at: 5)
+  assert.eq(actual: i5.passed, expect: false)
+  assert.eq(actual: i5.error_code, expect: "eval.Err.DivByZero")
+
+  // 验证批量报告 JSON 与 DDON 无损往返
+  let from_json = json.decode[runner.BatchReport](batch.report_json)?
+  let from_ddon = ddon.decode[runner.BatchReport](batch.report_ddon)?
+  assert.eq(actual: from_json, expect: batch.report)
+  assert.eq(actual: from_ddon, expect: batch.report)
+
+  // 验证 app 入口端到端读取脚本文件并求值
+  let cli_res = mini.cli(file: "sample.mini")?
+  assert.eq(actual: cli_res.value, expect: "fib(10)=55, fact(5)+10=130")
+}

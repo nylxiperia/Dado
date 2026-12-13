@@ -1,0 +1,6 @@
+pack list.first[T] "安全读取列表首元素"
+  in  (items: list[T])
+  out T?
+{
+  list.get(items:, at: 0)
+}

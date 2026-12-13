@@ -1,0 +1,4 @@
+sealed type sync.Box[T] "带锁与硬中止自动回滚的共享状态箱句柄"
+{
+  id: str,
+}

@@ -1,0 +1,29 @@
+type ir.BridgeConv "自定义 host/go/ 桥接的递归类型封送与安检方案"
+enum {
+  Direct,
+  Str,
+  Bytes,
+  CoreFail,
+  ExecResult,
+  Node,
+  Handle { dado_ty: ir.TypeRef, pkg_id: str, type_name: str },
+  Codec { dado_ty: ir.TypeRef, codec: ir.CodecExpr },
+  Opt { dado_inner: ir.TypeRef, host_inner: str, inner: ir.BridgeConv },
+  Res {
+    dado_ok: ir.TypeRef,
+    dado_err: ir.TypeRef,
+    host_ok: str,
+    host_err: str,
+    ok_c: ir.BridgeConv,
+    err_c: ir.BridgeConv,
+  },
+  List { dado_elem: ir.TypeRef, host_elem: str, elem: ir.BridgeConv },
+  Map {
+    dado_k: ir.TypeRef,
+    dado_v: ir.TypeRef,
+    host_k: str,
+    host_v: str,
+    k: ir.BridgeConv,
+    v: ir.BridgeConv,
+  },
+}

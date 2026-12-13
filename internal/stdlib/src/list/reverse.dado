@@ -1,0 +1,12 @@
+pack list.reverse[T] "返回倒序排列的新列表"
+  in  (items: list[T])
+  out list[T]
+{
+  let mut buf: list[T] = list {}
+  let mut i = list.len(items) - 1
+  while i >= 0 {
+    list.push(mut items: buf, val: list.at(items:, at: i))
+    i = i - 1
+  }
+  buf
+}

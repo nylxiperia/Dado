@@ -1,0 +1,6 @@
+pack cart.count_of "查询购物车中某商品的当前数量"
+  in (box: cart.Box, item: str)
+  out int
+{
+  map.get(items: box.items, key: item) ?? 0
+}

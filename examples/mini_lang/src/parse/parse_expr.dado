@@ -1,0 +1,40 @@
+pack parse.parse_expr "优先级爬升法解析二元运算符表达式（覆盖 || && == != < <= > >= + - * / %）"
+  in (mut cur: parse.Cursor, min_prec: int = 1)
+  out parse.Expr!
+{
+  let mut left = parse.parse_primary(mut cur)?
+
+  while true {
+    let tok = parse.peek(cur)
+    let op_info: rec { op: parse.BinOp, prec: int }? = match tok.kind {
+      .OrOr => some(rec { op: parse.BinOp.Or, prec: 1 }),
+      .AndAnd => some(rec { op: parse.BinOp.And, prec: 2 }),
+      .EqEq => some(rec { op: parse.BinOp.Eq, prec: 3 }),
+      .BangEq => some(rec { op: parse.BinOp.Ne, prec: 3 }),
+      .Lt => some(rec { op: parse.BinOp.Lt, prec: 4 }),
+      .LtEq => some(rec { op: parse.BinOp.Le, prec: 4 }),
+      .Gt => some(rec { op: parse.BinOp.Gt, prec: 4 }),
+      .GtEq => some(rec { op: parse.BinOp.Ge, prec: 4 }),
+      .Plus => some(rec { op: parse.BinOp.Add, prec: 5 }),
+      .Minus => some(rec { op: parse.BinOp.Sub, prec: 5 }),
+      .Star => some(rec { op: parse.BinOp.Mul, prec: 6 }),
+      .Slash => some(rec { op: parse.BinOp.Div, prec: 6 }),
+      .Percent => some(rec { op: parse.BinOp.Mod, prec: 6 }),
+      _ => none,
+    }
+
+    match op_info {
+      none => break,
+      some(let info) => {
+        if info.prec < min_prec {
+          break
+        }
+        cur.pos = cur.pos + 1
+        let right = parse.parse_expr(mut cur:, min_prec: info.prec + 1)?
+        left = parse.Expr.Binary { op: info.op, left: left, right: right }
+      },
+    }
+  }
+
+  ok(left)
+}

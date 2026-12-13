@@ -1,0 +1,3 @@
+bridge fs.write_text "向文件写入 UTF-8 文本（覆盖写入）"
+  in  (path: str, text: str)
+  out ()!

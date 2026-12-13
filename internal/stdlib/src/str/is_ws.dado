@@ -1,0 +1,15 @@
+pack str.is_ws "判断非空字符串是否全为 ASCII 空白字符（空格/\\t/\\n/\\r）"
+  in  (text: str)
+  out bool
+{
+  let n = str.len_chars(text)
+  if n == 0 { ret false }
+  let mut i = 0
+  while i < n {
+    let ch = str.char_at(text:, at: i) ?? ""
+    let ok_ch = (ch == " ") || (ch == "\t") || (ch == "\n") || (ch == "\r")
+    if !ok_ch { ret false }
+    i = i + 1
+  }
+  true
+}

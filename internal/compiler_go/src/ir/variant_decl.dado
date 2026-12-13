@@ -1,0 +1,9 @@
+type ir.VariantDecl "枚举变体声明"
+{
+  name: str,
+  go_name: str,
+  kind: str,
+  tuple_ty: ir.TypeRef?,
+  tuple_needs_freeze: bool,
+  fields: list[ir.FieldDecl],
+}

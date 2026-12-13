@@ -1,0 +1,3 @@
+bridge map.del[K, V] "从可变字典删除指定键"
+  in  (mut items: map[K, V], key: K)
+  out ()

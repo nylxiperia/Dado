@@ -1,0 +1,9 @@
+pack opt.map[A, B] "对 some 中的值应用映射函数，none 保持不变"
+  in  (val: A?, f: fn(A) -> B)
+  out B?
+{
+  match val {
+    some(let v) => some(f(v)),
+    none        => none,
+  }
+}

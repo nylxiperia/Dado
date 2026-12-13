@@ -1,0 +1,102 @@
+pack goemit.emit_expr_loop "转译循环与跳转控制流（while / for / ret / break / continue）"
+  in (mut ctx: goemit.Ctx, expr: ir.Expr)
+  out goemit.ExprOut
+{
+  match expr {
+    .WhileExpr { let cond, let body } => {
+      let id = goemit.next_id(mut ctx: ctx)
+      let lbl = f"L_loop_{id}"
+      list.push(mut items: ctx.loop_stack, val: lbl)
+      list.push(mut items: ctx.loop_used, val: false)
+      let co = goemit.emit_expr(mut ctx: ctx, expr: cond)
+      let blines = goemit.emit_block_lines(mut ctx: ctx, blk: body, assign_to: "", is_return: false)
+      let _ = list.pop(mut items: ctx.loop_stack)
+      let used = list.pop(mut items: ctx.loop_used) ?? false
+      let head = if used { f"{lbl}: for {{" } else { "for {" }
+      let mut pre: list[str] = list { head }
+      for ln in co.prelude {
+        list.push(mut items: pre, val: f"\t{ln}")
+      }
+      if co.expr != "" {
+        list.push(mut items: pre, val: f"\tif !({co.expr}) {{ break }}")
+      }
+      for ln in blines {
+        list.push(mut items: pre, val: f"\t{ln}")
+      }
+      list.push(mut items: pre, val: "}")
+      goemit.ExprOut { prelude: pre, expr: "dado_rt.Unit{}" }
+    },
+    .ForExpr { let var_go, let iter, let is_map, let body } => {
+      let io = goemit.emit_expr(mut ctx: ctx, expr: iter)
+      if io.expr == "" {
+        ret io
+      }
+      let id = goemit.next_id(mut ctx: ctx)
+      let it_v = f"_it_{id}"
+      let lbl = f"L_loop_{id}"
+      list.push(mut items: ctx.loop_stack, val: lbl)
+      list.push(mut items: ctx.loop_used, val: false)
+      let blines = goemit.emit_block_lines(mut ctx: ctx, blk: body, assign_to: "", is_return: false)
+      let _ = list.pop(mut items: ctx.loop_stack)
+      let used = list.pop(mut items: ctx.loop_used) ?? false
+      let mut pre = io.prelude
+      list.push(mut items: pre, val: f"{it_v} := {io.expr}")
+      list.push(mut items: pre, val: f"dado_rt.FreezeVal({it_v})")
+      let sl = if is_map { f"{it_v}.KeysSlice()" } else { f"{it_v}.Elems()" }
+      let iv = f"_iter_{id}"
+      let rl = if var_go == "_" { "for range" } else { f"for _, {iv} := range" }
+      let head = if used { f"{lbl}: {rl} {sl} {{" } else { f"{rl} {sl} {{" }
+      list.push(mut items: pre, val: head)
+      if var_go != "_" {
+        list.push(mut items: pre, val: f"\t{var_go} := {iv}")
+        list.push(
+          mut items: pre,
+          val: f"\tdado_rt.FreezeVal({var_go}); _ = {var_go}",
+        )
+      }
+      for ln in blines {
+        list.push(mut items: pre, val: f"\t{ln}")
+      }
+      list.push(mut items: pre, val: "}")
+      goemit.ExprOut { prelude: pre, expr: "dado_rt.Unit{}" }
+    },
+    .RetExpr { let val, let ret_ty } => {
+      match val {
+        some(let ve) => {
+          let vo = goemit.emit_expr(mut ctx: ctx, expr: ve)
+          let mut pre = vo.prelude
+          if vo.expr != "" {
+            list.push(mut items: pre, val: f"return {vo.expr}")
+          }
+          goemit.ExprOut { prelude: pre, expr: "" }
+        },
+        none => {
+          let rs = goemit.emit_type_ref(ret_ty)
+          goemit.ExprOut {
+            prelude: list { f"return dado_rt.Zero[{rs}]()" },
+            expr: "",
+          }
+        },
+      }
+    },
+    .BreakExpr => {
+      let n = list.len(ctx.loop_stack)
+      if n > 0 {
+        let lbl = list.at(items: ctx.loop_stack, at: n - 1)
+        list.set(mut items: ctx.loop_used, at: n - 1, val: true)
+        ret goemit.ExprOut { prelude: list { f"break {lbl}" }, expr: "" }
+      }
+      goemit.ExprOut { prelude: list { "break" }, expr: "" }
+    },
+    .ContinueExpr => {
+      let n = list.len(ctx.loop_stack)
+      if n > 0 {
+        let lbl = list.at(items: ctx.loop_stack, at: n - 1)
+        list.set(mut items: ctx.loop_used, at: n - 1, val: true)
+        ret goemit.ExprOut { prelude: list { f"continue {lbl}" }, expr: "" }
+      }
+      goemit.ExprOut { prelude: list { "continue" }, expr: "" }
+    },
+    _ => goemit.ExprOut { prelude: list {}, expr: "dado_rt.Unit{}" },
+  }
+}

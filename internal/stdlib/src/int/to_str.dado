@@ -1,0 +1,3 @@
+bridge int.to_str "将 64 位整数显式转换为文本"
+  in  (val: int)
+  out str

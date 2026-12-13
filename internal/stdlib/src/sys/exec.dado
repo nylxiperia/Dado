@@ -1,0 +1,3 @@
+bridge sys.exec "直接执行外部子进程（不经 shell，防命令注入）"
+  in  (cmd: str, args: list[str] = list {}, timeout_ms: int = 0)
+  out sys.ExecResult!

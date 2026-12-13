@@ -1,0 +1,9 @@
+pack str.ends_with "判断文本是否以指定后缀结尾"
+  in  (text: str, suffix: str)
+  out bool
+{
+  let tn = str.len_chars(text)
+  let sn = str.len_chars(suffix)
+  if sn > tn { ret false }
+  str.slice_chars(text:, start: tn - sn, end: tn) == suffix
+}

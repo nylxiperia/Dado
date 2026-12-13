@@ -1,0 +1,74 @@
+pack goemit.emit_codec_enum "生成枚举类型的静态强类型 Codec 函数"
+  in (d: ir.CodecDecl)
+  out str
+{
+  let n = "U_stdlib__core_dNode"
+  let c = "U_stdlib__core_dCodec"
+  let v = "V_U_stdlib__core_dNode__"
+  let tp_decl = goemit.type_params_decl(d.type_params)
+  let ta_use = match d.target_ty {
+    .Named { let type_args } => goemit.emit_type_args(type_args),
+    _ => "",
+  }
+  let tgt = goemit.emit_type_ref(d.target_ty)
+  let mut ps: list[str] = list { "ctx context.Context" }
+  for sp in d.sub_params {
+    let st = goemit.emit_type_ref(sp.ty)
+    list.push(mut items: ps, val: f"{sp.go_name} {c}[{st}]")
+  }
+  let pstr = str.join(items: ps, sep: ", ")
+  let qtn = goemit.quote(d.type_name)
+  let mut buf: list[str] = list {
+    f"func {d.go_name}{tp_decl}({pstr}) {c}[{tgt}] {{",
+    "\t_ = ctx",
+    f"\treturn {c}[{tgt}]{{",
+    f"\t\tF_to_unode: func(c context.Context, x {tgt}) {n} {{",
+    "\t\t\t_ = c",
+    "\t\t\tswitch xv := x.(type) {",
+  }
+  for vr in d.variants {
+    let qvn = goemit.quote(vr.name)
+    let vty = f"{vr.go_name}{ta_use}"
+    list.push(mut items: buf, val: f"\t\t\tcase {vty}:")
+    if vr.kind == "unit" {
+      list.push(
+        mut items: buf,
+        val: f"\t\t\t\t_ = xv; return {v}Variant{{F_type_uname: {qtn}, F_tag: {qvn}, F_payload: dado_rt.None[{n}]()}}",
+      )
+    } else if vr.kind == "tuple" {
+      let tc = match vr.tuple_codec {
+        some(let ce) => goemit.emit_codec_expr(ce: ce, ctx_var: "c"),
+        none => "C__unit(c)",
+      }
+      list.push(
+        mut items: buf,
+        val: f"\t\t\t\treturn {v}Variant{{F_type_uname: {qtn}, F_tag: {qvn}, F_payload: dado_rt.Some({tc}.F_to_unode(c, xv.V))}}",
+      )
+    } else {
+      list.push(
+        mut items: buf,
+        val: f"\t\t\t\tvar fs dado_rt.List[Rec_name__val[string, {n}]]",
+      )
+      for fld in vr.fields {
+        let qf = goemit.quote(fld.name)
+        let fc = goemit.emit_codec_expr(ce: fld.codec, ctx_var: "c")
+        list.push(
+          mut items: buf,
+          val: f"\t\t\t\tdado_rt.ListPush(c, &fs, Rec_name__val[string, {n}]{{F_name: {qf}, F_val: {fc}.F_to_unode(c, xv.{fld.go_name})}})",
+        )
+      }
+      list.push(
+        mut items: buf,
+        val: f"\t\t\t\treturn {v}Variant{{F_type_uname: {qtn}, F_tag: {qvn}, F_payload: dado_rt.Some[{n}]({v}Record{{F_type_uname: \"\", F_fields: fs}})}}",
+      )
+    }
+  }
+  list.push(mut items: buf, val: f"\t\t\tdefault: return {v}Null{{}}")
+  list.push(mut items: buf, val: "\t\t\t}")
+  list.push(mut items: buf, val: "\t\t},")
+  let dec = goemit.emit_codec_enum_dec(d: d, ta_use: ta_use, tgt: tgt)
+  buf = list.concat(a: buf, b: dec)
+  list.push(mut items: buf, val: "\t}")
+  list.push(mut items: buf, val: "}")
+  str.join(items: buf, sep: "\n")
+}

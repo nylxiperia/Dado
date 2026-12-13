@@ -1,0 +1,8 @@
+pack router.dispatch "按路径从路由表取出包名片并分发执行（自动穿透表中全部 bridge）"
+  in (path: str, payload: str = "guest")
+  out str!
+{
+  let clean = path |> router.normalize
+  let handler = map.get(items: router.routes, key: clean) ?? router.not_found
+  handler(payload)
+}

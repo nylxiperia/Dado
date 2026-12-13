@@ -1,0 +1,18 @@
+pack goemit.is_pure_atom "判断表达式是否为无副作用且不受后续求值影响的纯字面量/符号"
+  in (expr: ir.Expr)
+  out bool
+{
+  match expr {
+    .IntLit(_) => true,
+    .FloatLit(_) => true,
+    .BoolLit(_) => true,
+    .StrLit(_) => true,
+    .UnitLit => true,
+    .NoneLit(_) => true,
+    .FnRef {} => true,
+    .EnumUnit {} => true,
+    .EnumTupleCtor {} => true,
+    .Rank3Wrap {} => true,
+    _ => false,
+  }
+}

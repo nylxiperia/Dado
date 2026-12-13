@@ -1,0 +1,8 @@
+type runner.BatchReport "批量脚本并发运行汇总报告"
+{
+  total: int,
+  succeeded: int,
+  failed: int,
+  total_elapsed_ms: int,
+  items: list[runner.ItemReport],
+}

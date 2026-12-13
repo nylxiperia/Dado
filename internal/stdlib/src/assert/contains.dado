@@ -1,0 +1,8 @@
+pack assert.contains "断言文本包含指定子串"
+  in  (text: str, sub: str)
+  out ()
+{
+  if !str.contains(text:, sub:) {
+    assert.fail("断言失败 assert.contains:\n  text = " + core.debug_str(text) + "\n  sub  = " + core.debug_str(sub))
+  }
+}

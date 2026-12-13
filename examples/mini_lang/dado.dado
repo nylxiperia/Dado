@@ -1,0 +1,10 @@
+data dado.manifest "迷你脚本语言解释器与并发批量运行器项目清单"
+dado.Manifest {
+  name: "mini-lang",
+  version: "0.2.0",
+  deps: map[str, str] {},
+  aliases: map[str, str] {},
+  bridges: map[str, map[str, str]] {},
+  linters: list { "lint.max_lines" },
+  linter_config: map { "lint.max_lines": map { "warn": "120", "error": "180" } },
+}

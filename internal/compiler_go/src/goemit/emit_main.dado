@@ -1,0 +1,76 @@
+pack goemit.emit_main "生成 main.go：CLI 参数解析、sys.args() 透传、硬中止捕获与退出码"
+  in (prog: ir.Program)
+  out str
+{
+  if prog.is_test_runner {
+    ret goemit.emit_test_main(prog)
+  }
+  let mut buf: list[str] = list {
+    "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"os\"\n\t\"strings\"\n\t\"dado_gen/dado_rt\"\n)\n\nvar _ = strings.TrimPrefix\n\nfunc main() {",
+    "\tctx := dado_rt.WithFreshDepth(context.Background())",
+    "\tcliArgs := os.Args[1:]",
+    "\tdefer func() {",
+    "\t\tif r := recover(); r != nil {",
+    "\t\t\tfmt.Fprintf(os.Stderr, \"运行时错误: %s\\n\", dado_rt.FormatAbort(r))",
+    "\t\t\tos.Exit(1)",
+    "\t\t}",
+    "\t}()",
+  }
+
+  let mut call_args: list[str] = list { "ctx" }
+  if list.len(prog.app_params) == 0 {
+    list.push(mut items: buf, val: "\tdado_rt.SetCLIArgs(cliArgs)")
+  } else {
+    list.push(
+      mut items: buf,
+      val: "\trawMap, rest, hasSep, err := dado_rt.ParseNamedCLIArgs(cliArgs)",
+    )
+    list.push(
+      mut items: buf,
+      val: "\tif err != nil { fmt.Fprintf(os.Stderr, \"参数解析失败: %v\\n\", err); os.Exit(1) }",
+    )
+    list.push(
+      mut items: buf,
+      val: "\tif hasSep { dado_rt.SetCLIArgs(rest) } else { dado_rt.SetCLIArgs(cliArgs) }",
+    )
+    let mut allowed: list[str] = list {}
+    for p in prog.app_params {
+      let qp = goemit.quote(p.name)
+      list.push(mut items: allowed, val: f"{qp}: true")
+    }
+    let astr = str.join(items: allowed, sep: ", ")
+    list.push(
+      mut items: buf,
+      val: f"\tallowedParams := map[string]bool{{{astr}}}",
+    )
+    let qapp = goemit.quote(prog.app_name)
+    list.push(
+      mut items: buf,
+      val: f"\tfor k := range rawMap {{ if !allowedParams[k] {{ fmt.Fprintf(os.Stderr, \"app %s 不存在参数 --%s\\n\", {qapp}, k); os.Exit(1) }} }}",
+    )
+    let mut cctx = goemit.Ctx { seq: 0, loop_stack: list {}, loop_used: list {} }
+    for p in prog.app_params {
+      let plines = goemit.emit_main_param(mut cctx: cctx, qapp: qapp, p: p)
+      goemit.push_all(mut dst: buf, src: plines)
+      if p.is_mut {
+        list.push(mut items: call_args, val: f"&{p.go_name}")
+      } else {
+        list.push(mut items: call_args, val: p.go_name)
+      }
+    }
+  }
+
+  let cstr = str.join(items: call_args, sep: ", ")
+  list.push(mut items: buf, val: f"\tresult := {prog.app_go_name}({cstr})")
+  list.push(
+    mut items: buf,
+    val: "\tif text, shouldPrint, isErrRes := dado_rt.DisplayAppResult(result); shouldPrint {",
+  )
+  list.push(mut items: buf, val: "\t\tfmt.Println(text)")
+  list.push(mut items: buf, val: "\t\tif isErrRes { os.Exit(1) }")
+  list.push(mut items: buf, val: "\t} else if isErrRes {")
+  list.push(mut items: buf, val: "\t\tos.Exit(1)")
+  list.push(mut items: buf, val: "\t}")
+  list.push(mut items: buf, val: "}")
+  str.join(items: buf, sep: "\n") + "\n"
+}

@@ -1,0 +1,6 @@
+pack sys.fake_clock "构造用于单测的假时钟服务"
+  in (weekend: bool)
+  out sys.Clock
+{
+  sys.Clock { is_weekend: fn() -> bool { weekend } }
+}

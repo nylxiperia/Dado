@@ -1,0 +1,14 @@
+pack str.is_digit "判断非空字符串是否全为 ASCII 数字 0-9"
+  in  (text: str)
+  out bool
+{
+  let n = str.len_chars(text)
+  if n == 0 { ret false }
+  let mut i = 0
+  while i < n {
+    let ch = str.char_at(text:, at: i) ?? ""
+    if !(ch >= "0" && ch <= "9") { ret false }
+    i = i + 1
+  }
+  true
+}

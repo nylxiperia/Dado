@@ -1,0 +1,8 @@
+pack assert.ne[T] "断言两个值按内容不相等"
+  in  (actual: T, unexpected: T)
+  out ()
+{
+  if actual == unexpected {
+    assert.fail("断言失败 assert.ne: actual 等于非期望值 " + core.debug_str(unexpected))
+  }
+}

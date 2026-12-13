@@ -1,0 +1,4 @@
+type core.Ord[T] "全序比较契约"
+{
+  cmp: fn(a: T, b: T) -> int,
+}

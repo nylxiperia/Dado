@@ -1,0 +1,86 @@
+pack goemit.emit_expr_fn "转译匿名闭包与 AdaptedFn 表达式"
+  in (mut ctx: goemit.Ctx, expr: ir.Expr)
+  out goemit.ExprOut
+{
+  match expr {
+    .FnLit { let params, let ret_ty, let body } => {
+      let mut ps: list[str] = list { "ctx context.Context" }
+      let mut unused_lines: list[str] = list {
+        "\tctx, _cd := dado_rt.EnterCall(ctx)",
+        "\tdefer dado_rt.ExitCall(_cd)",
+        "\t_ = ctx",
+      }
+      for p in params {
+        let pt = goemit.emit_type_ref(p.ty)
+        if p.is_mut {
+          list.push(mut items: ps, val: f"{p.go_name} *{pt}")
+        } else {
+          list.push(mut items: ps, val: f"{p.go_name} {pt}")
+        }
+        list.push(mut items: unused_lines, val: f"\t_ = {p.go_name}")
+      }
+      let pstr = str.join(items: ps, sep: ", ")
+      let rstr = goemit.emit_type_ref(ret_ty)
+      let blines = goemit.emit_block_lines(mut ctx: ctx, blk: body, assign_to: "", is_return: true)
+      let mut lines: list[str] = list { f"func({pstr}) {rstr} {{" }
+      goemit.push_all(mut dst: lines, src: unused_lines)
+      for ln in blines {
+        list.push(mut items: lines, val: f"\t{ln}")
+      }
+      list.push(mut items: lines, val: "}")
+      goemit.ExprOut {
+        prelude: list {},
+        expr: str.join(items: lines, sep: "\n"),
+      }
+    },
+    .AdaptedFn(let ai) => {
+      let ta = goemit.emit_type_args(ai.type_args)
+      let fn_ts = goemit.emit_type_ref(ai.ty)
+      let rstr = goemit.emit_type_ref(ai.ret_ty)
+      let mut kp_decl: list[str] = list { "ctx context.Context" }
+      for p in ai.kept_params {
+        let pt = goemit.emit_type_ref(p.ty)
+        if p.is_mut {
+          list.push(mut items: kp_decl, val: f"{p.go_name} *{pt}")
+        } else {
+          list.push(mut items: kp_decl, val: f"{p.go_name} {pt}")
+        }
+      }
+      let kp_str = str.join(items: kp_decl, sep: ", ")
+      let ao = goemit.emit_call_args(mut ctx: ctx, args: ai.call_args, eval_order: list {})
+      let astr = str.join(items: ao.args, sep: ", ")
+      let mut inner: list[str] = list { f"func({kp_str}) {rstr} {{", "\t_ = ctx" }
+      for ln in ao.prelude {
+        list.push(mut items: inner, val: f"\t{ln}")
+      }
+      list.push(mut items: inner, val: f"\treturn {ai.target_go}{ta}({astr})")
+      list.push(mut items: inner, val: "}")
+      let inner_fn = str.join(items: inner, sep: "\n")
+      if list.len(ai.captures) == 0 {
+        ret goemit.ExprOut { prelude: list {}, expr: inner_fn }
+      }
+      let mut cap_pre: list[str] = list {}
+      let mut cap_lines: list[str] = list { f"func() {fn_ts} {{" }
+      for cp in ai.captures {
+        let co = goemit.emit_expr(mut ctx: ctx, expr: cp.val)
+        goemit.push_all(mut dst: cap_pre, src: co.prelude)
+        let cts = goemit.emit_type_ref(cp.ty)
+        list.push(
+          mut items: cap_lines,
+          val: f"\tvar {cp.go_name} {cts} = {co.expr}",
+        )
+        list.push(
+          mut items: cap_lines,
+          val: f"\tdado_rt.FreezeVal({cp.go_name})",
+        )
+      }
+      list.push(mut items: cap_lines, val: f"\treturn {inner_fn}")
+      list.push(mut items: cap_lines, val: "}()")
+      goemit.ExprOut {
+        prelude: cap_pre,
+        expr: str.join(items: cap_lines, sep: "\n"),
+      }
+    },
+    _ => goemit.ExprOut { prelude: list {}, expr: "dado_rt.Unit{}" },
+  }
+}

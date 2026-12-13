@@ -1,0 +1,7 @@
+pack neg.mut_index "反例：已彻底移除方括号下标语法 xs[0]"
+  in  ()
+  out int
+{
+  let xs = list { 10, 20 }
+  xs[0]
+}

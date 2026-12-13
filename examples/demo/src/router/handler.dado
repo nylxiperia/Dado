@@ -1,0 +1,2 @@
+type router.Handler "路由处理包名片契约"
+fn(req: str) -> str!

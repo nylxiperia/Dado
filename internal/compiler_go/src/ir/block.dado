@@ -1,0 +1,6 @@
+type ir.Block "代码块节点"
+{
+  stmts: list[ir.Stmt],
+  tail: ir.Expr?,
+  ty: ir.TypeRef,
+}

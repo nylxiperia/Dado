@@ -1,0 +1,3 @@
+bridge fs.remove "删除文件或空目录"
+  in  (path: str)
+  out ()!

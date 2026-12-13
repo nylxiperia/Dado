@@ -1,0 +1,3 @@
+bridge list.pop[T] "弹出可变列表末尾元素（空列表返回 none）"
+  in  (mut items: list[T])
+  out T?

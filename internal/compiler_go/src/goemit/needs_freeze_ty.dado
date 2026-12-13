@@ -1,0 +1,19 @@
+pack goemit.needs_freeze_ty "判断目标类型是否可能包含需要 COW 冻结的容器值"
+  in (ty: ir.TypeRef)
+  out bool
+{
+  match ty {
+    .Int => false,
+    .Float => false,
+    .Bool => false,
+    .Str => false,
+    .Unit => false,
+    .Bytes => false,
+    .ExecResult => false,
+    .OpenMode => false,
+    .Handle {} => false,
+    .Fn {} => false,
+    .Rank3(_) => false,
+    _ => true,
+  }
+}

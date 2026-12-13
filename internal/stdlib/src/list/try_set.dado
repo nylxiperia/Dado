@@ -1,0 +1,10 @@
+pack list.try_set[T] "按索引安全修改可变列表元素，越界返回 core.Fail"
+  in  (mut items: list[T], at: int, val: T)
+  out ()!
+{
+  if (at < 0) || (at >= list.len(items)) {
+    ret err(core.fail(code: "OUT_OF_BOUNDS", msg: "列表下标越界: " + int.to_str(at)))
+  }
+  list.set(mut items:, at:, val:)
+  ok(())
+}

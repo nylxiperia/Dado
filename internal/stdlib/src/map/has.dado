@@ -1,0 +1,9 @@
+pack map.has[K, V] "判断字典是否包含指定键"
+  in  (items: map[K, V], key: K)
+  out bool
+{
+  match map.get(items:, key:) {
+    some(_) => true,
+    none    => false,
+  }
+}

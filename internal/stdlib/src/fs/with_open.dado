@@ -1,0 +1,3 @@
+bridge fs.with_open[T] "在受控围栏内打开文件，退出回调时自动刷盘并关闭句柄"
+  in  (path: str, mode: fs.OpenMode, f: fn(fs.File) -> T!)
+  out T!

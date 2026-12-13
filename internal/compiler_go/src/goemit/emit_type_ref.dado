@@ -1,0 +1,62 @@
+pack goemit.emit_type_ref "将 ir.TypeRef 转译为 Go 类型表达式"
+  in (ty: ir.TypeRef)
+  out str
+{
+  match ty {
+    .Int => "int64",
+    .Float => "float64",
+    .Bool => "bool",
+    .Str => "string",
+    .Unit => "dado_rt.Unit",
+    .Bytes => "dado_rt.Bytes",
+    .CoreFail => "dado_rt.CoreFail",
+    .ExecResult => "dado_rt.ExecResult",
+    .OpenMode => "dado_rt.OpenMode",
+    .TypeParam(let name) => name,
+    .List(let el) => {
+      let s = goemit.emit_type_ref(el)
+      f"dado_rt.List[{s}]"
+    },
+    .Map { let k, let v } => {
+      let ks = goemit.emit_type_ref(k)
+      let vs = goemit.emit_type_ref(v)
+      f"dado_rt.Map[{ks}, {vs}]"
+    },
+    .Opt(let inner) => {
+      let s = goemit.emit_type_ref(inner)
+      f"dado_rt.Opt[{s}]"
+    },
+    .Res { let ok_ty, let err_ty } => {
+      let os = goemit.emit_type_ref(ok_ty)
+      let es = goemit.emit_type_ref(err_ty)
+      f"dado_rt.Res[{os}, {es}]"
+    },
+    .Named { let go_name, let type_args } => {
+      let ta = goemit.emit_type_args(type_args)
+      f"{go_name}{ta}"
+    },
+    .AnonRec { let go_name, let type_args } => {
+      let ta = goemit.emit_type_args(type_args)
+      f"{go_name}{ta}"
+    },
+    .Handle { let kind, let type_args } => {
+      let ta = goemit.emit_type_args(type_args)
+      f"*dado_rt.{kind}{ta}"
+    },
+    .Fn { let params, let ret_ty } => {
+      let mut ps: list[str] = list { "context.Context" }
+      for p in params {
+        let pt = goemit.emit_type_ref(p.ty)
+        if p.is_mut {
+          list.push(mut items: ps, val: f"*{pt}")
+        } else {
+          list.push(mut items: ps, val: pt)
+        }
+      }
+      let pstr = str.join(items: ps, sep: ", ")
+      let rs = goemit.emit_type_ref(ret_ty)
+      f"func({pstr}) {rs}"
+    },
+    .Rank3(let name) => name,
+  }
+}

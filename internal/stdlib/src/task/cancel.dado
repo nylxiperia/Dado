@@ -1,0 +1,3 @@
+bridge task.cancel "主动向任务组内全部子任务发送协作式取消信号"
+  in  (group: task.Group)
+  out ()

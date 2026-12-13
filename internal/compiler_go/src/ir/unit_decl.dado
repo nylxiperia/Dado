@@ -1,0 +1,10 @@
+type ir.UnitDecl "编译后的 pack / app / data 单元声明"
+{
+  kind: str,
+  go_name: str,
+  type_params: list[str],
+  params: list[ir.ParamDecl],
+  ret_type: ir.TypeRef,
+  body: ir.Block?,
+  data_expr: ir.Expr?,
+}

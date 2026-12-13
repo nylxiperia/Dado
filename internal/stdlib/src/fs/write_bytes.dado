@@ -1,0 +1,3 @@
+bridge fs.write_bytes "向文件写入原始字节（覆盖写入）"
+  in  (path: str, raw: bytes.Bytes)
+  out ()!

@@ -1,0 +1,3 @@
+bridge task.is_cancelled "查询当前任务是否已收到取消或超时信号"
+  in  ()
+  out bool

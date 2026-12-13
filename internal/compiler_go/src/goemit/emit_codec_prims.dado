@@ -1,0 +1,27 @@
+pack goemit.emit_codec_prims "生成 int/float/bool/str/unit/node 基础 Codec 辅助函数"
+  in ()
+  out str
+{
+  let n = "U_stdlib__core_dNode"
+  let c = "U_stdlib__core_dCodec"
+  let v = "V_U_stdlib__core_dNode__"
+  let mut buf: list[str] = list {
+    f"func C__extract_fields(node {n}) (map[string]{n}, *dado_rt.CoreFail) {{",
+    f"\tout := make(map[string]{n})",
+    "\tswitch x := node.(type) {",
+    f"\tcase {v}Record: for _, f := range x.F_fields.Elems() {{ out[f.F_name] = f.F_val }}; return out, nil",
+    f"\tcase {v}Map:",
+    f"\t\tfor _, en := range x.V.Elems() {{ ks, ok := en.F_k.({v}Str); if !ok {{ f := dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"记录字段键必须为字符串\", dado_rt.None[dado_rt.CoreFail]()); return nil, &f }}; out[ks.V] = en.F_v }}",
+    "\t\treturn out, nil",
+    "\tdefault: f := dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"期望记录/对象节点\", dado_rt.None[dado_rt.CoreFail]()); return nil, &f",
+    "\t}",
+    "}",
+    f"func C__int(_ context.Context) {c}[int64] {{ return {c}[int64]{{F_to_unode: func(_ context.Context, x int64) {n} {{ return {v}Int{{V: x}} }}, F_from_unode: func(_ context.Context, nd {n}) dado_rt.Res[int64, dado_rt.CoreFail] {{ if x, ok := nd.({v}Int); ok {{ return dado_rt.Ok[int64, dado_rt.CoreFail](x.V) }}; return dado_rt.Err[int64, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"期望 int\", dado_rt.None[dado_rt.CoreFail]())) }}}} }}",
+    f"func C__float(_ context.Context) {c}[float64] {{ return {c}[float64]{{F_to_unode: func(_ context.Context, x float64) {n} {{ return {v}Float{{V: x}} }}, F_from_unode: func(_ context.Context, nd {n}) dado_rt.Res[float64, dado_rt.CoreFail] {{ if x, ok := nd.({v}Float); ok {{ return dado_rt.Ok[float64, dado_rt.CoreFail](x.V) }}; if x, ok := nd.({v}Int); ok {{ return dado_rt.Ok[float64, dado_rt.CoreFail](float64(x.V)) }}; return dado_rt.Err[float64, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"期望 float\", dado_rt.None[dado_rt.CoreFail]())) }}}} }}",
+    f"func C__bool(_ context.Context) {c}[bool] {{ return {c}[bool]{{F_to_unode: func(_ context.Context, x bool) {n} {{ return {v}Bool{{V: x}} }}, F_from_unode: func(_ context.Context, nd {n}) dado_rt.Res[bool, dado_rt.CoreFail] {{ if x, ok := nd.({v}Bool); ok {{ return dado_rt.Ok[bool, dado_rt.CoreFail](x.V) }}; return dado_rt.Err[bool, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"期望 bool\", dado_rt.None[dado_rt.CoreFail]())) }}}} }}",
+    f"func C__str(_ context.Context) {c}[string] {{ return {c}[string]{{F_to_unode: func(_ context.Context, x string) {n} {{ return {v}Str{{V: x}} }}, F_from_unode: func(_ context.Context, nd {n}) dado_rt.Res[string, dado_rt.CoreFail] {{ if x, ok := nd.({v}Str); ok {{ return dado_rt.Ok[string, dado_rt.CoreFail](x.V) }}; return dado_rt.Err[string, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"期望 str\", dado_rt.None[dado_rt.CoreFail]())) }}}} }}",
+    f"func C__unit(_ context.Context) {c}[dado_rt.Unit] {{ return {c}[dado_rt.Unit]{{F_to_unode: func(_ context.Context, _ dado_rt.Unit) {n} {{ return {v}Null{{}} }}, F_from_unode: func(_ context.Context, nd {n}) dado_rt.Res[dado_rt.Unit, dado_rt.CoreFail] {{ if _, ok := nd.({v}Null); ok {{ return dado_rt.Ok[dado_rt.Unit, dado_rt.CoreFail](dado_rt.Unit{{}}) }}; return dado_rt.Err[dado_rt.Unit, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"期望 Null\", dado_rt.None[dado_rt.CoreFail]())) }}}} }}",
+    f"func C__node(_ context.Context) {c}[{n}] {{ return {c}[{n}]{{F_to_unode: func(_ context.Context, x {n}) {n} {{ dado_rt.FreezeVal(x); return x }}, F_from_unode: func(_ context.Context, nd {n}) dado_rt.Res[{n}, dado_rt.CoreFail] {{ return dado_rt.Ok[{n}, dado_rt.CoreFail](nd) }}}} }}",
+  }
+  str.join(items: buf, sep: "\n")
+}

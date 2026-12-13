@@ -1,0 +1,98 @@
+pack eval.eval_expr "深度 match 拆包求值表达式树（支持短路逻辑、if/else、词法闭包与递归调用）"
+  in (expr: parse.Expr, env: eval.Env, depth: int = 0)
+  out eval.Value ! eval.Err
+{
+  if depth > 64 {
+    ret err(eval.Err.DepthLimit(depth))
+  }
+
+  match expr {
+    .IntLit(let n) => ok(eval.Value.Int(n)),
+    .BoolLit(let b) => ok(eval.Value.Bool(b)),
+    .StrLit(let s) => ok(eval.Value.Str(s)),
+    .Var(let name) => match eval.env_lookup(env:, name:) {
+      some(let v) => ok(v),
+      none => err(eval.Err.UndefinedVar(name)),
+    },
+    .Neg(let inner) => match eval.eval_expr(expr: inner, env:, depth: depth + 1)? {
+      .Int(let n) => ok(eval.Value.Int(0 - n)),
+      _ => err(eval.Err.TypeMismatch { op: "-", detail: "一元取负仅支持整数" }),
+    },
+    .Not(let inner) => match eval.eval_expr(expr: inner, env:, depth: depth + 1)? {
+      .Bool(let b) => ok(eval.Value.Bool(!b)),
+      _ => err(eval.Err.TypeMismatch { op: "!", detail: "逻辑非仅支持布尔值" }),
+    },
+    .Binary { op: .And, let left, let right } => {
+      let lv = eval.eval_expr(expr: left, env:, depth: depth + 1)?
+      match lv {
+        .Bool(false) => ok(eval.Value.Bool(false)),
+        .Bool(true) => match eval.eval_expr(expr: right, env:, depth: depth + 1)? {
+          .Bool(let rb) => ok(eval.Value.Bool(rb)),
+          _ => err(eval.Err.TypeMismatch { op: "&&", detail: "右侧必须为布尔值" }),
+        },
+        _ => err(eval.Err.TypeMismatch { op: "&&", detail: "左侧必须为布尔值" }),
+      }
+    },
+    .Binary { op: .Or, let left, let right } => {
+      let lv = eval.eval_expr(expr: left, env:, depth: depth + 1)?
+      match lv {
+        .Bool(true) => ok(eval.Value.Bool(true)),
+        .Bool(false) => match eval.eval_expr(expr: right, env:, depth: depth + 1)? {
+          .Bool(let rb) => ok(eval.Value.Bool(rb)),
+          _ => err(eval.Err.TypeMismatch { op: "||", detail: "右侧必须为布尔值" }),
+        },
+        _ => err(eval.Err.TypeMismatch { op: "||", detail: "左侧必须为布尔值" }),
+      }
+    },
+    .Binary { let op, let left, let right } => {
+      let lv = eval.eval_expr(expr: left, env:, depth: depth + 1)?
+      let rv = eval.eval_expr(expr: right, env:, depth: depth + 1)?
+      eval.eval_binop(op:, left: lv, right: rv)
+    },
+    .Block(let stmts) => {
+      let mut child_frames = env.frames
+      list.push(mut items: child_frames, val: map[str, eval.Value] {})
+      let mut child_env = eval.Env { frames: child_frames }
+      eval.eval_block(stmts:, mut env: child_env, depth: depth + 1)
+    },
+    .If { let cond, let then_body, let else_body } => {
+      let cv = eval.eval_expr(expr: cond, env:, depth: depth + 1)?
+      match cv {
+        .Bool(true) => {
+          let mut child_frames = env.frames
+          list.push(mut items: child_frames, val: map[str, eval.Value] {})
+          let mut child_env = eval.Env { frames: child_frames }
+          eval.eval_block(stmts: then_body, mut env: child_env, depth: depth + 1)
+        },
+        .Bool(false) => match else_body {
+          some(let eb) => {
+            let mut child_frames = env.frames
+            list.push(mut items: child_frames, val: map[str, eval.Value] {})
+            let mut child_env = eval.Env { frames: child_frames }
+            eval.eval_block(stmts: eb, mut env: child_env, depth: depth + 1)
+          },
+          none => ok(eval.Value.Unit),
+        },
+        _ => err(eval.Err.TypeMismatch {
+          op: "if",
+          detail: "条件表达式必须为布尔值",
+        }),
+      }
+    },
+    .FnLit { let params, let body } => ok(eval.Value.Closure {
+      self_name: none,
+      params: params,
+      body: body,
+      captured: env,
+    }),
+    .Call { let callee, let args } => {
+      let fn_val = eval.eval_expr(expr: callee, env:, depth: depth + 1)?
+      let mut arg_vals: list[eval.Value] = list {}
+      for a in args {
+        let av = eval.eval_expr(expr: a, env:, depth: depth + 1)?
+        list.push(mut items: arg_vals, val: av)
+      }
+      eval.apply_call(fn_val:, arg_vals:, depth:)
+    },
+  }
+}

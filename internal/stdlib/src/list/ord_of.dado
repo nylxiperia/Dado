@@ -1,0 +1,21 @@
+pack list.ord_of[T] "基于元素排序契约组合列表字典序转接头"
+  in  (ord: core.Ord[T] = auto)
+  out core.Ord[list[T]]
+{
+  core.Ord[list[T]] {
+    cmp: fn(a: list[T], b: list[T]) -> int {
+      let na = list.len(a)
+      let nb = list.len(b)
+      let limit = if na < nb { na } else { nb }
+      let mut i = 0
+      while i < limit {
+        let d = ord.cmp(a: list.at(items: a, at: i), b: list.at(items: b, at: i))
+        if d != 0 {
+          ret d
+        }
+        i = i + 1
+      }
+      if na < nb { -1 } else if na > nb { 1 } else { 0 }
+    },
+  }
+}

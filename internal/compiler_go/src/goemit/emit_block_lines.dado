@@ -1,0 +1,40 @@
+pack goemit.emit_block_lines "将代码块转译为 Go 语句行（支持赋值到目标变量或直接 return）"
+  in (mut ctx: goemit.Ctx, blk: ir.Block, assign_to: str, is_return: bool)
+  out list[str]
+{
+  let mut buf: list[str] = list {}
+  for st in blk.stmts {
+    let lines = goemit.emit_stmt(mut ctx: ctx, st: st)
+    goemit.push_all(mut dst: buf, src: lines)
+  }
+  match blk.tail {
+    some(let te) => {
+      let eo = goemit.emit_expr(mut ctx: ctx, expr: te)
+      goemit.push_all(mut dst: buf, src: eo.prelude)
+      if is_return {
+        if eo.expr != "" {
+          list.push(mut items: buf, val: f"return {eo.expr}")
+        } else {
+          let ts = goemit.emit_type_ref(blk.ty)
+          list.push(mut items: buf, val: f"return dado_rt.Zero[{ts}]()")
+        }
+      } else if assign_to != "" {
+        if eo.expr != "" {
+          list.push(mut items: buf, val: f"{assign_to} = {eo.expr}")
+        }
+      } else if eo.expr != "" {
+        list.push(mut items: buf, val: f"_ = {eo.expr}")
+      }
+    },
+    none => {
+      if is_return {
+        let ts = goemit.emit_type_ref(blk.ty)
+        list.push(mut items: buf, val: f"return dado_rt.Zero[{ts}]()")
+      } else if assign_to != "" {
+        let ts = goemit.emit_type_ref(blk.ty)
+        list.push(mut items: buf, val: f"{assign_to} = dado_rt.Zero[{ts}]()")
+      }
+    },
+  }
+  buf
+}

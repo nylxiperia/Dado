@@ -1,0 +1,6 @@
+type ir.BridgeParam "自定义 host/go/ 桥接参数描述"
+{
+  go_name: str,
+  dado_ty: ir.TypeRef,
+  conv: ir.BridgeConv,
+}

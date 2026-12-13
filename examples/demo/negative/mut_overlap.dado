@@ -1,0 +1,8 @@
+pack neg.mut_overlap "反例：重叠字段路径（mut holder 与 mut holder.count）同时借改"
+  in  ()
+  out int
+{
+  let mut holder = neg.Holder { count: 1 }
+  neg.touch_both(mut h: holder, mut c: holder.count)
+  holder.count
+}

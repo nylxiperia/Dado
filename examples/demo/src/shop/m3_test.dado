@@ -1,0 +1,54 @@
+test shop.m3_test "验证 M3 默认转接头、泛型条件组合与纯 Dado json/ddon 编解码" {
+  let o1 = shop.Order { id: "B02", amount: 50, status: pay.Status.Pending }
+  let o2 = shop.Order {
+    id: "A01",
+    amount: 200,
+    status: pay.Status.Paid { amount: 200, tx_id: "TX99" },
+  }
+  let o3 = shop.Order {
+    id: "C03",
+    amount: 100,
+    status: pay.Status.Failed("余额不足"),
+  }
+  let orders = list { o1, o2, o3 }
+
+  // 1. 使用 shop.Order 登记的默认转接头 (shop.order_by_id)
+  let by_id = list.sort(orders)
+  assert.eq(actual: list.at(items: by_id, at: 0).id, expect: "A01")
+  assert.eq(actual: list.at(items: by_id, at: 2).id, expect: "C03")
+
+  // 2. 调用点手动覆盖备用转接头 (shop.order_by_amount)
+  let by_amt = list.sort(items: orders, ord: shop.order_by_amount)
+  assert.eq(actual: list.at(items: by_amt, at: 0).amount, expect: 50)
+  assert.eq(actual: list.at(items: by_amt, at: 2).amount, expect: 200)
+
+  // 3. 泛型条件组合：core.Ord[list[list[int]]] 自动拼装 list.ord_of + list.ord_of + int.ord
+  let nested = list { list { 3, 1 }, list { 2, 9 }, list { 2, 1 } }
+  let sorted_nested = list.sort(nested)
+  assert.eq(actual: list.at(items: sorted_nested, at: 0), expect: list { 2, 1 })
+  assert.eq(actual: list.at(items: sorted_nested, at: 1), expect: list { 2, 9 })
+  assert.eq(actual: list.at(items: sorted_nested, at: 2), expect: list { 3, 1 })
+
+  // 4. 纯 Dado json.encode / json.decode 端到端往返（透明记录 + 带数据枚举）
+  let j_text = json.encode(o2)
+  let o2_back = json.decode[shop.Order](j_text)?
+  assert.eq(actual: o2_back, expect: o2)
+
+  // 5. 纯 Dado ddon.encode / ddon.decode 端到端无损往返（递归 enum + 嵌套可选 + 非 str 键 map）
+  let expr = calc.Expr.Add {
+    left: calc.Expr.Num(10),
+    right: calc.Expr.Add { left: calc.Expr.Num(12), right: calc.Expr.Num(20) },
+  }
+  let expr_ddon = ddon.encode(expr)
+  let expr_back = ddon.decode[calc.Expr](expr_ddon)?
+  assert.eq(actual: expr_back, expect: expr)
+  assert.eq(actual: calc.eval(expr_back), expect: 42)
+
+  let nested_opt: int?? = some(none)
+  let opt_back = ddon.decode[int??](ddon.encode(nested_opt))?
+  assert.eq(actual: opt_back, expect: some(none))
+
+  let int_map: map[int, str] = map { 1: "one", 2: "two" }
+  let map_back = ddon.decode[map[int, str]](ddon.encode(int_map))?
+  assert.eq(actual: map_back, expect: int_map)
+}

@@ -1,0 +1,6 @@
+type ir.TestEntry "原生测试引导程序的单个测试单元描述"
+{
+  name: str,
+  doc: str,
+  go_name: str,
+}

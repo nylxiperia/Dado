@@ -1,0 +1,11 @@
+pack billing.calc_discount "按会员等级与是否周末计算订单折后价"
+  in (amount: int, level: shop.Level, clock: sys.Clock = sys.real_clock)
+  out int!
+{
+  if amount < 0 {
+    ret err(core.Fail { code: "NEG_AMOUNT", msg: "金额不能为负", cause: none })
+  }
+  let base = map.get(items: billing.rates, key: level) ?? 100
+  let rate = if level == shop.Level.Vip && clock.is_weekend() { 80 } else { base }
+  ok(amount * rate / 100)
+}

@@ -1,0 +1,8 @@
+pack assert.true "断言布尔条件为 true"
+  in  (cond: bool)
+  out ()
+{
+  if !cond {
+    assert.fail("断言失败 assert.true: 条件为 false")
+  }
+}

@@ -1,0 +1,11 @@
+type runner.ItemReport "单个脚本的解析、AST 导出与求值执行报告"
+{
+  name: str,
+  passed: bool,
+  value: str,
+  error_code: str,
+  error_msg: str,
+  ast_json: str,
+  ast_ddon: str,
+  elapsed_ms: int,
+}

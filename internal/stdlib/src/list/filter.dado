@@ -1,0 +1,12 @@
+pack list.filter[T] "按条件筛选列表元素并返回新列表"
+  in  (items: list[T], pred: fn(T) -> bool)
+  out list[T]
+{
+  let mut out_items: list[T] = list {}
+  for x in items {
+    if pred(x) {
+      list.push(mut items: out_items, val: x)
+    }
+  }
+  out_items
+}

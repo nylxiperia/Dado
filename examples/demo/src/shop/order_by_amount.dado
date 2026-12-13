@@ -1,0 +1,8 @@
+data shop.order_by_amount "按订单金额升序排列的备用转接头"
+core.Ord[shop.Order] {
+  cmp: fn(a: shop.Order, b: shop.Order) -> int {
+    if a.amount < b.amount {
+      -1
+    } else if a.amount > b.amount { 1 } else { 0 }
+  },
+}

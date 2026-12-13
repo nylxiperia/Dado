@@ -1,0 +1,11 @@
+pack json.decode_node "将 JSON 文本解码为通用数据树 core.Node"
+  in  (text: str)
+  out core.Node!
+{
+  let parsed = json.parse_val(text: text, pos: 0)?
+  let tail = json.skip_ws(text: text, pos: parsed.next)
+  if tail != str.len_chars(text) {
+    ret err(core.Fail { code: "JSON_PARSE", msg: "JSON 结尾存在多余字符", cause: none })
+  }
+  ok(parsed.val)
+}

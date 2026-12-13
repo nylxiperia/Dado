@@ -1,0 +1,3 @@
+bridge fs.write "向文件句柄写入原始字节并返回写入字节数"
+  in  (file: fs.File, raw: bytes.Bytes)
+  out int!

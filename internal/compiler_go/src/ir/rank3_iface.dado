@@ -1,0 +1,5 @@
+type ir.Rank3Iface "第 3 阶闭世界 Go 接口声明"
+{
+  go_name: str,
+  methods: list[ir.Rank3Method],
+}

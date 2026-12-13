@@ -1,0 +1,52 @@
+pack parse.parse_stmt "解析单条语句：let 变量绑定、fn 函数定义或表达式语句"
+  in (mut cur: parse.Cursor)
+  out parse.Stmt!
+{
+  let tok = parse.peek(cur)
+
+  let stmt = match tok.kind {
+    .KwLet => {
+      cur.pos = cur.pos + 1
+      let name_tok = parse.peek(cur)
+      let name = match name_tok.kind {
+        .Ident(let id) => {
+          cur.pos = cur.pos + 1
+          id
+        },
+        _ => ret err(core.Fail {
+          code: "PARSE_EXPECT_IDENT",
+          msg: "第 " + int.to_str(name_tok.line) + " 行第 " + int.to_str(name_tok.col) + " 列 let 后期望变量名",
+          cause: none,
+        }),
+      }
+      let _eq = parse.expect(mut cur:, expected: lex.TokKind.Eq, label: "'='")?
+      let val = parse.parse_expr(mut cur:, min_prec: 1)?
+      parse.Stmt.Let { name: name, value: val }
+    },
+    .KwFn => {
+      let next_tok = parse.peek(cur:, offset: 1)
+      match next_tok.kind {
+        .Ident(let fname) => {
+          cur.pos = cur.pos + 2
+          let params = parse.parse_params(mut cur)?
+          let body = parse.parse_block(mut cur)?
+          parse.Stmt.FnDef { name: fname, params: params, body: body }
+        },
+        _ => {
+          let e = parse.parse_expr(mut cur:, min_prec: 1)?
+          parse.Stmt.ExprStmt(e)
+        },
+      }
+    },
+    _ => {
+      let e = parse.parse_expr(mut cur:, min_prec: 1)?
+      parse.Stmt.ExprStmt(e)
+    },
+  }
+
+  if parse.peek(cur).kind == lex.TokKind.Semi {
+    cur.pos = cur.pos + 1
+  }
+
+  ok(stmt)
+}

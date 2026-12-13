@@ -1,0 +1,56 @@
+pack eval.eval_binop "求值算术、字符串拼接、比较与相等性二元运算，明确区分除零与类型不匹配错误"
+  in (op: parse.BinOp, left: eval.Value, right: eval.Value)
+  out eval.Value ! eval.Err
+{
+  let req = rec { op: op, l: left, r: right }
+  match req {
+    rec { op: .Eq, l: .Int(let a), r: .Int(let b) } => ok(eval.Value.Bool(a == b)),
+    rec { op: .Eq, l: .Bool(let a), r: .Bool(let b) } => ok(eval.Value.Bool(a == b)),
+    rec { op: .Eq, l: .Str(let a), r: .Str(let b) } => ok(eval.Value.Bool(a == b)),
+    rec { op: .Eq, l: .Unit, r: .Unit } => ok(eval.Value.Bool(true)),
+    rec { op: .Eq } => ok(eval.Value.Bool(false)),
+    rec { op: .Ne } => {
+      let eq_val = eval.eval_binop(op: parse.BinOp.Eq, left:, right:)?
+      match eq_val {
+        .Bool(let b) => ok(eval.Value.Bool(!b)),
+        _ => ok(eval.Value.Bool(true)),
+      }
+    },
+    rec { op: .Add, l: .Int(let a), r: .Int(let b) } => ok(eval.Value.Int(a + b)),
+    rec { op: .Add, l: .Str(let a), r: .Str(let b) } => ok(eval.Value.Str(a + b)),
+    rec { op: .Add, l: .Str(_) } => err(eval.Err.TypeMismatch {
+      op: "+",
+      detail: "字符串只能与字符串拼接",
+    }),
+    rec { op: .Add } => err(eval.Err.TypeMismatch {
+      op: "+",
+      detail: "+ 仅支持同类型整数或字符串",
+    }),
+    rec { op: .Sub, l: .Int(let a), r: .Int(let b) } => ok(eval.Value.Int(a - b)),
+    rec { op: .Sub } => err(eval.Err.TypeMismatch { op: "-", detail: "减法两侧必须是整数" }),
+    rec { op: .Mul, l: .Int(let a), r: .Int(let b) } => ok(eval.Value.Int(a * b)),
+    rec { op: .Mul } => err(eval.Err.TypeMismatch { op: "*", detail: "乘法两侧必须是整数" }),
+    rec { op: .Div, l: .Int(_), r: .Int(0) } => err(eval.Err.DivByZero),
+    rec { op: .Div, l: .Int(let a), r: .Int(let b) } => ok(eval.Value.Int(a / b)),
+    rec { op: .Div } => err(eval.Err.TypeMismatch { op: "/", detail: "除法两侧必须是整数" }),
+    rec { op: .Mod, l: .Int(_), r: .Int(0) } => err(eval.Err.DivByZero),
+    rec { op: .Mod, l: .Int(let a), r: .Int(let b) } => ok(eval.Value.Int(a % b)),
+    rec { op: .Mod } => err(eval.Err.TypeMismatch { op: "%", detail: "取模两侧必须是整数" }),
+    rec { op: .Lt, l: .Int(let a), r: .Int(let b) } => ok(eval.Value.Bool(a < b)),
+    rec { op: .Lt } => err(eval.Err.TypeMismatch { op: "<", detail: "大小比较仅支持整数" }),
+    rec { op: .Le, l: .Int(let a), r: .Int(let b) } => ok(eval.Value.Bool(a <= b)),
+    rec { op: .Le } => err(eval.Err.TypeMismatch { op: "<=", detail: "大小比较仅支持整数" }),
+    rec { op: .Gt, l: .Int(let a), r: .Int(let b) } => ok(eval.Value.Bool(a > b)),
+    rec { op: .Gt } => err(eval.Err.TypeMismatch { op: ">", detail: "大小比较仅支持整数" }),
+    rec { op: .Ge, l: .Int(let a), r: .Int(let b) } => ok(eval.Value.Bool(a >= b)),
+    rec { op: .Ge } => err(eval.Err.TypeMismatch { op: ">=", detail: "大小比较仅支持整数" }),
+    rec { op: .And } => err(eval.Err.TypeMismatch {
+      op: "&&",
+      detail: "逻辑与应由短路分支处理",
+    }),
+    rec { op: .Or } => err(eval.Err.TypeMismatch {
+      op: "||",
+      detail: "逻辑或应由短路分支处理",
+    }),
+  }
+}

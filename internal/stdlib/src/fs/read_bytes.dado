@@ -1,0 +1,3 @@
+bridge fs.read_bytes "读取文件全部原始字节"
+  in  (path: str)
+  out bytes.Bytes!

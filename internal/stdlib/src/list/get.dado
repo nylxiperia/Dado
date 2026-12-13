@@ -1,0 +1,10 @@
+pack list.get[T] "按索引安全读取列表元素，越界返回 none"
+  in  (items: list[T], at: int)
+  out T?
+{
+  if (at < 0) || (at >= list.len(items)) {
+    none
+  } else {
+    some(list.at(items:, at:))
+  }
+}

@@ -1,0 +1,36 @@
+pack eval.apply_call "执行函数/闭包调用：校验实参数量、绑定自引用名与参数并在捕获环境中求值函数体"
+  in (fn_val: eval.Value, arg_vals: list[eval.Value], depth: int)
+  out eval.Value ! eval.Err
+{
+  match fn_val {
+    .Closure { let self_name, let params, let body, let captured } => {
+      let expect_n = list.len(params)
+      let actual_n = list.len(arg_vals)
+      if expect_n != actual_n {
+        let label = self_name ?? "<anonymous>"
+        ret err(eval.Err.ArityMismatch {
+          name: label,
+          expect: expect_n,
+          actual: actual_n,
+        })
+      }
+      let mut call_frame: map[str, eval.Value] = map {}
+      match self_name {
+        some(let fname) => map.set(mut items: call_frame, key: fname, val: fn_val),
+        none => {},
+      }
+      let mut i = 0
+      while i < expect_n {
+        let pname = list.at(items: params, at: i)
+        let pval = list.at(items: arg_vals, at: i)
+        map.set(mut items: call_frame, key: pname, val: pval)
+        i = i + 1
+      }
+      let mut call_frames = captured.frames
+      list.push(mut items: call_frames, val: call_frame)
+      let mut call_env = eval.Env { frames: call_frames }
+      eval.eval_block(stmts: body, mut env: call_env, depth: depth + 1)
+    },
+    _ => err(eval.Err.NotCallable(eval.format_val(fn_val))),
+  }
+}

@@ -1,0 +1,3 @@
+bridge task.spawn[T] "在任务组内派生并发子任务"
+  in  (group: task.Group, work: fn() -> T!, fail_fast: bool = false)
+  out task.Job[T]

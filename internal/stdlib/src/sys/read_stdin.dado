@@ -1,0 +1,3 @@
+bridge sys.read_stdin "从标准输入读取全部 UTF-8 文本直到 EOF"
+  in  ()
+  out str!

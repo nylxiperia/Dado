@@ -1,0 +1,45 @@
+test cart.semantics_test "验证值语义防串台、容器安全访问、?? 右结合、map 插入顺序、mut + ? 保留改动及完整错误前缀" {
+  // 1. 值语义防串台：列表与字典按值递复印件，下游修改绝不影响上游原件
+  let orig_nums = list { 1, 2, 3 }
+  let orig_scores = map { "alice": 100, "bob": 200 }
+  let res = cart.mutate_local_copy(nums: orig_nums, scores: orig_scores)
+  assert.eq(actual: list.len(orig_nums), expect: 3)
+  assert.eq(actual: list.len(res.nums), expect: 4)
+  assert.eq(actual: list.at(items: orig_nums, at: 1), expect: 2)
+  assert.eq(
+    actual: map.get(items: orig_scores, key: "alice") ?? -1,
+    expect: 100,
+  )
+  assert.eq(actual: map.get(items: res.scores, key: "alice") ?? -1, expect: 0)
+
+  // 2. ?? 右结合链（a ?? b ?? default）与显式 some/none 拆包
+  let first_miss: int? = list.get(items: orig_nums, at: 99)
+  let second_hit: int? = list.get(items: orig_nums, at: 2)
+  let picked = first_miss ?? second_hit ?? -1
+  assert.eq(actual: picked, expect: 3)
+
+  let explicit_opt: int? = some(42)
+  let unwrapped = match explicit_opt {
+    some(let v) => v,
+    none => 0,
+  }
+  assert.eq(actual: unwrapped, expect: 42)
+
+  // 3. map 严格保持插入顺序遍历
+  let ordered = map { "first": 1, "second": 2, "third": 3 }
+  let mut seq = ""
+  for k in ordered {
+    seq = seq + k + ","
+  }
+  assert.eq(actual: seq, expect: "first,second,third,")
+
+  // 4. mut 借改 + ? 提前退出保留已做修改 + 领域错误完整前缀装入 core.Fail
+  let mut box = cart.new_box()
+  let n1 = cart.add_item(mut box:, item: "apple", qty: 3)?
+  assert.eq(actual: n1, expect: 3)
+  assert.eq(actual: cart.count_of(box:, item: "apple"), expect: 3)
+
+  let over = cart.add_item(mut box:, item: "apple", qty: 12, limit: 10)
+  assert.is_err(result: over, code: "cart.QuotaErr.TooManyItems")
+  assert.eq(actual: cart.count_of(box:, item: "apple"), expect: 15)
+}

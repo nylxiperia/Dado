@@ -1,0 +1,5 @@
+type ir.FnParam "函数类型参数描述符"
+{
+  is_mut: bool,
+  ty: ir.TypeRef,
+}

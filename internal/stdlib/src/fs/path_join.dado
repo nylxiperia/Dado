@@ -1,0 +1,28 @@
+pack fs.path_join "以 '/' 规范化拼接路径段"
+  in  (items: list[str])
+  out str
+{
+  let mut parts: list[str] = list {}
+  let mut leading_slash = false
+  let mut saw_any = false
+  for seg in items {
+    let norm = str.replace(text: seg, old: "\\", new: "/")
+    if norm != "" {
+      if !saw_any && str.starts_with(text: norm, prefix: "/") {
+        leading_slash = true
+      }
+      saw_any = true
+      for p in str.split(text: norm, sep: "/") {
+        if p != "" {
+          list.push(mut items: parts, val: p)
+        }
+      }
+    }
+  }
+  let joined = str.join(items: parts, sep: "/")
+  if leading_slash {
+    "/" + joined
+  } else {
+    joined
+  }
+}

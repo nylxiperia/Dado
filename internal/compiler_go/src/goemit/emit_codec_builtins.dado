@@ -1,0 +1,56 @@
+pack goemit.emit_codec_builtins "生成 Bytes、CoreFail 与 Opt 泛型 Codec 辅助函数"
+  in ()
+  out str
+{
+  let n = "U_stdlib__core_dNode"
+  let c = "U_stdlib__core_dCodec"
+  let v = "V_U_stdlib__core_dNode__"
+  let mut buf: list[str] = list {
+    f"func C__bytes(_ context.Context) {c}[dado_rt.Bytes] {{",
+    f"\treturn {c}[dado_rt.Bytes]{{",
+    f"\t\tF_to_unode: func(_ context.Context, x dado_rt.Bytes) {n} {{ return {v}Bytes{{V: x}} }},",
+    f"\t\tF_from_unode: func(_ context.Context, nd {n}) dado_rt.Res[dado_rt.Bytes, dado_rt.CoreFail] {{",
+    f"\t\t\tif x, ok := nd.({v}Bytes); ok {{ return dado_rt.Ok[dado_rt.Bytes, dado_rt.CoreFail](x.V) }}",
+    f"\t\t\tif lv, ok := nd.({v}List); ok {{",
+    "\t\t\t\tbuf := make([]byte, len(lv.V.Elems()))",
+    f"\t\t\t\tfor i, el := range lv.V.Elems() {{ in, ok2 := el.({v}Int); if !ok2 || in.V < 0 || in.V > 255 {{ return dado_rt.Err[dado_rt.Bytes, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_RANGE\", \"非法字节\", dado_rt.None[dado_rt.CoreFail]())) }}; buf[i] = byte(in.V) }}",
+    "\t\t\t\treturn dado_rt.Ok[dado_rt.Bytes, dado_rt.CoreFail](dado_rt.Bytes{Data: buf})",
+    "\t\t\t}",
+    "\t\t\treturn dado_rt.Err[dado_rt.Bytes, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"期望 bytes.Bytes\", dado_rt.None[dado_rt.CoreFail]()))",
+    "\t\t},",
+    "\t}",
+    "}",
+    f"func C__core_fail(ctx context.Context) {c}[dado_rt.CoreFail] {{",
+    f"\treturn {c}[dado_rt.CoreFail]{{",
+    f"\t\tF_to_unode: func(c context.Context, x dado_rt.CoreFail) {n} {{",
+    f"\t\t\tfs := dado_rt.NewList(Rec_name__val[string, {n}]{{F_name: \"code\", F_val: {v}Str{{V: x.F_code}}}}, Rec_name__val[string, {n}]{{F_name: \"msg\", F_val: {v}Str{{V: x.F_msg}}}}, Rec_name__val[string, {n}]{{F_name: \"cause\", F_val: C__opt[dado_rt.CoreFail](c, C__core_fail(c)).F_to_unode(c, x.F_cause)}})",
+    f"\t\t\treturn {v}Record{{F_type_uname: \"core.Fail\", F_fields: fs}}",
+    "\t\t},",
+    f"\t\tF_from_unode: func(c context.Context, nd {n}) dado_rt.Res[dado_rt.CoreFail, dado_rt.CoreFail] {{",
+    "\t\t\tfm, fe := C__extract_fields(nd); if fe != nil { return dado_rt.Err[dado_rt.CoreFail, dado_rt.CoreFail](*fe) }",
+    "\t\t\tvc, okc := fm[\"code\"]; if !okc { return dado_rt.Err[dado_rt.CoreFail, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_FIELD\", \"缺少字段 code\", dado_rt.None[dado_rt.CoreFail]())) }",
+    "\t\t\trc := C__str(c).F_from_unode(c, vc); if !rc.IsOk() { return dado_rt.Err[dado_rt.CoreFail, dado_rt.CoreFail](rc.UnwrapErr()) }",
+    "\t\t\tvm, okm := fm[\"msg\"]; if !okm { return dado_rt.Err[dado_rt.CoreFail, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_FIELD\", \"缺少字段 msg\", dado_rt.None[dado_rt.CoreFail]())) }",
+    "\t\t\trm := C__str(c).F_from_unode(c, vm); if !rm.IsOk() { return dado_rt.Err[dado_rt.CoreFail, dado_rt.CoreFail](rm.UnwrapErr()) }",
+    "\t\t\tvca, okca := fm[\"cause\"]; if !okca { return dado_rt.Err[dado_rt.CoreFail, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_FIELD\", \"缺少字段 cause\", dado_rt.None[dado_rt.CoreFail]())) }",
+    "\t\t\tca := C__opt[dado_rt.CoreFail](c, C__core_fail(c)).F_from_unode(c, vca); if !ca.IsOk() { return dado_rt.Err[dado_rt.CoreFail, dado_rt.CoreFail](ca.UnwrapErr()) }",
+    "\t\t\treturn dado_rt.Ok[dado_rt.CoreFail, dado_rt.CoreFail](dado_rt.CoreFail{F_code: rc.UnwrapOk(), F_msg: rm.UnwrapOk(), F_cause: ca.UnwrapOk()})",
+    "\t\t},",
+    "\t}",
+    "}",
+    f"func C__opt[T any](_ context.Context, sub {c}[T]) {c}[dado_rt.Opt[T]] {{",
+    f"\treturn {c}[dado_rt.Opt[T]]{{",
+    f"\t\tF_to_unode: func(c context.Context, x dado_rt.Opt[T]) {n} {{ if !x.IsSome() {{ return {v}None{{}} }}; return {v}Some{{V: sub.F_to_unode(c, x.Unwrap())}} }},",
+    f"\t\tF_from_unode: func(c context.Context, nd {n}) dado_rt.Res[dado_rt.Opt[T], dado_rt.CoreFail] {{",
+    f"\t\t\tswitch x := nd.(type) {{",
+    f"\t\t\tcase {v}None, {v}Null: return dado_rt.Ok[dado_rt.Opt[T], dado_rt.CoreFail](dado_rt.None[T]())",
+    f"\t\t\tcase {v}Some: r := sub.F_from_unode(c, x.V); if !r.IsOk() {{ return dado_rt.Err[dado_rt.Opt[T], dado_rt.CoreFail](r.UnwrapErr()) }}; return dado_rt.Ok[dado_rt.Opt[T], dado_rt.CoreFail](dado_rt.Some(r.UnwrapOk()))",
+    "\t\t\t}",
+    "\t\t\tr := sub.F_from_unode(c, nd); if !r.IsOk() { return dado_rt.Err[dado_rt.Opt[T], dado_rt.CoreFail](r.UnwrapErr()) }",
+    "\t\t\treturn dado_rt.Ok[dado_rt.Opt[T], dado_rt.CoreFail](dado_rt.Some(r.UnwrapOk()))",
+    "\t\t},",
+    "\t}",
+    "}",
+  }
+  str.join(items: buf, sep: "\n")
+}

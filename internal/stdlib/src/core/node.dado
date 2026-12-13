@@ -1,0 +1,15 @@
+type core.Node "通用结构化数据树节点"
+enum {
+  Null,
+  Bool(bool),
+  Int(int),
+  Float(float),
+  Str(str),
+  Bytes(bytes.Bytes),
+  None,
+  Some(core.Node),
+  List(list[core.Node]),
+  Map(list[rec { k: core.Node, v: core.Node }]),
+  Record { type_name: str, fields: list[rec { name: str, val: core.Node }] },
+  Variant { type_name: str, tag: str, payload: core.Node? },
+}

@@ -1,0 +1,10 @@
+type ir.AdaptedInfo "尾部默认参数适配包装信息"
+{
+  target_go: str,
+  type_args: list[ir.TypeRef],
+  kept_params: list[ir.ParamDecl],
+  captures: list[ir.AutoCapture],
+  call_args: list[ir.CallArg],
+  ret_ty: ir.TypeRef,
+  ty: ir.TypeRef,
+}

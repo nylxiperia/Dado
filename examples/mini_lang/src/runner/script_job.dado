@@ -1,0 +1,5 @@
+type runner.ScriptJob "待并发执行的单个脚本任务描述"
+{
+  name: str,
+  source: str,
+}

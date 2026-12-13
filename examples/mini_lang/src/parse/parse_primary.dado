@@ -1,0 +1,103 @@
+pack parse.parse_primary "解析一元运算、后缀调用、字面量、括号、if/else、语句块与匿名函数"
+  in (mut cur: parse.Cursor)
+  out parse.Expr!
+{
+  let tok = parse.peek(cur)
+
+  match tok.kind {
+    .Minus => {
+      cur.pos = cur.pos + 1
+      let inner = parse.parse_primary(mut cur)?
+      ret ok(parse.Expr.Neg(inner))
+    },
+    .Bang => {
+      cur.pos = cur.pos + 1
+      let inner = parse.parse_primary(mut cur)?
+      ret ok(parse.Expr.Not(inner))
+    },
+    _ => {},
+  }
+
+  let mut expr = match tok.kind {
+    .Int(let n) => {
+      cur.pos = cur.pos + 1
+      parse.Expr.IntLit(n)
+    },
+    .Str(let s) => {
+      cur.pos = cur.pos + 1
+      parse.Expr.StrLit(s)
+    },
+    .KwTrue => {
+      cur.pos = cur.pos + 1
+      parse.Expr.BoolLit(true)
+    },
+    .KwFalse => {
+      cur.pos = cur.pos + 1
+      parse.Expr.BoolLit(false)
+    },
+    .Ident(let name) => {
+      cur.pos = cur.pos + 1
+      parse.Expr.Var(name)
+    },
+    .LParen => {
+      cur.pos = cur.pos + 1
+      let inner = parse.parse_expr(mut cur:, min_prec: 1)?
+      let _rp = parse.expect(mut cur:, expected: lex.TokKind.RParen, label: "')'")?
+      inner
+    },
+    .LBrace => {
+      let stmts = parse.parse_block(mut cur)?
+      parse.Expr.Block(stmts)
+    },
+    .KwIf => {
+      cur.pos = cur.pos + 1
+      let cond = parse.parse_expr(mut cur:, min_prec: 1)?
+      let then_body = parse.parse_block(mut cur)?
+      let else_body: list[parse.Stmt]? = if parse.peek(cur).kind == lex.TokKind.KwElse {
+        cur.pos = cur.pos + 1
+        if parse.peek(cur).kind == lex.TokKind.KwIf {
+          let nested = parse.parse_primary(mut cur)?
+          some(list { parse.Stmt.ExprStmt(nested) })
+        } else {
+          let eb = parse.parse_block(mut cur)?
+          some(eb)
+        }
+      } else {
+        none
+      }
+      parse.Expr.If { cond: cond, then_body: then_body, else_body: else_body }
+    },
+    .KwFn => {
+      cur.pos = cur.pos + 1
+      let params = parse.parse_params(mut cur)?
+      let body = parse.parse_block(mut cur)?
+      parse.Expr.FnLit { params: params, body: body }
+    },
+    _ => ret err(core.Fail {
+      code: "PARSE_EXPECT_EXPR",
+      msg: "第 " + int.to_str(tok.line) + " 行第 " + int.to_str(tok.col) + " 列期望表达式",
+      cause: none,
+    }),
+  }
+
+  // 后缀函数调用链 f(a)(b)
+  while parse.peek(cur).kind == lex.TokKind.LParen {
+    cur.pos = cur.pos + 1
+    let mut args: list[parse.Expr] = list {}
+    if parse.peek(cur).kind != lex.TokKind.RParen {
+      while true {
+        let arg = parse.parse_expr(mut cur:, min_prec: 1)?
+        list.push(mut items: args, val: arg)
+        if parse.peek(cur).kind == lex.TokKind.Comma {
+          cur.pos = cur.pos + 1
+        } else {
+          break
+        }
+      }
+    }
+    let _rp = parse.expect(mut cur:, expected: lex.TokKind.RParen, label: "')'")?
+    expr = parse.Expr.Call { callee: expr, args: args }
+  }
+
+  ok(expr)
+}

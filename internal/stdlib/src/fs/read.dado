@@ -1,0 +1,3 @@
+bridge fs.read "从文件句柄读取至多 max_bytes 字节（到达文件尾返回空字节序列）"
+  in  (file: fs.File, max_bytes: int)
+  out bytes.Bytes!

@@ -1,0 +1,85 @@
+pack runner.run_batch "基于 task.settle、task.scope 与 sync.Box 并发执行批量脚本并汇总 JSON/DDON 报告"
+  in (jobs: list[runner.ScriptJob])
+  out rec { report: runner.BatchReport, report_json: str, report_ddon: str }!
+{
+  let stats = sync.box_new(rec { succeeded: 0, failed: 0, total_elapsed_ms: 0 })
+
+  let mut works: list[fn() -> runner.ItemReport!] = list {}
+  for job in jobs {
+    let cur_job = job
+    let work = fn() -> runner.ItemReport! {
+      let t0 = sys.clock_now()
+      let res = runner.run_one(cur_job)
+      let elapsed = sys.clock_now() - t0
+      match res {
+        ok(let item) => {
+          sync.box_update(box: stats, f: fn(
+            mut st: rec { succeeded: int, failed: int, total_elapsed_ms: int },
+          ) -> () {
+            st.succeeded = st.succeeded + 1
+            st.total_elapsed_ms = st.total_elapsed_ms + item.elapsed_ms
+          })
+          ok(item)
+        },
+        err(let fail) => {
+          sync.box_update(box: stats, f: fn(
+            mut st: rec { succeeded: int, failed: int, total_elapsed_ms: int },
+          ) -> () {
+            st.failed = st.failed + 1
+            st.total_elapsed_ms = st.total_elapsed_ms + elapsed
+          })
+          err(fail)
+        },
+      }
+    }
+    list.push(mut items: works, val: work)
+  }
+
+  let settled = task.settle(works)
+  let mut items: list[runner.ItemReport] = list {}
+  let mut idx = 0
+  let total = list.len(jobs)
+  while idx < total {
+    let j = list.at(items: jobs, at: idx)
+    let r = list.at(items: settled, at: idx)
+    let item = match r {
+      ok(let rep) => rep,
+      err(let fail) => runner.ItemReport {
+        name: j.name,
+        passed: false,
+        value: "",
+        error_code: fail.code,
+        error_msg: fail.msg,
+        ast_json: "",
+        ast_ddon: "",
+        elapsed_ms: 0,
+      },
+    }
+    list.push(mut items: items, val: item)
+    idx = idx + 1
+  }
+
+  let snap = sync.box_get(stats)
+  let report = runner.BatchReport {
+    total: total,
+    succeeded: snap.succeeded,
+    failed: snap.failed,
+    total_elapsed_ms: snap.total_elapsed_ms,
+    items: items,
+  }
+
+  // 使用 task.scope 并行编码 JSON 与 DDON 汇总报告
+  let encoded = task.scope(fn(g: task.Group) -> rec { report_json: str, report_ddon: str }! {
+    let j_job = task.spawn(group: g, work: fn() -> str! { ok(json.encode(report)) })
+    let d_job = task.spawn(group: g, work: fn() -> str! { ok(ddon.encode(report)) })
+    let rj = task.await(j_job)?
+    let rd = task.await(d_job)?
+    ok(rec { report_json: rj, report_ddon: rd })
+  })?
+
+  ok(rec {
+    report: report,
+    report_json: encoded.report_json,
+    report_ddon: encoded.report_ddon,
+  })
+}

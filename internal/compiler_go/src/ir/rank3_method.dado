@@ -1,0 +1,6 @@
+type ir.Rank3Method "第 3 阶接口单个单态化方法签名"
+{
+  method_name: str,
+  params: list[ir.FnParam],
+  ret_ty: ir.TypeRef,
+}

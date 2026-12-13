@@ -1,0 +1,3 @@
+bridge assert.fail "中止当前测试并报告断言失败信息（仅 test 领域可用）"
+  in  (msg: str)
+  out ()

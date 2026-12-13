@@ -1,0 +1,69 @@
+test shop.m4_test "验证 M4 结构化并发、sync.Box 硬中止回滚、sync.Chan 与 assert.is_pure 纯度守卫" {
+  // 1. 纯度守卫：纯计算业务包与标准库包
+  assert.is_pure(calc.eval)
+  assert.is_pure(pay.describe)
+  assert.is_pure(list.sort)
+  assert.is_pure(json.encode)
+
+  // 2. task.all 并行成功汇总
+  let all_res = task.all(list {
+    fn() -> int! { ok(10) },
+    fn() -> int! { ok(20) },
+    fn() -> int! { ok(12) },
+  })?
+  assert.eq(actual: list.sum(all_res), expect: 42)
+
+  // 3. task.settle 隔离单个子任务硬中止（list.at 越界不炸服）
+  let settled = task.settle(list {
+    fn() -> int! { ok(7) },
+    fn() -> int! {
+      let empty: list[int] = list {}
+      ok(list.at(items: empty, at: 9))
+    },
+  })
+  assert.eq(actual: list.len(settled), expect: 2)
+  assert.is_ok(list.at(items: settled, at: 0))
+  assert.eq(actual: list.at(items: settled, at: 0)?, expect: 7)
+  assert.is_err(result: list.at(items: settled, at: 1), code: "TASK_ABORTED")
+
+  // 4. sync.Box 锁内硬中止自动解锁并回滚至进入前快照
+  let box = sync.box_new(rec { count: 100, tag: "intact" })
+  let bad = task.scope(fn(g: task.Group) -> int! {
+    let j = task.spawn(group: g, work: fn() -> int! {
+      sync.box_update(box: box, f: fn(mut st: rec { count: int, tag: str }) -> int! {
+        st.count = 999
+        st.tag = "corrupted"
+        let boom = 1 / 0
+        ok(boom)
+      })
+    })
+    task.await(j)
+  })
+  assert.is_err(result: bad, code: "TASK_ABORTED")
+  let after = sync.box_get(box)
+  assert.eq(actual: after.count, expect: 100)
+  assert.eq(actual: after.tag, expect: "intact")
+
+  // 5. sync.Chan 并发生产-消费流水线
+  let ch = sync.chan_new[int](4)
+  let sum = task.scope(fn(g: task.Group) -> int! {
+    let _prod = task.spawn(group: g, work: fn() -> ()! {
+      sync.chan_send(ch: ch, val: 10)?
+      sync.chan_send(ch: ch, val: 20)?
+      sync.chan_send(ch: ch, val: 12)?
+      sync.chan_close(ch)
+      ok(())
+    })
+    let mut total = 0
+    while true {
+      match sync.chan_recv(ch)? {
+        none => break,
+        some(let v) => {
+          total = total + v
+        },
+      }
+    }
+    ok(total)
+  })?
+  assert.eq(actual: sum, expect: 42)
+}

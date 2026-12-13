@@ -1,0 +1,8 @@
+pack neg.mut_closure "反例：匿名动作禁止捕获外层 mut 变量"
+  in  ()
+  out int
+{
+  let mut count = 1
+  let reader = fn() -> int { count }
+  reader()
+}

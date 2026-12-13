@@ -1,0 +1,32 @@
+type ir.CodecExpr "Codec 实例构造表达式"
+enum {
+  Prim(str),
+  Param(str),
+  Local(str),
+  List { elem_ty: ir.TypeRef, elem: ir.CodecExpr },
+  Map {
+    key_ty: ir.TypeRef,
+    val_ty: ir.TypeRef,
+    k: ir.CodecExpr,
+    v: ir.CodecExpr,
+  },
+  Opt { inner_ty: ir.TypeRef, inner: ir.CodecExpr },
+  Res {
+    ok_ty: ir.TypeRef,
+    err_ty: ir.TypeRef,
+    ok_c: ir.CodecExpr,
+    err_c: ir.CodecExpr,
+  },
+  Call {
+    go_name: str,
+    type_args: list[ir.TypeRef],
+    sub_args: list[ir.CodecExpr],
+  },
+  CustomData { go_name: str, type_args: list[ir.TypeRef] },
+  CustomPack {
+    go_name: str,
+    ret_ty: ir.TypeRef,
+    type_args: list[ir.TypeRef],
+    args: list[ir.Expr],
+  },
+}

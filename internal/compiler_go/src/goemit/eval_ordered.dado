@@ -1,0 +1,79 @@
+pack goemit.eval_ordered "按严格从左到右顺序转译一组表达式（后续有 prelude 时提前暂存，遇发散短路）"
+  in (
+    mut ctx: goemit.Ctx,
+    items: list[rec { expr: ir.Expr, needs_freeze: bool }],
+  )
+  out rec { prelude: list[str], exprs: list[str], diverged: bool }
+{
+  let n = list.len(items)
+  let mut eos: list[goemit.ExprOut] = list {}
+  let mut div_idx = -1
+  let mut i = 0
+  while i < n {
+    let it = list.at(items: items, at: i)
+    let eo = goemit.emit_expr(mut ctx: ctx, expr: it.expr)
+    list.push(mut items: eos, val: eo)
+    if eo.expr == "" {
+      div_idx = i
+      break
+    }
+    i = i + 1
+  }
+  if div_idx >= 0 {
+    let mut pre: list[str] = list {}
+    let mut k = 0
+    while k < div_idx {
+      let it = list.at(items: items, at: k)
+      let eo = list.at(items: eos, at: k)
+      goemit.push_all(mut dst: pre, src: eo.prelude)
+      if !goemit.is_pure_atom(it.expr) {
+        list.push(mut items: pre, val: f"_ = {eo.expr}")
+      }
+      k = k + 1
+    }
+    let deo = list.at(items: eos, at: div_idx)
+    goemit.push_all(mut dst: pre, src: deo.prelude)
+    ret rec { prelude: pre, exprs: list {}, diverged: true }
+  }
+  let mut later_pre: list[bool] = list {}
+  let mut j = 0
+  while j < n {
+    list.push(mut items: later_pre, val: false)
+    j = j + 1
+  }
+  let mut seen_pre = false
+  j = n - 1
+  while j >= 0 {
+    list.set(mut items: later_pre, at: j, val: seen_pre)
+    let it = list.at(items: items, at: j)
+    let eo = list.at(items: eos, at: j)
+    let own_freeze = it.needs_freeze && !goemit.is_fresh_val(it.expr)
+    if list.len(eo.prelude) > 0 || own_freeze {
+      seen_pre = true
+    }
+    j = j - 1
+  }
+  let mut pre: list[str] = list {}
+  let mut exprs: list[str] = list {}
+  j = 0
+  while j < n {
+    let it = list.at(items: items, at: j)
+    let eo = list.at(items: eos, at: j)
+    goemit.push_all(mut dst: pre, src: eo.prelude)
+    let need_frz = it.needs_freeze && !goemit.is_fresh_val(it.expr)
+    let need_hoist = list.at(items: later_pre, at: j) && !goemit.is_pure_atom(it.expr)
+    if need_frz || need_hoist {
+      let id = goemit.next_id(mut ctx: ctx)
+      let tmp = f"_ev_{id}"
+      list.push(mut items: pre, val: f"{tmp} := {eo.expr}")
+      if need_frz {
+        list.push(mut items: pre, val: f"dado_rt.FreezeVal({tmp})")
+      }
+      list.push(mut items: exprs, val: tmp)
+    } else {
+      list.push(mut items: exprs, val: eo.expr)
+    }
+    j = j + 1
+  }
+  rec { prelude: pre, exprs: exprs, diverged: false }
+}

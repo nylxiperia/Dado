@@ -1,0 +1,36 @@
+pack json.escape_str "将字符串转义并包裹为 JSON 双引号字面量"
+  in  (text: str)
+  out str
+{
+  let hex = "0123456789abcdef"
+  let n = str.len_chars(text)
+  let mut buf = "\""
+  let mut i = 0
+  while i < n {
+    let ch = str.char_at(text: text, at: i) ?? ""
+    let code = str.code_at(text: text, at: i) ?? 0
+    if ch == "\"" {
+      buf = buf + "\\\""
+    } else if ch == "\\" {
+      buf = buf + "\\\\"
+    } else if code == 8 {
+      buf = buf + "\\b"
+    } else if code == 12 {
+      buf = buf + "\\f"
+    } else if code == 10 {
+      buf = buf + "\\n"
+    } else if code == 13 {
+      buf = buf + "\\r"
+    } else if code == 9 {
+      buf = buf + "\\t"
+    } else if code >= 0 && code < 32 {
+      let hi = str.char_at(text: hex, at: code / 16) ?? "0"
+      let lo = str.char_at(text: hex, at: code % 16) ?? "0"
+      buf = buf + "\\u00" + hi + lo
+    } else {
+      buf = buf + ch
+    }
+    i = i + 1
+  }
+  buf + "\""
+}

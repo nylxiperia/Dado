@@ -1,0 +1,82 @@
+pack json.parse_num "从指定位置解析 JSON 整数或浮点数"
+  in  (text: str, pos: int)
+  out rec { val: core.Node, next: int }!
+{
+  let n = str.len_chars(text)
+  let mut i = pos
+  let mut is_float = false
+  if i < n && (str.char_at(text: text, at: i) ?? "") == "-" {
+    i = i + 1
+  }
+  let digit_start = i
+  if i < n && (str.char_at(text: text, at: i) ?? "") == "0" {
+    i = i + 1
+    if i < n {
+      let after_zero = str.char_at(text: text, at: i) ?? ""
+      if after_zero >= "0" && after_zero <= "9" {
+        ret err(core.Fail { code: "JSON_PARSE", msg: "JSON 数字禁止前导零", cause: none })
+      }
+    }
+  } else {
+    while i < n {
+      let ch = str.char_at(text: text, at: i) ?? ""
+      if ch >= "0" && ch <= "9" {
+        i = i + 1
+      } else {
+        break
+      }
+    }
+  }
+  if i == digit_start {
+    ret err(core.Fail { code: "JSON_PARSE", msg: "非法数字字面量", cause: none })
+  }
+  if i < n && (str.char_at(text: text, at: i) ?? "") == "." {
+    is_float = true
+    i = i + 1
+    let frac_start = i
+    while i < n {
+      let ch = str.char_at(text: text, at: i) ?? ""
+      if ch >= "0" && ch <= "9" {
+        i = i + 1
+      } else {
+        break
+      }
+    }
+    if i == frac_start {
+      ret err(core.Fail { code: "JSON_PARSE", msg: "小数点后至少需要一位数字", cause: none })
+    }
+  }
+  if i < n {
+    let e = str.char_at(text: text, at: i) ?? ""
+    if e == "e" || e == "E" {
+      is_float = true
+      i = i + 1
+      if i < n {
+        let sign = str.char_at(text: text, at: i) ?? ""
+        if sign == "+" || sign == "-" {
+          i = i + 1
+        }
+      }
+      let exp_start = i
+      while i < n {
+        let ch = str.char_at(text: text, at: i) ?? ""
+        if ch >= "0" && ch <= "9" {
+          i = i + 1
+        } else {
+          break
+        }
+      }
+      if i == exp_start {
+        ret err(core.Fail { code: "JSON_PARSE", msg: "科学计数法指数部分缺少数字", cause: none })
+      }
+    }
+  }
+  let raw = str.slice_chars(text: text, start: pos, end: i)
+  if is_float {
+    let fv = str.to_float(raw)?
+    ok(rec { val: core.Node.Float(fv), next: i })
+  } else {
+    let iv = str.to_int(raw)?
+    ok(rec { val: core.Node.Int(iv), next: i })
+  }
+}

@@ -1,0 +1,84 @@
+pack json.parse_val "从指定位置递归解析单个 JSON 值节点"
+  in  (text: str, pos: int)
+  out rec { val: core.Node, next: int }!
+{
+  let n = str.len_chars(text)
+  let i = json.skip_ws(text: text, pos: pos)
+  if i >= n {
+    ret err(core.Fail { code: "JSON_PARSE", msg: "JSON 意外结束", cause: none })
+  }
+  let ch = str.char_at(text: text, at: i) ?? ""
+  if ch == "\"" {
+    let parsed = json.parse_str(text: text, pos: i)?
+    ret ok(rec { val: core.Node.Str(parsed.val), next: parsed.next })
+  }
+  if ch == "n" {
+    if str.try_slice_chars(text: text, start: i, end: i + 4) == some("null") {
+      ret ok(rec { val: core.Node.Null, next: i + 4 })
+    }
+    ret err(core.Fail { code: "JSON_PARSE", msg: "期望 null", cause: none })
+  }
+  if ch == "t" {
+    if str.try_slice_chars(text: text, start: i, end: i + 4) == some("true") {
+      ret ok(rec { val: core.Node.Bool(true), next: i + 4 })
+    }
+    ret err(core.Fail { code: "JSON_PARSE", msg: "期望 true", cause: none })
+  }
+  if ch == "f" {
+    if str.try_slice_chars(text: text, start: i, end: i + 5) == some("false") {
+      ret ok(rec { val: core.Node.Bool(false), next: i + 5 })
+    }
+    ret err(core.Fail { code: "JSON_PARSE", msg: "期望 false", cause: none })
+  }
+  if ch == "[" {
+    let mut cur = json.skip_ws(text: text, pos: i + 1)
+    let mut elems: list[core.Node] = list {}
+    if cur < n && (str.char_at(text: text, at: cur) ?? "") == "]" {
+      ret ok(rec { val: core.Node.List(elems), next: cur + 1 })
+    }
+    while cur < n {
+      let item = json.parse_val(text: text, pos: cur)?
+      list.push(mut items: elems, val: item.val)
+      cur = json.skip_ws(text: text, pos: item.next)
+      let sep = str.char_at(text: text, at: cur) ?? ""
+      if sep == "," {
+        cur = json.skip_ws(text: text, pos: cur + 1)
+      } else if sep == "]" {
+        ret ok(rec { val: core.Node.List(elems), next: cur + 1 })
+      } else {
+        ret err(core.Fail { code: "JSON_PARSE", msg: "数组期望 ',' 或 ']'", cause: none })
+      }
+    }
+    ret err(core.Fail { code: "JSON_PARSE", msg: "数组缺少闭合 ']'", cause: none })
+  }
+  if ch == "{" {
+    let mut cur = json.skip_ws(text: text, pos: i + 1)
+    let mut fields: list[rec { name: str, val: core.Node }] = list {}
+    if cur < n && (str.char_at(text: text, at: cur) ?? "") == "}" {
+      ret ok(rec { val: core.Node.Record { type_name: "", fields: fields }, next: cur + 1 })
+    }
+    while cur < n {
+      let key_res = json.parse_str(text: text, pos: cur)?
+      cur = json.skip_ws(text: text, pos: key_res.next)
+      if (str.char_at(text: text, at: cur) ?? "") != ":" {
+        ret err(core.Fail { code: "JSON_PARSE", msg: "对象键后期望 ':'", cause: none })
+      }
+      let val_res = json.parse_val(text: text, pos: cur + 1)?
+      list.push(mut items: fields, val: rec { name: key_res.val, val: val_res.val })
+      cur = json.skip_ws(text: text, pos: val_res.next)
+      let sep = str.char_at(text: text, at: cur) ?? ""
+      if sep == "," {
+        cur = json.skip_ws(text: text, pos: cur + 1)
+      } else if sep == "}" {
+        ret ok(rec { val: core.Node.Record { type_name: "", fields: fields }, next: cur + 1 })
+      } else {
+        ret err(core.Fail { code: "JSON_PARSE", msg: "对象期望 ',' 或 '}'", cause: none })
+      }
+    }
+    ret err(core.Fail { code: "JSON_PARSE", msg: "对象缺少闭合 '}'", cause: none })
+  }
+  if ch == "-" || (ch >= "0" && ch <= "9") {
+    ret json.parse_num(text: text, pos: i)
+  }
+  err(core.Fail { code: "JSON_PARSE", msg: "无法识别的 JSON 字符: " + ch, cause: none })
+}

@@ -1,0 +1,29 @@
+pack lex.scan_number "从当前游标位置扫描十进制整数字面量"
+  in (mut cur: lex.Cursor)
+  out lex.Token!
+{
+  let start_idx = cur.idx
+  let start_line = cur.line
+  let start_col = cur.col
+
+  while cur.idx < cur.len {
+    let code = str.code_at(text: cur.src, at: cur.idx) ?? -1
+    if code >= 48 && code <= 57 {
+      cur.idx = cur.idx + 1
+      cur.col = cur.col + 1
+    } else {
+      break
+    }
+  }
+
+  let raw = str.slice_chars(text: cur.src, start: start_idx, end: cur.idx)
+  let parsed = str.to_int(raw)
+  match parsed {
+    ok(let n) => ok(lex.Token { kind: lex.TokKind.Int(n), line: start_line, col: start_col }),
+    err(let e) => err(core.Fail {
+      code: "LEX_INVALID_INT",
+      msg: "第 " + int.to_str(start_line) + " 行第 " + int.to_str(start_col) + " 列整数字面量非法: " + raw,
+      cause: some(e),
+    }),
+  }
+}

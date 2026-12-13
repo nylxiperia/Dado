@@ -1,0 +1,20 @@
+pack list.sort[T] "按排序契约返回升序排列的新列表"
+  in  (items: list[T], ord: core.Ord[T] = auto)
+  out list[T]
+{
+  let mut buf = items
+  let n = list.len(buf)
+  let mut i = 1
+  while i < n {
+    let cur = list.at(items: buf, at: i)
+    let mut j = i - 1
+    while j >= 0 && ord.cmp(a: list.at(items: buf, at: j), b: cur) > 0 {
+      let prev = list.at(items: buf, at: j)
+      list.set(mut items: buf, at: j + 1, val: prev)
+      j = j - 1
+    }
+    list.set(mut items: buf, at: j + 1, val: cur)
+    i = i + 1
+  }
+  buf
+}

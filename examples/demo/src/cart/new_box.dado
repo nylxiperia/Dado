@@ -1,0 +1,6 @@
+pack cart.new_box "创建一个空购物车（演示空容器上下文推导）"
+  in ()
+  out cart.Box
+{
+  cart.Box { items: map {} }
+}

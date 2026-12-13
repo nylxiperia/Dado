@@ -1,0 +1,7 @@
+pack router.now "返回当前服务器 UTC 毫秒时间戳（涉及 sys.clock_now）"
+  in (req: str)
+  out str!
+{
+  let ts = sys.clock_now()
+  ok(req + "@" + int.to_str(ts))
+}

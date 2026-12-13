@@ -1,0 +1,11 @@
+type ir.Stmt "语句节点"
+enum {
+  Let {
+    go_name: str,
+    ty: ir.TypeRef,
+    val: ir.Expr,
+    is_discard: bool,
+  },
+  Assign { target: ir.Expr, val: ir.Expr },
+  Expr(ir.Expr),
+}

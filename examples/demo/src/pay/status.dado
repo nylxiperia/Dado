@@ -1,0 +1,6 @@
+type pay.Status "订单支付状态（带数据 enum 示例）"
+enum {
+  Pending,
+  Failed(str),
+  Paid { amount: int, tx_id: str },
+}

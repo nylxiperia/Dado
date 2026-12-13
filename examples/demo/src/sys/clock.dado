@@ -1,0 +1,4 @@
+type sys.Clock "系统时钟服务契约（装满包名片的普通图纸）"
+{
+  is_weekend: fn() -> bool,
+}

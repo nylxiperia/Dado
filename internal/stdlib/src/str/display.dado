@@ -1,0 +1,4 @@
+data str.display "字符串默认展示转接头"
+core.Display[str] {
+  to_str: fn(text: str) -> str { text },
+}

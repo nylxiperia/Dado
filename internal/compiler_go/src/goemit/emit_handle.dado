@@ -1,0 +1,17 @@
+pack goemit.emit_handle "为用户自定义 sealed 句柄类型生成 Go 强类型包装结构体"
+  in (td: ir.TypeDecl)
+  out str
+{
+  let tp_decl = goemit.type_params_decl(td.type_params)
+  let tp_use = goemit.type_params_use(td.type_params)
+  let qdisp = goemit.quote(f"<handle {td.full_name}>")
+  let qcode = goemit.quote(td.err_code)
+  let mut buf: list[str] = list {
+    f"type {td.go_name}{tp_decl} struct {{ H *dado_rt.Handle }}",
+    f"func (x {td.go_name}{tp_use}) DadoDebugStr() string {{ return {qdisp} }}",
+    f"func (x {td.go_name}{tp_use}) DadoString() string {{ return {qdisp} }}",
+    f"func (x {td.go_name}{tp_use}) DadoErrCode() string {{ return {qcode} }}",
+    f"func (x {td.go_name}{tp_use}) DadoFreeze() {{}}",
+  }
+  str.join(items: buf, sep: "\n")
+}

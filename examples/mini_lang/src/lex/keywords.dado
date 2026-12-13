@@ -1,0 +1,9 @@
+data lex.keywords "迷你脚本语言关键字查表映射"
+map[str, lex.TokKind] {
+  "let": lex.TokKind.KwLet,
+  "fn": lex.TokKind.KwFn,
+  "if": lex.TokKind.KwIf,
+  "else": lex.TokKind.KwElse,
+  "true": lex.TokKind.KwTrue,
+  "false": lex.TokKind.KwFalse,
+}

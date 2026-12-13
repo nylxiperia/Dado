@@ -1,0 +1,3 @@
+bridge float.to_str "将浮点数显式转换为文本"
+  in  (val: float)
+  out str

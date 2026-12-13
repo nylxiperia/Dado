@@ -1,0 +1,61 @@
+pack lex.scan_op "扫描单字符或双字符运算符与分隔符"
+  in (mut cur: lex.Cursor)
+  out lex.Token!
+{
+  let start_line = cur.line
+  let start_col = cur.col
+  let ch = str.char_at(text: cur.src, at: cur.idx) ?? ""
+  let next_ch = str.char_at(text: cur.src, at: cur.idx + 1) ?? ""
+  let two = ch + next_ch
+
+  let two_kind: lex.TokKind? = match two {
+    "==" => some(lex.TokKind.EqEq),
+    "!=" => some(lex.TokKind.BangEq),
+    "<=" => some(lex.TokKind.LtEq),
+    ">=" => some(lex.TokKind.GtEq),
+    "&&" => some(lex.TokKind.AndAnd),
+    "||" => some(lex.TokKind.OrOr),
+    _ => none,
+  }
+
+  match two_kind {
+    some(let k) => {
+      cur.idx = cur.idx + 2
+      cur.col = cur.col + 2
+      ret ok(lex.Token { kind: k, line: start_line, col: start_col })
+    },
+    none => {},
+  }
+
+  let one_kind: lex.TokKind? = match ch {
+    "+" => some(lex.TokKind.Plus),
+    "-" => some(lex.TokKind.Minus),
+    "*" => some(lex.TokKind.Star),
+    "/" => some(lex.TokKind.Slash),
+    "%" => some(lex.TokKind.Percent),
+    "=" => some(lex.TokKind.Eq),
+    "!" => some(lex.TokKind.Bang),
+    "<" => some(lex.TokKind.Lt),
+    ">" => some(lex.TokKind.Gt),
+    "(" => some(lex.TokKind.LParen),
+    ")" => some(lex.TokKind.RParen),
+    "{" => some(lex.TokKind.LBrace),
+    "}" => some(lex.TokKind.RBrace),
+    "," => some(lex.TokKind.Comma),
+    ";" => some(lex.TokKind.Semi),
+    _ => none,
+  }
+
+  match one_kind {
+    some(let k) => {
+      cur.idx = cur.idx + 1
+      cur.col = cur.col + 1
+      ok(lex.Token { kind: k, line: start_line, col: start_col })
+    },
+    none => err(core.Fail {
+      code: "LEX_UNEXPECTED_CHAR",
+      msg: "第 " + int.to_str(start_line) + " 行第 " + int.to_str(start_col) + " 列出现非法字符: " + ch,
+      cause: none,
+    }),
+  }
+}

@@ -1,0 +1,4 @@
+data bool.display "布尔值默认展示转接头"
+core.Display[bool] {
+  to_str: bool.to_str,
+}

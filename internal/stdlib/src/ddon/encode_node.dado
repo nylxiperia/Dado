@@ -1,0 +1,60 @@
+pack ddon.encode_node "将通用数据树 core.Node 编码为 Dado 原生纯数据文本（DDON）"
+  in  (node: core.Node)
+  out str
+{
+  match node {
+    .Null         => "null",
+    .Bool(let b)  => bool.to_str(b),
+    .Int(let n)   => int.to_str(n),
+    .Float(let f) => {
+      let fs = float.to_str(f)
+      if fs == "NaN" || fs == "+Inf" || fs == "-Inf" { "null" } else { fs }
+    },
+    .Str(let s)   => json.escape_str(s),
+    .Bytes(let bs) => {
+      let n = bytes.len(bs)
+      if n == 0 { ret "bytes {}" }
+      let mut parts: list[str] = list {}
+      let mut i = 0
+      while i < n {
+        list.push(mut items: parts, val: int.to_str(bytes.at(raw: bs, at: i)))
+        i = i + 1
+      }
+      "bytes { " + str.join(items: parts, sep: ", ") + " }"
+    },
+    .None         => "none",
+    .Some(let x)  => "some(" + ddon.encode_node(x) + ")",
+    .List(let xs) => {
+      if list.len(xs) == 0 { ret "list {}" }
+      let parts = list.map(items: xs, f: ddon.encode_node)
+      "list { " + str.join(items: parts, sep: ", ") + " }"
+    },
+    .Map(let entries) => {
+      if list.len(entries) == 0 { ret "map {}" }
+      let parts = list.map(items: entries, f: fn(e: rec { k: core.Node, v: core.Node }) -> str {
+        ddon.encode_node(e.k) + ": " + ddon.encode_node(e.v)
+      })
+      "map { " + str.join(items: parts, sep: ", ") + " }"
+    },
+    .Record { let fields } => {
+      if list.len(fields) == 0 { ret "rec {}" }
+      let parts = list.map(items: fields, f: fn(f: rec { name: str, val: core.Node }) -> str {
+        f.name + ": " + ddon.encode_node(f.val)
+      })
+      "rec { " + str.join(items: parts, sep: ", ") + " }"
+    },
+    .Variant { let tag, let payload } => match payload {
+      none => "." + tag,
+      some(let p) => match p {
+        .Record { let fields } => {
+          if list.len(fields) == 0 { ret "." + tag + " {}" }
+          let parts = list.map(items: fields, f: fn(f: rec { name: str, val: core.Node }) -> str {
+            f.name + ": " + ddon.encode_node(f.val)
+          })
+          "." + tag + " { " + str.join(items: parts, sep: ", ") + " }"
+        },
+        _ => "." + tag + "(" + ddon.encode_node(p) + ")",
+      },
+    },
+  }
+}

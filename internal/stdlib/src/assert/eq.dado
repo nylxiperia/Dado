@@ -1,0 +1,8 @@
+pack assert.eq[T] "断言两个值按内容深度相等"
+  in  (actual: T, expect: T)
+  out ()
+{
+  if actual != expect {
+    assert.fail("断言失败 assert.eq:\n  actual = " + core.debug_str(actual) + "\n  expect = " + core.debug_str(expect))
+  }
+}

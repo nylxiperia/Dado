@@ -1,0 +1,7 @@
+pack eval.run_program "在全新根作用域中执行已解析的脚本程序"
+  in (prog: parse.Program)
+  out eval.Value ! eval.Err
+{
+  let mut root = eval.Env { frames: list { map[str, eval.Value] {} } }
+  eval.eval_block(stmts: prog.stmts, mut env: root, depth: 0)
+}

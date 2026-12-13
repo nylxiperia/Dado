@@ -1,0 +1,119 @@
+pack goemit.emit_record "生成具名记录 Go 值 struct 及其相等/哈希/脱敏/冻结方法"
+  in (d: ir.TypeDecl)
+  out str
+{
+  let tp_decl = goemit.type_params_decl(d.type_params)
+  let tp_use = goemit.type_params_use(d.type_params)
+  let name = d.go_name
+  let recv = f"{name}{tp_use}"
+  let mut buf: list[str] = list {}
+
+  list.push(mut items: buf, val: f"type {name}{tp_decl} struct {{")
+  for fld in d.fields {
+    let ft = goemit.emit_type_ref(fld.ty)
+    list.push(mut items: buf, val: f"\t{fld.go_name} {ft}")
+  }
+  list.push(mut items: buf, val: "}")
+
+  // DadoEqual
+  list.push(
+    mut items: buf,
+    val: f"func (r {recv}) DadoEqual(other any) bool {{",
+  )
+  list.push(mut items: buf, val: f"\to, ok := other.({recv})")
+  list.push(mut items: buf, val: "\tif !ok { return false }")
+  for fld in d.fields {
+    list.push(
+      mut items: buf,
+      val: f"\tif !dado_rt.Equal(r.{fld.go_name}, o.{fld.go_name}) {{ return false }}",
+    )
+  }
+  list.push(mut items: buf, val: "\treturn true")
+  list.push(mut items: buf, val: "}")
+
+  // DadoHash
+  let qcode = goemit.quote(d.err_code)
+  list.push(mut items: buf, val: f"func (r {recv}) DadoHash() uint64 {{")
+  list.push(mut items: buf, val: f"\th := dado_rt.HashString({qcode})")
+  for fld in d.fields {
+    list.push(
+      mut items: buf,
+      val: f"\th = dado_rt.HashCombine(h, dado_rt.HashValue(r.{fld.go_name}))",
+    )
+  }
+  list.push(mut items: buf, val: "\treturn h")
+  list.push(mut items: buf, val: "}")
+
+  // DadoDebugStr (sealed 脱敏)
+  list.push(mut items: buf, val: f"func (r {recv}) DadoDebugStr() string {{")
+  if d.is_sealed {
+    let qseal = goemit.quote(f"{d.full_name} (sealed)")
+    list.push(mut items: buf, val: f"\treturn {qseal}")
+  } else if list.len(d.fields) == 0 {
+    let qemp = goemit.quote(f"{d.full_name} {{}}")
+    list.push(mut items: buf, val: f"\treturn {qemp}")
+  } else {
+    list.push(mut items: buf, val: "\tvar sb strings.Builder")
+    let qhead = goemit.quote(f"{d.full_name} {{ ")
+    list.push(mut items: buf, val: f"\tsb.WriteString({qhead})")
+    let mut i = 0
+    while i < list.len(d.fields) {
+      let fld = list.at(items: d.fields, at: i)
+      if i > 0 {
+        list.push(mut items: buf, val: "\tsb.WriteString(\", \")")
+      }
+      let qfn = goemit.quote(f"{fld.name}: ")
+      list.push(mut items: buf, val: f"\tsb.WriteString({qfn})")
+      list.push(
+        mut items: buf,
+        val: f"\tsb.WriteString(dado_rt.DebugStr(r.{fld.go_name}))",
+      )
+      i = i + 1
+    }
+    list.push(mut items: buf, val: "\tsb.WriteString(\" }\")")
+    list.push(mut items: buf, val: "\treturn sb.String()")
+  }
+  list.push(mut items: buf, val: "}")
+
+  // DadoString
+  list.push(mut items: buf, val: f"func (r {recv}) DadoString() string {{")
+  if list.len(d.fields) == 0 {
+    let qemp = goemit.quote(f"{d.full_name} {{}}")
+    list.push(mut items: buf, val: f"\treturn {qemp}")
+  } else {
+    list.push(mut items: buf, val: "\tvar sb strings.Builder")
+    let qhead = goemit.quote(f"{d.full_name} {{ ")
+    list.push(mut items: buf, val: f"\tsb.WriteString({qhead})")
+    let mut i = 0
+    while i < list.len(d.fields) {
+      let fld = list.at(items: d.fields, at: i)
+      if i > 0 {
+        list.push(mut items: buf, val: "\tsb.WriteString(\", \")")
+      }
+      let qfn = goemit.quote(f"{fld.name}: ")
+      list.push(mut items: buf, val: f"\tsb.WriteString({qfn})")
+      list.push(
+        mut items: buf,
+        val: f"\tsb.WriteString(dado_rt.FormatVal(r.{fld.go_name}))",
+      )
+      i = i + 1
+    }
+    list.push(mut items: buf, val: "\tsb.WriteString(\" }\")")
+    list.push(mut items: buf, val: "\treturn sb.String()")
+  }
+  list.push(mut items: buf, val: "}")
+
+  // DadoErrCode & DadoFreeze
+  list.push(
+    mut items: buf,
+    val: f"func (r {recv}) DadoErrCode() string {{ return {qcode} }}",
+  )
+  list.push(mut items: buf, val: f"func (r {recv}) DadoFreeze() {{")
+  for fld in d.fields {
+    if fld.needs_freeze {
+      list.push(mut items: buf, val: f"\tdado_rt.FreezeVal(r.{fld.go_name})")
+    }
+  }
+  list.push(mut items: buf, val: "}")
+  str.join(items: buf, sep: "\n")
+}

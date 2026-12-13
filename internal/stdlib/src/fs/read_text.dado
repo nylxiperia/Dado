@@ -1,0 +1,3 @@
+bridge fs.read_text "读取 UTF-8 文本文件全部内容"
+  in  (path: str)
+  out str!

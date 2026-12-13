@@ -1,0 +1,10 @@
+pack list.fold[T, A] "从左到右按初始值与累加函数折叠列表"
+  in  (items: list[T], init: A, f: fn(acc: A, val: T) -> A)
+  out A
+{
+  let mut acc = init
+  for x in items {
+    acc = f(acc:, val: x)
+  }
+  acc
+}

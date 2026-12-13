@@ -1,0 +1,8 @@
+pack neg.mut_rw_conflict "反例：同一次调用中一个参数 mut 借改，另一参数读取重叠路径"
+  in  ()
+  out int
+{
+  let mut holder = neg.Holder { count: 1 }
+  neg.add_to_holder(mut h: holder, delta: holder.count)
+  holder.count
+}

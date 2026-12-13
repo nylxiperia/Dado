@@ -1,0 +1,6 @@
+type ir.AnonRecDecl "去重后的匿名记录结构体声明"
+{
+  go_name: str,
+  fields: list[str],
+  go_fields: list[str],
+}

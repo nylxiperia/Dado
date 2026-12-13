@@ -1,0 +1,29 @@
+pack goemit.emit_codecs "生成 codecs.go 完整源码"
+  in (prog: ir.Program)
+  out str
+{
+  if !prog.has_codecs && !prog.has_node_bridge {
+    ret "package main\n"
+  }
+  let mut parts: list[str] = list {
+    "package main\n\nimport (\n\t\"context\"\n\t\"dado_gen/dado_rt\"\n)\n\nvar (\n\t_ context.Context\n\t_ dado_rt.Unit\n)",
+  }
+  if prog.has_codecs {
+    list.push(mut items: parts, val: goemit.emit_codec_prims())
+    list.push(mut items: parts, val: goemit.emit_codec_builtins())
+    list.push(mut items: parts, val: goemit.emit_codec_list())
+    list.push(mut items: parts, val: goemit.emit_codec_map())
+    list.push(mut items: parts, val: goemit.emit_codec_containers())
+    for cd in prog.codecs {
+      if cd.kind == "enum" {
+        list.push(mut items: parts, val: goemit.emit_codec_enum(cd))
+      } else {
+        list.push(mut items: parts, val: goemit.emit_codec_rec(cd))
+      }
+    }
+  }
+  if prog.has_node_bridge {
+    list.push(mut items: parts, val: goemit.emit_rt_node_conv())
+  }
+  str.join(items: parts, sep: "\n\n") + "\n"
+}

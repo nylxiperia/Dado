@@ -1,0 +1,5 @@
+type sys.ExecResult "子进程执行结果" {
+  exit_code: int,
+  stdout: str,
+  stderr: str,
+}

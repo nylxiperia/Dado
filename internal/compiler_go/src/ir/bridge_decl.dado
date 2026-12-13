@@ -1,0 +1,13 @@
+type ir.BridgeDecl "自定义 host/go/ 桥接安全跳板声明"
+{
+  go_name: str,
+  full_name: str,
+  pkg_alias: str,
+  host_func: str,
+  params: list[ir.BridgeParam],
+  ret_ty: ir.TypeRef,
+  ret_host_ty: str,
+  ret_conv: ir.BridgeConv,
+  ret_is_cf_res: bool,
+  ret_ok_ty: ir.TypeRef,
+}

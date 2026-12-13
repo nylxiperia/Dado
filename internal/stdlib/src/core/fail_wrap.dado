@@ -1,0 +1,6 @@
+pack core.fail_wrap "构造带下层根因的链式标准错误 core.Fail"
+  in  (code: str, msg: str, cause: core.Fail)
+  out core.Fail
+{
+  core.Fail { code:, msg:, cause: some(cause) }
+}

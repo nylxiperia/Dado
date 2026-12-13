@@ -1,0 +1,72 @@
+test mini.eval_test "验证求值引擎纯度、作用域遮蔽、短路求值、闭包、递归与业务错误分类" {
+  // 1. 纯度守卫：全部求值包严格纯计算
+  assert.is_pure(eval.run_program)
+  assert.is_pure(eval.eval_expr)
+  assert.is_pure(eval.eval_block)
+  assert.is_pure(eval.eval_binop)
+  assert.is_pure(eval.apply_call)
+  assert.is_pure(eval.env_lookup)
+  assert.is_pure(eval.env_define)
+  assert.is_pure(eval.format_val)
+
+  // 2. 四则优先级、一元运算与比较
+  let p1 = parse.parse_program("1 + 2 * 3 - (4 / 2) + 7 % 4")?
+  assert.eq(actual: eval.run_program(p1)?, expect: eval.Value.Int(8))
+
+  let p2 = parse.parse_program("-(3 + 4) == -7 && !(10 < 5)")?
+  assert.eq(actual: eval.run_program(p2)?, expect: eval.Value.Bool(true))
+
+  // 3. 短路求值避免右侧除零
+  let p3 = parse.parse_program("false && (1 / 0 == 0)")?
+  assert.eq(actual: eval.run_program(p3)?, expect: eval.Value.Bool(false))
+  let p4 = parse.parse_program("true || (1 / 0 == 0)")?
+  assert.eq(actual: eval.run_program(p4)?, expect: eval.Value.Bool(true))
+
+  // 4. 块级作用域遮蔽不污染外层
+  let shadow_src = "let x = 10\nlet inner = { let x = 99; x + 1 }\ninner + x"
+  let p_shadow = parse.parse_program(shadow_src)?
+  assert.eq(actual: eval.run_program(p_shadow)?, expect: eval.Value.Int(110))
+
+  // 5. 高阶词法闭包与链式调用
+  let closure_src = "fn make_adder(a) { fn(b) { a + b } }\nfn apply_twice(f, x) { f(f(x)) }\nlet inc5 = make_adder(5)\napply_twice(inc5, 32) + make_adder(1)(2)"
+  let p_closure = parse.parse_program(closure_src)?
+  assert.eq(actual: eval.run_program(p_closure)?, expect: eval.Value.Int(45))
+
+  // 6. 递归斐波那契与阶乘
+  let fib_src = "fn fib(n) { if n <= 1 { n } else { fib(n - 1) + fib(n - 2) } }\nfib(10)"
+  assert.eq(
+    actual: eval.run_program(parse.parse_program(fib_src)?)?,
+    expect: eval.Value.Int(55),
+  )
+
+  let fact_src = "fn fact(n) { if n <= 1 { 1 } else { n * fact(n - 1) } }\nfact(6)"
+  assert.eq(
+    actual: eval.run_program(parse.parse_program(fact_src)?)?,
+    expect: eval.Value.Int(720),
+  )
+
+  // 7. 业务错误分类断言
+  let r_undef = eval.run_program(parse.parse_program("ghost + 1")?)
+  assert.is_err_eq(result: r_undef, expect: eval.Err.UndefinedVar("ghost"))
+
+  let r_div0 = eval.run_program(parse.parse_program("100 / (3 - 3)")?)
+  assert.is_err_eq(result: r_div0, expect: eval.Err.DivByZero)
+
+  let r_arity = eval.run_program(parse.parse_program("fn f(a, b) { a + b }\nf(1)")?)
+  assert.is_err_eq(result: r_arity, expect: eval.Err.ArityMismatch { name: "f", expect: 2, actual: 1 })
+
+  let r_call = eval.run_program(parse.parse_program("let x = 123\nx(1)")?)
+  assert.is_err_eq(result: r_call, expect: eval.Err.NotCallable("123"))
+
+  let r_type = eval.run_program(parse.parse_program("\"hi\" + 1")?)
+  assert.is_err_eq(result: r_type, expect: eval.Err.TypeMismatch { op: "+", detail: "字符串只能与字符串拼接" })
+
+  let r_depth = eval.run_program(parse.parse_program("fn boom(n) { boom(n + 1) }\nboom(0)")?)
+  assert.is_err(
+    result: match r_depth {
+      ok(_) => ok(()),
+      err(_) => err(core.Fail { code: "DEPTH_HIT", msg: "hit", cause: none }),
+    },
+    code: "DEPTH_HIT",
+  )
+}

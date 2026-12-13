@@ -1,0 +1,6 @@
+pack runner.export_ast "将解析后的递归 AST 同时导出为 JSON 与 DDON 纯数据文本"
+  in (prog: parse.Program)
+  out rec { ast_json: str, ast_ddon: str }
+{
+  rec { ast_json: json.encode(prog), ast_ddon: ddon.encode(prog) }
+}

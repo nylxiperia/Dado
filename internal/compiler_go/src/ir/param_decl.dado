@@ -1,0 +1,12 @@
+type ir.ParamDecl "函数或应用入口形参声明"
+{
+  name: str,
+  go_name: str,
+  is_mut: bool,
+  ty: ir.TypeRef,
+  has_default: bool,
+  default_expr: ir.Expr?,
+  cli_kind: str,
+  cli_enum_go: str,
+  cli_variants: list[rec { name: str, go_name: str }],
+}

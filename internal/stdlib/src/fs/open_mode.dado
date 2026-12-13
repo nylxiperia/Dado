@@ -1,0 +1,6 @@
+type fs.OpenMode "文件打开模式" enum {
+  Read,
+  Write,
+  Append,
+  ReadWrite,
+}

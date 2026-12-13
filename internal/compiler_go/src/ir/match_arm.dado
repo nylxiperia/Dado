@@ -1,0 +1,6 @@
+type ir.MatchArm "match 分支节点"
+{
+  pat: ir.Pattern,
+  guard: ir.Expr?,
+  body: ir.Expr,
+}

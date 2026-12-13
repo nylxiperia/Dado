@@ -1,0 +1,9 @@
+pack assert.is_none[T] "断言可选值为 none"
+  in  (val: T?)
+  out ()
+{
+  match val {
+    none        => (),
+    some(let v) => assert.fail("断言失败 assert.is_none: 期望 none，实际为 some(" + core.debug_str(v) + ")"),
+  }
+}

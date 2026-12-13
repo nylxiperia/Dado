@@ -1,0 +1,3 @@
+bridge str.slice_chars "按半开字符区间 [start, end) 截取子串（负下标、越界或 start > end 硬中止）"
+  in  (text: str, start: int, end: int)
+  out str

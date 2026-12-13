@@ -1,0 +1,29 @@
+pack eval.eval_block "按顺序求值语句列表，返回最后一条表达式的值"
+  in (stmts: list[parse.Stmt], mut env: eval.Env, depth: int = 0)
+  out eval.Value ! eval.Err
+{
+  let mut last = eval.Value.Unit
+  for s in stmts {
+    match s {
+      .Let { let name, let value } => {
+        let v = eval.eval_expr(expr: value, env: env, depth: depth)?
+        eval.env_define(mut env:, name:, value: v)
+        last = eval.Value.Unit
+      },
+      .FnDef { let name, let params, let body } => {
+        let closure = eval.Value.Closure {
+          self_name: some(name),
+          params: params,
+          body: body,
+          captured: env,
+        }
+        eval.env_define(mut env:, name:, value: closure)
+        last = eval.Value.Unit
+      },
+      .ExprStmt(let e) => {
+        last = eval.eval_expr(expr: e, env: env, depth: depth)?
+      },
+    }
+  }
+  ok(last)
+}

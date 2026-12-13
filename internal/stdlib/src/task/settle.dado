@@ -1,0 +1,25 @@
+pack task.settle[T] "全跑完汇总并行执行全部任务，逐个保留 ok 或 err 结构化结果"
+  in  (works: list[fn() -> T!], timeout_ms: int = 0)
+  out list[T!]
+{
+  let res = task.scope(
+    body: fn(g: task.Group) -> list[T!]! {
+      let mut jobs: list[task.Job[T]] = list {}
+      for w in works {
+        let j = task.spawn(group: g, work: w, fail_fast: false)
+        list.push(mut items: jobs, val: j)
+      }
+      let mut results: list[T!] = list {}
+      for j in jobs {
+        let r = task.await(j)
+        list.push(mut items: results, val: r)
+      }
+      ok(results)
+    },
+    timeout_ms: timeout_ms,
+  )
+  match res {
+    ok(let rs) => rs,
+    err(let f) => list { err(f) },
+  }
+}

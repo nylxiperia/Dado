@@ -1,0 +1,3 @@
+bridge task.await[T] "等待子任务结束并返回其结构化结果（子任务硬中止自动转为 core.Fail）"
+  in  (job: task.Job[T])
+  out T!

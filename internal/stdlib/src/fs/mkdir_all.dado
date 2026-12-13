@@ -1,0 +1,3 @@
+bridge fs.mkdir_all "递归创建目录（已存在时幂等成功）"
+  in  (path: str)
+  out ()!

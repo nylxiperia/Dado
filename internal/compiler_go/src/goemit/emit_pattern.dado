@@ -1,0 +1,118 @@
+pack goemit.emit_pattern "将任意深度嵌套模式转译为嵌套 Go 条件与绑定语句块"
+  in (mut ctx: goemit.Ctx, pat: ir.Pattern, target: str, body: list[str])
+  out list[str]
+{
+  match pat {
+    .Wild => body,
+    .Bind { let go_name } => {
+      let mut buf: list[str] = list {
+        f"{go_name} := {target}",
+        f"dado_rt.FreezeVal({go_name})",
+        f"_ = {go_name}",
+      }
+      list.concat(a: buf, b: body)
+    },
+    .None => {
+      let mut buf: list[str] = list { f"if !({target}).IsSome() {{" }
+      for ln in body {
+        list.push(mut items: buf, val: f"\t{ln}")
+      }
+      list.push(mut items: buf, val: "}")
+      buf
+    },
+    .Some { let inner } => {
+      let id = goemit.next_id(mut ctx: ctx)
+      let tmp = f"_sm_{id}"
+      let inner_lines = goemit.emit_pattern(mut ctx: ctx, pat: inner, target: tmp, body: body)
+      let mut buf: list[str] = list {
+        f"if ({target}).IsSome() {{",
+        f"\t{tmp} := ({target}).Unwrap()",
+        f"\t_ = {tmp}",
+      }
+      for ln in inner_lines {
+        list.push(mut items: buf, val: f"\t{ln}")
+      }
+      list.push(mut items: buf, val: "}")
+      buf
+    },
+    .Ok { let inner } => {
+      let id = goemit.next_id(mut ctx: ctx)
+      let tmp = f"_ok_{id}"
+      let inner_lines = goemit.emit_pattern(mut ctx: ctx, pat: inner, target: tmp, body: body)
+      let mut buf: list[str] = list {
+        f"if ({target}).IsOk() {{",
+        f"\t{tmp} := ({target}).UnwrapOk()",
+        f"\t_ = {tmp}",
+      }
+      for ln in inner_lines {
+        list.push(mut items: buf, val: f"\t{ln}")
+      }
+      list.push(mut items: buf, val: "}")
+      buf
+    },
+    .Err { let inner } => {
+      let id = goemit.next_id(mut ctx: ctx)
+      let tmp = f"_er_{id}"
+      let inner_lines = goemit.emit_pattern(mut ctx: ctx, pat: inner, target: tmp, body: body)
+      let mut buf: list[str] = list {
+        f"if !({target}).IsOk() {{",
+        f"\t{tmp} := ({target}).UnwrapErr()",
+        f"\t_ = {tmp}",
+      }
+      for ln in inner_lines {
+        list.push(mut items: buf, val: f"\t{ln}")
+      }
+      list.push(mut items: buf, val: "}")
+      buf
+    },
+    .Lit(let le) => {
+      let lo = goemit.emit_expr(mut ctx: ctx, expr: le)
+      let mut buf: list[str] = list.concat(a: lo.prelude, b: list { f"if dado_rt.Equal({target}, {lo.expr}) {{" })
+      for ln in body {
+        list.push(mut items: buf, val: f"\t{ln}")
+      }
+      list.push(mut items: buf, val: "}")
+      buf
+    },
+    .Enum { let variant_go, let type_args, let kind, let inner, let fields } => {
+      let id = goemit.next_id(mut ctx: ctx)
+      let tmp = f"_ev_{id}"
+      let ta = goemit.emit_type_args(type_args)
+      let vty = f"{variant_go}{ta}"
+      let inner_lines = if kind == "tuple" {
+        match inner {
+          some(let ip) => goemit.emit_pattern(mut ctx: ctx, pat: ip, target: f"{tmp}.V", body: body),
+          none => body,
+        }
+      } else if kind == "record" {
+        goemit.emit_field_pats(
+          mut ctx: ctx,
+          fields: fields,
+          idx: 0,
+          target: tmp,
+          body: body,
+        )
+      } else {
+        body
+      }
+      let mut buf: list[str] = list {
+        f"if {tmp}, _ok_{id} := ({target}).({vty}); _ok_{id} {{",
+        f"\t_ = {tmp}",
+      }
+      for ln in inner_lines {
+        list.push(mut items: buf, val: f"\t{ln}")
+      }
+      list.push(mut items: buf, val: "}")
+      buf
+    },
+    .Record { let fields } => {
+      goemit.emit_field_pats(
+        mut ctx: ctx,
+        fields: fields,
+        idx: 0,
+        target: target,
+        body: body,
+      )
+    },
+  }
+}

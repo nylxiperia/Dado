@@ -1,0 +1,3 @@
+bridge fs.flush "将文件句柄缓冲数据刷盘同步"
+  in  (file: fs.File)
+  out ()!

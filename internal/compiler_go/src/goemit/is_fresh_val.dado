@@ -1,0 +1,23 @@
+pack goemit.is_fresh_val "判断表达式是否为全新构造值（无需在 let/assign 时提前冻结 COW 容器）"
+  in (expr: ir.Expr)
+  out bool
+{
+  match expr {
+    .IntLit(_) => true,
+    .FloatLit(_) => true,
+    .BoolLit(_) => true,
+    .StrLit(_) => true,
+    .UnitLit => true,
+    .NoneLit(_) => true,
+    .ListLit {} => true,
+    .MapLit {} => true,
+    .RecordLit {} => true,
+    .EnumUnit {} => true,
+    .EnumTuple {} => true,
+    .EnumRecord {} => true,
+    .SomeExpr {} => true,
+    .OkExpr {} => true,
+    .ErrExpr {} => true,
+    _ => false,
+  }
+}

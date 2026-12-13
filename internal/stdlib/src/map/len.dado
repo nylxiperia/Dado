@@ -1,0 +1,3 @@
+bridge map.len[K, V] "返回字典条目数量"
+  in  (items: map[K, V])
+  out int

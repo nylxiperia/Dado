@@ -1,0 +1,8 @@
+type dado.LintIssue "第 2 层质检包返回的单条诊断问题"
+{
+  severity: dado.LintSeverity,
+  code: str,
+  file: str,
+  line: int,
+  msg: str,
+}

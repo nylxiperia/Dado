@@ -1,0 +1,78 @@
+pack goemit.emit_codec_expr "将 ir.CodecExpr 转为构造 core.Codec[T] 的 Go 表达式"
+  in (ce: ir.CodecExpr, ctx_var: str)
+  out str
+{
+  match ce {
+    .Prim(let name) => f"C__{name}({ctx_var})",
+    .Param(let name) => name,
+    .Local(let name) => name,
+    .List { let elem_ty, let elem } => {
+      let et = goemit.emit_type_ref(elem_ty)
+      let ec = goemit.emit_codec_expr(ce: elem, ctx_var: ctx_var)
+      f"C__list[{et}]({ctx_var}, {ec})"
+    },
+    .Map { let key_ty, let val_ty, let k, let v } => {
+      let kt = goemit.emit_type_ref(key_ty)
+      let vt = goemit.emit_type_ref(val_ty)
+      let kc = goemit.emit_codec_expr(ce: k, ctx_var: ctx_var)
+      let vc = goemit.emit_codec_expr(ce: v, ctx_var: ctx_var)
+      f"C__map[{kt}, {vt}]({ctx_var}, {kc}, {vc})"
+    },
+    .Opt { let inner_ty, let inner } => {
+      let it = goemit.emit_type_ref(inner_ty)
+      let ic = goemit.emit_codec_expr(ce: inner, ctx_var: ctx_var)
+      f"C__opt[{it}]({ctx_var}, {ic})"
+    },
+    .Res { let ok_ty, let err_ty, let ok_c, let err_c } => {
+      let ot = goemit.emit_type_ref(ok_ty)
+      let et = goemit.emit_type_ref(err_ty)
+      let oc = goemit.emit_codec_expr(ce: ok_c, ctx_var: ctx_var)
+      let ec = goemit.emit_codec_expr(ce: err_c, ctx_var: ctx_var)
+      f"C__res[{ot}, {et}]({ctx_var}, {oc}, {ec})"
+    },
+    .Call { let go_name, let type_args, let sub_args } => {
+      let ta = goemit.emit_type_args(type_args)
+      let mut parts: list[str] = list { ctx_var }
+      for sa in sub_args {
+        list.push(
+          mut items: parts,
+          val: goemit.emit_codec_expr(ce: sa, ctx_var: ctx_var),
+        )
+      }
+      let astr = str.join(items: parts, sep: ", ")
+      f"{go_name}{ta}({astr})"
+    },
+    .CustomData { let go_name, let type_args } => {
+      let ta = goemit.emit_type_args(type_args)
+      f"{go_name}{ta}()"
+    },
+    .CustomPack { let go_name, let ret_ty, let type_args, let args } => {
+      let ta = goemit.emit_type_args(type_args)
+      let mut c = goemit.Ctx { seq: 0, loop_stack: list {}, loop_used: list {} }
+      let mut ev_items: list[rec { expr: ir.Expr, needs_freeze: bool }] = list {}
+      for a in args {
+        list.push(mut items: ev_items, val: rec { expr: a, needs_freeze: false })
+      }
+      let ev = goemit.eval_ordered(mut ctx: c, items: ev_items)
+      let mut parts: list[str] = list { ctx_var }
+      goemit.push_all(mut dst: parts, src: ev.exprs)
+      let astr = str.join(items: parts, sep: ", ")
+      let call_s = f"{go_name}{ta}({astr})"
+      if list.len(ev.prelude) == 0 {
+        ret call_s
+      }
+      let rt = goemit.emit_type_ref(ret_ty)
+      let mut lines: list[str] = list { f"func() {rt} {{" }
+      for ln in ev.prelude {
+        list.push(mut items: lines, val: f"\t{ln}")
+      }
+      if ev.diverged {
+        list.push(mut items: lines, val: f"\treturn dado_rt.Zero[{rt}]()")
+      } else {
+        list.push(mut items: lines, val: f"\treturn {call_s}")
+      }
+      list.push(mut items: lines, val: "}()")
+      str.join(items: lines, sep: "\n")
+    },
+  }
+}

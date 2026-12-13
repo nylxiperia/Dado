@@ -1,0 +1,3 @@
+bridge list.set[T] "按索引修改可变列表元素（越界或负数硬中止当前任务）"
+  in  (mut items: list[T], at: int, val: T)
+  out ()

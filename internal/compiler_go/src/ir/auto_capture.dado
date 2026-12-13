@@ -1,0 +1,6 @@
+type ir.AutoCapture "AdaptedFn 捕获的自动转接头"
+{
+  go_name: str,
+  ty: ir.TypeRef,
+  val: ir.Expr,
+}

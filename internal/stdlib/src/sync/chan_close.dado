@@ -1,0 +1,3 @@
+bridge sync.chan_close[T] "关闭排队信箱，通知接收方后续无新消息"
+  in  (ch: sync.Chan[T])
+  out ()

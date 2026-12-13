@@ -1,0 +1,77 @@
+pack goemit.emit_rank3 "生成第 3 阶多态 fn[T] 闭世界接口与零大小适配器结构体"
+  in (ifaces: list[ir.Rank3Iface], adapters: list[ir.Rank3Adapter])
+  out str
+{
+  let mut parts: list[str] = list {}
+  for iface in ifaces {
+    let mut lines: list[str] = list { f"type {iface.go_name} interface {{" }
+    list.push(mut items: lines, val: "\tdado_rt.DadoDebugger")
+    for m in iface.methods {
+      let mut ps: list[str] = list { "context.Context" }
+      for p in m.params {
+        let pt = goemit.emit_type_ref(p.ty)
+        if p.is_mut {
+          list.push(mut items: ps, val: f"*{pt}")
+        } else {
+          list.push(mut items: ps, val: pt)
+        }
+      }
+      let pstr = str.join(items: ps, sep: ", ")
+      let rstr = goemit.emit_type_ref(m.ret_ty)
+      list.push(mut items: lines, val: f"\t{m.method_name}({pstr}) {rstr}")
+    }
+    list.push(mut items: lines, val: "}")
+    list.push(mut items: parts, val: str.join(items: lines, sep: "\n"))
+  }
+
+  for a in adapters {
+    let mut lines: list[str] = list {
+      f"type {a.go_name} struct{{}}",
+      f"func ({a.go_name}) DadoDebugStr() string {{ return \"<fn>\" }}",
+      f"func ({a.go_name}) DadoString() string {{ return \"<fn>\" }}",
+      f"func ({a.go_name}) DadoFreeze() {{}}",
+    }
+    for m in a.methods {
+      let mut ps: list[str] = list { "ctx context.Context" }
+      let mut call_args: list[str] = list { "ctx" }
+      let mut i = 0
+      while i < list.len(m.params) {
+        let p = list.at(items: m.params, at: i)
+        let pt = goemit.emit_type_ref(p.ty)
+        if p.is_mut {
+          list.push(mut items: ps, val: f"a{i} *{pt}")
+        } else {
+          list.push(mut items: ps, val: f"a{i} {pt}")
+        }
+        list.push(mut items: call_args, val: f"a{i}")
+        i = i + 1
+      }
+      let pstr = str.join(items: ps, sep: ", ")
+      let rstr = goemit.emit_type_ref(m.ret_ty)
+      let ta = goemit.emit_type_args(m.type_args)
+      if a.is_variant_ctor {
+        list.push(
+          mut items: lines,
+          val: f"func ({a.go_name}) {m.method_name}({pstr}) {rstr} {{",
+        )
+        list.push(mut items: lines, val: "\t_ = ctx")
+        list.push(mut items: lines, val: "\tdado_rt.FreezeVal(a0)")
+        list.push(
+          mut items: lines,
+          val: f"\treturn {a.variant_go}{ta}{{V: a0}}",
+        )
+        list.push(mut items: lines, val: "}")
+      } else {
+        let astr = str.join(items: call_args, sep: ", ")
+        list.push(
+          mut items: lines,
+          val: f"func ({a.go_name}) {m.method_name}({pstr}) {rstr} {{",
+        )
+        list.push(mut items: lines, val: f"\treturn {a.target_go}{ta}({astr})")
+        list.push(mut items: lines, val: "}")
+      }
+    }
+    list.push(mut items: parts, val: str.join(items: lines, sep: "\n"))
+  }
+  str.join(items: parts, sep: "\n\n")
+}

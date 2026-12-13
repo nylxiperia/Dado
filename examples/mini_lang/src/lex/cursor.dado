@@ -1,0 +1,8 @@
+type lex.Cursor "词法扫描游标（记录源码、字符索引与当前行列号）"
+{
+  src: str,
+  len: int,
+  idx: int,
+  line: int,
+  col: int,
+}

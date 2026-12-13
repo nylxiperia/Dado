@@ -1,0 +1,3 @@
+bridge sync.chan_new[T] "创建指定容量的并发排队信箱句柄"
+  in  (cap: int = 16)
+  out sync.Chan[T]

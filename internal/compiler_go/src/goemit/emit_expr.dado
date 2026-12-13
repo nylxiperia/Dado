@@ -1,0 +1,94 @@
+pack goemit.emit_expr "将 ir.Expr 分发转译为前导语句与 Go 表达式"
+  in (mut ctx: goemit.Ctx, expr: ir.Expr)
+  out goemit.ExprOut
+{
+  match expr {
+    .IntLit(let n) => goemit.ExprOut { prelude: list {}, expr: f"int64({n})" },
+    .FloatLit(let raw) => goemit.ExprOut { prelude: list {}, expr: f"float64({raw})" },
+    .BoolLit(let b) => goemit.ExprOut { prelude: list {}, expr: bool.to_str(b) },
+    .StrLit(let s) => goemit.ExprOut { prelude: list {}, expr: goemit.quote(s) },
+    .UnitLit => goemit.ExprOut { prelude: list {}, expr: "dado_rt.Unit{}" },
+    .NoneLit(let inner_ty) => {
+      let it = goemit.emit_type_ref(inner_ty)
+      goemit.ExprOut { prelude: list {}, expr: f"dado_rt.None[{it}]()" }
+    },
+    .SomeExpr { let val, let inner_ty } => {
+      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
+      if vo.expr == "" {
+        ret vo
+      }
+      let it = goemit.emit_type_ref(inner_ty)
+      goemit.ExprOut {
+        prelude: vo.prelude,
+        expr: f"dado_rt.Some[{it}]({vo.expr})",
+      }
+    },
+    .OkExpr { let val, let ok_ty, let err_ty } => {
+      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
+      if vo.expr == "" {
+        ret vo
+      }
+      let ot = goemit.emit_type_ref(ok_ty)
+      let et = goemit.emit_type_ref(err_ty)
+      goemit.ExprOut {
+        prelude: vo.prelude,
+        expr: f"dado_rt.Ok[{ot}, {et}]({vo.expr})",
+      }
+    },
+    .ErrExpr { let val, let ok_ty, let err_ty } => {
+      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
+      if vo.expr == "" {
+        ret vo
+      }
+      let ot = goemit.emit_type_ref(ok_ty)
+      let et = goemit.emit_type_ref(err_ty)
+      goemit.ExprOut {
+        prelude: vo.prelude,
+        expr: f"dado_rt.Err[{ot}, {et}]({vo.expr})",
+      }
+    },
+    .Local { let go_name, let is_mut_ptr } => {
+      if is_mut_ptr {
+        ret goemit.ExprOut { prelude: list {}, expr: f"(*{go_name})" }
+      }
+      goemit.ExprOut { prelude: list {}, expr: go_name }
+    },
+    .DataRef { let go_name, let type_args } => {
+      let ta = goemit.emit_type_args(type_args)
+      goemit.ExprOut { prelude: list {}, expr: f"{go_name}{ta}()" }
+    },
+    .FnRef { let go_name, let type_args } => {
+      let ta = goemit.emit_type_args(type_args)
+      goemit.ExprOut { prelude: list {}, expr: f"{go_name}{ta}" }
+    },
+    .Field { let target, let go_field } => {
+      let to = goemit.emit_expr(mut ctx: ctx, expr: target)
+      if to.expr == "" {
+        ret to
+      }
+      goemit.ExprOut { prelude: to.prelude, expr: f"{to.expr}.{go_field}" }
+    },
+    .Rank3Wrap { let adapter_go } => goemit.ExprOut { prelude: list {}, expr: f"{adapter_go}{{}}" },
+    .SynthCodec { let codec } => {
+      let ce = goemit.emit_codec_expr(ce: codec, ctx_var: "ctx")
+      goemit.ExprOut { prelude: list {}, expr: ce }
+    },
+    .ListLit {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
+    .MapLit {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
+    .RecordLit {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
+    .EnumUnit {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
+    .EnumTuple {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
+    .EnumTupleCtor {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
+    .EnumRecord {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
+    .Unary {} => goemit.emit_expr_bin(mut ctx: ctx, expr: expr),
+    .Binary {} => goemit.emit_expr_bin(mut ctx: ctx, expr: expr),
+    .Coalesce {} => goemit.emit_expr_bin(mut ctx: ctx, expr: expr),
+    .Try {} => goemit.emit_expr_bin(mut ctx: ctx, expr: expr),
+    .Call {} => goemit.emit_expr_call(mut ctx: ctx, expr: expr),
+    .Rank3Call {} => goemit.emit_expr_call(mut ctx: ctx, expr: expr),
+    .Rank3MethodRef {} => goemit.emit_expr_call(mut ctx: ctx, expr: expr),
+    .FnLit {} => goemit.emit_expr_call(mut ctx: ctx, expr: expr),
+    .AdaptedFn(_) => goemit.emit_expr_call(mut ctx: ctx, expr: expr),
+    _ => goemit.emit_expr_ctrl(mut ctx: ctx, expr: expr),
+  }
+}

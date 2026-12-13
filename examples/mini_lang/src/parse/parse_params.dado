@@ -1,0 +1,33 @@
+pack parse.parse_params "解析函数形参列表 (a, b, ...)"
+  in (mut cur: parse.Cursor)
+  out list[str]!
+{
+  let _lp = parse.expect(mut cur:, expected: lex.TokKind.LParen, label: "'('")?
+  let mut params: list[str] = list {}
+  let first = parse.peek(cur)
+  if first.kind != lex.TokKind.RParen {
+    while true {
+      let ptok = parse.peek(cur)
+      let pname = match ptok.kind {
+        .Ident(let id) => {
+          cur.pos = cur.pos + 1
+          id
+        },
+        _ => ret err(core.Fail {
+          code: "PARSE_EXPECT_PARAM",
+          msg: "第 " + int.to_str(ptok.line) + " 行第 " + int.to_str(ptok.col) + " 列函数参数期望标识符",
+          cause: none,
+        }),
+      }
+      list.push(mut items: params, val: pname)
+      let sep = parse.peek(cur)
+      if sep.kind == lex.TokKind.Comma {
+        cur.pos = cur.pos + 1
+      } else {
+        break
+      }
+    }
+  }
+  let _rp = parse.expect(mut cur:, expected: lex.TokKind.RParen, label: "')'")?
+  ok(params)
+}

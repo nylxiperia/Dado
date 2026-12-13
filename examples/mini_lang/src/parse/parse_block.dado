@@ -1,0 +1,33 @@
+pack parse.parse_block "解析由花括号包裹的语句块 { stmt* }"
+  in (mut cur: parse.Cursor)
+  out list[parse.Stmt]!
+{
+  let _open = parse.expect(mut cur:, expected: lex.TokKind.LBrace, label: "'{'")?
+  let mut stmts: list[parse.Stmt] = list {}
+
+  while true {
+    let tok = parse.peek(cur)
+    match tok.kind {
+      .RBrace => {
+        cur.pos = cur.pos + 1
+        break
+      },
+      .Eof => {
+        ret err(core.Fail {
+          code: "PARSE_UNCLOSED_BLOCK",
+          msg: f"第 {tok.line} 行第 {tok.col} 列语句块缺少闭合 '}}'",
+          cause: none,
+        })
+      },
+      .Semi => {
+        cur.pos = cur.pos + 1
+      },
+      _ => {
+        let s = parse.parse_stmt(mut cur)?
+        list.push(mut items: stmts, val: s)
+      },
+    }
+  }
+
+  ok(stmts)
+}

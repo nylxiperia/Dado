@@ -1,0 +1,10 @@
+type dado.Manifest "项目根目录唯一清单图纸"
+{
+  name: str,
+  version: str,
+  deps: map[str, str],
+  aliases: map[str, str],
+  bridges: map[str, map[str, str]],
+  linters: list[str],
+  linter_config: map[str, map[str, str]],
+}

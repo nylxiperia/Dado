@@ -1,0 +1,6 @@
+type shop.Level "会员等级分类"
+enum {
+  Normal,
+  Vip,
+  Black,
+}

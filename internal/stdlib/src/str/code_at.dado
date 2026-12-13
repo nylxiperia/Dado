@@ -1,0 +1,3 @@
+bridge str.code_at "按字符下标读取单个 Unicode 码点"
+  in  (text: str, at: int)
+  out int?

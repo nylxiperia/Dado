@@ -1,0 +1,10 @@
+pack str.char_at "按字符索引安全读取单个 Unicode 字符"
+  in  (text: str, at: int)
+  out str?
+{
+  if at < 0 || at >= str.len_chars(text) {
+    none
+  } else {
+    some(str.slice_chars(text:, start: at, end: at + 1))
+  }
+}

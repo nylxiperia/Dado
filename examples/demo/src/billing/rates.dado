@@ -1,0 +1,6 @@
+data billing.rates "各会员等级对应的基础折扣百分比"
+map[shop.Level, int] {
+  shop.Level.Normal: 100,
+  shop.Level.Vip: 85,
+  shop.Level.Black: 75,
+}

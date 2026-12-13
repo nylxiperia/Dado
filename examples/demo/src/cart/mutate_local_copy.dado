@@ -1,0 +1,10 @@
+pack cart.mutate_local_copy "对传入的普通列表与字典做本地拷贝修改（证明值语义绝不串台污染调用方原件）"
+  in (nums: list[int], scores: map[str, int])
+  out rec { nums: list[int], scores: map[str, int] }
+{
+  let mut local_nums = nums
+  list.push(mut items: local_nums, val: 999)
+  let mut local_scores = scores
+  map.set(mut items: local_scores, key: "alice", val: 0)
+  rec { nums: local_nums, scores: local_scores }
+}

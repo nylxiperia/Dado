@@ -1,0 +1,6 @@
+type parse.Stmt "迷你脚本语言语句节点（与 parse.Expr 原生互递归）"
+enum {
+  Let { name: str, value: parse.Expr },
+  FnDef { name: str, params: list[str], body: list[parse.Stmt] },
+  ExprStmt(parse.Expr),
+}

@@ -1,0 +1,10 @@
+pack list.concat[T] "拼接两个列表并返回新列表"
+  in  (a: list[T], b: list[T])
+  out list[T]
+{
+  let mut buf = a
+  for x in b {
+    list.push(mut items: buf, val: x)
+  }
+  buf
+}

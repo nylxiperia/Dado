@@ -1,0 +1,4 @@
+type ir.EmitResult "纯 Dado Go 转译器输出的多文件源码表"
+{
+  files: map[str, str],
+}

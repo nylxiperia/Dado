@@ -1,0 +1,11 @@
+type ir.TypeDecl "具名记录或枚举类型声明"
+{
+  kind: str,
+  full_name: str,
+  err_code: str,
+  go_name: str,
+  is_sealed: bool,
+  type_params: list[str],
+  fields: list[ir.FieldDecl],
+  variants: list[ir.VariantDecl],
+}

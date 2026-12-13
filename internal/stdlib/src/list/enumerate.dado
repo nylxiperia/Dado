@@ -1,0 +1,13 @@
+pack list.enumerate[T] "为列表每个元素附带从 0 开始的下标"
+  in  (items: list[T])
+  out list[rec { at: int, val: T }]
+{
+  let n = list.len(items)
+  let mut buf: list[rec { at: int, val: T }] = list {}
+  let mut i = 0
+  while i < n {
+    list.push(mut items: buf, val: rec { at: i, val: list.at(items:, at: i) })
+    i = i + 1
+  }
+  buf
+}

@@ -1,0 +1,7 @@
+pack json.decode[T] "将 JSON 文本解码为指定透明类型 T"
+  in  (text: str, codec: core.Codec[T] = auto)
+  out T!
+{
+  let node = json.decode_node(text)?
+  codec.from_node(node)
+}

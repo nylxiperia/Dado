@@ -1,0 +1,48 @@
+pack goemit.emit_bridge_in "生成将 Dado 值封送为 host/go/ ABI 参数的 Go 表达式"
+  in (conv: ir.BridgeConv, expr: str)
+  out str
+{
+  match conv {
+    .Direct => expr,
+    .Str => expr,
+    .Bytes => f"dado_rt.BytesCopySlice({expr})",
+    .CoreFail => expr,
+    .ExecResult => expr,
+    .Node => f"C__to_rt_node({expr})",
+    .Handle {} => f"dado_rt.CloneHandle(({expr}).H)",
+    .Codec { let codec } => {
+      let ce = goemit.emit_codec_expr(ce: codec, ctx_var: "ctx")
+      f"C__to_rt_node({ce}.F_to_unode(ctx, {expr}))"
+    },
+    .Opt { let dado_inner, let host_inner, let inner } => {
+      let di = goemit.emit_type_ref(dado_inner)
+      let body = goemit.emit_bridge_in(conv: inner, expr: "_bi")
+      if body == "_bi" {
+        ret expr
+      }
+      f"dado_rt.MapOpt({expr}, func(_bi {di}) {host_inner} {{ return {body} }})"
+    },
+    .Res { let dado_ok, let dado_err, let host_ok, let host_err, let ok_c, let err_c } => {
+      let dok = goemit.emit_type_ref(dado_ok)
+      let derr = goemit.emit_type_ref(dado_err)
+      let ob = goemit.emit_bridge_in(conv: ok_c, expr: "_bo")
+      let eb = goemit.emit_bridge_in(conv: err_c, expr: "_be")
+      if ob == "_bo" && eb == "_be" {
+        ret expr
+      }
+      f"dado_rt.MapRes({expr}, func(_bo {dok}) {host_ok} {{ return {ob} }}, func(_be {derr}) {host_err} {{ return {eb} }})"
+    },
+    .List { let dado_elem, let host_elem, let elem } => {
+      let de = goemit.emit_type_ref(dado_elem)
+      let body = goemit.emit_bridge_in(conv: elem, expr: "_bl")
+      f"dado_rt.MapList({expr}, func(_bl {de}) {host_elem} {{ return {body} }})"
+    },
+    .Map { let dado_k, let dado_v, let host_k, let host_v, let k, let v } => {
+      let dk = goemit.emit_type_ref(dado_k)
+      let dv = goemit.emit_type_ref(dado_v)
+      let kb = goemit.emit_bridge_in(conv: k, expr: "_bk")
+      let vb = goemit.emit_bridge_in(conv: v, expr: "_bv")
+      f"dado_rt.MapMap({expr}, func(_bk {dk}) {host_k} {{ return {kb} }}, func(_bv {dv}) {host_v} {{ return {vb} }})"
+    },
+  }
+}

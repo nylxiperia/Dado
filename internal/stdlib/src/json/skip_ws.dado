@@ -1,0 +1,16 @@
+pack json.skip_ws "跳过 JSON 空白字符并返回新位置"
+  in  (text: str, pos: int)
+  out int
+{
+  let n = str.len_chars(text)
+  let mut i = pos
+  while i < n {
+    let ch = str.char_at(text: text, at: i) ?? ""
+    if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  i
+}

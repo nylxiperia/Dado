@@ -1,0 +1,3 @@
+sealed type fs.File "受控流式文件句柄（仅通过 fs.with_open 获取，离开围栏自动关闭）" {
+  _handle: int,
+}

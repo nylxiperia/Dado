@@ -1,0 +1,10 @@
+pack goemit.type_params_use "生成 Go 泛型使用参数列表 [T, U]"
+  in (tps: list[str])
+  out str
+{
+  if list.len(tps) == 0 {
+    ret ""
+  }
+  let inner = str.join(items: tps, sep: ", ")
+  f"[{inner}]"
+}

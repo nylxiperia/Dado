@@ -1,0 +1,7 @@
+pack str.replace "将文本中全部非重叠子串 old 替换为 new（old 为空串时原样返回）"
+  in  (text: str, old: str, new: str)
+  out str
+{
+  if str.len_chars(old) == 0 { ret text }
+  str.join(items: str.split(text:, sep: old), sep: new)
+}

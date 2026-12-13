@@ -1,0 +1,16 @@
+type parse.BinOp "二元运算符分类"
+enum {
+  Add,
+  Sub,
+  Mul,
+  Div,
+  Mod,
+  Eq,
+  Ne,
+  Lt,
+  Le,
+  Gt,
+  Ge,
+  And,
+  Or,
+}

@@ -1,0 +1,16 @@
+pack eval.env_define "在当前最内层作用域帧中绑定或覆盖变量"
+  in (mut env: eval.Env, name: str, value: eval.Value)
+  out ()
+{
+  let count = list.len(env.frames)
+  if count == 0 {
+    let mut fresh: map[str, eval.Value] = map {}
+    map.set(mut items: fresh, key: name, val: value)
+    list.push(mut items: env.frames, val: fresh)
+    ret ()
+  }
+  let top_idx = count - 1
+  let mut top = list.at(items: env.frames, at: top_idx)
+  map.set(mut items: top, key: name, val: value)
+  list.set(mut items: env.frames, at: top_idx, val: top)
+}

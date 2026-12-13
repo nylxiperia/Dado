@@ -1,0 +1,6 @@
+pack opt.unwrap_or[T] "解包可选值，为 none 时返回默认值"
+  in  (val: T?, fallback: T)
+  out T
+{
+  val ?? fallback
+}

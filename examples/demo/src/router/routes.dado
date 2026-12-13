@@ -1,0 +1,6 @@
+data router.routes "表驱动路由表：包名片作一等值直接装入字典"
+map[str, router.Handler] {
+  "ping": router.ping,
+  "now": router.now,
+  "banner": router.read_banner,
+}

@@ -1,0 +1,8 @@
+app router.cli "表驱动路由命令行演示入口"
+  in (path: str, payload: str = "cli")
+  out str!
+{
+  let out_text = router.dispatch(path:, payload:)?
+  sys.print("[router.cli] " + out_text)
+  ok(out_text)
+}

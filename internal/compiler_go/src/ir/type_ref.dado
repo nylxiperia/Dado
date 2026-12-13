@@ -1,0 +1,22 @@
+type ir.TypeRef "解析后的目标类型引用"
+enum {
+  Int,
+  Float,
+  Bool,
+  Str,
+  Unit,
+  Bytes,
+  CoreFail,
+  ExecResult,
+  OpenMode,
+  TypeParam(str),
+  List(ir.TypeRef),
+  Map { k: ir.TypeRef, v: ir.TypeRef },
+  Opt(ir.TypeRef),
+  Res { ok_ty: ir.TypeRef, err_ty: ir.TypeRef },
+  Named { go_name: str, type_args: list[ir.TypeRef] },
+  AnonRec { go_name: str, type_args: list[ir.TypeRef] },
+  Handle { kind: str, type_args: list[ir.TypeRef] },
+  Fn { params: list[ir.FnParam], ret_ty: ir.TypeRef },
+  Rank3(str),
+}

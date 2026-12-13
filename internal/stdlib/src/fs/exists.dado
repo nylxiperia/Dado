@@ -1,0 +1,3 @@
+bridge fs.exists "判断路径是否存在"
+  in  (path: str)
+  out bool

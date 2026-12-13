@@ -1,0 +1,9 @@
+type shop.Order "订单卡片"
+{
+  id: str,
+  amount: int,
+  status: pay.Status,
+}
+defaults {
+  core.Ord: shop.order_by_id,
+}

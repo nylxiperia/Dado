@@ -1,0 +1,3 @@
+bridge list.len[T] "返回列表元素个数"
+  in  (items: list[T])
+  out int

@@ -1,0 +1,14 @@
+pack goemit.type_params_decl "生成 Go 泛型声明参数列表 [T any, U any]"
+  in (tps: list[str])
+  out str
+{
+  if list.len(tps) == 0 {
+    ret ""
+  }
+  let mut parts: list[str] = list {}
+  for tp in tps {
+    list.push(mut items: parts, val: f"{tp} any")
+  }
+  let inner = str.join(items: parts, sep: ", ")
+  f"[{inner}]"
+}

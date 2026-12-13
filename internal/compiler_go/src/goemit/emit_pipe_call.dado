@@ -1,0 +1,94 @@
+pack goemit.emit_pipe_call "转译先求值首参（管道左值或 f-string 插值）再求值 callee 与其余参数的调用"
+  in (
+    mut ctx: goemit.Ctx,
+    callee: ir.Expr,
+    method_name: str,
+    args: list[ir.CallArg],
+    eval_order: list[int],
+    assert_loc: str,
+  )
+  out goemit.ExprOut
+{
+  let a0 = list.at(items: args, at: 0)
+  let eo0 = goemit.emit_expr(mut ctx: ctx, expr: a0.val)
+  if eo0.expr == "" {
+    ret eo0
+  }
+  let mut pre = eo0.prelude
+  let need_frz = a0.needs_freeze && !goemit.is_fresh_val(a0.val)
+  let mut p0_hoisted = false
+  let mut p0_expr = eo0.expr
+  if need_frz || !goemit.is_pure_atom(a0.val) {
+    let id = goemit.next_id(mut ctx: ctx)
+    let tmp = f"_p0_{id}"
+    list.push(mut items: pre, val: f"{tmp} := {eo0.expr}")
+    if need_frz {
+      list.push(mut items: pre, val: f"dado_rt.FreezeVal({tmp})")
+    }
+    p0_expr = tmp
+    p0_hoisted = true
+  }
+  let co = goemit.emit_expr(mut ctx: ctx, expr: callee)
+  if co.expr == "" {
+    if p0_hoisted {
+      list.push(mut items: pre, val: f"_ = {p0_expr}")
+    }
+    goemit.push_all(mut dst: pre, src: co.prelude)
+    ret goemit.ExprOut { prelude: pre, expr: "" }
+  }
+  goemit.push_all(mut dst: pre, src: co.prelude)
+  let mut cexpr = co.expr
+  let mut rest_args: list[ir.CallArg] = list {
+    ir.CallArg {
+      is_mut: false,
+      val: ir.Expr.Local { go_name: p0_expr, is_mut_ptr: false, ty: ir.TypeRef.Unit },
+      is_direct_ptr: false,
+      needs_freeze: false,
+    },
+  }
+  let mut i = 1
+  while i < list.len(args) {
+    list.push(mut items: rest_args, val: list.at(items: args, at: i))
+    i = i + 1
+  }
+  let mut rest_order: list[int] = list { 0 }
+  i = 2
+  while i < list.len(eval_order) {
+    list.push(mut items: rest_order, val: list.at(items: eval_order, at: i))
+    i = i + 1
+  }
+  let ao = goemit.emit_call_args(mut ctx: ctx, args: rest_args, eval_order: rest_order)
+  if ao.diverged {
+    if p0_hoisted {
+      list.push(mut items: pre, val: f"_ = {p0_expr}")
+    }
+    if !goemit.is_pure_atom(callee) {
+      list.push(mut items: pre, val: f"_ = {cexpr}")
+    }
+    goemit.push_all(mut dst: pre, src: ao.prelude)
+    ret goemit.ExprOut { prelude: pre, expr: "" }
+  }
+  if list.len(ao.prelude) > 0 && !goemit.is_pure_atom(callee) {
+    let id = goemit.next_id(mut ctx: ctx)
+    let fn_tmp = f"_fn_{id}"
+    list.push(mut items: pre, val: f"{fn_tmp} := {cexpr}")
+    cexpr = fn_tmp
+  }
+  goemit.push_all(mut dst: pre, src: ao.prelude)
+  let mut call_args = ao.args
+  if assert_loc != "" && list.len(call_args) > 0 {
+    let qloc = goemit.quote(assert_loc)
+    list.set(
+      mut items: call_args,
+      at: 0,
+      val: f"dado_rt.WithLoc(ctx, {qloc})",
+    )
+  }
+  let astr = str.join(items: call_args, sep: ", ")
+  let call_e = if method_name != "" {
+    f"({cexpr}).{method_name}({astr})"
+  } else {
+    f"{cexpr}({astr})"
+  }
+  goemit.ExprOut { prelude: pre, expr: call_e }
+}

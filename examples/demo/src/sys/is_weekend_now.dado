@@ -1,0 +1,9 @@
+pack sys.is_weekend_now "根据当前 UTC 时间戳判断今天是否为周末"
+  in ()
+  out bool
+{
+  let ms = sys.clock_now()
+  let days = ms / 86400000
+  let weekday = (days + 4) % 7
+  weekday == 0 || weekday == 6
+}

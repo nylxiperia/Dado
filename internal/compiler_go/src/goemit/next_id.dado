@@ -1,0 +1,7 @@
+pack goemit.next_id "分配唯一临时变量编号"
+  in (mut ctx: goemit.Ctx)
+  out int
+{
+  ctx.seq = ctx.seq + 1
+  ctx.seq
+}

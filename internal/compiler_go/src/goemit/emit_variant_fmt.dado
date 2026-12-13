@@ -1,0 +1,58 @@
+pack goemit.emit_variant_fmt "生成枚举变体的 DadoDebugStr、DadoString 与 DadoFreeze 方法"
+  in (recv: str, full_tag: str, v: ir.VariantDecl)
+  out list[str]
+{
+  let mut buf: list[str] = list {}
+  let qbase = goemit.quote(full_tag)
+  let modes: list[rec { mname: str, fn_call: str }] = list {
+    rec { mname: "DadoDebugStr", fn_call: "dado_rt.DebugStr" },
+    rec { mname: "DadoString", fn_call: "dado_rt.FormatVal" },
+  }
+  for md in modes {
+    list.push(mut items: buf, val: f"func (v {recv}) {md.mname}() string {{")
+    if v.kind == "unit" {
+      list.push(mut items: buf, val: f"\treturn {qbase}")
+    } else if v.kind == "tuple" {
+      list.push(
+        mut items: buf,
+        val: f"\treturn {qbase} + \"(\" + {md.fn_call}(v.V) + \")\"",
+      )
+    } else if list.len(v.fields) == 0 {
+      let qe = goemit.quote(f"{full_tag} {{}}")
+      list.push(mut items: buf, val: f"\treturn {qe}")
+    } else {
+      list.push(mut items: buf, val: "\tvar sb strings.Builder")
+      let qh = goemit.quote(f"{full_tag} {{ ")
+      list.push(mut items: buf, val: f"\tsb.WriteString({qh})")
+      let mut i = 0
+      while i < list.len(v.fields) {
+        let fld = list.at(items: v.fields, at: i)
+        if i > 0 {
+          list.push(mut items: buf, val: "\tsb.WriteString(\", \")")
+        }
+        let qf = goemit.quote(f"{fld.name}: ")
+        list.push(mut items: buf, val: f"\tsb.WriteString({qf})")
+        list.push(
+          mut items: buf,
+          val: f"\tsb.WriteString({md.fn_call}(v.{fld.go_name}))",
+        )
+        i = i + 1
+      }
+      list.push(mut items: buf, val: "\tsb.WriteString(\" }\")")
+      list.push(mut items: buf, val: "\treturn sb.String()")
+    }
+    list.push(mut items: buf, val: "}")
+  }
+  list.push(mut items: buf, val: f"func (v {recv}) DadoFreeze() {{")
+  if v.kind == "tuple" && v.tuple_needs_freeze {
+    list.push(mut items: buf, val: "\tdado_rt.FreezeVal(v.V)")
+  } else if v.kind == "record" {
+    for fld in v.fields {
+      if fld.needs_freeze {
+        list.push(mut items: buf, val: f"\tdado_rt.FreezeVal(v.{fld.go_name})")
+      }
+    }
+  }
+  list.push(mut items: buf, val: "}")
+  buf
+}

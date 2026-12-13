@@ -1,0 +1,3 @@
+bridge core.debug_str[T] "将任意值格式化为确定性且对 sealed 脱敏的调试文本"
+  in  (val: T)
+  out str

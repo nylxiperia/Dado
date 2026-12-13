@@ -1,0 +1,10 @@
+pack shop.level_label "将会员等级枚举转换为中文展示名称（点号简写全覆盖 match 示例）"
+  in (level: shop.Level)
+  out str
+{
+  match level {
+    .Normal => "普通会员",
+    .Vip => "VIP会员",
+    .Black => "黑金会员",
+  }
+}

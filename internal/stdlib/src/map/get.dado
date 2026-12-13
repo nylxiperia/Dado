@@ -1,0 +1,3 @@
+bridge map.get[K, V] "按键安全读取字典值，缺失返回 none"
+  in  (items: map[K, V], key: K)
+  out V?

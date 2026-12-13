@@ -1,0 +1,10 @@
+pack cart.add_item "向购物车增加商品，先借改写入再校验限额（演示 mut + ? 保留已做修改及领域错误完整前缀装入 core.Fail）"
+  in (mut box: cart.Box, item: str, qty: int, limit: int = 10)
+  out int!
+{
+  let prev = map.get(items: box.items, key: item) ?? 0
+  let next = prev + qty
+  map.set(mut items: box.items, key: item, val: next)
+  cart.check_quota(count: next, limit:)?
+  ok(next)
+}

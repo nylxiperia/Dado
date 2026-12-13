@@ -1,0 +1,105 @@
+pack goemit.emit_anon_rec "生成去重后的泛型匿名记录结构体及其接口方法"
+  in (d: ir.AnonRecDecl)
+  out str
+{
+  let n = list.len(d.fields)
+  let mut tps: list[str] = list {}
+  let mut i = 0
+  while i < n {
+    list.push(mut items: tps, val: f"P{i}")
+    i = i + 1
+  }
+  let tp_decl = goemit.type_params_decl(tps)
+  let tp_use = goemit.type_params_use(tps)
+  let recv = f"{d.go_name}{tp_use}"
+  let mut buf: list[str] = list {}
+
+  list.push(mut items: buf, val: f"type {d.go_name}{tp_decl} struct {{")
+  i = 0
+  while i < n {
+    let gf = list.at(items: d.go_fields, at: i)
+    list.push(mut items: buf, val: f"\t{gf} P{i}")
+    i = i + 1
+  }
+  list.push(mut items: buf, val: "}")
+
+  // DadoEqual
+  list.push(
+    mut items: buf,
+    val: f"func (r {recv}) DadoEqual(other any) bool {{",
+  )
+  list.push(mut items: buf, val: f"\to, ok := other.({recv})")
+  list.push(mut items: buf, val: "\tif !ok { return false }")
+  i = 0
+  while i < n {
+    let gf = list.at(items: d.go_fields, at: i)
+    list.push(
+      mut items: buf,
+      val: f"\tif !dado_rt.Equal(r.{gf}, o.{gf}) {{ return false }}",
+    )
+    i = i + 1
+  }
+  list.push(mut items: buf, val: "\t_ = o")
+  list.push(mut items: buf, val: "\treturn true")
+  list.push(mut items: buf, val: "}")
+
+  // DadoHash
+  let qname = goemit.quote(d.go_name)
+  list.push(mut items: buf, val: f"func (r {recv}) DadoHash() uint64 {{")
+  list.push(mut items: buf, val: f"\th := dado_rt.HashString({qname})")
+  i = 0
+  while i < n {
+    let gf = list.at(items: d.go_fields, at: i)
+    list.push(
+      mut items: buf,
+      val: f"\th = dado_rt.HashCombine(h, dado_rt.HashValue(r.{gf}))",
+    )
+    i = i + 1
+  }
+  list.push(mut items: buf, val: "\treturn h")
+  list.push(mut items: buf, val: "}")
+
+  // DadoDebugStr & DadoString
+  let modes: list[rec { mname: str, fn_call: str }] = list {
+    rec { mname: "DadoDebugStr", fn_call: "dado_rt.DebugStr" },
+    rec { mname: "DadoString", fn_call: "dado_rt.FormatVal" },
+  }
+  for md in modes {
+    list.push(mut items: buf, val: f"func (r {recv}) {md.mname}() string {{")
+    if n == 0 {
+      list.push(mut items: buf, val: "\treturn \"rec {}\"")
+    } else {
+      list.push(mut items: buf, val: "\tvar sb strings.Builder")
+      list.push(mut items: buf, val: "\tsb.WriteString(\"rec { \")")
+      i = 0
+      while i < n {
+        if i > 0 {
+          list.push(mut items: buf, val: "\tsb.WriteString(\", \")")
+        }
+        let fnm = list.at(items: d.fields, at: i)
+        let gf = list.at(items: d.go_fields, at: i)
+        let qf = goemit.quote(f"{fnm}: ")
+        list.push(mut items: buf, val: f"\tsb.WriteString({qf})")
+        list.push(
+          mut items: buf,
+          val: f"\tsb.WriteString({md.fn_call}(r.{gf}))",
+        )
+        i = i + 1
+      }
+      list.push(mut items: buf, val: "\tsb.WriteString(\" }\")")
+      list.push(mut items: buf, val: "\treturn sb.String()")
+    }
+    list.push(mut items: buf, val: "}")
+  }
+
+  // DadoFreeze
+  list.push(mut items: buf, val: f"func (r {recv}) DadoFreeze() {{")
+  i = 0
+  while i < n {
+    let gf = list.at(items: d.go_fields, at: i)
+    list.push(mut items: buf, val: f"\tdado_rt.FreezeVal(r.{gf})")
+    i = i + 1
+  }
+  list.push(mut items: buf, val: "}")
+  str.join(items: buf, sep: "\n")
+}

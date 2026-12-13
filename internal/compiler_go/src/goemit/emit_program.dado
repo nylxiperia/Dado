@@ -1,0 +1,16 @@
+pack goemit.emit_program "纯 Dado Go 转译器入口：将内存 Typed IR 转为多文件 Go 源码"
+  in (prog: ir.Program)
+  out ir.EmitResult
+{
+  let mut files: map[str, str] = map {}
+  map.set(mut items: files, key: "types.go", val: goemit.emit_types(prog))
+  map.set(mut items: files, key: "codecs.go", val: goemit.emit_codecs(prog))
+  map.set(
+    mut items: files,
+    key: "bridges.go",
+    val: goemit.emit_bridges(prog),
+  )
+  map.set(mut items: files, key: "units.go", val: goemit.emit_units(prog))
+  map.set(mut items: files, key: "main.go", val: goemit.emit_main(prog))
+  ir.EmitResult { files: files }
+}

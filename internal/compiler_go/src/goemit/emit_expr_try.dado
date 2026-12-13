@@ -1,0 +1,71 @@
+pack goemit.emit_expr_try "转译 ?? 空合并与 ? 早退表达式"
+  in (mut ctx: goemit.Ctx, expr: ir.Expr)
+  out goemit.ExprOut
+{
+  match expr {
+    .Coalesce { let left, let right, let ty } => {
+      let lo = goemit.emit_expr(mut ctx: ctx, expr: left)
+      if lo.expr == "" {
+        ret lo
+      }
+      let ro = goemit.emit_expr(mut ctx: ctx, expr: right)
+      let id = goemit.next_id(mut ctx: ctx)
+      let opt_v = f"_opt_{id}"
+      let res_v = f"_coa_{id}"
+      let ts = goemit.emit_type_ref(ty)
+      let mut pre = lo.prelude
+      list.push(mut items: pre, val: f"var {res_v} {ts}")
+      list.push(mut items: pre, val: f"{opt_v} := {lo.expr}")
+      list.push(mut items: pre, val: f"if {opt_v}.IsSome() {{")
+      list.push(mut items: pre, val: f"\t{res_v} = {opt_v}.Unwrap()")
+      list.push(mut items: pre, val: "} else {")
+      for ln in ro.prelude {
+        list.push(mut items: pre, val: f"\t{ln}")
+      }
+      if ro.expr != "" {
+        list.push(mut items: pre, val: f"\t{res_v} = {ro.expr}")
+      }
+      list.push(mut items: pre, val: "}")
+      goemit.ExprOut { prelude: pre, expr: res_v }
+    },
+    .Try { let val, let kind, let wrap_core_fail, let ret_ok_ty, let ret_err_ty } => {
+      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
+      if vo.expr == "" {
+        ret vo
+      }
+      let id = goemit.next_id(mut ctx: ctx)
+      let tv = f"_try_{id}"
+      let mut pre = vo.prelude
+      list.push(mut items: pre, val: f"{tv} := {vo.expr}")
+      let ok_s = goemit.emit_type_ref(ret_ok_ty)
+      if kind == "test_res" {
+        list.push(
+          mut items: pre,
+          val: f"if !{tv}.IsOk() {{ dado_rt.RaiseAbort(\"测试中 ? 遇到错误: \" + dado_rt.DebugStr({tv}.UnwrapErr())) }}",
+        )
+        ret goemit.ExprOut { prelude: pre, expr: f"{tv}.UnwrapOk()" }
+      }
+      if kind == "opt" {
+        list.push(
+          mut items: pre,
+          val: f"if !{tv}.IsSome() {{ return dado_rt.None[{ok_s}]() }}",
+        )
+        ret goemit.ExprOut { prelude: pre, expr: f"{tv}.Unwrap()" }
+      }
+      if wrap_core_fail {
+        list.push(
+          mut items: pre,
+          val: f"if !{tv}.IsOk() {{ return dado_rt.Err[{ok_s}, dado_rt.CoreFail](dado_rt.WrapTryErr({tv}.UnwrapErr())) }}",
+        )
+      } else {
+        let err_s = goemit.emit_type_ref(ret_err_ty)
+        list.push(
+          mut items: pre,
+          val: f"if !{tv}.IsOk() {{ return dado_rt.Err[{ok_s}, {err_s}]({tv}.UnwrapErr()) }}",
+        )
+      }
+      goemit.ExprOut { prelude: pre, expr: f"{tv}.UnwrapOk()" }
+    },
+    _ => goemit.ExprOut { prelude: list {}, expr: "dado_rt.Unit{}" },
+  }
+}

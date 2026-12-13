@@ -1,0 +1,5 @@
+type dado.LintSeverity "第 2 层质检问题严重级别"
+enum {
+  Warn,
+  Error,
+}

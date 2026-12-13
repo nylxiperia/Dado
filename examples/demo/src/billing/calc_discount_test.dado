@@ -1,0 +1,27 @@
+test billing.calc_discount_test "验证 VIP 在周末与工作日的折后价、枚举展示及负数拦截" {
+  let wk = billing.calc_discount(
+    amount: 100,
+    level: shop.Level.Vip,
+    clock: sys.fake_clock(weekend: true),
+  )?
+  assert.eq(actual: wk, expect: 80)
+
+  let wd = billing.calc_discount(
+    amount: 100,
+    level: shop.Level.Vip,
+    clock: sys.fake_clock(weekend: false),
+  )?
+  assert.eq(actual: wd, expect: 85)
+
+  let blk = billing.calc_discount(
+    amount: 200,
+    level: shop.Level.Black,
+    clock: sys.fake_clock(weekend: false),
+  )?
+  assert.eq(actual: blk, expect: 150)
+
+  assert.eq(actual: shop.level_label(shop.Level.Black), expect: "黑金会员")
+
+  let bad = billing.calc_discount(amount: -5, level: shop.Level.Normal)
+  assert.is_err(result: bad, code: "NEG_AMOUNT")
+}

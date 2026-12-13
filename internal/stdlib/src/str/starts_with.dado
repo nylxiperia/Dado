@@ -1,0 +1,9 @@
+pack str.starts_with "判断文本是否以指定前缀开头"
+  in  (text: str, prefix: str)
+  out bool
+{
+  let tn = str.len_chars(text)
+  let pn = str.len_chars(prefix)
+  if pn > tn { ret false }
+  str.slice_chars(text:, start: 0, end: pn) == prefix
+}

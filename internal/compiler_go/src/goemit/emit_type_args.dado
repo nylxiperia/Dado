@@ -1,0 +1,14 @@
+pack goemit.emit_type_args "生成 Go 类型实参列表 [T1, T2]"
+  in (args: list[ir.TypeRef])
+  out str
+{
+  if list.len(args) == 0 {
+    ret ""
+  }
+  let mut parts: list[str] = list {}
+  for a in args {
+    list.push(mut items: parts, val: goemit.emit_type_ref(a))
+  }
+  let inner = str.join(items: parts, sep: ", ")
+  f"[{inner}]"
+}

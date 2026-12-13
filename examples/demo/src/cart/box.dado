@@ -1,0 +1,4 @@
+sealed type cart.Box "购物车内部存储结构，仅 cart.* 领域下小包可拆封"
+{
+  items: map[str, int],
+}

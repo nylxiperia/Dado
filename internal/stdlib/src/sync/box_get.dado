@@ -1,0 +1,6 @@
+pack sync.box_get[T] "读取共享状态箱当前值的完整值快照"
+  in  (box: sync.Box[T])
+  out T
+{
+  sync.box_update(box: box, f: fn(mut x: T) -> T { x })
+}

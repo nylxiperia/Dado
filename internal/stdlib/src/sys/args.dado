@@ -1,0 +1,3 @@
+bridge sys.args "获取当前进程透传的命令行参数列表"
+  in  ()
+  out list[str]

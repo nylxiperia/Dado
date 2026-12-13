@@ -1,0 +1,7 @@
+pack router.read_banner "读取站点欢迎横幅（涉及 fs.read_text）"
+  in (req: str)
+  out str!
+{
+  let txt = fs.read_text("banner.txt")?
+  ok(str.trim(txt) + " [" + req + "]")
+}

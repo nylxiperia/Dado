@@ -1,0 +1,34 @@
+pack goemit.emit_codec_containers "生成 Res[T, E] 泛型 Codec 辅助函数"
+  in ()
+  out str
+{
+  let n = "U_stdlib__core_dNode"
+  let c = "U_stdlib__core_dCodec"
+  let v = "V_U_stdlib__core_dNode__"
+  let mut buf: list[str] = list {
+    f"func C__res[T any, E any](_ context.Context, okc {c}[T], errc {c}[E]) {c}[dado_rt.Res[T, E]] {{",
+    f"\treturn {c}[dado_rt.Res[T, E]]{{",
+    f"\t\tF_to_unode: func(c context.Context, x dado_rt.Res[T, E]) {n} {{",
+    f"\t\t\tif x.IsOk() {{ return {v}Variant{{F_type_uname: \"Res\", F_tag: \"ok\", F_payload: dado_rt.Some(okc.F_to_unode(c, x.UnwrapOk()))}} }}",
+    f"\t\t\treturn {v}Variant{{F_type_uname: \"Res\", F_tag: \"err\", F_payload: dado_rt.Some(errc.F_to_unode(c, x.UnwrapErr()))}}",
+    "\t\t},",
+    f"\t\tF_from_unode: func(c context.Context, nd {n}) dado_rt.Res[dado_rt.Res[T, E], dado_rt.CoreFail] {{",
+    f"\t\t\tvar tag string; var pay {n}; var hasPay bool",
+    "\t\t\tswitch x := nd.(type) {",
+    f"\t\t\tcase {v}Variant: tag = x.F_tag; if x.F_payload.IsSome() {{ pay = x.F_payload.Unwrap(); hasPay = true }}",
+    f"\t\t\tcase {v}Record, {v}Map:",
+    "\t\t\t\tfm, fe := C__extract_fields(nd); if fe != nil { return dado_rt.Err[dado_rt.Res[T, E], dado_rt.CoreFail](*fe) }",
+    f"\t\t\t\ttn, ok := fm[\"$tag\"].({v}Str); if !ok {{ return dado_rt.Err[dado_rt.Res[T, E], dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_TAG\", \"缺少 $tag\", dado_rt.None[dado_rt.CoreFail]())) }}",
+    "\t\t\t\ttag = tn.V; if vn, hv := fm[\"$val\"]; hv { pay = vn; hasPay = true } else { pay = nd; hasPay = true }",
+    "\t\t\tdefault: return dado_rt.Err[dado_rt.Res[T, E], dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"期望 T! 节点\", dado_rt.None[dado_rt.CoreFail]()))",
+    "\t\t\t}",
+    "\t\t\tif !hasPay { return dado_rt.Err[dado_rt.Res[T, E], dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_PAYLOAD\", \"T! 缺少载荷\", dado_rt.None[dado_rt.CoreFail]())) }",
+    "\t\t\tif tag == \"ok\" { r := okc.F_from_unode(c, pay); if !r.IsOk() { return dado_rt.Err[dado_rt.Res[T, E], dado_rt.CoreFail](r.UnwrapErr()) }; return dado_rt.Ok[dado_rt.Res[T, E], dado_rt.CoreFail](dado_rt.Ok[T, E](r.UnwrapOk())) }",
+    "\t\t\tif tag == \"err\" { r := errc.F_from_unode(c, pay); if !r.IsOk() { return dado_rt.Err[dado_rt.Res[T, E], dado_rt.CoreFail](r.UnwrapErr()) }; return dado_rt.Ok[dado_rt.Res[T, E], dado_rt.CoreFail](dado_rt.Err[T, E](r.UnwrapOk())) }",
+    "\t\t\treturn dado_rt.Err[dado_rt.Res[T, E], dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_UNKNOWN_VARIANT\", \"未知 T! 标签\", dado_rt.None[dado_rt.CoreFail]()))",
+    "\t\t},",
+    "\t}",
+    "}",
+  }
+  str.join(items: buf, sep: "\n")
+}

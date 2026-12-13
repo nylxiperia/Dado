@@ -1,0 +1,24 @@
+pack parse.parse_program "将脚本文本词法分析并递归下降解析为抽象语法树"
+  in (src: str)
+  out parse.Program!
+{
+  let tokens = lex.tokenize(src)?
+  let mut cur = parse.Cursor { tokens: tokens, pos: 0 }
+  let mut stmts: list[parse.Stmt] = list {}
+
+  while true {
+    let tok = parse.peek(cur)
+    match tok.kind {
+      .Eof => break,
+      .Semi => {
+        cur.pos = cur.pos + 1
+      },
+      _ => {
+        let s = parse.parse_stmt(mut cur)?
+        list.push(mut items: stmts, val: s)
+      },
+    }
+  }
+
+  ok(parse.Program { stmts: stmts })
+}

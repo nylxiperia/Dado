@@ -1,0 +1,35 @@
+pack json.parse_hex4 "解析 4 位十六进制码点整数"
+  in  (text: str, pos: int)
+  out int!
+{
+  let n = str.len_chars(text)
+  if pos < 0 || pos > n - 4 {
+    ret err(core.Fail { code: "JSON_PARSE", msg: "不完整的 \\uXXXX 转义", cause: none })
+  }
+  let hex = str.slice_chars(text: text, start: pos, end: pos + 4)
+  let mut code = 0
+  let mut k = 0
+  while k < 4 {
+    let hc = str.char_at(text: hex, at: k) ?? ""
+    let d = if hc >= "0" && hc <= "9" {
+      str.to_int(hc)?
+    } else if hc == "a" || hc == "A" {
+      10
+    } else if hc == "b" || hc == "B" {
+      11
+    } else if hc == "c" || hc == "C" {
+      12
+    } else if hc == "d" || hc == "D" {
+      13
+    } else if hc == "e" || hc == "E" {
+      14
+    } else if hc == "f" || hc == "F" {
+      15
+    } else {
+      ret err(core.Fail { code: "JSON_PARSE", msg: "非法十六进制字符: " + hc, cause: none })
+    }
+    code = code * 16 + d
+    k = k + 1
+  }
+  ok(code)
+}

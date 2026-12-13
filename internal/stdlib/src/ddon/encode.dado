@@ -1,0 +1,6 @@
+pack ddon.encode[T] "将任意支持 core.Codec[T] 的值编码为 DDON 纯数据文本"
+  in  (val: T, codec: core.Codec[T] = auto)
+  out str
+{
+  ddon.encode_node(codec.to_node(val))
+}

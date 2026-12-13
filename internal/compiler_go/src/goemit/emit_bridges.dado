@@ -1,0 +1,70 @@
+pack goemit.emit_bridges "生成 bridges.go：自定义 host/go/ 桥接安全跳板（panic 捕获 + UTF-8/Handle/Node 安检）"
+  in (prog: ir.Program)
+  out str
+{
+  if list.len(prog.bridges) == 0 {
+    ret "package main\n"
+  }
+  let mut imps: list[str] = list { "\t\"context\"", "\t\"fmt\"", "\t\"dado_gen/dado_rt\"" }
+  for bi in prog.bridge_imports {
+    let qp = goemit.quote(bi.import_path)
+    list.push(mut items: imps, val: f"\t{bi.alias} {qp}")
+  }
+  let mut parts: list[str] = list {
+    f"package main\n\nimport (\n{str.join(items: imps, sep: "\n")}\n)\n\nvar (\n\t_ context.Context\n\t_ = fmt.Sprintf\n\t_ dado_rt.Unit\n)",
+  }
+  for bd in prog.bridges {
+    let mut ps: list[str] = list { "ctx context.Context" }
+    let mut in_lines: list[str] = list {}
+    let mut call_args: list[str] = list { "ctx" }
+    let mut idx = 0
+    for p in bd.params {
+      let pt = goemit.emit_type_ref(p.dado_ty)
+      list.push(mut items: ps, val: f"{p.go_name} {pt}")
+      let in_e = goemit.emit_bridge_in(conv: p.conv, expr: p.go_name)
+      let iv = f"_in_{idx}"
+      list.push(mut items: in_lines, val: f"\t{iv} := {in_e}")
+      list.push(mut items: call_args, val: iv)
+      idx = idx + 1
+    }
+    let pstr = str.join(items: ps, sep: ", ")
+    let cstr = str.join(items: call_args, sep: ", ")
+    let rstr = goemit.emit_type_ref(bd.ret_ty)
+    let qb = goemit.quote(bd.full_name)
+    let out_e = goemit.emit_bridge_out(conv: bd.ret_conv, expr: "_raw", qbridge: qb)
+    let mut lines: list[str] = list { f"func {bd.go_name}({pstr}) {rstr} {{", "\t_ = ctx" }
+    goemit.push_all(mut dst: lines, src: in_lines)
+    let mut body: list[str] = list {
+      f"\tvar _raw {bd.ret_host_ty}",
+      "\tvar _panicked bool",
+      "\tvar _panicVal any",
+      "\tfunc() {",
+      "\t\tdefer func() {",
+      "\t\t\tif r := recover(); r != nil { _panicked = true; _panicVal = r }",
+      "\t\t}()",
+      f"\t\t_raw = {bd.pkg_alias}.{bd.host_func}({cstr})",
+      "\t}()",
+      "\tif _panicked {",
+    }
+    goemit.push_all(mut dst: lines, src: body)
+    if bd.ret_is_cf_res {
+      let ok_s = goemit.emit_type_ref(bd.ret_ok_ty)
+      list.push(
+        mut items: lines,
+        val: f"\t\treturn dado_rt.Err[{ok_s}, dado_rt.CoreFail](dado_rt.MakeFail(\"BRIDGE_PANIC\", fmt.Sprintf(\"bridge %s 宿主异常: %s\", {qb}, dado_rt.FormatAbort(_panicVal)), dado_rt.None[dado_rt.CoreFail]()))",
+      )
+    } else {
+      list.push(
+        mut items: lines,
+        val: f"\t\tdado_rt.RaiseAbort(fmt.Sprintf(\"[BRIDGE_PANIC] bridge %s 触发宿主异常: %s\", {qb}, dado_rt.FormatAbort(_panicVal)))",
+      )
+    }
+    list.push(mut items: lines, val: "\t}")
+    list.push(mut items: lines, val: f"\t_res := {out_e}")
+    list.push(mut items: lines, val: "\tdado_rt.FreezeVal(_res)")
+    list.push(mut items: lines, val: "\treturn _res")
+    list.push(mut items: lines, val: "}")
+    list.push(mut items: parts, val: str.join(items: lines, sep: "\n"))
+  }
+  str.join(items: parts, sep: "\n\n") + "\n"
+}

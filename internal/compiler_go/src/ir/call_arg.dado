@@ -1,0 +1,7 @@
+type ir.CallArg "调用实参节点"
+{
+  is_mut: bool,
+  val: ir.Expr,
+  is_direct_ptr: bool,
+  needs_freeze: bool,
+}

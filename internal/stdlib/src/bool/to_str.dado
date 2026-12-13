@@ -1,0 +1,6 @@
+pack bool.to_str "将布尔值显式转换为文本"
+  in  (val: bool)
+  out str
+{
+  if val { "true" } else { "false" }
+}

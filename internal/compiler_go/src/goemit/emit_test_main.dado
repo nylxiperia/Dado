@@ -1,0 +1,72 @@
+pack goemit.emit_test_main "生成原生 dado test 引导程序 main.go（支持前缀过滤与结构化结果回报）"
+  in (prog: ir.Program)
+  out str
+{
+  let mut buf: list[str] = list {
+    "package main\n\nimport (\n\t\"context\"\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"os\"\n\t\"strings\"\n\t\"dado_gen/dado_rt\"\n)",
+    "type dadoTestItem struct {",
+    "\tName   string `json:\"name\"`",
+    "\tDoc    string `json:\"doc\"`",
+    "\tPassed bool   `json:\"passed\"`",
+    "\tError  string `json:\"error\"`",
+    "}",
+    "type dadoTestCase struct {",
+    "\tName string",
+    "\tDoc  string",
+    "\tRun  func(context.Context) dado_rt.Unit",
+    "}",
+    "func main() {",
+    "\tdado_rt.SetCLIArgs(nil)",
+    "\tfilter := \"\"",
+    "\tresultFile := \"\"",
+    "\targs := os.Args[1:]",
+    "\tfor i := 0; i < len(args); i++ {",
+    "\t\tif args[i] == \"--filter\" && i+1 < len(args) { filter = args[i+1]; i++ }",
+    "\t\tif args[i] == \"--result-file\" && i+1 < len(args) { resultFile = args[i+1]; i++ }",
+    "\t}",
+    "\tallTests := []dadoTestCase{",
+  }
+  for t in prog.tests {
+    let qn = goemit.quote(t.name)
+    let qd = goemit.quote(t.doc)
+    list.push(
+      mut items: buf,
+      val: f"\t\t{{Name: {qn}, Doc: {qd}, Run: {t.go_name}}},",
+    )
+  }
+  let mut tail: list[str] = list {
+    "\t}",
+    "\tresults := make([]dadoTestItem, 0, len(allTests))",
+    "\tfailed := 0",
+    "\tfor _, tc := range allTests {",
+    "\t\tif filter != \"\" && tc.Name != filter && !strings.HasPrefix(tc.Name, filter) {",
+    "\t\t\tcontinue",
+    "\t\t}",
+    "\t\tvar aborted bool",
+    "\t\tvar errMsg string",
+    "\t\tfunc() {",
+    "\t\t\tdefer func() {",
+    "\t\t\t\tif r := recover(); r != nil { aborted = true; errMsg = dado_rt.FormatAbort(r) }",
+    "\t\t\t}()",
+    "\t\t\ttc.Run(dado_rt.WithFreshDepth(context.Background()))",
+    "\t\t}()",
+    "\t\tif aborted {",
+    "\t\t\tfailed++",
+    "\t\t\tresults = append(results, dadoTestItem{Name: tc.Name, Doc: tc.Doc, Passed: false, Error: errMsg})",
+    "\t\t} else {",
+    "\t\t\tresults = append(results, dadoTestItem{Name: tc.Name, Doc: tc.Doc, Passed: true})",
+    "\t\t}",
+    "\t}",
+    "\tif resultFile != \"\" {",
+    "\t\traw, _ := json.Marshal(results)",
+    "\t\tif err := os.WriteFile(resultFile, raw, 0644); err != nil {",
+    "\t\t\tfmt.Fprintf(os.Stderr, \"写入测试结果失败: %v\\n\", err)",
+    "\t\t\tos.Exit(2)",
+    "\t\t}",
+    "\t}",
+    "\tif failed > 0 { os.Exit(1) }",
+    "}",
+  }
+  goemit.push_all(mut dst: buf, src: tail)
+  str.join(items: buf, sep: "\n") + "\n"
+}

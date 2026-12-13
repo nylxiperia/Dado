@@ -1,0 +1,3 @@
+bridge sys.print "向标准输出打印一行文本"
+  in  (text: str)
+  out ()

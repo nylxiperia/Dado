@@ -1,0 +1,11 @@
+type ir.CodecDecl "闭合 Codec 合成配方声明"
+{
+  go_name: str,
+  kind: str,
+  type_name: str,
+  target_ty: ir.TypeRef,
+  type_params: list[str],
+  sub_params: list[rec { go_name: str, ty: ir.TypeRef }],
+  fields: list[ir.CodecField],
+  variants: list[ir.CodecVariant],
+}

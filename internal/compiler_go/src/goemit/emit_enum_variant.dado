@@ -1,0 +1,77 @@
+pack goemit.emit_enum_variant "生成单个枚举变体结构体及其相等与哈希方法"
+  in (d: ir.TypeDecl, v: ir.VariantDecl)
+  out str
+{
+  let tp_decl = goemit.type_params_decl(d.type_params)
+  let tp_use = goemit.type_params_use(d.type_params)
+  let vgo = v.go_name
+  let recv = f"{vgo}{tp_use}"
+  let full_tag = f"{d.full_name}.{v.name}"
+  let qerr = goemit.quote(f"{d.err_code}.{v.name}")
+  let mut buf: list[str] = list {}
+
+  if v.kind == "unit" {
+    list.push(mut items: buf, val: f"type {vgo}{tp_decl} struct{{}}")
+  } else if v.kind == "tuple" {
+    let tt = match v.tuple_ty {
+      some(let t) => goemit.emit_type_ref(t),
+      none => "dado_rt.Unit",
+    }
+    list.push(mut items: buf, val: f"type {vgo}{tp_decl} struct {{ V {tt} }}")
+  } else {
+    list.push(mut items: buf, val: f"type {vgo}{tp_decl} struct {{")
+    for fld in v.fields {
+      let ft = goemit.emit_type_ref(fld.ty)
+      list.push(mut items: buf, val: f"\t{fld.go_name} {ft}")
+    }
+    list.push(mut items: buf, val: "}")
+  }
+
+  list.push(mut items: buf, val: f"func ({recv}) is_{d.go_name}() {{}}")
+  list.push(
+    mut items: buf,
+    val: f"func ({recv}) DadoErrCode() string {{ return {qerr} }}",
+  )
+  list.push(
+    mut items: buf,
+    val: f"func (v {recv}) DadoEqual(other any) bool {{",
+  )
+  list.push(mut items: buf, val: f"\to, ok := other.({recv})")
+  list.push(mut items: buf, val: "\tif !ok { return false }")
+  if v.kind == "tuple" {
+    list.push(mut items: buf, val: "\treturn dado_rt.Equal(v.V, o.V)")
+  } else if v.kind == "record" {
+    for fld in v.fields {
+      list.push(
+        mut items: buf,
+        val: f"\tif !dado_rt.Equal(v.{fld.go_name}, o.{fld.go_name}) {{ return false }}",
+      )
+    }
+    list.push(mut items: buf, val: "\treturn true")
+  } else {
+    list.push(mut items: buf, val: "\t_ = o; return true")
+  }
+  list.push(mut items: buf, val: "}")
+
+  list.push(mut items: buf, val: f"func (v {recv}) DadoHash() uint64 {{")
+  list.push(mut items: buf, val: f"\th := dado_rt.HashString({qerr})")
+  if v.kind == "tuple" {
+    list.push(
+      mut items: buf,
+      val: "\th = dado_rt.HashCombine(h, dado_rt.HashValue(v.V))",
+    )
+  } else if v.kind == "record" {
+    for fld in v.fields {
+      list.push(
+        mut items: buf,
+        val: f"\th = dado_rt.HashCombine(h, dado_rt.HashValue(v.{fld.go_name}))",
+      )
+    }
+  }
+  list.push(mut items: buf, val: "\treturn h")
+  list.push(mut items: buf, val: "}")
+
+  let fmt_lines = goemit.emit_variant_fmt(recv: recv, full_tag: full_tag, v: v)
+  buf = list.concat(a: buf, b: fmt_lines)
+  str.join(items: buf, sep: "\n")
+}

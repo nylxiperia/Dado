@@ -1,0 +1,19 @@
+type ir.Pattern "模式匹配节点"
+enum {
+  Wild,
+  Bind { go_name: str, ty: ir.TypeRef },
+  None,
+  Some { inner: ir.Pattern, inner_ty: ir.TypeRef },
+  Ok { inner: ir.Pattern, inner_ty: ir.TypeRef },
+  Err { inner: ir.Pattern, inner_ty: ir.TypeRef },
+  Lit(ir.Expr),
+  Enum {
+    variant_go: str,
+    type_args: list[ir.TypeRef],
+    kind: str,
+    inner: ir.Pattern?,
+    inner_ty: ir.TypeRef?,
+    fields: list[ir.FieldPat],
+  },
+  Record { fields: list[ir.FieldPat] },
+}

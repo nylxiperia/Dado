@@ -1,0 +1,5 @@
+type parse.Cursor "语法分析词法游标"
+{
+  tokens: list[lex.Token],
+  pos: int,
+}

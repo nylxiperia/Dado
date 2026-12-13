@@ -1,0 +1,28 @@
+pack goemit.emit_field_pats "递归生成记录或变体记录的字段拆包条件链"
+  in (
+    mut ctx: goemit.Ctx,
+    fields: list[ir.FieldPat],
+    idx: int,
+    target: str,
+    body: list[str],
+  )
+  out list[str]
+{
+  if idx >= list.len(fields) {
+    ret body
+  }
+  let fp = list.at(items: fields, at: idx)
+  let rest = goemit.emit_field_pats(
+    mut ctx: ctx,
+    fields: fields,
+    idx: idx + 1,
+    target: target,
+    body: body,
+  )
+  goemit.emit_pattern(
+    mut ctx: ctx,
+    pat: fp.pat,
+    target: f"{target}.{fp.go_name}",
+    body: rest,
+  )
+}

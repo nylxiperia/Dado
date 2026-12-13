@@ -1,0 +1,6 @@
+/dado
+/dado.exe
+*.exe
+**/.dado/
+*.test
+.DS_Store

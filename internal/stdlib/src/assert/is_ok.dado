@@ -1,0 +1,9 @@
+pack assert.is_ok[T, E] "断言结果为 ok"
+  in  (result: T ! E)
+  out ()
+{
+  match result {
+    ok(_)      => (),
+    err(let e) => assert.fail("断言失败 assert.is_ok: 实际为 err(" + core.debug_str(e) + ")"),
+  }
+}

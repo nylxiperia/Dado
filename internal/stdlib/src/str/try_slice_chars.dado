@@ -1,0 +1,11 @@
+pack str.try_slice_chars "按半开字符区间 [start, end) 安全截取子串，越界或起止倒挂返回 none"
+  in  (text: str, start: int, end: int)
+  out str?
+{
+  let n = str.len_chars(text)
+  if (start < 0) || (end < 0) || (start > end) || (end > n) {
+    none
+  } else {
+    some(str.slice_chars(text:, start:, end:))
+  }
+}

@@ -1,0 +1,25 @@
+pack str.trim "去除字符串首尾空白字符"
+  in  (text: str)
+  out str
+{
+  let n = str.len_chars(text)
+  let mut left = 0
+  while left < n {
+    let ch = str.char_at(text:, at: left) ?? ""
+    if str.is_ws(ch) {
+      left = left + 1
+    } else {
+      break
+    }
+  }
+  let mut right = n
+  while right > left {
+    let ch = str.char_at(text:, at: right - 1) ?? ""
+    if str.is_ws(ch) {
+      right = right - 1
+    } else {
+      break
+    }
+  }
+  str.slice_chars(text:, start: left, end: right)
+}

@@ -1,0 +1,6 @@
+data str.ord "字符串默认字典序转接头"
+core.Ord[str] {
+  cmp: fn(a: str, b: str) -> int {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+  },
+}

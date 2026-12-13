@@ -1,0 +1,6 @@
+pack core.fail "构造标准结构化错误 core.Fail（无下层根因）"
+  in  (code: str, msg: str)
+  out core.Fail
+{
+  core.Fail { code:, msg:, cause: none }
+}

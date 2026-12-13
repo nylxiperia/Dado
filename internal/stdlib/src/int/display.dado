@@ -1,0 +1,4 @@
+data int.display "整数默认展示转接头"
+core.Display[int] {
+  to_str: int.to_str,
+}

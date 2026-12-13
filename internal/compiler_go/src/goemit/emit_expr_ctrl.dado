@@ -1,0 +1,113 @@
+pack goemit.emit_expr_ctrl "转译块、条件与模式匹配控制流（block / if / match）"
+  in (mut ctx: goemit.Ctx, expr: ir.Expr)
+  out goemit.ExprOut
+{
+  match expr {
+    .BlockExpr(let blk) => {
+      let id = goemit.next_id(mut ctx: ctx)
+      let res = f"_blk_{id}"
+      let ts = goemit.emit_type_ref(blk.ty)
+      let lines = goemit.emit_block_lines(mut ctx: ctx, blk: blk, assign_to: res, is_return: false)
+      let mut pre: list[str] = list { f"var {res} {ts}", "{" }
+      for ln in lines {
+        list.push(mut items: pre, val: f"\t{ln}")
+      }
+      list.push(mut items: pre, val: "}")
+      goemit.ExprOut { prelude: pre, expr: res }
+    },
+    .IfExpr { let cond, let then_blk, let else_blk, let ty } => {
+      let co = goemit.emit_expr(mut ctx: ctx, expr: cond)
+      if co.expr == "" {
+        ret co
+      }
+      let id = goemit.next_id(mut ctx: ctx)
+      let res = f"_if_{id}"
+      let ts = goemit.emit_type_ref(ty)
+      let mut pre = co.prelude
+      let has_else = match else_blk {
+        some(_) => true,
+        none => false,
+      }
+      let assign_target = if has_else { res } else { "" }
+      if has_else {
+        list.push(mut items: pre, val: f"var {res} {ts}")
+      }
+      list.push(mut items: pre, val: f"if {co.expr} {{")
+      let tlines = goemit.emit_block_lines(
+        mut ctx: ctx,
+        blk: then_blk,
+        assign_to: assign_target,
+        is_return: false,
+      )
+      for ln in tlines {
+        list.push(mut items: pre, val: f"\t{ln}")
+      }
+      match else_blk {
+        some(let eb) => {
+          list.push(mut items: pre, val: "} else {")
+          let elines = goemit.emit_block_lines(mut ctx: ctx, blk: eb, assign_to: res, is_return: false)
+          for ln in elines {
+            list.push(mut items: pre, val: f"\t{ln}")
+          }
+          list.push(mut items: pre, val: "}")
+          goemit.ExprOut { prelude: pre, expr: res }
+        },
+        none => {
+          list.push(mut items: pre, val: "}")
+          goemit.ExprOut { prelude: pre, expr: "dado_rt.Unit{}" }
+        },
+      }
+    },
+    .MatchExpr { let target, let target_ty, let arms, let ty } => {
+      let to = goemit.emit_expr(mut ctx: ctx, expr: target)
+      if to.expr == "" {
+        ret to
+      }
+      let id = goemit.next_id(mut ctx: ctx)
+      let tv = f"_mt_{id}"
+      let matched = f"_matched_{id}"
+      let res = f"_mr_{id}"
+      let tts = goemit.emit_type_ref(target_ty)
+      let ts = goemit.emit_type_ref(ty)
+      let mut pre = to.prelude
+      list.push(mut items: pre, val: f"var {tv} {tts} = {to.expr}")
+      list.push(mut items: pre, val: f"_ = {tv}")
+      if goemit.needs_freeze_ty(target_ty) {
+        list.push(mut items: pre, val: f"dado_rt.FreezeVal({tv})")
+      }
+      list.push(mut items: pre, val: f"var {res} {ts}")
+      list.push(mut items: pre, val: f"{matched} := false")
+      for arm in arms {
+        let bo = goemit.emit_expr(mut ctx: ctx, expr: arm.body)
+        let mut arm_body: list[str] = list { f"{matched} = true" }
+        goemit.push_all(mut dst: arm_body, src: bo.prelude)
+        if bo.expr != "" {
+          list.push(mut items: arm_body, val: f"{res} = {bo.expr}")
+        }
+        let guarded = match arm.guard {
+          some(let g) => {
+            let go_g = goemit.emit_expr(mut ctx: ctx, expr: g)
+            let mut g_lines = go_g.prelude
+            if go_g.expr != "" {
+              list.push(mut items: g_lines, val: f"if {go_g.expr} {{")
+              for ln in arm_body {
+                list.push(mut items: g_lines, val: f"\t{ln}")
+              }
+              list.push(mut items: g_lines, val: "}")
+            }
+            g_lines
+          },
+          none => arm_body,
+        }
+        let pat_lines = goemit.emit_pattern(mut ctx: ctx, pat: arm.pat, target: tv, body: guarded)
+        list.push(mut items: pre, val: f"if !{matched} {{")
+        for ln in pat_lines {
+          list.push(mut items: pre, val: f"\t{ln}")
+        }
+        list.push(mut items: pre, val: "}")
+      }
+      goemit.ExprOut { prelude: pre, expr: res }
+    },
+    _ => goemit.emit_expr_loop(mut ctx: ctx, expr: expr),
+  }
+}

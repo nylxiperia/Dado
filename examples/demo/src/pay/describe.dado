@@ -1,0 +1,15 @@
+pack pay.describe "深度嵌套拆包、开放字段与 if 守卫格式化订单结果"
+  in (res: pay.Status?!)
+  out str
+{
+  match res {
+    ok(some(.Pending)) => "等待支付",
+    ok(some(.Failed(let reason))) => "失败: " + reason,
+    ok(some(.Paid { let amount })) if amount >= 100 => "大额已付:" + int.to_str(amount),
+    ok(some(.Paid { amount: 0 })) => "零元订单",
+    ok(some(.Paid { amount: let a, let tx_id })) if tx_id != "" => "已付 " + int.to_str(a) + " #" + tx_id,
+    ok(some(.Paid {})) => "其他已付",
+    ok(none) => "无订单",
+    err(let f) => "系统错误:" + f.code,
+  }
+}

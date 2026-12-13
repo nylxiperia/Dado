@@ -1,0 +1,16 @@
+pack eval.env_lookup "从最内层作用域帧向外逐层查找变量绑定"
+  in (env: eval.Env, name: str)
+  out eval.Value?
+{
+  let mut idx = list.len(env.frames) - 1
+  while idx >= 0 {
+    let frame = list.at(items: env.frames, at: idx)
+    match map.get(items: frame, key: name) {
+      some(let v) => ret some(v),
+      none => {
+        idx = idx - 1
+      },
+    }
+  }
+  none
+}

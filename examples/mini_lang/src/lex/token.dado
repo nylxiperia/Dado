@@ -1,0 +1,6 @@
+type lex.Token "携带精确行列号的词法单元"
+{
+  kind: lex.TokKind,
+  line: int,
+  col: int,
+}

@@ -1,0 +1,7 @@
+type ir.Rank3AdapterMethod "第 3 阶适配器单方法实现"
+{
+  method_name: str,
+  params: list[ir.FnParam],
+  ret_ty: ir.TypeRef,
+  type_args: list[ir.TypeRef],
+}

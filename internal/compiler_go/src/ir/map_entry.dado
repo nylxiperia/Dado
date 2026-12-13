@@ -1,0 +1,5 @@
+type ir.MapEntry "字典字面量条目"
+{
+  k: ir.Expr,
+  v: ir.Expr,
+}

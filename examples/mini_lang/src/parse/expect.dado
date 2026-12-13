@@ -1,0 +1,16 @@
+pack parse.expect "断言当前词法单元匹配期望种类并前进游标，不匹配时返回带行列号的语法错误"
+  in (mut cur: parse.Cursor, expected: lex.TokKind, label: str)
+  out lex.Token!
+{
+  let tok = list.get(items: cur.tokens, at: cur.pos) ?? lex.Token { kind: lex.TokKind.Eof, line: 0, col: 0 }
+  if tok.kind == expected {
+    cur.pos = cur.pos + 1
+    ok(tok)
+  } else {
+    err(core.Fail {
+      code: "PARSE_UNEXPECTED_TOKEN",
+      msg: f"第 {tok.line} 行第 {tok.col} 列期望 {label}",
+      cause: none,
+    })
+  }
+}

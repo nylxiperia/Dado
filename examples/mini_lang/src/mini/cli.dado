@@ -1,0 +1,18 @@
+app mini.cli "迷你脚本语言解释器命令行入口：读取脚本文件、求值并打印结果与耗时"
+  in (file: str, emit_ast: bool = false)
+  out rec { value: str, elapsed_ms: int }!
+{
+  let src = fs.read_text(file)?
+  let t0 = sys.clock_now()
+  let prog = parse.parse_program(src)?
+  if emit_ast {
+    let exported = runner.export_ast(prog)
+    sys.print("[mini.cli] AST(JSON): " + exported.ast_json)
+    sys.print("[mini.cli] AST(DDON): " + exported.ast_ddon)
+  }
+  let val = eval.run_program(prog)?
+  let elapsed = sys.clock_now() - t0
+  let text = eval.format_val(val)
+  sys.print(f"[mini.cli] file={file} result={text} elapsed_ms={elapsed}")
+  ok(rec { value: text, elapsed_ms: elapsed })
+}

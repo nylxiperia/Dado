@@ -1,0 +1,11 @@
+pack assert.is_err[T] "断言 T! 结果为 err 且 core.Fail 错误码匹配"
+  in  (result: T!, code: str)
+  out ()
+{
+  match result {
+    ok(let v)  => assert.fail("断言失败 assert.is_err: 期望错误码 " + code + "，实际为 ok(" + core.debug_str(v) + ")"),
+    err(let f) => if f.code != code {
+      assert.fail("断言失败 assert.is_err: 期望错误码 " + code + "，实际错误码 " + f.code + " (" + f.msg + ")")
+    },
+  }
+}

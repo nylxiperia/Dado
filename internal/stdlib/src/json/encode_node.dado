@@ -1,0 +1,57 @@
+pack json.encode_node "将通用数据树 core.Node 编码为 JSON 文本"
+  in  (node: core.Node)
+  out str
+{
+  match node {
+    .Null         => "null",
+    .None         => "null",
+    .Bool(let b)  => bool.to_str(b),
+    .Int(let n)   => int.to_str(n),
+    .Float(let f) => {
+      let fs = float.to_str(f)
+      if fs == "NaN" || fs == "+Inf" || fs == "-Inf" { "null" } else { fs }
+    },
+    .Str(let s)   => json.escape_str(s),
+    .Bytes(let bs) => {
+      let n = bytes.len(bs)
+      let mut parts: list[str] = list {}
+      let mut i = 0
+      while i < n {
+        list.push(mut items: parts, val: int.to_str(bytes.at(raw: bs, at: i)))
+        i = i + 1
+      }
+      "[" + str.join(items: parts, sep: ",") + "]"
+    },
+    .Some(let inner) => json.encode_node(inner),
+    .List(let xs) => "[" + str.join(items: list.map(items: xs, f: json.encode_node), sep: ",") + "]",
+    .Map(let entries) => {
+      let parts = list.map(items: entries, f: fn(e: rec { k: core.Node, v: core.Node }) -> str {
+        let k_str = match e.k {
+          .Str(let ks) => json.escape_str(ks),
+          _            => json.escape_str(json.encode_node(e.k)),
+        }
+        k_str + ":" + json.encode_node(e.v)
+      })
+      "{" + str.join(items: parts, sep: ",") + "}"
+    },
+    .Record { let fields } => {
+      let parts = list.map(items: fields, f: fn(f: rec { name: str, val: core.Node }) -> str {
+        json.escape_str(f.name) + ":" + json.encode_node(f.val)
+      })
+      "{" + str.join(items: parts, sep: ",") + "}"
+    },
+    .Variant { let tag, let payload } => match payload {
+      none => "{\"$tag\":" + json.escape_str(tag) + "}",
+      some(let p) => match p {
+        .Record { let fields } => {
+          let mut parts = list { "\"$tag\":" + json.escape_str(tag) }
+          for f in fields {
+            list.push(mut items: parts, val: json.escape_str(f.name) + ":" + json.encode_node(f.val))
+          }
+          "{" + str.join(items: parts, sep: ",") + "}"
+        },
+        _ => "{\"$tag\":" + json.escape_str(tag) + ",\"$val\":" + json.encode_node(p) + "}",
+      },
+    },
+  }
+}

@@ -1,0 +1,6 @@
+data bool.ord "布尔值默认排序转接头"
+core.Ord[bool] {
+  cmp: fn(a: bool, b: bool) -> int {
+    if a == b { 0 } else if a { 1 } else { -1 }
+  },
+}

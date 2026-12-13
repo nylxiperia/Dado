@@ -1,0 +1,48 @@
+pack goemit.quote "将字符串转义为合法 Go 双引号字面量（按 UTF-8 字节 O(N) 扫描，ASCII 与非 ASCII 均线性时间）"
+  in (text: str)
+  out str
+{
+  let raw = bytes.from_str(text)
+  let n = bytes.len(raw)
+  let mut buf: list[int] = list { 34 }
+  let mut i = 0
+  while i < n {
+    let b = bytes.at(raw: raw, at: i)
+    if b == 92 {
+      list.push(mut items: buf, val: 92)
+      list.push(mut items: buf, val: 92)
+    } else if b == 34 {
+      list.push(mut items: buf, val: 92)
+      list.push(mut items: buf, val: 34)
+    } else if b == 10 {
+      list.push(mut items: buf, val: 92)
+      list.push(mut items: buf, val: 110)
+    } else if b == 13 {
+      list.push(mut items: buf, val: 92)
+      list.push(mut items: buf, val: 114)
+    } else if b == 9 {
+      list.push(mut items: buf, val: 92)
+      list.push(mut items: buf, val: 116)
+    } else if b < 32 {
+      let hi = b / 16
+      let lo = b % 16
+      let h1 = if hi < 10 { 48 + hi } else { 87 + hi }
+      let h2 = if lo < 10 { 48 + lo } else { 87 + lo }
+      list.push(mut items: buf, val: 92)
+      list.push(mut items: buf, val: 120)
+      list.push(mut items: buf, val: h1)
+      list.push(mut items: buf, val: h2)
+    } else {
+      list.push(mut items: buf, val: b)
+    }
+    i = i + 1
+  }
+  list.push(mut items: buf, val: 34)
+  match bytes.from_list(buf) {
+    ok(let bs) => match bytes.to_str(bs) {
+      ok(let s) => s,
+      err(_) => "\"\"",
+    },
+    err(_) => "\"\"",
+  }
+}

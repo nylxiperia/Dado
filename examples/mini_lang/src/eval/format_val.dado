@@ -1,0 +1,13 @@
+pack eval.format_val "将求值结果格式化为可读字符串"
+  in (val: eval.Value)
+  out str
+{
+  match val {
+    .Int(let n) => int.to_str(n),
+    .Bool(let b) => bool.to_str(b),
+    .Str(let s) => s,
+    .Unit => "()",
+    .Closure { self_name: some(let name), let params } => "<fn " + name + "(" + str.join(items: params, sep: ", ") + ")>",
+    .Closure { self_name: none, let params } => "<fn(" + str.join(items: params, sep: ", ") + ")>",
+  }
+}

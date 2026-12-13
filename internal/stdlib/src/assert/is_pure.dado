@@ -1,0 +1,3 @@
+bridge assert.is_pure[T] "断言目标单元为纯计算（不直接或间接涉及外部 bridge）"
+  in  (target: T)
+  out ()

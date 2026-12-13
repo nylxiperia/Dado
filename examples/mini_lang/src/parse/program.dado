@@ -1,0 +1,4 @@
+type parse.Program "解析完成的脚本程序根节点"
+{
+  stmts: list[parse.Stmt],
+}

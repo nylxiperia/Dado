@@ -1,0 +1,3 @@
+bridge list.at[T] "按索引读取列表元素（越界或负数硬中止当前任务）"
+  in  (items: list[T], at: int)
+  out T

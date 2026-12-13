@@ -1,0 +1,14 @@
+pack str.is_alnum "判断非空字符串是否全为 ASCII 字母或数字"
+  in  (text: str)
+  out bool
+{
+  let n = str.len_chars(text)
+  if n == 0 { ret false }
+  let mut i = 0
+  while i < n {
+    let ch = str.char_at(text:, at: i) ?? ""
+    if !str.is_alpha(ch) && !str.is_digit(ch) { ret false }
+    i = i + 1
+  }
+  true
+}

@@ -1,0 +1,6 @@
+pack shop.breach_sealed "反例：跨领域拆封 cart.Box 内部字段"
+  in  (b: cart.Box)
+  out int
+{
+  map.get(items: b.items, key: "apple") ?? 0
+}

@@ -1,0 +1,78 @@
+pack goemit.emit_main_param "生成单个 app CLI 参数的解析与默认值回退代码"
+  in (mut cctx: goemit.Ctx, qapp: str, p: ir.ParamDecl)
+  out list[str]
+{
+  let pt = goemit.emit_type_ref(p.ty)
+  let qp = goemit.quote(p.name)
+  let mut buf: list[str] = list {
+    f"\tvar {p.go_name} {pt}",
+    f"\tif rawVal, provided := rawMap[{qp}]; provided {{",
+  }
+  if p.cli_kind == "int" {
+    list.push(
+      mut items: buf,
+      val: f"\t\tpv, pe := dado_rt.ParseIntCLI(rawVal); if pe != nil {{ fmt.Fprintf(os.Stderr, \"参数 --%s 解析失败: %v\\n\", {qp}, pe); os.Exit(1) }}",
+    )
+    list.push(mut items: buf, val: f"\t\t{p.go_name} = pv")
+  } else if p.cli_kind == "float" {
+    list.push(
+      mut items: buf,
+      val: f"\t\tpv, pe := dado_rt.ParseFloatCLI(rawVal); if pe != nil {{ fmt.Fprintf(os.Stderr, \"参数 --%s 解析失败: %v\\n\", {qp}, pe); os.Exit(1) }}",
+    )
+    list.push(mut items: buf, val: f"\t\t{p.go_name} = pv")
+  } else if p.cli_kind == "bool" {
+    list.push(
+      mut items: buf,
+      val: f"\t\tpv, pe := dado_rt.ParseBoolCLI(rawVal); if pe != nil {{ fmt.Fprintf(os.Stderr, \"参数 --%s 解析失败: %v\\n\", {qp}, pe); os.Exit(1) }}",
+    )
+    list.push(mut items: buf, val: f"\t\t{p.go_name} = pv")
+  } else if p.cli_kind == "str" {
+    list.push(mut items: buf, val: f"\t\t{p.go_name} = rawVal")
+  } else if p.cli_kind == "enum" {
+    let enum_ta = match p.ty {
+      .Named { let type_args } => goemit.emit_type_args(type_args),
+      _ => "",
+    }
+    let qpre = goemit.quote(f"{p.cli_enum_go}.")
+    list.push(
+      mut items: buf,
+      val: f"\t\tvName := strings.TrimPrefix(rawVal, {qpre})",
+    )
+    list.push(mut items: buf, val: "\t\tswitch vName {")
+    for v in p.cli_variants {
+      let qv = goemit.quote(v.name)
+      list.push(
+        mut items: buf,
+        val: f"\t\tcase {qv}: {p.go_name} = {v.go_name}{enum_ta}{{}}",
+      )
+    }
+    list.push(
+      mut items: buf,
+      val: f"\t\tdefault: fmt.Fprintf(os.Stderr, \"参数 --%s 未知枚举变体 %q\\n\", {qp}, rawVal); os.Exit(1)",
+    )
+    list.push(mut items: buf, val: "\t\t}")
+  } else {
+    list.push(
+      mut items: buf,
+      val: f"\t\t_ = rawVal; fmt.Fprintf(os.Stderr, \"CLI 暂不支持解析参数 --%s\\n\", {qp}); os.Exit(1)",
+    )
+  }
+  list.push(mut items: buf, val: "\t} else {")
+  match p.default_expr {
+    some(let de) => {
+      let deo = goemit.emit_expr(mut ctx: cctx, expr: de)
+      for ln in deo.prelude {
+        list.push(mut items: buf, val: f"\t\t{ln}")
+      }
+      list.push(mut items: buf, val: f"\t\t{p.go_name} = {deo.expr}")
+    },
+    none => {
+      list.push(
+        mut items: buf,
+        val: f"\t\tfmt.Fprintf(os.Stderr, \"app %s 缺少必填参数 --%s\\n\", {qapp}, {qp}); os.Exit(1)",
+      )
+    },
+  }
+  list.push(mut items: buf, val: "\t}")
+  buf
+}

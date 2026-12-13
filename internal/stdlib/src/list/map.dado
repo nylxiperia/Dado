@@ -1,0 +1,10 @@
+pack list.map[A, B] "对列表每个元素应用映射函数并返回新列表"
+  in  (items: list[A], f: fn(A) -> B)
+  out list[B]
+{
+  let mut out_items: list[B] = list {}
+  for x in items {
+    list.push(mut items: out_items, val: f(x))
+  }
+  out_items
+}

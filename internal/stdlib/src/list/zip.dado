@@ -1,0 +1,18 @@
+pack list.zip[A, B] "将两个列表按较短长度逐位配对"
+  in  (a: list[A], b: list[B])
+  out list[rec { left: A, right: B }]
+{
+  let na = list.len(a)
+  let nb = list.len(b)
+  let n = if na < nb { na } else { nb }
+  let mut buf: list[rec { left: A, right: B }] = list {}
+  let mut i = 0
+  while i < n {
+    list.push(mut items: buf, val: rec {
+      left: list.at(items: a, at: i),
+      right: list.at(items: b, at: i),
+    })
+    i = i + 1
+  }
+  buf
+}

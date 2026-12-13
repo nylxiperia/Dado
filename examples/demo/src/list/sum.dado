@@ -1,0 +1,10 @@
+pack list.sum "计算整数列表总和（规矩 C：项目向已有 list 领域扩充新包）"
+  in (items: list[int])
+  out int
+{
+  let mut total = 0
+  for n in items {
+    total = total + n
+  }
+  total
+}

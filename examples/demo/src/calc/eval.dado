@@ -1,0 +1,9 @@
+pack calc.eval "递归求值四则运算表达式树"
+  in (expr: calc.Expr)
+  out int
+{
+  match expr {
+    .Num(let n) => n,
+    .Add { let left, let right } => calc.eval(left) + calc.eval(right),
+  }
+}

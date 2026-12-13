@@ -1,0 +1,5 @@
+type goemit.ExprOut "表达式转译结果：前导语句列表与最终 Go 表达式"
+{
+  prelude: list[str],
+  expr: str,
+}

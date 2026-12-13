@@ -1,0 +1,10 @@
+data dado.manifest "Dado v2 内嵌纯 Dado Go 转译器项目清单"
+dado.Manifest {
+  name: "dado-compiler-go",
+  version: "0.1.0",
+  deps: map[str, str] {},
+  aliases: map[str, str] {},
+  bridges: map[str, map[str, str]] {},
+  linters: list { "lint.max_lines" },
+  linter_config: map { "lint.max_lines": map { "warn": "100", "error": "120" } },
+}

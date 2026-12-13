@@ -1,0 +1,3 @@
+bridge sync.box_update[T, R] "独占加锁执行回调修改共享状态，遇硬中止自动解锁并回滚至进入前快照"
+  in  (box: sync.Box[T], f: fn(mut val: T) -> R)
+  out R

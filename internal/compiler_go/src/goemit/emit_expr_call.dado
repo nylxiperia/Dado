@@ -1,0 +1,103 @@
+pack goemit.emit_expr_call "转译调用、第 3 阶方法调用、匿名闭包与 AdaptedFn 表达式"
+  in (mut ctx: goemit.Ctx, expr: ir.Expr)
+  out goemit.ExprOut
+{
+  match expr {
+    .Call { let callee, let args, let eval_order, let assert_loc } => {
+      if list.len(eval_order) == list.len(args) + 1 && list.len(eval_order) >= 2 && list.at(items: eval_order, at: 0) == 0 && list.at(items: eval_order, at: 1) == -1 {
+        ret goemit.emit_pipe_call(
+          mut ctx: ctx,
+          callee: callee,
+          method_name: "",
+          args: args,
+          eval_order: eval_order,
+          assert_loc: assert_loc,
+        )
+      }
+      let co = goemit.emit_expr(mut ctx: ctx, expr: callee)
+      if co.expr == "" {
+        ret co
+      }
+      let ao = goemit.emit_call_args(mut ctx: ctx, args: args, eval_order: eval_order)
+      let mut pre = co.prelude
+      let mut cexpr = co.expr
+      if ao.diverged {
+        if !goemit.is_pure_atom(callee) {
+          list.push(mut items: pre, val: f"_ = {cexpr}")
+        }
+        goemit.push_all(mut dst: pre, src: ao.prelude)
+        ret goemit.ExprOut { prelude: pre, expr: "" }
+      }
+      if list.len(ao.prelude) > 0 && !goemit.is_pure_atom(callee) {
+        let id = goemit.next_id(mut ctx: ctx)
+        let fn_tmp = f"_fn_{id}"
+        list.push(mut items: pre, val: f"{fn_tmp} := {cexpr}")
+        cexpr = fn_tmp
+      }
+      goemit.push_all(mut dst: pre, src: ao.prelude)
+      let mut call_args = ao.args
+      if assert_loc != "" && list.len(call_args) > 0 {
+        let qloc = goemit.quote(assert_loc)
+        list.set(
+          mut items: call_args,
+          at: 0,
+          val: f"dado_rt.WithLoc(ctx, {qloc})",
+        )
+      }
+      let astr = str.join(items: call_args, sep: ", ")
+      goemit.ExprOut { prelude: pre, expr: f"{cexpr}({astr})" }
+    },
+    .Rank3Call { let callee, let method_name, let args, let eval_order, let assert_loc } => {
+      if list.len(eval_order) == list.len(args) + 1 && list.len(eval_order) >= 2 && list.at(items: eval_order, at: 0) == 0 && list.at(items: eval_order, at: 1) == -1 {
+        ret goemit.emit_pipe_call(
+          mut ctx: ctx,
+          callee: callee,
+          method_name: method_name,
+          args: args,
+          eval_order: eval_order,
+          assert_loc: assert_loc,
+        )
+      }
+      let co = goemit.emit_expr(mut ctx: ctx, expr: callee)
+      if co.expr == "" {
+        ret co
+      }
+      let ao = goemit.emit_call_args(mut ctx: ctx, args: args, eval_order: eval_order)
+      let mut pre = co.prelude
+      let mut cexpr = co.expr
+      if ao.diverged {
+        if !goemit.is_pure_atom(callee) {
+          list.push(mut items: pre, val: f"_ = {cexpr}")
+        }
+        goemit.push_all(mut dst: pre, src: ao.prelude)
+        ret goemit.ExprOut { prelude: pre, expr: "" }
+      }
+      if list.len(ao.prelude) > 0 && !goemit.is_pure_atom(callee) {
+        let id = goemit.next_id(mut ctx: ctx)
+        let fn_tmp = f"_fn_{id}"
+        list.push(mut items: pre, val: f"{fn_tmp} := {cexpr}")
+        cexpr = fn_tmp
+      }
+      goemit.push_all(mut dst: pre, src: ao.prelude)
+      let mut call_args = ao.args
+      if assert_loc != "" && list.len(call_args) > 0 {
+        let qloc = goemit.quote(assert_loc)
+        list.set(
+          mut items: call_args,
+          at: 0,
+          val: f"dado_rt.WithLoc(ctx, {qloc})",
+        )
+      }
+      let astr = str.join(items: call_args, sep: ", ")
+      goemit.ExprOut { prelude: pre, expr: f"({cexpr}).{method_name}({astr})" }
+    },
+    .Rank3MethodRef { let callee, let method_name } => {
+      let co = goemit.emit_expr(mut ctx: ctx, expr: callee)
+      if co.expr == "" {
+        ret co
+      }
+      goemit.ExprOut { prelude: co.prelude, expr: f"({co.expr}).{method_name}" }
+    },
+    _ => goemit.emit_expr_fn(mut ctx: ctx, expr: expr),
+  }
+}

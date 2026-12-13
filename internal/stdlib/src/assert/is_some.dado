@@ -1,0 +1,9 @@
+pack assert.is_some[T] "断言可选值为 some"
+  in  (val: T?)
+  out ()
+{
+  match val {
+    some(_) => (),
+    none    => assert.fail("断言失败 assert.is_some: 实际为 none"),
+  }
+}

@@ -1,0 +1,8 @@
+pack neg.mut_alias "反例：同一变量在单次调用中被 mut 借改两次"
+  in  ()
+  out int
+{
+  let mut x = 1
+  neg.swap_two(mut a: x, mut b: x)
+  x
+}

@@ -1,0 +1,40 @@
+pack goemit.emit_codec_map "生成 map[K, V] 泛型 Codec 辅助函数"
+  in ()
+  out str
+{
+  let n = "U_stdlib__core_dNode"
+  let c = "U_stdlib__core_dCodec"
+  let v = "V_U_stdlib__core_dNode__"
+  let mut buf: list[str] = list {
+    f"func C__map[K any, V any](_ context.Context, kc {c}[K], vc {c}[V]) {c}[dado_rt.Map[K, V]] {{",
+    f"\treturn {c}[dado_rt.Map[K, V]]{{",
+    f"\t\tF_to_unode: func(c context.Context, x dado_rt.Map[K, V]) {n} {{",
+    f"\t\t\tes := x.Entries(); ns := make([]Rec_k__v[{n}, {n}], len(es))",
+    f"\t\t\tfor i, en := range es {{ ns[i] = Rec_k__v[{n}, {n}]{{F_k: kc.F_to_unode(c, en.Key), F_v: vc.F_to_unode(c, en.Val)}} }}",
+    f"\t\t\treturn {v}Map{{V: dado_rt.NewList(ns...)}}",
+    "\t\t},",
+    f"\t\tF_from_unode: func(c context.Context, nd {n}) dado_rt.Res[dado_rt.Map[K, V], dado_rt.CoreFail] {{",
+    "\t\t\tvar res dado_rt.Map[K, V]",
+    "\t\t\tswitch x := nd.(type) {",
+    f"\t\t\tcase {v}Map:",
+    "\t\t\t\tfor _, en := range x.V.Elems() {",
+    "\t\t\t\t\trk := kc.F_from_unode(c, en.F_k); if !rk.IsOk() { return dado_rt.Err[dado_rt.Map[K, V], dado_rt.CoreFail](rk.UnwrapErr()) }",
+    "\t\t\t\t\trv := vc.F_from_unode(c, en.F_v); if !rv.IsOk() { return dado_rt.Err[dado_rt.Map[K, V], dado_rt.CoreFail](rv.UnwrapErr()) }",
+    "\t\t\t\t\tdado_rt.MapSet(c, &res, rk.UnwrapOk(), rv.UnwrapOk())",
+    "\t\t\t\t}",
+    "\t\t\t\treturn dado_rt.Ok[dado_rt.Map[K, V], dado_rt.CoreFail](res)",
+    f"\t\t\tcase {v}Record:",
+    "\t\t\t\tfor _, f := range x.F_fields.Elems() {",
+    f"\t\t\t\t\trk := kc.F_from_unode(c, {v}Str{{V: f.F_name}}); if !rk.IsOk() {{ return dado_rt.Err[dado_rt.Map[K, V], dado_rt.CoreFail](rk.UnwrapErr()) }}",
+    "\t\t\t\t\trv := vc.F_from_unode(c, f.F_val); if !rv.IsOk() { return dado_rt.Err[dado_rt.Map[K, V], dado_rt.CoreFail](rv.UnwrapErr()) }",
+    "\t\t\t\t\tdado_rt.MapSet(c, &res, rk.UnwrapOk(), rv.UnwrapOk())",
+    "\t\t\t\t}",
+    "\t\t\t\treturn dado_rt.Ok[dado_rt.Map[K, V], dado_rt.CoreFail](res)",
+    "\t\t\t}",
+    "\t\t\treturn dado_rt.Err[dado_rt.Map[K, V], dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"期望 map\", dado_rt.None[dado_rt.CoreFail]()))",
+    "\t\t},",
+    "\t}",
+    "}",
+  }
+  str.join(items: buf, sep: "\n")
+}

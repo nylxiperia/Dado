@@ -1,0 +1,6 @@
+pack router.ping "健康检查路由处理器（纯计算）"
+  in (req: str)
+  out str!
+{
+  ok("pong:" + req)
+}

@@ -1,0 +1,5 @@
+type ir.BridgeImport "自定义 host/go/ 子包导入项"
+{
+  alias: str,
+  import_path: str,
+}

@@ -1,0 +1,48 @@
+pack goemit.emit_bridge_out "生成将 host/go/ 返回值安检并解包为 Dado 类型的 Go 表达式"
+  in (conv: ir.BridgeConv, expr: str, qbridge: str)
+  out str
+{
+  match conv {
+    .Direct => expr,
+    .Str => f"dado_rt.CheckUTF8({qbridge}, {expr})",
+    .Bytes => f"dado_rt.BytesFromCopy({expr})",
+    .CoreFail => f"dado_rt.CheckCoreFailUTF8({qbridge}, {expr})",
+    .ExecResult => f"dado_rt.CheckExecResultUTF8({qbridge}, {expr})",
+    .Node => f"C__from_rt_node(dado_rt.ValidateNodeUTF8({qbridge}, {expr}))",
+    .Handle { let dado_ty, let pkg_id, let type_name } => {
+      let dt = goemit.emit_type_ref(dado_ty)
+      let qp = goemit.quote(pkg_id)
+      let qt = goemit.quote(type_name)
+      f"{dt}{{H: dado_rt.CheckHandle({qbridge}, {expr}, {qp}, {qt})}}"
+    },
+    .Codec { let dado_ty, let codec } => {
+      let dt = goemit.emit_type_ref(dado_ty)
+      let ce = goemit.emit_codec_expr(ce: codec, ctx_var: "ctx")
+      f"func(_nd dado_rt.Node) {dt} {{ dado_rt.ValidateNodeUTF8({qbridge}, _nd); _dr := {ce}.F_from_unode(ctx, C__from_rt_node(_nd)); if !_dr.IsOk() {{ dado_rt.RaiseAbort(\"[BRIDGE_CONTRACT_VIOLATION] bridge \" + {qbridge} + \" 返回节点解码失败: \" + _dr.UnwrapErr().F_code + \": \" + _dr.UnwrapErr().F_msg) }}; return _dr.UnwrapOk() }}({expr})"
+    },
+    .Opt { let dado_inner, let host_inner, let inner } => {
+      let di = goemit.emit_type_ref(dado_inner)
+      let body = goemit.emit_bridge_out(conv: inner, expr: "_bi", qbridge: qbridge)
+      f"dado_rt.MapOpt({expr}, func(_bi {host_inner}) {di} {{ return {body} }})"
+    },
+    .Res { let dado_ok, let dado_err, let host_ok, let host_err, let ok_c, let err_c } => {
+      let dok = goemit.emit_type_ref(dado_ok)
+      let derr = goemit.emit_type_ref(dado_err)
+      let ob = goemit.emit_bridge_out(conv: ok_c, expr: "_bo", qbridge: qbridge)
+      let eb = goemit.emit_bridge_out(conv: err_c, expr: "_be", qbridge: qbridge)
+      f"dado_rt.MapRes({expr}, func(_bo {host_ok}) {dok} {{ return {ob} }}, func(_be {host_err}) {derr} {{ return {eb} }})"
+    },
+    .List { let dado_elem, let host_elem, let elem } => {
+      let de = goemit.emit_type_ref(dado_elem)
+      let body = goemit.emit_bridge_out(conv: elem, expr: "_bl", qbridge: qbridge)
+      f"dado_rt.MapList({expr}, func(_bl {host_elem}) {de} {{ return {body} }})"
+    },
+    .Map { let dado_k, let dado_v, let host_k, let host_v, let k, let v } => {
+      let dk = goemit.emit_type_ref(dado_k)
+      let dv = goemit.emit_type_ref(dado_v)
+      let kb = goemit.emit_bridge_out(conv: k, expr: "_bk", qbridge: qbridge)
+      let vb = goemit.emit_bridge_out(conv: v, expr: "_bv", qbridge: qbridge)
+      f"dado_rt.MapMap({expr}, func(_bk {host_k}) {dk} {{ return {kb} }}, func(_bv {host_v}) {dv} {{ return {vb} }})"
+    },
+  }
+}

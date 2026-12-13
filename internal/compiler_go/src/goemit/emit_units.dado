@@ -1,0 +1,79 @@
+pack goemit.emit_units "生成 units.go：全部 pack / app 函数与 data（sync.OnceValue / 泛型函数）"
+  in (prog: ir.Program)
+  out str
+{
+  let mut parts: list[str] = list {
+    "package main\n\nimport (\n\t\"context\"\n\t\"sync\"\n\t\"dado_gen/dado_rt\"\n)\n\nvar (\n\t_ context.Context\n\t_ = sync.OnceValue[int]\n\t_ dado_rt.Unit\n)",
+  }
+  for u in prog.units {
+    let mut ctx = goemit.Ctx { seq: 0, loop_stack: list {}, loop_used: list {} }
+    let tp_decl = goemit.type_params_decl(u.type_params)
+    let rstr = goemit.emit_type_ref(u.ret_type)
+    if u.kind == "data" {
+      let de = match u.data_expr {
+        some(let e) => goemit.emit_expr(mut ctx: ctx, expr: e),
+        none => goemit.ExprOut { prelude: list {}, expr: f"dado_rt.Zero[{rstr}]()" },
+      }
+      let mut lines: list[str] = list {}
+      if list.len(u.type_params) == 0 {
+        list.push(
+          mut items: lines,
+          val: f"var {u.go_name} = sync.OnceValue(func() {rstr} {{",
+        )
+      } else {
+        list.push(
+          mut items: lines,
+          val: f"func {u.go_name}{tp_decl}() {rstr} {{",
+        )
+      }
+      list.push(
+        mut items: lines,
+        val: "\tctx := dado_rt.WithFreshDepth(context.Background())",
+      )
+      list.push(mut items: lines, val: "\t_ = ctx")
+      for ln in de.prelude {
+        list.push(mut items: lines, val: f"\t{ln}")
+      }
+      list.push(mut items: lines, val: f"\t_v := {de.expr}")
+      list.push(mut items: lines, val: "\tdado_rt.FreezeVal(_v)")
+      list.push(mut items: lines, val: "\treturn _v")
+      if list.len(u.type_params) == 0 {
+        list.push(mut items: lines, val: "})")
+      } else {
+        list.push(mut items: lines, val: "}")
+      }
+      list.push(mut items: parts, val: str.join(items: lines, sep: "\n"))
+    } else {
+      let mut ps: list[str] = list { "ctx context.Context" }
+      let mut unused: list[str] = list {
+        "\tctx, _cd := dado_rt.EnterCall(ctx)",
+        "\tdefer dado_rt.ExitCall(_cd)",
+        "\t_ = ctx",
+      }
+      for p in u.params {
+        let pt = goemit.emit_type_ref(p.ty)
+        if p.is_mut {
+          list.push(mut items: ps, val: f"{p.go_name} *{pt}")
+        } else {
+          list.push(mut items: ps, val: f"{p.go_name} {pt}")
+        }
+        list.push(mut items: unused, val: f"\t_ = {p.go_name}")
+      }
+      let pstr = str.join(items: ps, sep: ", ")
+      let mut lines: list[str] = list { f"func {u.go_name}{tp_decl}({pstr}) {rstr} {{" }
+      lines = list.concat(a: lines, b: unused)
+      match u.body {
+        some(let blk) => {
+          let blines = goemit.emit_block_lines(mut ctx: ctx, blk: blk, assign_to: "", is_return: true)
+          for ln in blines {
+            list.push(mut items: lines, val: f"\t{ln}")
+          }
+        },
+        none => list.push(mut items: lines, val: f"\treturn dado_rt.Zero[{rstr}]()"),
+      }
+      list.push(mut items: lines, val: "}")
+      list.push(mut items: parts, val: str.join(items: lines, sep: "\n"))
+    }
+  }
+  str.join(items: parts, sep: "\n\n") + "\n"
+}

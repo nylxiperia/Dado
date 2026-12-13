@@ -1,0 +1,21 @@
+pack str.contains "判断文本是否包含指定子串"
+  in  (text: str, sub: str)
+  out bool
+{
+  let tn = str.len_chars(text)
+  let sn = str.len_chars(sub)
+  if sn == 0 {
+    ret true
+  }
+  if sn > tn {
+    ret false
+  }
+  let mut i = 0
+  while i <= (tn - sn) {
+    if str.slice_chars(text:, start: i, end: i + sn) == sub {
+      ret true
+    }
+    i = i + 1
+  }
+  false
+}

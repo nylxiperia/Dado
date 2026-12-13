@@ -1,0 +1,3 @@
+bridge bytes.len "返回字节序列的字节长度"
+  in  (raw: bytes.Bytes)
+  out int

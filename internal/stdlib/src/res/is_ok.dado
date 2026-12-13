@@ -1,0 +1,9 @@
+pack res.is_ok[T, E] "判断结果是否为 ok"
+  in  (result: T ! E)
+  out bool
+{
+  match result {
+    ok(_)  => true,
+    err(_) => false,
+  }
+}

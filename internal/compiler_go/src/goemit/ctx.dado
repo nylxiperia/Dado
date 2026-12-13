@@ -1,0 +1,6 @@
+type goemit.Ctx "代码生成可变上下文"
+{
+  seq: int,
+  loop_stack: list[str],
+  loop_used: list[bool],
+}

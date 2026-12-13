@@ -1,0 +1,8 @@
+pack goemit.push_all "将 src 全部元素原地追加到 dst 尾部（O(N) 避免 list.concat 重复分配）"
+  in (mut dst: list[str], src: list[str])
+  out ()
+{
+  for s in src {
+    list.push(mut items: dst, val: s)
+  }
+}

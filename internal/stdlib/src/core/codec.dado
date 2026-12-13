@@ -1,0 +1,5 @@
+type core.Codec[T] "通用透明图纸拆装契约"
+{
+  to_node: fn(T) -> core.Node,
+  from_node: fn(core.Node) -> T!,
+}

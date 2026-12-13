@@ -1,0 +1,3 @@
+bridge str.to_int "将文本显式解析为 64 位整数"
+  in  (text: str)
+  out int!
