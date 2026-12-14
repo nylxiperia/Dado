@@ -71,9 +71,9 @@ func parseBuildOptions(args []string) (buildOptions, error) {
 	return bo, nil
 }
 
-func cmdBuild(dir, hostTarget string, bo buildOptions, opts Options) int {
+func cmdBuild(dir, hostTarget string, noFix bool, bo buildOptions, opts Options) int {
 	tStart := time.Now()
-	prog, res, _, ok := loadAndCheck(dir, hostTarget, opts.Stderr)
+	prog, res, _, ok := loadAndCheck(dir, hostTarget, !noFix, bo.outFmt == fmtText, opts.Stderr)
 	if !ok {
 		return 1
 	}

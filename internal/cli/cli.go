@@ -4,6 +4,7 @@ import (
 	"context"
 	"dado/internal/ast"
 	"dado/internal/checker"
+	"dado/internal/fix"
 	"dado/internal/irbuild"
 	"dado/internal/loader"
 	"dado/internal/runtime"
@@ -36,12 +37,13 @@ const (
 )
 
 func Run(args []string, opts Options) int {
-	// 规范 6.2：dado 自身全局参数（如 --dir / --target）严格解析于子命令之前，
+	// 规范 6.2：dado 自身全局参数（如 --dir / --target / --no-fix）严格解析于子命令之前，
 	// 保证 `dado --dir <path> run <app> ...` 中 <app> 之后的全部参数 100% 透传给目标 app
 	globalDir := "."
 	hasGlobalDir := false
 	globalTarget := "go"
 	hasGlobalTarget := false
+	noFix := false
 	i := 0
 	for i < len(args) {
 		if args[i] == "--dir" {
@@ -76,6 +78,11 @@ func Run(args []string, opts Options) int {
 			i++
 			continue
 		}
+		if args[i] == "--no-fix" {
+			noFix = true
+			i++
+			continue
+		}
 		break
 	}
 
@@ -103,7 +110,7 @@ func Run(args []string, opts Options) int {
 			fmt.Fprintf(opts.Stderr, "check 不接受多余参数: %v\n", badExtra)
 			return 1
 		}
-		return cmdCheck(dir, target, frozen, outFmt, opts)
+		return cmdCheck(dir, target, frozen, noFix, outFmt, opts)
 	case "find":
 		dir, target, outFmt, extra := extractCommonFlags(globalDir, hasGlobalDir, globalTarget, hasGlobalTarget, rest)
 		fOpts, err := parseFindOptions(extra)
@@ -182,7 +189,7 @@ func Run(args []string, opts Options) int {
 		if len(extra) == 1 {
 			filter = extra[0]
 		}
-		return cmdTest(dir, target, filter, outFmt, opts)
+		return cmdTest(dir, target, filter, noFix, outFmt, opts)
 	case "build":
 		dir, target, outFmt, extra := extractCommonFlags(globalDir, hasGlobalDir, globalTarget, hasGlobalTarget, rest)
 		bo, err := parseBuildOptions(extra)
@@ -191,14 +198,14 @@ func Run(args []string, opts Options) int {
 			return 1
 		}
 		bo.outFmt = outFmt
-		return cmdBuild(dir, target, bo, opts)
+		return cmdBuild(dir, target, noFix, bo, opts)
 	case "run":
-		// 严格透传：run <app> 之后所有参数 100% 原封不动交给目标 app，绝不拦截 --dir / --target / --data
+		// 严格透传：run <app> 之后所有参数 100% 原封不动交给目标 app，绝不拦截 --dir / --target / --data / --no-fix
 		if len(rest) < 1 {
-			fmt.Fprintln(opts.Stderr, "用法: dado [--dir <项目目录>] [--target <宿主>] run <领域.app名> [--参数名 值 ...]")
+			fmt.Fprintln(opts.Stderr, "用法: dado [--dir <项目目录>] [--target <宿主>] [--no-fix] run <领域.app名> [--参数名 值 ...]")
 			return 1
 		}
-		return cmdRun(globalDir, globalTarget, rest[0], rest[1:], opts)
+		return cmdRun(globalDir, globalTarget, rest[0], noFix, rest[1:], opts)
 	case "-h", "--help", "help":
 		printUsage(opts.Stdout)
 		return 0
@@ -214,12 +221,14 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "用法:")
 	fmt.Fprintln(w, "  dado [--dir <path>] init [--lib] <项目名>   （在 --dir 默认当前目录原地初始化，不自动创建 <项目名>/ 子目录）")
 	fmt.Fprintln(w, "  dado [--dir <path>] fmt [--check] [path...]")
-	fmt.Fprintln(w, "  dado [--dir <path>] check [--frozen] [--target <host>] [--data|--json]")
+	fmt.Fprintln(w, "  dado [--dir <path>] [--no-fix] check [--frozen] [--target <host>] [--data|--json]")
 	fmt.Fprintln(w, "  dado [--dir <path>] find [关键词...] [--kind <kind>] [--in <Type>] [--out <Type>] [--host go] [--limit N] [--page P] [--all] [--data|--json]")
 	fmt.Fprintln(w, "  dado [--dir <path>] callers <领域.名称 | 领域.类型.成员> [--data|--json]")
-	fmt.Fprintln(w, "  dado [--dir <path>] test [名称或前缀] [--target <host>] [--data|--json]")
-	fmt.Fprintln(w, "  dado [--dir <path>] [--target <host>] run <app名> [--参数 值 ...]")
-	fmt.Fprintln(w, "  dado [--dir <path>] build [<app名>] [-o <输出路径>] [--emit-ir <文件>] [--keep-gen <目录>] [--data|--json]")
+	fmt.Fprintln(w, "  dado [--dir <path>] [--no-fix] test [名称或前缀] [--target <host>] [--data|--json]")
+	fmt.Fprintln(w, "  dado [--dir <path>] [--target <host>] [--no-fix] run <app名> [--参数 值 ...]")
+	fmt.Fprintln(w, "  dado [--dir <path>] [--no-fix] build [<app名>] [-o <输出路径>] [--emit-ir <文件>] [--keep-gen <目录>] [--data|--json]")
+	fmt.Fprintln(w, "全局选项:")
+	fmt.Fprintln(w, "  --no-fix   禁用 check/test/run/build 遇到方言或笔误时的自动规范化写盘（只读模式）")
 }
 
 func printInitUsage(w io.Writer) {
@@ -370,8 +379,38 @@ func parseFindOptions(args []string) (findOptions, error) {
 	return fo, nil
 }
 
-func loadAndCheck(dir, target string, stderr io.Writer) (*loader.Program, *checker.Result, []string, bool) {
+func loadAndCheck(dir, target string, allowFix, emitNotice bool, stderr io.Writer) (*loader.Program, *checker.Result, []string, bool) {
 	prog, loadErrs := loader.LoadProject(dir)
+	var res *checker.Result
+	if len(loadErrs) == 0 {
+		res = checker.CheckWithTarget(prog, target)
+		if len(res.Diagnostics) == 0 {
+			// 快路径：0 报错，零额外扫描、零磁盘写入
+			return prog, res, nil, true
+		}
+	}
+
+	var fixedFiles []string
+	if allowFix {
+		fixedFiles = fix.AutoFixProject(dir, target)
+		if len(fixedFiles) > 0 {
+			// 先落盘再从头重新加载与完整检查，确保所有剩余报错、测试断言与 ? 链行号 100% 对应磁盘最新源码
+			prog, loadErrs = loader.LoadProject(dir)
+			res = nil
+			if len(loadErrs) == 0 {
+				res = checker.CheckWithTarget(prog, target)
+				if len(res.Diagnostics) == 0 {
+					// 洗完后 0 报错：彻底安静
+					return prog, res, nil, true
+				}
+			}
+		}
+	}
+
+	if len(fixedFiles) > 0 && emitNotice && stderr != nil {
+		fmt.Fprintf(stderr, "已自动规范化 %s，以下行号对应最新文件内容\n", strings.Join(fixedFiles, ", "))
+	}
+
 	if len(loadErrs) > 0 {
 		if stderr != nil {
 			for _, e := range loadErrs {
@@ -380,19 +419,15 @@ func loadAndCheck(dir, target string, stderr io.Writer) (*loader.Program, *check
 		}
 		return prog, nil, loadErrs, false
 	}
-	res := checker.CheckWithTarget(prog, target)
-	if len(res.Diagnostics) > 0 {
-		var diagStrs []string
-		for _, d := range res.Diagnostics {
-			s := d.String()
-			diagStrs = append(diagStrs, s)
-			if stderr != nil {
-				fmt.Fprintln(stderr, s)
-			}
+	var diagStrs []string
+	for _, d := range res.Diagnostics {
+		s := d.String()
+		diagStrs = append(diagStrs, s)
+		if stderr != nil {
+			fmt.Fprintln(stderr, s)
 		}
-		return prog, res, diagStrs, false
 	}
-	return prog, res, nil, true
+	return prog, res, diagStrs, false
 }
 
 // loadForQuery 支持局部编译/解析报错时降级基于已解析封面照常工作（规范 6.2）
@@ -424,12 +459,12 @@ func linterTimeoutFromEnv() time.Duration {
 	return 2 * time.Second
 }
 
-func cmdCheck(dir, target string, frozen bool, outFmt outputFormat, opts Options) int {
+func cmdCheck(dir, target string, frozen, noFix bool, outFmt outputFormat, opts Options) int {
 	var errWriter io.Writer = opts.Stderr
 	if outFmt != fmtText {
 		errWriter = nil
 	}
-	prog, res, errs, ok := loadAndCheck(dir, target, errWriter)
+	prog, res, errs, ok := loadAndCheck(dir, target, !frozen && !noFix, outFmt == fmtText, errWriter)
 	unitCount := 0
 	if prog != nil {
 		unitCount = len(prog.Units)
@@ -1160,12 +1195,12 @@ type testItem struct {
 	Error  string `json:"error"`
 }
 
-func cmdTest(dir, hostTarget, filter string, outFmt outputFormat, opts Options) int {
+func cmdTest(dir, hostTarget, filter string, noFix bool, outFmt outputFormat, opts Options) int {
 	var errWriter io.Writer = opts.Stderr
 	if outFmt != fmtText {
 		errWriter = nil
 	}
-	prog, res, errs, ok := loadAndCheck(dir, hostTarget, errWriter)
+	prog, res, errs, ok := loadAndCheck(dir, hostTarget, !noFix, outFmt == fmtText, errWriter)
 	if !ok {
 		if outFmt == fmtData {
 			diagItems := make([]string, len(errs))
@@ -1268,8 +1303,8 @@ func cmdTest(dir, hostTarget, filter string, outFmt outputFormat, opts Options) 
 	return 0
 }
 
-func cmdRun(dir, hostTarget, appName string, cliArgs []string, opts Options) int {
-	prog, res, _, ok := loadAndCheck(dir, hostTarget, opts.Stderr)
+func cmdRun(dir, hostTarget, appName string, noFix bool, cliArgs []string, opts Options) int {
+	prog, res, _, ok := loadAndCheck(dir, hostTarget, !noFix, true, opts.Stderr)
 	if !ok {
 		return 1
 	}

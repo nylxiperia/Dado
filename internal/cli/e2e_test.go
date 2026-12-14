@@ -510,7 +510,11 @@ func TestNegativeM1Rules(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := makeTempProject(t, tc.files)
-			code, _, errOut := runCLI("--dir", root, "check")
+			args := []string{"--dir", root, "check"}
+			if tc.wantCode == "[NAMED_ARG_REQUIRED]" {
+				args = append(args, "--frozen")
+			}
+			code, _, errOut := runCLI(args...)
 			if code == 0 {
 				t.Fatalf("期望报错 %s，但 dado check 竟然通过了", tc.wantCode)
 			}
@@ -1038,7 +1042,11 @@ fn[T](list[T]) -> T?`,
 	for _, tc := range negCases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := makeTempProject(t, tc.files)
-			code, _, errOut := runCLI("--dir", root, "check")
+			args := []string{"--dir", root, "check"}
+			if tc.wantCode == "[NAMED_ARG_REQUIRED]" {
+				args = append(args, "--frozen")
+			}
+			code, _, errOut := runCLI(args...)
 			if code == 0 {
 				t.Fatalf("期望报错 %s，但 dado check 竟然通过了", tc.wantCode)
 			}
@@ -1324,7 +1332,11 @@ enum {
 	for _, tc := range negCases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := makeTempProject(t, tc.files)
-			code, _, errOut := runCLI("--dir", root, "check")
+			args := []string{"--dir", root, "check"}
+			if tc.wantCode == "[NAMED_ARG_REQUIRED]" {
+				args = append(args, "--frozen")
+			}
+			code, _, errOut := runCLI(args...)
 			if code == 0 {
 				t.Fatalf("期望报错 %s，但 dado check 竟然通过了", tc.wantCode)
 			}
@@ -2870,7 +2882,7 @@ func TestM5StdlibConventionsAndToolchain(t *testing.T) {
 		badArgRoot := makeTempProject(t, map[string]string{
 			"src/b/call.dado": `pack b.call "漏命名" in () out str? { str.char_at("abc", 0) }`,
 		})
-		code, _, errOut := runCLI("--dir", badArgRoot, "check")
+		code, _, errOut := runCLI("--dir", badArgRoot, "check", "--frozen")
 		if code == 0 || !strings.Contains(errOut, "[NAMED_ARG_REQUIRED]") || !strings.Contains(errOut, "期望形参名: text, at") {
 			t.Fatalf("[NAMED_ARG_REQUIRED] 应打印真实形参名 text, at，实际:\n%s", errOut)
 		}

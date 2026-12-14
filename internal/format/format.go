@@ -17,6 +17,14 @@ func Source(file, src string) (string, []string) {
 	if len(errs) > 0 || unit == nil {
 		return "", errs
 	}
+	return Unit(unit, comments), nil
+}
+
+// Unit 将已解析（或经安全 AST 改写）的单元连同原始注释格式化为唯一规范源码。
+func Unit(unit *ast.Unit, comments []token.Comment) string {
+	if unit == nil {
+		return ""
+	}
 	f := &formatter{
 		comments: comments,
 	}
@@ -26,7 +34,7 @@ func Source(file, src string) (string, []string) {
 	if out != "" && !strings.HasSuffix(out, "\n") {
 		out += "\n"
 	}
-	return out, nil
+	return out
 }
 
 type formatter struct {
