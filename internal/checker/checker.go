@@ -454,8 +454,9 @@ func CheckWithTarget(prog *loader.Program, target string) *Result {
 	// Pass 1b-backfill: 回填递归/互递归泛型 type 实例化壳的完整字段与变体，并补检实例化后的类型约束
 	c.backfillPendingTypeInsts()
 
-	// Pass 1b+: 最小不动点检测原生递归类型是否有有限终止出口（规范 2.1）
+	// Pass 1b+: 最小不动点检测原生递归类型是否有有限终止出口（规范 2.1）与非均匀多态膨胀环检测
 	c.checkInhabitedTypes()
+	c.checkPolymorphicTypeCycles()
 
 	// Pass 1c: 注册全部 pack / bridge / app 签名（含泛型 [T]）
 	for _, u := range prog.Units {
@@ -1199,6 +1200,267 @@ func (c *Checker) checkInhabitedTypes() {
 			if !finite[uid] {
 				c.errorf(u.Span, "INFINITE_RECURSIVE_TYPE", "类型 %s 为无终止出口的死递归类型，无法构造有限值（请通过 enum 纯出口变体、T? 或 list[T] 提供终止出口）", u.FullName())
 			}
+		}
+	}
+}
+
+func typeContainsParamName(ty Type, name string) bool {
+	if ty == nil {
+		return false
+	}
+	switch t := ty.(type) {
+	case *TypeParam:
+		return t.Name == name
+	case *OptType:
+		return typeContainsParamName(t.Inner, name)
+	case *ResType:
+		return typeContainsParamName(t.Ok, name) || typeContainsParamName(t.Err, name)
+	case *ListType:
+		return typeContainsParamName(t.Elem, name)
+	case *MapType:
+		return typeContainsParamName(t.Key, name) || typeContainsParamName(t.Val, name)
+	case *FnType:
+		for _, p := range t.Params {
+			if typeContainsParamName(p.Type, name) {
+				return true
+			}
+		}
+		return typeContainsParamName(t.Return, name)
+	case *RecordType:
+		if t.FullName == "" {
+			for _, f := range t.Fields {
+				if typeContainsParamName(f.Type, name) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, a := range t.TypeArgs {
+			if typeContainsParamName(a, name) {
+				return true
+			}
+		}
+		return false
+	case *EnumType:
+		for _, a := range t.TypeArgs {
+			if typeContainsParamName(a, name) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func typeProperlyContainsParam(ty Type, name string) bool {
+	if tp, ok := ty.(*TypeParam); ok && tp.Name == name {
+		return false
+	}
+	return typeContainsParamName(ty, name)
+}
+
+func typeArgsContainAnyParam(args []Type, params []string) bool {
+	for _, a := range args {
+		for _, p := range params {
+			if typeContainsParamName(a, p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkPolymorphicTypeCycles 拦截非均匀多态膨胀递归类型（如 type Nest[T] { deeper: Nest[T?]? }），
+// 保持双端（解释器与 Go 1.25 原生泛型单态化）100% 语义等价，同时放行均匀递归 Chain[T] 与置换递归 Swap[A, B]。
+func (c *Checker) checkPolymorphicTypeCycles() {
+	const maxPolyExpandDepth = 20
+	for _, u := range c.prog.Units {
+		if u.Kind != ast.UnitType || len(u.TypeParams) == 0 {
+			continue
+		}
+		rootUID := u.ID()
+		rootParams := u.TypeParams
+		tmpl := c.res.Types[rootUID]
+		if tmpl == nil {
+			continue
+		}
+
+		visited := make(map[string]bool)
+		selfArgs := make([]Type, len(rootParams))
+		for i, rp := range rootParams {
+			selfArgs[i] = &TypeParam{Name: rp}
+		}
+		switch rt := tmpl.(type) {
+		case *RecordType:
+			initInst := *rt
+			initInst.TypeArgs = selfArgs
+			visited["R:"+rootUID.PackageID+"::"+rootUID.FullName+"|"+CanonicalTypeKey(&initInst)] = true
+		case *EnumType:
+			initInst := *rt
+			initInst.TypeArgs = selfArgs
+			visited["E:"+rootUID.PackageID+"::"+rootUID.FullName+"|"+CanonicalTypeKey(&initInst)] = true
+		default:
+			continue
+		}
+
+		var hasExpandingCycle func(ty Type, depth int) bool
+		hasExpandingCycle = func(ty Type, depth int) bool {
+			if ty == nil || IsInvalid(ty) || IsUnknown(ty) {
+				return false
+			}
+			if depth > maxPolyExpandDepth {
+				for _, rp := range rootParams {
+					if typeContainsParamName(ty, rp) {
+						return true
+					}
+				}
+				return false
+			}
+			switch t := ty.(type) {
+			case *PrimType, *TypeParam:
+				return false
+			case *OptType:
+				return hasExpandingCycle(t.Inner, depth)
+			case *ResType:
+				return hasExpandingCycle(t.Ok, depth) || hasExpandingCycle(t.Err, depth)
+			case *ListType:
+				return hasExpandingCycle(t.Elem, depth)
+			case *MapType:
+				return hasExpandingCycle(t.Key, depth) || hasExpandingCycle(t.Val, depth)
+			case *FnType:
+				for _, p := range t.Params {
+					if hasExpandingCycle(p.Type, depth) {
+						return true
+					}
+				}
+				return hasExpandingCycle(t.Return, depth)
+			case *RecordType:
+				for _, a := range t.TypeArgs {
+					if hasExpandingCycle(a, depth) {
+						return true
+					}
+				}
+				if t.IsHandle {
+					return false
+				}
+				if t.FullName == "" {
+					for _, f := range t.Fields {
+						if hasExpandingCycle(f.Type, depth) {
+							return true
+						}
+					}
+					return false
+				}
+				uid := t.UnitID()
+				if uid == rootUID {
+					for i, a := range t.TypeArgs {
+						if i < len(rootParams) && typeProperlyContainsParam(a, rootParams[i]) {
+							return true
+						}
+					}
+				}
+				if !typeArgsContainAnyParam(t.TypeArgs, rootParams) {
+					return false
+				}
+				vKey := "R:" + uid.PackageID + "::" + uid.FullName + "|" + CanonicalTypeKey(t)
+				if visited[vKey] {
+					return false
+				}
+				visited[vKey] = true
+				tu := c.prog.ByID[uid]
+				rtTmpl, _ := c.res.Types[uid].(*RecordType)
+				if tu == nil || rtTmpl == nil || len(tu.TypeParams) != len(t.TypeArgs) {
+					return false
+				}
+				sub := make(map[string]Type, len(tu.TypeParams))
+				for i, pn := range tu.TypeParams {
+					sub[pn] = t.TypeArgs[i]
+				}
+				for _, f := range rtTmpl.Fields {
+					if hasExpandingCycle(Substitute(f.Type, sub), depth+1) {
+						return true
+					}
+				}
+				return false
+			case *EnumType:
+				for _, a := range t.TypeArgs {
+					if hasExpandingCycle(a, depth) {
+						return true
+					}
+				}
+				uid := t.UnitID()
+				if uid == rootUID {
+					for i, a := range t.TypeArgs {
+						if i < len(rootParams) && typeProperlyContainsParam(a, rootParams[i]) {
+							return true
+						}
+					}
+				}
+				if !typeArgsContainAnyParam(t.TypeArgs, rootParams) {
+					return false
+				}
+				vKey := "E:" + uid.PackageID + "::" + uid.FullName + "|" + CanonicalTypeKey(t)
+				if visited[vKey] {
+					return false
+				}
+				visited[vKey] = true
+				tu := c.prog.ByID[uid]
+				etTmpl, _ := c.res.Types[uid].(*EnumType)
+				if tu == nil || etTmpl == nil || len(tu.TypeParams) != len(t.TypeArgs) {
+					return false
+				}
+				sub := make(map[string]Type, len(tu.TypeParams))
+				for i, pn := range tu.TypeParams {
+					sub[pn] = t.TypeArgs[i]
+				}
+				for _, v := range etTmpl.Variants {
+					if v.Kind == ast.VariantTuple && v.TupleType != nil {
+						if hasExpandingCycle(Substitute(v.TupleType, sub), depth+1) {
+							return true
+						}
+					} else if v.Kind == ast.VariantRecord {
+						for _, f := range v.Fields {
+							if hasExpandingCycle(Substitute(f.Type, sub), depth+1) {
+								return true
+							}
+						}
+					}
+				}
+				return false
+			}
+			return false
+		}
+
+		triggered := false
+		switch rt := tmpl.(type) {
+		case *RecordType:
+			for _, f := range rt.Fields {
+				if hasExpandingCycle(f.Type, 1) {
+					triggered = true
+					break
+				}
+			}
+		case *EnumType:
+			for _, v := range rt.Variants {
+				if v.Kind == ast.VariantTuple && v.TupleType != nil && hasExpandingCycle(v.TupleType, 1) {
+					triggered = true
+					break
+				}
+				if v.Kind == ast.VariantRecord {
+					for _, f := range v.Fields {
+						if hasExpandingCycle(f.Type, 1) {
+							triggered = true
+							break
+						}
+					}
+					if triggered {
+						break
+					}
+				}
+			}
+		}
+		if triggered {
+			c.errorf(u.Span, "POLYMORPHIC_TYPE_CYCLE", "泛型类型 %s 存在无限膨胀的多态实例化递归环（递归自引用时类型实参不可包裹自身类型参数）", u.FullName())
 		}
 	}
 }

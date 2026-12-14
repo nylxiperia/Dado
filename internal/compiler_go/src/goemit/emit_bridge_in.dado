@@ -6,7 +6,7 @@ pack goemit.emit_bridge_in "生成将 Dado 值封送为 host/go/ 强类型 ABI �
     .Direct => expr,
     .Str => expr,
     .Bytes => f"dado_rt.BytesCopySlice({expr})",
-    .CoreFail => expr,
+    .CoreFail => f"dado_rt.CloneCoreFail({expr})",
     .ExecResult => expr,
     .OpenMode => expr,
     .SendStatus => expr,

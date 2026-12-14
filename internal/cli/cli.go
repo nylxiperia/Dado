@@ -691,7 +691,7 @@ func redactExternalInternalPurity(pi *checker.PurityInfo) string {
 }
 
 func isExternalInternalCaller(prog *loader.Program, callerID ast.UnitID) bool {
-	if callerID.PackageID == "" || callerID.PackageID == loader.PkgMain || callerID.PackageID == loader.PkgStdlib {
+	if callerID.PackageID == "" || callerID.PackageID == loader.PkgMain {
 		return false
 	}
 	if u := prog.ByID[callerID]; u != nil {

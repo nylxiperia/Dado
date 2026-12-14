@@ -328,28 +328,7 @@ type Program struct {
 // ---------- 类型降低与去重登记 ----------
 
 func (b *builder) needsFreeze(ty checker.Type) bool {
-	return typeNeedsFreezeChecked(b.checked, ty, make(map[string]bool))
-}
-
-func needsFreezeType(ty checker.Type) bool {
-	switch t := ty.(type) {
-	case *checker.PrimType:
-		return false
-	case *checker.RecordType:
-		if t.IsHandle || (t.PackageID == loader.PkgStdlib && (t.FullName == "bytes.Bytes" || t.FullName == "sys.ExecResult")) {
-			return false
-		}
-		return true
-	case *checker.EnumType:
-		if t.PackageID == loader.PkgStdlib && (t.FullName == "fs.OpenMode" || t.FullName == "sync.SendStatus") {
-			return false
-		}
-		return true
-	case *checker.FnType:
-		return false
-	default:
-		return true
-	}
+	return typeNeedsFreezeChecked(b.checked, ty, make(map[string]bool), 0)
 }
 
 func (b *builder) lowerType(ty checker.Type) TypeRef {

@@ -77,9 +77,6 @@ func buildNativeBinary(
 }
 
 func withGoTargetEnv(baseEnv []string, targetOS, targetArch string) []string {
-	if targetOS == "" && targetArch == "" {
-		return nil
-	}
 	goos := targetOS
 	if goos == "" {
 		goos = stdruntime.GOOS
@@ -190,9 +187,7 @@ func buildNativeBinaryTarget(
 	tGoStart := time.Now()
 	cmd := exec.Command("go", "build", "-ldflags=-s -w", "-o", absOutBin, ".")
 	cmd.Dir = genDir
-	if env := withGoTargetEnv(os.Environ(), targetOS, targetArch); env != nil {
-		cmd.Env = env
-	}
+	cmd.Env = withGoTargetEnv(os.Environ(), targetOS, targetArch)
 	outBytes, err := cmd.CombinedOutput()
 	goBuildMs = time.Since(tGoStart).Milliseconds()
 	if err != nil {

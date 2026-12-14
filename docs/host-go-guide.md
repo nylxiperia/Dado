@@ -72,7 +72,7 @@ dado.Manifest {
 | `fs.OpenMode` / `sync.SendStatus` / `sync.RecvStatus[T]` | `dado_rt.OpenMode` / `dado_rt.SendStatus` / `dado_rt.RecvStatus[G]` |
 | `T?` / `T!E` / `list[T]` / `map[K, V]` | `dado_rt.Opt[G]` / `dado_rt.Res[G, GE]` / `dado_rt.List[G]` / `dado_rt.Map[GK, GV]` |
 | 自定义空句柄 `sealed type`（如 `sealed type http.Server {}`） | `*dado_rt.Handle`（可自由嵌套在 Record / Enum / List / Map / Opt / Res 中） |
-| 具名 `Record` / 泛型 `Page[T]` / 匿名 `rec { ... }` | 同包自动注入的导出 Go `struct`（泛型直接映射为 Go 泛型 `type Page[T any] struct`） |
+| 具名 `Record` / 泛型 `Page[T]` / 匿名 `rec { ... }` | 同包自动注入的导出 Go `struct`（泛型直接映射为 Go 泛型 `type Page[T any] struct`；处于值内联结构体递归环上的字段自动映射为 `*` 指针，如 `*dado_rt.Opt[Node]`，可经 `dado find --host go` 实时查看） |
 | 具名 `Enum`（含无载荷 / 单载荷 / 记录载荷 / 递归 / 泛型） | Go `interface` + **值接收者**变体 `struct`（**单载荷变体唯一字段名为 `Value`**） |
 
 ### 3.2 机械确定性导出命名规则

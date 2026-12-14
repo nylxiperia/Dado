@@ -103,7 +103,7 @@ func extractBytesFromVal(v Value) []byte {
 // callIOPrimitive 实现次中层规范 §1 & §2 的官方内置最小 fs.* / sys.* 原子原语
 func (rt *Runtime) callIOPrimitive(name string, args map[string]Value) (Value, bool, error) {
 	if name != "fs.with_open" && (strings.HasPrefix(name, "fs.") || strings.HasPrefix(name, "sys.")) {
-		if t0 := rt.perfBridgeStart(); t0 != 0 {
+		if t0 := rt.perfBridgeStart(); !t0.IsZero() {
 			defer rt.perfBridgeEnd(t0)
 		}
 	}

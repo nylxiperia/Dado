@@ -115,7 +115,7 @@ func (fh *FSFile) close(syncFirst bool) error {
 // ---------- fs.* 原语 ----------
 
 func FSReadText(ctx context.Context, path string) Res[string, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	data, err := os.ReadFile(path)
@@ -129,7 +129,7 @@ func FSReadText(ctx context.Context, path string) Res[string, CoreFail] {
 }
 
 func FSWriteText(ctx context.Context, path, text string) Res[Unit, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	if err := os.WriteFile(path, []byte(text), 0644); err != nil {
@@ -139,7 +139,7 @@ func FSWriteText(ctx context.Context, path, text string) Res[Unit, CoreFail] {
 }
 
 func FSReadBytes(ctx context.Context, path string) Res[Bytes, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	data, err := os.ReadFile(path)
@@ -150,7 +150,7 @@ func FSReadBytes(ctx context.Context, path string) Res[Bytes, CoreFail] {
 }
 
 func FSWriteBytes(ctx context.Context, path string, raw Bytes) Res[Unit, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	if err := os.WriteFile(path, raw.Data, 0644); err != nil {
@@ -160,7 +160,7 @@ func FSWriteBytes(ctx context.Context, path string, raw Bytes) Res[Unit, CoreFai
 }
 
 func FSExists(ctx context.Context, path string) bool {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	_, err := os.Stat(path)
@@ -168,7 +168,7 @@ func FSExists(ctx context.Context, path string) bool {
 }
 
 func FSListDir(ctx context.Context, path string) Res[List[string], CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	entries, err := os.ReadDir(path)
@@ -184,7 +184,7 @@ func FSListDir(ctx context.Context, path string) Res[List[string], CoreFail] {
 }
 
 func FSMkdirAll(ctx context.Context, path string) Res[Unit, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	if err := os.MkdirAll(path, 0755); err != nil {
@@ -194,7 +194,7 @@ func FSMkdirAll(ctx context.Context, path string) Res[Unit, CoreFail] {
 }
 
 func FSRemove(ctx context.Context, path string) Res[Unit, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	if err := os.Remove(path); err != nil {
@@ -204,7 +204,7 @@ func FSRemove(ctx context.Context, path string) Res[Unit, CoreFail] {
 }
 
 func FSRename(ctx context.Context, from, to string) Res[Unit, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	if err := os.Rename(from, to); err != nil {
@@ -262,7 +262,7 @@ func FSWithOpen[T any](ctx context.Context, path string, mode OpenMode, f func(c
 }
 
 func FSRead(ctx context.Context, file *FSFile, maxBytes int64) Res[Bytes, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	if file == nil {
@@ -287,7 +287,7 @@ func FSRead(ctx context.Context, file *FSFile, maxBytes int64) Res[Bytes, CoreFa
 }
 
 func FSWrite(ctx context.Context, file *FSFile, raw Bytes) Res[int64, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	if file == nil {
@@ -309,7 +309,7 @@ func FSWrite(ctx context.Context, file *FSFile, raw Bytes) Res[int64, CoreFail] 
 }
 
 func FSFlush(ctx context.Context, file *FSFile) Res[Unit, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	if file == nil {
@@ -376,7 +376,7 @@ func SetCLIArgs(args []string) {
 }
 
 func SysPrint(ctx context.Context, text string) Unit {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	stdoutMu.Lock()
@@ -386,7 +386,7 @@ func SysPrint(ctx context.Context, text string) Unit {
 }
 
 func SysEprint(ctx context.Context, text string) Unit {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	stdoutMu.Lock()
@@ -396,7 +396,7 @@ func SysEprint(ctx context.Context, text string) Unit {
 }
 
 func SysReadStdin(ctx context.Context) Res[string, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	stdinMu.Lock()
@@ -412,7 +412,7 @@ func SysReadStdin(ctx context.Context) Res[string, CoreFail] {
 }
 
 func SysEnv(ctx context.Context, key string) Opt[string] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	if val, ok := os.LookupEnv(key); ok {
@@ -422,7 +422,7 @@ func SysEnv(ctx context.Context, key string) Opt[string] {
 }
 
 func SysArgs(ctx context.Context) List[string] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	if len(cliArgs) == 0 {
@@ -436,14 +436,14 @@ func SysArgs(ctx context.Context) List[string] {
 }
 
 func SysClockNow(ctx context.Context) int64 {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	return time.Now().UnixMilli()
 }
 
 func SysCpuCount(ctx context.Context) int64 {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	n := int64(runtime.NumCPU())
@@ -454,7 +454,7 @@ func SysCpuCount(ctx context.Context) int64 {
 }
 
 func SysExec(parentCtx context.Context, cmd string, args List[string], timeoutMs int64) Res[ExecResult, CoreFail] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(parentCtx, _pbt)
 	}
 	if strings.TrimSpace(cmd) == "" {

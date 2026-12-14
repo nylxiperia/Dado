@@ -9,6 +9,8 @@ import (
 
 // ---------- M14b-3：类型递归环检测与精准 COW 冻结判定（零 reflect / 零 unsafe） ----------
 
+const maxTypeWalkDepth = 32
+
 func isUnboxedStdlibType(uid ast.UnitID) bool {
 	if uid.PackageID != loader.PkgStdlib {
 		return false
@@ -23,26 +25,29 @@ func isUnboxedStdlibType(uid ast.UnitID) bool {
 }
 
 // canReachOwnerType 判断从 ty 出发经值内联容器（Opt / Res / AnonRec / 具名 Record，以及 includeEnum 为 true 时的用户 Enum）
-// 是否可到达 ownerUID（跨过 List / Map / Fn / Handle 等天然堆间接引用层时自动截断）。
-func canReachOwnerType(checked *checker.Result, ty checker.Type, ownerUID ast.UnitID, includeEnum bool, visited map[string]bool) bool {
+// 是否可到达 ownerUID（跨过 List / Map / Fn / Handle 等天然堆间接引用层时自动截断；带非均匀泛型展开深度保护）。
+func canReachOwnerType(checked *checker.Result, ty checker.Type, ownerUID ast.UnitID, includeEnum bool, visited map[string]bool, depth int) bool {
 	if ty == nil || ownerUID.IsZero() || isUnboxedStdlibType(ownerUID) {
 		return false
+	}
+	if depth > maxTypeWalkDepth {
+		return true
 	}
 	switch t := ty.(type) {
 	case *checker.PrimType, *checker.TypeParam, *checker.ListType, *checker.MapType, *checker.FnType:
 		return false
 	case *checker.OptType:
-		return canReachOwnerType(checked, t.Inner, ownerUID, includeEnum, visited)
+		return canReachOwnerType(checked, t.Inner, ownerUID, includeEnum, visited, depth)
 	case *checker.ResType:
-		return canReachOwnerType(checked, t.Ok, ownerUID, includeEnum, visited) ||
-			canReachOwnerType(checked, t.Err, ownerUID, includeEnum, visited)
+		return canReachOwnerType(checked, t.Ok, ownerUID, includeEnum, visited, depth) ||
+			canReachOwnerType(checked, t.Err, ownerUID, includeEnum, visited, depth)
 	case *checker.RecordType:
 		if t.IsHandle {
 			return false
 		}
 		if t.FullName == "" {
 			for _, f := range t.Fields {
-				if canReachOwnerType(checked, f.Type, ownerUID, includeEnum, visited) {
+				if canReachOwnerType(checked, f.Type, ownerUID, includeEnum, visited, depth+1) {
 					return true
 				}
 			}
@@ -64,10 +69,13 @@ func canReachOwnerType(checked *checker.Result, ty checker.Type, ownerUID ast.Un
 			return false
 		}
 		visited[visitKey] = true
-		tmpl, _ := checked.Types[uid].(*checker.RecordType)
+		var tmpl *checker.RecordType
+		if checked != nil {
+			tmpl, _ = checked.Types[uid].(*checker.RecordType)
+		}
 		if tmpl == nil {
 			for _, f := range t.Fields {
-				if canReachOwnerType(checked, f.Type, ownerUID, includeEnum, visited) {
+				if canReachOwnerType(checked, f.Type, ownerUID, includeEnum, visited, depth+1) {
 					return true
 				}
 			}
@@ -79,7 +87,7 @@ func canReachOwnerType(checked *checker.Result, ty checker.Type, ownerUID ast.Un
 			if len(sub) > 0 {
 				ft = checker.Substitute(ft, sub)
 			}
-			if canReachOwnerType(checked, ft, ownerUID, includeEnum, visited) {
+			if canReachOwnerType(checked, ft, ownerUID, includeEnum, visited, depth+1) {
 				return true
 			}
 		}
@@ -101,7 +109,10 @@ func canReachOwnerType(checked *checker.Result, ty checker.Type, ownerUID ast.Un
 			return false
 		}
 		visited[visitKey] = true
-		tmpl, _ := checked.Types[uid].(*checker.EnumType)
+		var tmpl *checker.EnumType
+		if checked != nil {
+			tmpl, _ = checked.Types[uid].(*checker.EnumType)
+		}
 		if tmpl == nil {
 			return false
 		}
@@ -112,7 +123,7 @@ func canReachOwnerType(checked *checker.Result, ty checker.Type, ownerUID ast.Un
 				if len(sub) > 0 {
 					vt = checker.Substitute(vt, sub)
 				}
-				if canReachOwnerType(checked, vt, ownerUID, includeEnum, visited) {
+				if canReachOwnerType(checked, vt, ownerUID, includeEnum, visited, depth+1) {
 					return true
 				}
 			} else if v.Kind == ast.VariantRecord {
@@ -121,7 +132,7 @@ func canReachOwnerType(checked *checker.Result, ty checker.Type, ownerUID ast.Un
 					if len(sub) > 0 {
 						ft = checker.Substitute(ft, sub)
 					}
-					if canReachOwnerType(checked, ft, ownerUID, includeEnum, visited) {
+					if canReachOwnerType(checked, ft, ownerUID, includeEnum, visited, depth+1) {
 						return true
 					}
 				}
@@ -158,7 +169,7 @@ func isRecordFieldDadoBoxed(checked *checker.Result, uid ast.UnitID, fieldName s
 	if !ok {
 		return false
 	}
-	return canReachOwnerType(checked, f.Type, uid, true, make(map[string]bool))
+	return canReachOwnerType(checked, f.Type, uid, true, make(map[string]bool), 0)
 }
 
 func isRecordFieldHostBoxed(checked *checker.Result, uid ast.UnitID, fieldName string) bool {
@@ -173,7 +184,7 @@ func isRecordFieldHostBoxed(checked *checker.Result, uid ast.UnitID, fieldName s
 	if !ok {
 		return false
 	}
-	return canReachOwnerType(checked, f.Type, uid, false, make(map[string]bool))
+	return canReachOwnerType(checked, f.Type, uid, false, make(map[string]bool), 0)
 }
 
 func isEnumTupleDadoBoxed(checked *checker.Result, uid ast.UnitID, variantName string) bool {
@@ -188,7 +199,7 @@ func isEnumTupleDadoBoxed(checked *checker.Result, uid ast.UnitID, variantName s
 	if !ok || v.Kind != ast.VariantTuple || v.TupleType == nil {
 		return false
 	}
-	return canReachOwnerType(checked, v.TupleType, uid, true, make(map[string]bool))
+	return canReachOwnerType(checked, v.TupleType, uid, true, make(map[string]bool), 0)
 }
 
 func isEnumFieldDadoBoxed(checked *checker.Result, uid ast.UnitID, variantName, fieldName string) bool {
@@ -207,14 +218,17 @@ func isEnumFieldDadoBoxed(checked *checker.Result, uid ast.UnitID, variantName, 
 	if !ok {
 		return false
 	}
-	return canReachOwnerType(checked, f.Type, uid, true, make(map[string]bool))
+	return canReachOwnerType(checked, f.Type, uid, true, make(map[string]bool), 0)
 }
 
 // typeNeedsFreezeChecked 递归判断 ty 是否可能包含需要 COW 冻结的容器（List / Map / 未具象化 TypeParam）。
 // 纯值结构体、纯值枚举、CoreFail、Opt[纯值]、Res[纯值, CoreFail] 均返回 false，从而彻底免除 any(...) 接口装箱堆分配。
-func typeNeedsFreezeChecked(checked *checker.Result, ty checker.Type, seen map[string]bool) bool {
+func typeNeedsFreezeChecked(checked *checker.Result, ty checker.Type, seen map[string]bool, depth int) bool {
 	if ty == nil {
 		return false
+	}
+	if depth > maxTypeWalkDepth {
+		return true
 	}
 	switch t := ty.(type) {
 	case *checker.PrimType, *checker.FnType:
@@ -222,9 +236,9 @@ func typeNeedsFreezeChecked(checked *checker.Result, ty checker.Type, seen map[s
 	case *checker.TypeParam, *checker.ListType, *checker.MapType:
 		return true
 	case *checker.OptType:
-		return typeNeedsFreezeChecked(checked, t.Inner, seen)
+		return typeNeedsFreezeChecked(checked, t.Inner, seen, depth)
 	case *checker.ResType:
-		return typeNeedsFreezeChecked(checked, t.Ok, seen) || typeNeedsFreezeChecked(checked, t.Err, seen)
+		return typeNeedsFreezeChecked(checked, t.Ok, seen, depth) || typeNeedsFreezeChecked(checked, t.Err, seen, depth)
 	case *checker.RecordType:
 		if t.IsHandle {
 			return false
@@ -240,8 +254,25 @@ func typeNeedsFreezeChecked(checked *checker.Result, ty checker.Type, seen map[s
 			return false
 		}
 		seen[key] = true
-		for _, f := range t.Fields {
-			if typeNeedsFreezeChecked(checked, f.Type, seen) {
+		if len(t.Fields) > 0 || t.FullName == "" || checked == nil {
+			for _, f := range t.Fields {
+				if typeNeedsFreezeChecked(checked, f.Type, seen, depth+1) {
+					return true
+				}
+			}
+			return false
+		}
+		tmpl, _ := checked.Types[t.UnitID()].(*checker.RecordType)
+		if tmpl == nil {
+			return false
+		}
+		sub := makeTypeArgMap(tmpl.TypeParams, t.TypeArgs)
+		for _, f := range tmpl.Fields {
+			ft := f.Type
+			if len(sub) > 0 {
+				ft = checker.Substitute(ft, sub)
+			}
+			if typeNeedsFreezeChecked(checked, ft, seen, depth+1) {
 				return true
 			}
 		}
@@ -260,12 +291,40 @@ func typeNeedsFreezeChecked(checked *checker.Result, ty checker.Type, seen map[s
 			return false
 		}
 		seen[key] = true
-		for _, v := range t.Variants {
-			if v.Kind == ast.VariantTuple && typeNeedsFreezeChecked(checked, v.TupleType, seen) {
-				return true
+		if len(t.Variants) > 0 || checked == nil {
+			for _, v := range t.Variants {
+				if v.Kind == ast.VariantTuple && typeNeedsFreezeChecked(checked, v.TupleType, seen, depth+1) {
+					return true
+				}
+				for _, f := range v.Fields {
+					if typeNeedsFreezeChecked(checked, f.Type, seen, depth+1) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		tmpl, _ := checked.Types[t.UnitID()].(*checker.EnumType)
+		if tmpl == nil {
+			return false
+		}
+		sub := makeTypeArgMap(tmpl.TypeParams, t.TypeArgs)
+		for _, v := range tmpl.Variants {
+			if v.Kind == ast.VariantTuple && v.TupleType != nil {
+				vt := v.TupleType
+				if len(sub) > 0 {
+					vt = checker.Substitute(vt, sub)
+				}
+				if typeNeedsFreezeChecked(checked, vt, seen, depth+1) {
+					return true
+				}
 			}
 			for _, f := range v.Fields {
-				if typeNeedsFreezeChecked(checked, f.Type, seen) {
+				ft := f.Type
+				if len(sub) > 0 {
+					ft = checker.Substitute(ft, sub)
+				}
+				if typeNeedsFreezeChecked(checked, ft, seen, depth+1) {
 					return true
 				}
 			}
@@ -278,6 +337,23 @@ func typeNeedsFreezeChecked(checked *checker.Result, ty checker.Type, seen map[s
 // ---------- M14b-1：全程序调用图构建、Tarjan SCC 递归环检测与栈深度计数免除 ----------
 
 const stackElideDepthBudget = 256
+
+func isStaticKnownFnExpr(e Expr) bool {
+	switch e.Kind {
+	case "FnLit", "FnRef", "AdaptedFn", "Rank3Wrap", "EnumTupleCtor":
+		return true
+	}
+	return false
+}
+
+func isSyncCallbackRuntimeBridge(goName string) bool {
+	switch goName {
+	case "dado_rt.CoreWithCleanup", "dado_rt.SyncBoxUpdate", "dado_rt.FSWithOpen",
+		"dado_rt.TaskScope", "dado_rt.SyncOnRecv", "dado_rt.SyncOnSend":
+		return true
+	}
+	return false
+}
 
 func (b *builder) analyzeCallGraphAndPerf(perfEnabled bool) []string {
 	unitIdxByGo := make(map[string]int, len(b.units))
@@ -306,7 +382,19 @@ func (b *builder) analyzeCallGraphAndPerf(perfEnabled bool) []string {
 		}
 		var walkBlock func(blk *Block)
 		var walkExpr func(e Expr)
+		var walkPat func(p Pattern)
 		var walkCodec func(ce CodecExpr)
+		walkPat = func(p Pattern) {
+			if p.LitExpr != nil {
+				walkExpr(*p.LitExpr)
+			}
+			if p.Inner != nil {
+				walkPat(*p.Inner)
+			}
+			for _, fp := range p.Fields {
+				walkPat(fp.Pat)
+			}
+		}
 		walkCodec = func(ce CodecExpr) {
 			switch ce.Kind {
 			case "Local", "Param":
@@ -355,6 +443,14 @@ func (b *builder) analyzeCallGraphAndPerf(perfEnabled bool) []string {
 				if tgt, ok := adapterTarget[e.AdapterGo]; ok {
 					addTarget(tgt)
 				}
+			case "Rank3MethodRef":
+				hasIndirect[i] = true
+				if e.Target != nil {
+					walkExpr(*e.Target)
+				}
+				if e.Callee != nil {
+					walkExpr(*e.Callee)
+				}
 			case "Rank3Call":
 				hasIndirect[i] = true
 				if e.Callee != nil {
@@ -367,6 +463,16 @@ func (b *builder) analyzeCallGraphAndPerf(perfEnabled bool) []string {
 				if e.Callee != nil {
 					if e.Callee.Kind == "FnRef" {
 						addTarget(e.Callee.GoName)
+						if e.Callee.GoName == "dado_rt.SyncSelect" {
+							hasIndirect[i] = true
+						} else if isSyncCallbackRuntimeBridge(e.Callee.GoName) {
+							for _, a := range e.CallArgs {
+								if (a.Val.Ty.Kind == "Fn" || a.Val.Ty.Kind == "Rank3") && !isStaticKnownFnExpr(a.Val) {
+									hasIndirect[i] = true
+									break
+								}
+							}
+						}
 					} else {
 						hasIndirect[i] = true
 						walkExpr(*e.Callee)
@@ -391,7 +497,7 @@ func (b *builder) analyzeCallGraphAndPerf(perfEnabled bool) []string {
 				if e.Val != nil {
 					walkExpr(*e.Val)
 				}
-			case "Field", "Rank3MethodRef":
+			case "Field":
 				if e.Target != nil {
 					walkExpr(*e.Target)
 				}
@@ -431,6 +537,7 @@ func (b *builder) analyzeCallGraphAndPerf(perfEnabled bool) []string {
 					walkExpr(*e.Target)
 				}
 				for _, arm := range e.Arms {
+					walkPat(arm.Pat)
 					if arm.Guard != nil {
 						walkExpr(*arm.Guard)
 					}

@@ -323,7 +323,7 @@ func CheckCoreFailUTF8Depth(bridgeName string, f CoreFail, startDepth int) CoreF
 		cur = ca.Unwrap()
 		depth++
 	}
-	return f
+	return CloneCoreFail(f)
 }
 
 func CheckExecResultUTF8(bridgeName string, r ExecResult) ExecResult {

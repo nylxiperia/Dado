@@ -158,3 +158,43 @@ func TestM14_RT_SysCpuCountAndConcurrentPerfRace(t *testing.T) {
 		}
 	}
 }
+
+func TestM14_RT_CoreFailCloneAndMonotonicBridgeTimer(t *testing.T) {
+	// 1. 无 cause 时 CloneCoreFail 零堆分配
+	leaf := rt.MakeFail("E_LEAF", "leaf_msg", rt.None[rt.CoreFail]())
+	var sink rt.CoreFail
+	allocs := testing.AllocsPerRun(200, func() {
+		sink = rt.CloneCoreFail(leaf)
+	})
+	if allocs != 0 || sink.F_code != "E_LEAF" || sink.F_cause != nil {
+		t.Fatalf("无 cause 的 CloneCoreFail 期望 0 allocs，实际 %.2f allocs (%+v)", allocs, sink)
+	}
+
+	// 2. 含嵌套 cause 时 CloneCoreFail 与 CheckCoreFailUTF8 彻底隔离底层指针
+	sharedCause := rt.Box(rt.Some(rt.MakeFail("E_CAUSE_ORIG", "orig", rt.None[rt.CoreFail]())))
+	src := rt.CoreFail{F_code: "E_TOP", F_msg: "top", F_cause: sharedCause}
+	clonedIn := rt.CloneCoreFail(src)
+	checkedOut := rt.CheckCoreFailUTF8("host.test", src)
+
+	// 模拟宿主侧事后原地篡改 *sharedCause
+	*sharedCause = rt.Some(rt.MakeFail("E_TAMPERED", "tampered", rt.None[rt.CoreFail]()))
+
+	if rt.Unbox(clonedIn.F_cause).Unwrap().F_code != "E_CAUSE_ORIG" {
+		t.Fatalf("CloneCoreFail 未隔离 F_cause 指针: %+v", rt.Unbox(clonedIn.F_cause))
+	}
+	if rt.Unbox(checkedOut.F_cause).Unwrap().F_code != "E_CAUSE_ORIG" {
+		t.Fatalf("CheckCoreFailUTF8 未隔离 F_cause 指针: %+v", rt.Unbox(checkedOut.F_cause))
+	}
+
+	// 3. 验证单调时钟 time.Time 探针启停
+	defer rt.ResetPerfForTest()
+	var buf bytes.Buffer
+	rt.EnablePerf([]string{"demo.mono"}, "json", &buf)
+	ctx, pf := rt.PerfEnterUnit(context.Background(), 0)
+	bt := rt.PerfBridgeStart()
+	if bt.IsZero() {
+		t.Fatalf("开启 perf 时 PerfBridgeStart 必须返回非零单调 time.Time")
+	}
+	rt.PerfBridgeEnd(ctx, bt)
+	rt.PerfExitUnit(pf)
+}

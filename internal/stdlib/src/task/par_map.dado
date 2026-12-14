@@ -21,6 +21,9 @@ pack task.par_map[T, U] "按原顺序并发映射列表元素（支持纯计算�
   let buf_cap = if w * 2 > n { n } else { w * 2 }
 
   let res = task.scope(body: fn(g: task.Group) -> list[U]! {
+    if task.is_cancelled() {
+      ret err(core.fail(code: "TASK_CANCELLED", msg: "task.par_map 任务已取消"))
+    }
     let job_ch = sync.chan_new[int](cap: buf_cap)
     let res_ch = sync.chan_new[rec { idx: int, val: U }](cap: buf_cap)
 
@@ -31,6 +34,12 @@ pack task.par_map[T, U] "按原顺序并发映射列表元素（支持纯计算�
           work: fn() -> ()! {
             let mut i = 0
             while i < n {
+              if task.is_cancelled() {
+                ret err(core.fail(
+                  code: "TASK_CANCELLED",
+                  msg: "task.par_map 任务已取消",
+                ))
+              }
               sync.chan_send(ch: job_ch, val: i)?
               i = i + 1
             }
@@ -48,6 +57,12 @@ pack task.par_map[T, U] "按原顺序并发映射列表元素（支持纯计算�
         group: g,
         work: fn() -> ()! {
           while true {
+            if task.is_cancelled() {
+              ret err(core.fail(
+                code: "TASK_CANCELLED",
+                msg: "task.par_map 任务已取消",
+              ))
+            }
             match sync.chan_recv(ch: job_ch)? {
               some(let idx) => {
                 let val = f(list.at(items: items, at: idx))

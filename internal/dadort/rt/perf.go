@@ -44,7 +44,7 @@ type perfRegistry struct {
 type PerfFrame struct {
 	reg         *perfRegistry
 	unitIdx     int
-	startNs     int64
+	startTime   time.Time
 	childNs     int64
 	outer       bool
 	isSpawnRoot bool
@@ -145,11 +145,11 @@ func PerfEnterUnit(ctx context.Context, unitIdx int) (context.Context, *PerfFram
 		}
 	}
 	f := &PerfFrame{
-		reg:     reg,
-		unitIdx: unitIdx,
-		startNs: time.Now().UnixNano(),
-		outer:   outer,
-		parent:  parent,
+		reg:       reg,
+		unitIdx:   unitIdx,
+		startTime: time.Now(),
+		outer:     outer,
+		parent:    parent,
 	}
 	reg.units[unitIdx].calls.Add(1)
 	return context.WithValue(ctx, perfCtxKey{}, f), f
@@ -159,7 +159,7 @@ func PerfExitUnit(f *PerfFrame) {
 	if f == nil || f.reg == nil {
 		return
 	}
-	dur := time.Now().UnixNano() - f.startNs
+	dur := time.Since(f.startTime).Nanoseconds()
 	if dur < 0 {
 		dur = 0
 	}
@@ -218,7 +218,7 @@ func perfEnterSpawnRoot(baseCtx context.Context, ownerUnitIdx int) (context.Cont
 	f := &PerfFrame{
 		reg:         reg,
 		unitIdx:     ownerUnitIdx,
-		startNs:     time.Now().UnixNano(),
+		startTime:   time.Now(),
 		isSpawnRoot: true,
 	}
 	return context.WithValue(baseCtx, perfCtxKey{}, f), f
@@ -239,22 +239,22 @@ func PerfRecordCOW(ctx context.Context, elems int) {
 	}
 }
 
-func PerfBridgeStart() int64 {
+func PerfBridgeStart() time.Time {
 	if !perfActive.Load() {
-		return 0
+		return time.Time{}
 	}
-	return time.Now().UnixNano()
+	return time.Now()
 }
 
-func PerfBridgeEnd(ctx context.Context, startNs int64) {
-	if startNs == 0 || !perfActive.Load() || ctx == nil {
+func PerfBridgeEnd(ctx context.Context, start time.Time) {
+	if start.IsZero() || !perfActive.Load() || ctx == nil {
 		return
 	}
 	f, _ := ctx.Value(perfCtxKey{}).(*PerfFrame)
 	if f == nil || f.reg == nil {
 		return
 	}
-	dur := time.Now().UnixNano() - startNs
+	dur := time.Since(start).Nanoseconds()
 	if dur > 0 {
 		f.reg.units[f.unitIdx].bridgeNs.Add(dur)
 	}

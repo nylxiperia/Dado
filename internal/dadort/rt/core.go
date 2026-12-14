@@ -300,6 +300,19 @@ func MakeFail(code, msg string, cause Opt[CoreFail]) CoreFail {
 	return CoreFail{F_code: code, F_msg: msg, F_cause: Box(cause)}
 }
 
+// CloneCoreFail 深拷贝 CoreFail 的 F_cause 指针链（无 cause 时零堆分配），用于跨 host/go/ 桥接边界双向隔离指针。
+func CloneCoreFail(f CoreFail) CoreFail {
+	ca := Unbox(f.F_cause)
+	if !ca.IsSome() {
+		return CoreFail{F_code: f.F_code, F_msg: f.F_msg}
+	}
+	return CoreFail{
+		F_code:  f.F_code,
+		F_msg:   f.F_msg,
+		F_cause: Box(Some(CloneCoreFail(ca.Unwrap()))),
+	}
+}
+
 func (f CoreFail) DadoEqual(other any) bool {
 	o, ok := other.(CoreFail)
 	if !ok {

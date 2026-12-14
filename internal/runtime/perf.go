@@ -36,7 +36,7 @@ type perfCollector struct {
 
 type rtPerfFrame struct {
 	unitIdx     int
-	startNs     int64
+	startTime   time.Time
 	childNs     int64
 	outer       bool
 	isSpawnRoot bool
@@ -120,10 +120,10 @@ func (rt *Runtime) perfEnterUnit(uid ast.UnitID) *rtPerfFrame {
 		}
 	}
 	f := &rtPerfFrame{
-		unitIdx: idx,
-		startNs: time.Now().UnixNano(),
-		outer:   outer,
-		parent:  parent,
+		unitIdx:   idx,
+		startTime: time.Now(),
+		outer:     outer,
+		parent:    parent,
 	}
 	pc.units[idx].calls.Add(1)
 	rt.perfFrame = f
@@ -139,7 +139,7 @@ func (rt *Runtime) perfExitUnit(f *rtPerfFrame) {
 	if pc == nil {
 		return
 	}
-	dur := time.Now().UnixNano() - f.startNs
+	dur := time.Since(f.startTime).Nanoseconds()
 	if dur < 0 {
 		dur = 0
 	}
@@ -173,7 +173,7 @@ func (rt *Runtime) withCtxForSpawn(ctx context.Context) (*Runtime, *rtPerfFrame)
 	}
 	f := &rtPerfFrame{
 		unitIdx:     rt.perfFrame.unitIdx,
-		startNs:     time.Now().UnixNano(),
+		startTime:   time.Now(),
 		isSpawnRoot: true,
 	}
 	child.perfFrame = f
@@ -192,22 +192,22 @@ func (rt *Runtime) perfRecordCOW(elems int) {
 	}
 }
 
-func (rt *Runtime) perfBridgeStart() int64 {
+func (rt *Runtime) perfBridgeStart() time.Time {
 	if rt.shared.perf == nil || rt.perfFrame == nil {
-		return 0
+		return time.Time{}
 	}
-	return time.Now().UnixNano()
+	return time.Now()
 }
 
-func (rt *Runtime) perfBridgeEnd(startNs int64) {
-	if startNs == 0 {
+func (rt *Runtime) perfBridgeEnd(start time.Time) {
+	if start.IsZero() {
 		return
 	}
 	pc := rt.shared.perf
 	if pc == nil || rt.perfFrame == nil {
 		return
 	}
-	dur := time.Now().UnixNano() - startNs
+	dur := time.Since(start).Nanoseconds()
 	if dur > 0 {
 		pc.units[rt.perfFrame.unitIdx].bridgeNs.Add(dur)
 	}

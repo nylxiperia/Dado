@@ -3,9 +3,11 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	stdruntime "runtime"
 	"strings"
 	"testing"
 )
@@ -79,35 +81,44 @@ dado.Manifest {
     acc = acc + list.len(cp)
     i = i + 1
   }
-  fs.write_text(path: tmp_file, text: int.to_str(acc))?
+  let payload = bytes.from_str(int.to_str(acc))
+  fs.with_open(
+    path: tmp_file,
+    mode: fs.OpenMode.Write,
+    sync: true,
+    f: fn(fh: fs.File) -> ()! {
+      fs.write(file: fh, raw: payload)?
+      ok(())
+    },
+  )?
   let txt = fs.read_text(path: tmp_file)?
   let parsed = str.to_int(txt)?
 
   let box = sync.box_new(0)
+  let worker = fn() -> ()! {
+    let mut k = 0
+    while k < 15 {
+      sync.box_update(
+        box: box,
+        f: fn(mut v: int) -> () {
+          match task.sleep_ms(1) { ok(_) => (), err(_) => () }
+          v = v + 1
+        },
+      )
+      k = k + 1
+    }
+    ok(())
+  }
   let _ = task.scope(
     body: fn(g: task.Group) -> ()! {
-      let mut w = 0
-      while w < 4 {
-        let _ = task.spawn(
-          group: g,
-          work: fn() -> ()! {
-            let mut k = 0
-            while k < 15 {
-              sync.box_update(
-                box: box,
-                f: fn(mut v: int) -> () {
-                  match task.sleep_ms(1) { ok(_) => (), err(_) => () }
-                  v = v + 1
-                },
-              )
-              k = k + 1
-            }
-            ok(())
-          },
-          fail_fast: true,
-        )
-        w = w + 1
-      }
+      let j1 = task.spawn(group: g, work: worker, fail_fast: true)
+      let j2 = task.spawn(group: g, work: worker, fail_fast: true)
+      let j3 = task.spawn(group: g, work: worker, fail_fast: true)
+      let j4 = task.spawn(group: g, work: worker, fail_fast: true)
+      task.await(j1)?
+      task.await(j2)?
+      task.await(j3)?
+      task.await(j4)?
       ok(())
     },
   )?
@@ -433,10 +444,6 @@ enum {
   let b = a
   tree.bump_head(mut n: a)
 
-  let mut m: map[tree.Node, str] = map {}
-  map.set(mut items: m, key: b, val: "orig")
-  let hit = map.get(items: m, key: b) ?? "miss"
-
   let ex = tree.Expr.Add {
     left: tree.Expr.Num(10),
     right: tree.Expr.Neg(tree.Expr.Num(3)),
@@ -445,6 +452,10 @@ enum {
   let a2 = json.decode[tree.Node](js)?
   let dd = ddon.encode(val: ex)
   let ex2 = ddon.decode[tree.Expr](dd)?
+
+  let mut m: map[tree.Expr, str] = map {}
+  map.set(mut items: m, key: ex, val: "orig")
+  let hit = map.get(items: m, key: ex2) ?? "miss"
 
   ok(f"{s1}|{s2}|{sl == cl}|{tree.sum_nodes(some(a))}|{tree.sum_nodes(some(b))}|{hit}|{a == a2}|{tree.eval(ex2)}")
 }
@@ -719,4 +730,402 @@ dado.Manifest {
 	if c, _, e := runCLI("--dir", dir, "build", "conc.main", "--arch", "386"); c == 0 || !strings.Contains(e, "--arch") {
 		t.Fatalf("非法 --arch 未报错拦截: code=%d err=%s", c, e)
 	}
+}
+
+func TestM14_AuditRegressions(t *testing.T) {
+	// 1. P0-1: 经内置高阶原语 sync.box_update 动态 fn 字段（0 个 FnLit）发起的间接无限递归必须保留 EnterCall 并稳定触发 [STACK_OVERFLOW]
+	t.Run("P0_1_IndirectCycleViaBuiltinHOF_And_DeepAcyclicChain", func(t *testing.T) {
+		files := map[string]string{
+			"dado.dado": `data dado.manifest "m14-p0-1"
+dado.Manifest {
+  name: "m14-p0-1",
+  version: "0.1.0",
+  deps: map[str, str] {},
+  aliases: map[str, str] {},
+  bridges: map[str, map[str, str]] {},
+  linters: list[str] {},
+  linter_config: map[str, map[str, str]] {},
+}
+`,
+			"src/hof/slot.dado": `type hof.Slot "回调槽" {
+  hook: fn(mut int) -> (),
+}
+`,
+			"src/hof/step.dado": `pack hof.step "零闭包经 sync.box_update 间接自递归"
+  in (b: sync.Box[hof.Slot])
+  out ()
+{
+  let s = sync.box_get(b)
+  let dummy = sync.box_new(0)
+  sync.box_update(box: dummy, f: s.hook)
+}
+`,
+			"src/hof/reenter.dado": `pack hof.reenter "被挂入 Slot.hook 的顶层包引用"
+  in (mut v: int)
+  out ()
+{
+  v = v + 1
+  let b = sync.box_new(hof.Slot { hook: hof.reenter })
+  hof.step(b)
+}
+`,
+			"src/hof/main.dado": `app hof.main "验证间接递归不爆原生栈且超深无环链保留计数"
+  in (mode: str = "chain")
+  out int
+{
+  if mode == "indirect_inf" {
+    let mut x = 0
+    hof.reenter(mut v: x)
+    ret x
+  }
+  chain.u000(1)
+}
+`,
+		}
+		const chainLen = 262
+		for i := 0; i < chainLen; i++ {
+			uName := fmt.Sprintf("u%03d", i)
+			body := "x + 1"
+			if i+1 < chainLen {
+				body = fmt.Sprintf("chain.u%03d(x + 1)", i+1)
+			}
+			files[fmt.Sprintf("src/chain/%s.dado", uName)] = fmt.Sprintf(`pack chain.%s "超深无环调用链节点"
+  in (x: int)
+  out int
+{
+  %s
+}
+`, uName, body)
+		}
+		dir := makeTempProject(t, files)
+
+		genDir := filepath.Join(t.TempDir(), "gen")
+		binName := "hof_bin"
+		if stdruntime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		binPath := filepath.Join(t.TempDir(), binName)
+		if c, o, e := runCLI("--dir", dir, "build", "hof.main", "--keep-gen", genDir, "-o", binPath); c != 0 {
+			t.Fatalf("build hof.main 失败: %s\n%s", o, e)
+		}
+		unitsBytes, err := os.ReadFile(filepath.Join(genDir, "units.go"))
+		if err != nil {
+			t.Fatalf("读取 units.go 失败: %v", err)
+		}
+		// >= 256 的超深无环链不可免除 EnterCall
+		if cnt := strings.Count(string(unitsBytes), "dado_rt.EnterCall"); cnt < chainLen {
+			t.Fatalf("超深无环链 (>=256) 漏插 EnterCall: count=%d, want >= %d", cnt, chainLen)
+		}
+
+		cOut, _ := assertParity(t, dir, "hof.main", "--mode", "chain")
+		if strings.TrimSpace(cOut) != fmt.Sprintf("%d", 1+chainLen) {
+			t.Fatalf("超深无环链双端结果异常: %s", cOut)
+		}
+
+		iCode, _, iErr := runCLI("--dir", dir, "run", "hof.main", "--mode", "indirect_inf")
+		nCode, _, nErr := runNativeBin(t, binPath, dir, "--mode", "indirect_inf")
+		if iCode == 0 || nCode == 0 || !strings.Contains(iErr, "[STACK_OVERFLOW]") || !strings.Contains(nErr, "[STACK_OVERFLOW]") {
+			t.Fatalf("零闭包间接递归未稳定捕获为 [STACK_OVERFLOW]:\ninterp=(%d) %s\nnative=(%d) %s", iCode, iErr, nCode, nErr)
+		}
+	})
+
+	// 2. P0-2 & P1-1: 泛型递归类型（含非均匀多态递归）+ COW 值隔离 + host/go/ CoreFail.F_cause 双向指针隔离
+	t.Run("P0_2_And_P1_1_GenericRecursive_And_HostGoCoreFailIsolation", func(t *testing.T) {
+		// 先验证纯 Dado 侧泛型递归 + 非均匀多态递归双端等价
+		pureDir := makeTempProject(t, map[string]string{
+			"dado.dado": `data dado.manifest "m14-gen-rec"
+dado.Manifest {
+  name: "m14-gen-rec",
+  version: "0.1.0",
+  deps: map[str, str] {},
+  aliases: map[str, str] {},
+  bridges: map[str, map[str, str]] {},
+  linters: list[str] {},
+  linter_config: map[str, map[str, str]] {},
+}
+`,
+			"src/gtree/chain.dado": `type gtree.Chain[T] "泛型链表" {
+  items: list[T],
+  next: gtree.Chain[T]?,
+}
+`,
+			"src/gtree/swap.dado": `type gtree.Swap[A, B] "交错置换泛型递归" {
+  payload: list[A],
+  deeper: gtree.Swap[B, A]?,
+}
+`,
+			"src/gtree/main.dado": `app gtree.main "验证均匀泛型递归与置换泛型递归的 COW 值语义及 JSON Codec"
+  in ()
+  out str!
+{
+  let mut c1 = gtree.Chain[int] {
+    items: list { 1, 2 },
+    next: some(gtree.Chain[int] { items: list { 3 }, next: none }),
+  }
+  let c2 = c1
+  list.push(mut items: c1.items, val: 99)
+  c1.next = none
+
+  let mut n1 = gtree.Swap[int, str] {
+    payload: list { 10, 20 },
+    deeper: some(gtree.Swap[str, int] { payload: list { "a", "b" }, deeper: none }),
+  }
+  let n2 = n1
+  list.push(mut items: n1.payload, val: 40)
+
+  let js = json.encode(val: c2)
+  let c2_dec = json.decode[gtree.Chain[int]](js)?
+  let c2_next_has = match c2.next { some(_) => true, none => false }
+  ok(f"{list.len(c1.items)}|{list.len(c2.items)}|{c2_next_has}|{c2 == c2_dec}|{list.len(n1.payload)}|{list.len(n2.payload)}")
+}
+`,
+		})
+		gOut, _ := assertParity(t, pureDir, "gtree.main")
+		if strings.TrimSpace(gOut) != `ok("3|2|true|true|3|2")` {
+			t.Fatalf("泛型/置换递归双端结果异常: %s", gOut)
+		}
+
+		// 验证无限膨胀的非均匀多态递归类型在编译期即被 [POLYMORPHIC_TYPE_CYCLE] 拦截（不发生 irbuild 爆栈或双端分叉）
+		polyBadDir := makeTempProject(t, map[string]string{
+			"dado.dado": `data dado.manifest "m14-poly-bad"
+dado.Manifest {
+  name: "m14-poly-bad",
+  version: "0.1.0",
+  deps: map[str, str] {},
+  aliases: map[str, str] {},
+  bridges: map[str, map[str, str]] {},
+  linters: list[str] {},
+  linter_config: map[str, map[str, str]] {},
+}
+`,
+			"src/bad/nest.dado": `type bad.Nest[T] "无限膨胀非均匀多态递归" {
+  deeper: bad.Nest[T?]?,
+}
+`,
+			"src/bad/main.dado": `app bad.main "入口"
+  in ()
+  out int
+{
+  0
+}
+`,
+		})
+		if pCode, _, pErr := runCLI("--dir", polyBadDir, "check"); pCode == 0 || !strings.Contains(pErr, "[POLYMORPHIC_TYPE_CYCLE]") {
+			t.Fatalf("期望非均匀多态膨胀递归类型报 [POLYMORPHIC_TYPE_CYCLE]，实际 code=%d err=%s", pCode, pErr)
+		}
+
+		// 验证 host/go/ 跨边界 CoreFail.F_cause 双向指针隔离与递归结构体桥接
+		hostDir := makeTempProject(t, map[string]string{
+			"dado.dado": `data dado.manifest "m14-host-fail"
+dado.Manifest {
+  name: "m14-host-fail",
+  version: "0.1.0",
+  deps: map[str, str] {},
+  aliases: map[str, str] {},
+  bridges: map {
+    "go": map {
+      "ext.probe_fail": "ProbeFail",
+    },
+  },
+  linters: list[str] {},
+  linter_config: map[str, map[str, str]] {},
+}
+`,
+			"host/go/go.mod": "module host_fail_iso\n\ngo 1.25.0\n",
+			"host/go/ext.go": `package host_go
+
+import (
+	"context"
+	"dado_gen/dado_rt"
+)
+
+var sharedOutCause = dado_rt.Box(dado_rt.Some(dado_rt.MakeFail("OUT_CAUSE_V1", "v1", dado_rt.None[dado_rt.CoreFail]())))
+
+func ProbeFail(_ context.Context, inFail dado_rt.CoreFail, round int64) dado_rt.CoreFail {
+	// 1) 试图原地篡改 Dado 传入的 inFail.F_cause 指针
+	if inFail.F_cause != nil {
+		*inFail.F_cause = dado_rt.Some(dado_rt.MakeFail("HOST_MUTATED_IN", "bad", dado_rt.None[dado_rt.CoreFail]()))
+	}
+	// 2) 第 2 轮调用时原地篡改第 1 轮返回给 Dado 的共享指针 sharedOutCause
+	if round == 2 {
+		*sharedOutCause = dado_rt.Some(dado_rt.MakeFail("HOST_MUTATED_OUT", "bad", dado_rt.None[dado_rt.CoreFail]()))
+	}
+	return dado_rt.CoreFail{
+		F_code:  "OUT_TOP",
+		F_msg:   "ok",
+		F_cause: sharedOutCause,
+	}
+}
+`,
+			"src/ext/probe_fail.dado": `bridge ext.probe_fail "探测 CoreFail 双向指针隔离"
+  in (in_fail: core.Fail, round: int)
+  out core.Fail
+`,
+			"src/demo/main.dado": `app demo.main "验证宿主篡改 F_cause 不污染 Dado 不可变值"
+  in ()
+  out str
+{
+  let root = core.fail(code: "DADO_ROOT", msg: "clean")
+  let wrapped = core.fail_wrap(code: "DADO_TOP", msg: "wrap", cause: root)
+  let out1 = ext.probe_fail(in_fail: wrapped, round: 1)
+  let _ = ext.probe_fail(in_fail: wrapped, round: 2)
+  let in_cause_code = match wrapped.cause { some(let c) => c.code, none => "NONE" }
+  let out1_cause_code = match out1.cause { some(let c) => c.code, none => "NONE" }
+  f"{in_cause_code}|{out1_cause_code}"
+}
+`,
+		})
+		rCode, rOut, rErr := runCLI("--dir", hostDir, "run", "demo.main")
+		if rCode != 0 || strings.TrimSpace(rOut) != "DADO_ROOT|OUT_CAUSE_V1" {
+			t.Fatalf("host/go CoreFail.F_cause 隔离失败: code=%d out=%q err=%s", rCode, rOut, rErr)
+		}
+	})
+
+	// 3. P1-2, P1-4 & P2-1: par_map 边界与缓冲取消止损、Flight 业务 err 共享、宿主残留 GOOS 隔离、stdlib internal 隐藏与访问拦截
+	t.Run("P1_2_P1_4_P2_1_ParMap_FlightErr_EnvIsolation_And_StdlibInternal", func(t *testing.T) {
+		dir := makeTempProject(t, map[string]string{
+			"dado.dado": `data dado.manifest "m14-misc-reg"
+dado.Manifest {
+  name: "m14-misc-reg",
+  version: "0.1.0",
+  deps: map[str, str] {},
+  aliases: map[str, str] {},
+  bridges: map[str, map[str, str]] {},
+  linters: list[str] {},
+  linter_config: map[str, map[str, str]] {},
+}
+`,
+			"src/reg/main.dado": `app reg.main "验证 par_map 边界/止损与 Flight 业务错误共享/异键并行"
+  in ()
+  out str!
+{
+  // 1. par_map 空列表与 workers > len(items)
+  let empty_res = task.par_map(items: list[int] {}, f: fn(x: int) -> int { x + 1 }, workers: 4)
+  let over_res = task.par_map(items: list { 10, 20 }, f: fn(x: int) -> int { x * 3 }, workers: 16)
+
+  // 2. par_map 在预取消的 task.scope 内不应消费缓冲队列执行多余回调
+  let ran_pre = sync.box_new(0)
+  let mut big: list[int] = list {}
+  let mut i = 0
+  while i < 40 {
+    list.push(mut items: big, val: i)
+    i = i + 1
+  }
+  let snap = big
+  match task.scope(
+    body: fn(g: task.Group) -> int! {
+      task.cancel(g)
+      let r = task.par_map(
+        items: snap,
+        f: fn(x: int) -> int {
+          sync.box_update(box: ran_pre, f: fn(mut c: int) -> () { c = c + 1 })
+          x
+        },
+        workers: 2,
+      )
+      ok(list.len(r))
+    },
+  ) {
+    ok(_) => (),
+    err(_) => (),
+  }
+
+  // 3. sync.Flight 领跑者返回业务 err 时所有等待者共享该 err，且不同 key 并行互不阻塞
+  let fl = sync.flight_new[str, int]()
+  let err_runs = sync.box_new(0)
+  let gate = sync.chan_new[()](cap: 0)
+  let started = sync.chan_new[()](cap: 1)
+  let biz_err_res = task.scope(
+    body: fn(g: task.Group) -> str! {
+      let mut jobs: list[task.Job[int]] = list {}
+      let mut k = 0
+      while k < 6 {
+        list.push(
+          mut items: jobs,
+          val: task.spawn(
+            group: g,
+            work: fn() -> int! {
+              sync.flight_do(
+                flight: fl,
+                key: "bad_key",
+                work: fn() -> int! {
+                  sync.box_update(box: err_runs, f: fn(mut c: int) -> () { c = c + 1 })
+                  let _ = sync.chan_try_send(ch: started, val: ())
+                  let _ = sync.chan_recv(ch: gate)?
+                  err(core.fail(code: "BIZ_DENIED", msg: "nope"))
+                },
+              )
+            },
+          ),
+        )
+        k = k + 1
+      }
+      let _ = sync.chan_recv(ch: started)?
+      // 此时 "bad_key" 仍在阻塞，但另一不同 key "fast_key" 必须立即可并发完成
+      let fast_v = sync.flight_do(flight: fl, key: "fast_key", work: fn() -> int! { ok(777) })?
+      match task.sleep_ms(10) { ok(_) => (), err(_) => () }
+      sync.chan_close(gate)
+      let mut all_denied = true
+      for j in jobs {
+        match task.await(j) {
+          ok(_) => { all_denied = false },
+          err(let e) => if e.code != "BIZ_DENIED" { all_denied = false },
+        }
+      }
+      let recover_v = sync.flight_do(flight: fl, key: "bad_key", work: fn() -> int! { ok(42) })?
+      ok(f"{fast_v}:{sync.box_get(err_runs)}:{all_denied}:{recover_v}")
+    },
+  )?
+
+  ok(f"{list.len(empty_res)}|{list.at(items: over_res, at: 0)},{list.at(items: over_res, at: 1)}|{sync.box_get(ran_pre) == 0}|{biz_err_res}")
+}
+`,
+			"src/reg/ref_bytes.dado": `pack reg.ref_bytes "引用 bytes.Bytes 供 callers 查询测试"
+  in (b: bytes.Bytes)
+  out int
+{
+  bytes.len(b)
+}
+`,
+		})
+
+		// P1-4: 宿主环境存在残留跨平台 GOOS 时，未传 --os 的本机 dado build / assertParity 不得被污染
+		t.Setenv("GOOS", "plan9")
+		out, _ := assertParity(t, dir, "reg.main")
+		if strings.TrimSpace(out) != `ok("0|30,60|true|777:1:true:42")` {
+			t.Fatalf("par_map / Flight / GOOS 隔离回归失败: %s", out)
+		}
+
+		// P2-1: dado callers bytes.Bytes 不得泄漏 stdlib 私有 internal.__dado_bytes_clone
+		cCode, cOut, cErr := runCLI("--dir", dir, "callers", "bytes.Bytes")
+		if cCode != 0 || strings.Contains(cOut, "__dado_") || strings.Contains(cOut, "internal.") {
+			t.Fatalf("dado callers bytes.Bytes 泄漏了 stdlib 内部私有单元: code=%d out=%s err=%s", cCode, cOut, cErr)
+		}
+
+		// P2-1: 用户代码越权引用 stdlib 内部私有原语必须报 [INTERNAL_UNIT_FORBIDDEN]
+		forbidDir := makeTempProject(t, map[string]string{
+			"dado.dado": `data dado.manifest "m14-forbid-stdlib"
+dado.Manifest {
+  name: "m14-forbid-stdlib",
+  version: "0.1.0",
+  deps: map[str, str] {},
+  aliases: map[str, str] {},
+  bridges: map[str, map[str, str]] {},
+  linters: list[str] {},
+  linter_config: map[str, map[str, str]] {},
+}
+`,
+			"src/bad/main.dado": `app bad.main "越权调用 stdlib 内部原语"
+  in ()
+  out ()
+{
+  internal.__dado_rt_abort("boom")
+}
+`,
+		})
+		fCode, _, fErr := runCLI("--dir", forbidDir, "check")
+		if fCode == 0 || !strings.Contains(fErr, "[INTERNAL_UNIT_FORBIDDEN]") {
+			t.Fatalf("期望越权访问 stdlib 私有单元报 [INTERNAL_UNIT_FORBIDDEN]，实际 code=%d err=%s", fCode, fErr)
+		}
+	})
 }

@@ -130,7 +130,7 @@ var defaultShutdown = NewShutdownController()
 
 // SysStopChan 对应标准库 bridge sys.stop_chan() -> sync.Chan[()]。
 func SysStopChan(ctx context.Context) *SyncChan[Unit] {
-	if _pbt := PerfBridgeStart(); _pbt != 0 {
+	if _pbt := PerfBridgeStart(); !_pbt.IsZero() {
 		defer PerfBridgeEnd(ctx, _pbt)
 	}
 	return defaultShutdown.Subscribe()

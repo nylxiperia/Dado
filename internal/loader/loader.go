@@ -115,14 +115,19 @@ func (p *Program) ResolveInPkg(fromPkgID, fullName string) ResolveOutcome {
 	}
 
 	// 3a. 内置标准库 stdlib（规矩 C 保证全局唯一不被外部覆盖；stdlib 内部 src/internal/ 仅对 stdlib 自身可见）
+	var stdlibInternal *ast.Unit
 	if u, ok := p.ByID[ast.UnitID{PackageID: PkgStdlib, FullName: fullName}]; ok {
 		if u.Area != "internal" || fromPkgID == PkgStdlib {
 			return ResolveOutcome{Kind: ResolveStdlib, Unit: u}
 		}
+		stdlibInternal = u
 	}
 
 	// 3b. 当前包直接声明的 deps（外部库绝不可见 main 或其未声明的兄弟依赖）
 	if pkg == nil || len(pkg.Deps) == 0 {
+		if stdlibInternal != nil {
+			return ResolveOutcome{Kind: ResolveInternalForbidden, Unit: stdlibInternal, DepName: "stdlib", Candidates: []string{"stdlib"}}
+		}
 		return ResolveOutcome{Kind: ResolveNotFound}
 	}
 	depNames := make([]string, 0, len(pkg.Deps))
@@ -150,6 +155,9 @@ func (p *Program) ResolveInPkg(fromPkgID, fullName string) ResolveOutcome {
 	if len(cands) == 0 {
 		if len(internalDeps) > 0 {
 			return ResolveOutcome{Kind: ResolveInternalForbidden, DepName: internalDeps[0], Candidates: internalDeps}
+		}
+		if stdlibInternal != nil {
+			return ResolveOutcome{Kind: ResolveInternalForbidden, Unit: stdlibInternal, DepName: "stdlib", Candidates: []string{"stdlib"}}
 		}
 		return ResolveOutcome{Kind: ResolveNotFound}
 	}

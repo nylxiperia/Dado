@@ -477,7 +477,7 @@ func (b *builder) lowerFString(e *ast.FStringExpr, scope *localScope, curRet che
 					Callee: &toStrFn,
 					CallArgs: []CallArg{{
 						Val:         valExpr,
-						NeedsFreeze: needsFreezeType(exprTy),
+						NeedsFreeze: b.needsFreeze(exprTy),
 					}},
 					// 先求值插值表达式（槽位 0），再求值 Display 提供者（-1），与解释器严格一致
 					EvalOrder: []int{0, -1},
@@ -899,7 +899,7 @@ func (b *builder) lowerCallExpr(e *ast.CallExpr, pipedExpr ast.Expr, scope *loca
 		callArgs := make([]CallArg, len(u.Params))
 		for i, p := range u.Params {
 			pTy := activeSig.Params[i].Type
-			nf := !noFreeze && !p.Mut && needsFreezeType(pTy)
+			nf := !noFreeze && !p.Mut && b.needsFreeze(pTy)
 			if i == 0 && pipedSlot {
 				callArgs[i] = CallArg{
 					IsMut:       false,
@@ -1024,7 +1024,7 @@ func (b *builder) lowerIndirectCallArgs(sig *checker.FnType, args []ast.CallArg,
 		pTy := sig.Params[0].Type
 		callArgs[0] = CallArg{
 			Val:         b.lowerExpr(pipedExpr, scope, pTy, curRet),
-			NeedsFreeze: needsFreezeType(pTy),
+			NeedsFreeze: b.needsFreeze(pTy),
 		}
 		evalOrder = append(evalOrder, 0)
 		inOrder[0] = true
@@ -1068,7 +1068,7 @@ func (b *builder) lowerIndirectCallArgs(sig *checker.FnType, args []ast.CallArg,
 				IsMut:       p.Mut,
 				Val:         b.lowerExpr(a.Value, scope, p.Type, curRet),
 				IsDirectPtr: p.Mut && b.isDirectMutPtrArg(a.Value, scope),
-				NeedsFreeze: !p.Mut && needsFreezeType(p.Type),
+				NeedsFreeze: !p.Mut && b.needsFreeze(p.Type),
 			}
 		}
 	}
@@ -1221,7 +1221,7 @@ func (b *builder) lowerAdaptedFn(expr ast.Expr, info *checker.AdaptedFnInfo, sco
 			})
 			callArgs[i] = CallArg{
 				Val:         de,
-				NeedsFreeze: needsFreezeType(pTy),
+				NeedsFreeze: b.needsFreeze(pTy),
 			}
 		}
 	}
