@@ -9,17 +9,20 @@ import (
 
 // synthesizeCodec 为透明 type 合成 core.Codec[T] = { to_node, from_node }（规范 3.3）
 // 编译器/运行时内核 0 行 JSON 代码，仅做 Dado Value <-> core.Node 通用结构树转换。
-func (rt *Runtime) synthesizeCodec(targetTy checker.Type, subCodecs map[string]Value) *RecordVal {
+// 严禁捕获创建者 *Runtime，每次调用必须使用传入的当前协程 *Runtime 以免并发数据竞态。
+func synthesizeCodec(targetTy checker.Type, subCodecs map[string]Value) *RecordVal {
 	toNodeFn := &FnVal{
 		NativeName: "to_node[" + targetTy.String() + "]",
-		Native: func(arg Value) (Value, error) {
-			return rt.encodeToNode(arg, targetTy, subCodecs)
+		Native: func(callRT *Runtime, arg Value) (Value, error) {
+			return callRT.encodeToNode(arg, targetTy, subCodecs)
 		},
 	}
+	_, targetIsOpt := targetTy.(*checker.OptType)
 	fromNodeFn := &FnVal{
-		NativeName: "from_node[" + targetTy.String() + "]",
-		Native: func(arg Value) (Value, error) {
-			v, fail := rt.decodeFromNode(arg, targetTy, subCodecs)
+		NativeName:       "from_node[" + targetTy.String() + "]",
+		CodecTargetIsOpt: targetIsOpt,
+		Native: func(callRT *Runtime, arg Value) (Value, error) {
+			v, fail := callRT.decodeFromNode(arg, targetTy, subCodecs)
 			if fail != nil {
 				return &ResVal{IsOk: false, Val: fail}, nil
 			}
@@ -77,7 +80,7 @@ func (rt *Runtime) callCustomCodecFromNode(codecVal Value, node Value) (Value, *
 
 func (rt *Runtime) invokeFnSingleArg(fn *FnVal, arg Value) (Value, error) {
 	if fn.Native != nil {
-		return fn.Native(Freeze(arg))
+		return fn.Native(rt, Freeze(arg))
 	}
 	names := rt.paramNamesOf(fn)
 	argsMap := make(map[string]Value)
@@ -467,6 +470,11 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 		for _, f := range t.Fields {
 			fvNode, exists := fieldMap[f.Name]
 			if !exists {
+				if isOptionalCodecField(f.Type, subCodecs) {
+					rec.Order = append(rec.Order, f.Name)
+					rec.Fields[f.Name] = &OptVal{IsSome: false}
+					continue
+				}
 				return nil, MakeCoreFail("CODEC_MISSING_FIELD", fmt.Sprintf("解码 %s 缺少必填字段 %q", t, f.Name), nil)
 			}
 			fv, fail := rt.decodeFromNode(fvNode, f.Type, subCodecs)
@@ -557,6 +565,11 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 			for _, f := range vSpec.Fields {
 				fvNode, exists := fm[f.Name]
 				if !exists {
+					if isOptionalCodecField(f.Type, subCodecs) {
+						ev.Order = append(ev.Order, f.Name)
+						ev.Fields[f.Name] = &OptVal{IsSome: false}
+						continue
+					}
 					return nil, MakeCoreFail("CODEC_MISSING_FIELD", fmt.Sprintf("解码 %s.%s 缺少字段 %q", t.FullName, tag, f.Name), nil)
 				}
 				fv, fail := rt.decodeFromNode(fvNode, f.Type, subCodecs)
@@ -570,6 +583,22 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 		}
 	}
 	return nil, MakeCoreFail("CODEC_DECODE", fmt.Sprintf("无法解码为类型 %s", ty), nil)
+}
+
+func isOptionalCodecField(ty checker.Type, subCodecs map[string]Value) bool {
+	if _, isOpt := ty.(*checker.OptType); isOpt {
+		return true
+	}
+	if _, isTP := ty.(*checker.TypeParam); isTP && subCodecs != nil {
+		if custom, ok := subCodecs[checker.CanonicalTypeKey(ty)]; ok {
+			if rec, ok := custom.(*RecordVal); ok {
+				if fn, ok := rec.Fields["from_node"].(*FnVal); ok && fn.CodecTargetIsOpt {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func extractNodeFieldMap(node *EnumVal) (map[string]Value, *RecordVal) {

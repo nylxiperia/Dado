@@ -1,0 +1,3 @@
+bridge fs.rename "原子重命名或移动文件与目录（底层直接调用系统原子 rename）"
+  in (from: str, to: str)
+  out ()!

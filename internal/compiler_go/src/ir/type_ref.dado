@@ -9,6 +9,8 @@ enum {
   CoreFail,
   ExecResult,
   OpenMode,
+  SendStatus,
+  RecvStatus(ir.TypeRef),
   TypeParam(str),
   List(ir.TypeRef),
   Map { k: ir.TypeRef, v: ir.TypeRef },

@@ -1,0 +1,12 @@
+type ir.BridgeHelper "自定义 host/go/ 强类型 Record/AnonRec/Enum 双向命名转换辅助函数声明"
+{
+  kind: str,
+  in_name: str,
+  out_name: str,
+  pkg_alias: str,
+  dado_ty: ir.TypeRef,
+  host_ty: str,
+  num_type_params: int,
+  fields: list[ir.BridgeHelperField],
+  variants: list[ir.BridgeHelperVariant],
+}

@@ -1,0 +1,10 @@
+pack bytes.try_slice "安全截取字节序列的半开区间 [start, end)，越界或倒置返回 none"
+  in (raw: bytes.Bytes, start: int, end: int)
+  out bytes.Bytes?
+{
+  let n = bytes.len(raw)
+  if start < 0 || end < 0 || start > end || end > n {
+    ret none
+  }
+  some(bytes.slice(raw: raw, start: start, end: end))
+}

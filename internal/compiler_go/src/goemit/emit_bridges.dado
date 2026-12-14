@@ -1,4 +1,4 @@
-pack goemit.emit_bridges "生成 bridges.go：自定义 host/go/ 桥接安全跳板（panic 捕获 + UTF-8/Handle/Node 安检）"
+pack goemit.emit_bridges "生成 bridges.go：自定义 host/go/ 强类型双向转换辅助函数与安全跳板"
   in (prog: ir.Program)
   out str
 {
@@ -12,6 +12,10 @@ pack goemit.emit_bridges "生成 bridges.go：自定义 host/go/ 桥接安全跳
   }
   let mut parts: list[str] = list {
     f"package main\n\nimport (\n{str.join(items: imps, sep: "\n")}\n)\n\nvar (\n\t_ context.Context\n\t_ = fmt.Sprintf\n\t_ dado_rt.Unit\n)",
+  }
+  for h in prog.bridge_helpers {
+    list.push(mut items: parts, val: goemit.emit_bridge_helper_in(h))
+    list.push(mut items: parts, val: goemit.emit_bridge_helper_out(h))
   }
   for bd in prog.bridges {
     let mut ps: list[str] = list { "ctx context.Context" }
@@ -31,7 +35,7 @@ pack goemit.emit_bridges "生成 bridges.go：自定义 host/go/ 桥接安全跳
     let cstr = str.join(items: call_args, sep: ", ")
     let rstr = goemit.emit_type_ref(bd.ret_ty)
     let qb = goemit.quote(bd.full_name)
-    let out_e = goemit.emit_bridge_out(conv: bd.ret_conv, expr: "_raw", qbridge: qb)
+    let out_e = goemit.emit_bridge_out(conv: bd.ret_conv, expr: "_raw", qbridge: qb, depth_expr: "0")
     let mut lines: list[str] = list { f"func {bd.go_name}({pstr}) {rstr} {{", "\t_ = ctx" }
     goemit.push_all(mut dst: lines, src: in_lines)
     let mut body: list[str] = list {

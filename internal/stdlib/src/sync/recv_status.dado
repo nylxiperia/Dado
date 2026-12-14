@@ -1,0 +1,6 @@
+type sync.RecvStatus[T] "sync.chan_try_recv 的非阻塞接收结果"
+enum {
+  Val(T),
+  Empty,
+  Closed,
+}

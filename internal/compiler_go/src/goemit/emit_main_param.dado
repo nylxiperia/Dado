@@ -31,6 +31,10 @@ pack goemit.emit_main_param "生成单个 app CLI 参数的解析与默认值回
   } else if p.cli_kind == "enum" {
     let enum_ta = match p.ty {
       .Named { let type_args } => goemit.emit_type_args(type_args),
+      .RecvStatus(let inner) => {
+        let s = goemit.emit_type_ref(inner)
+        f"[{s}]"
+      },
       _ => "",
     }
     let qpre = goemit.quote(f"{p.cli_enum_go}.")

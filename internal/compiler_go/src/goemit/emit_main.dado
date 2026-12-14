@@ -7,7 +7,9 @@ pack goemit.emit_main "生成 main.go：CLI 参数解析、sys.args() 透传、�
   }
   let mut buf: list[str] = list {
     "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"os\"\n\t\"strings\"\n\t\"dado_gen/dado_rt\"\n)\n\nvar _ = strings.TrimPrefix\n\nfunc main() {",
-    "\tctx := dado_rt.WithFreshDepth(context.Background())",
+    "\trawCtx, stopSignals := dado_rt.SetupProcessSignals(context.Background())",
+    "\tdefer stopSignals()",
+    "\tctx := dado_rt.WithFreshDepth(rawCtx)",
     "\tcliArgs := os.Args[1:]",
     "\tdefer func() {",
     "\t\tif r := recover(); r != nil {",
@@ -64,11 +66,16 @@ pack goemit.emit_main "生成 main.go：CLI 参数解析、sys.args() 透传、�
   list.push(mut items: buf, val: f"\tresult := {prog.app_go_name}({cstr})")
   list.push(
     mut items: buf,
-    val: "\tif text, shouldPrint, isErrRes := dado_rt.DisplayAppResult(result); shouldPrint {",
+    val: "\ttext, traceText, shouldPrint, isErrRes := dado_rt.DisplayAppResultWithTrace(result)",
   )
+  list.push(mut items: buf, val: "\tif shouldPrint {")
   list.push(mut items: buf, val: "\t\tfmt.Println(text)")
-  list.push(mut items: buf, val: "\t\tif isErrRes { os.Exit(1) }")
-  list.push(mut items: buf, val: "\t} else if isErrRes {")
+  list.push(mut items: buf, val: "\t}")
+  list.push(mut items: buf, val: "\tif isErrRes {")
+  list.push(
+    mut items: buf,
+    val: "\t\tif traceText != \"\" { fmt.Fprintln(os.Stderr, traceText) }",
+  )
   list.push(mut items: buf, val: "\t\tos.Exit(1)")
   list.push(mut items: buf, val: "\t}")
   list.push(mut items: buf, val: "}")

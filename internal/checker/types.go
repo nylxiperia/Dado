@@ -1027,6 +1027,19 @@ func isMapKeyAllowedRec(t Type, seen map[Type]bool) bool {
 		return true
 	case *PrimType:
 		return x.Kind == PrimInt || x.Kind == PrimBool || x.Kind == PrimStr
+	case *RecordType:
+		if x.IsHandle {
+			return false
+		}
+		if x.PackageID == loader.PkgStdlib && x.FullName == "bytes.Bytes" {
+			return true
+		}
+		for _, f := range x.Fields {
+			if !isMapKeyAllowedRec(f.Type, seen) {
+				return false
+			}
+		}
+		return true
 	case *EnumType:
 		for _, v := range x.Variants {
 			if v.Kind == ast.VariantTuple && !isMapKeyAllowedRec(v.TupleType, seen) {

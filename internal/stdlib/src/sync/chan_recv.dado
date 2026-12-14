@@ -1,3 +1,3 @@
-bridge sync.chan_recv[T] "从排队信箱接收消息（关闭且排空返回 ok(none)，响应取消信号）"
-  in  (ch: sync.Chan[T])
+bridge sync.chan_recv[T] "从排队信箱接收消息（关闭且排空返回 ok(none)，支持可选超时与取消）"
+  in (ch: sync.Chan[T], timeout_ms: int? = none)
   out T?!

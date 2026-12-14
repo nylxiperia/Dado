@@ -1,0 +1,3 @@
+bridge sys.stop_chan "订阅进程级礼貌打烊通知（返回只读停机通道，第 1 次停机信号时关闭）"
+  in ()
+  out sync.Chan[()]

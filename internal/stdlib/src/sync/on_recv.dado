@@ -1,0 +1,3 @@
+bridge sync.on_recv[T, R] "为 sync.select 构造通道接收分支（收到值传 some(v)，关闭排空传 none）"
+  in (ch: sync.Chan[T], f: fn(T?) -> R)
+  out sync.Case[R]

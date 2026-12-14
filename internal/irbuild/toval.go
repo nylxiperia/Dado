@@ -24,17 +24,18 @@ func ToRuntimeValue(p *Program) runtime.Value {
 		"rank3_adapters", listV(mapSlice(p.Rank3Adapters, rank3AdapterToVal)),
 		"codecs", listV(mapSlice(p.Codecs, codecDeclToVal)),
 		"bridge_imports", listV(mapSlice(p.BridgeImports, bridgeImportToVal)),
+		"bridge_helpers", listV(mapSlice(p.BridgeHelpers, bridgeHelperToVal)),
 		"bridges", listV(mapSlice(p.Bridges, bridgeDeclToVal)),
 		"units", listV(mapSlice(p.Units, unitDeclToVal)),
 	))
 }
 
-func strV(s string) runtime.Value  { return &runtime.StrVal{V: s} }
-func intV(n int64) runtime.Value   { return &runtime.IntVal{V: n} }
-func boolV(b bool) runtime.Value   { return &runtime.BoolVal{V: b} }
+func strV(s string) runtime.Value            { return &runtime.StrVal{V: s} }
+func intV(n int64) runtime.Value             { return &runtime.IntVal{V: n} }
+func boolV(b bool) runtime.Value             { return &runtime.BoolVal{V: b} }
 func listV(es []runtime.Value) runtime.Value { return &runtime.ListVal{Elems: es} }
-func noneV() runtime.Value         { return &runtime.OptVal{IsSome: false} }
-func someV(v runtime.Value) runtime.Value { return &runtime.OptVal{IsSome: true, Val: v} }
+func noneV() runtime.Value                   { return &runtime.OptVal{IsSome: false} }
+func someV(v runtime.Value) runtime.Value    { return &runtime.OptVal{IsSome: true, Val: v} }
 
 func mapSlice[T any](xs []T, fn func(T) runtime.Value) []runtime.Value {
 	out := make([]runtime.Value, len(xs))
@@ -123,8 +124,10 @@ func enumRecV(typeName, variant string, kv ...any) runtime.Value {
 
 func typeRefToVal(t TypeRef) runtime.Value {
 	switch t.Kind {
-	case "Int", "Float", "Bool", "Str", "Unit", "Bytes", "CoreFail", "ExecResult", "OpenMode":
+	case "Int", "Float", "Bool", "Str", "Unit", "Bytes", "CoreFail", "ExecResult", "OpenMode", "SendStatus":
 		return enumUnitV("ir.TypeRef", t.Kind)
+	case "RecvStatus":
+		return enumTupleV("ir.TypeRef", "RecvStatus", typeRefToVal(*t.Inner))
 	case "TypeParam":
 		return enumTupleV("ir.TypeRef", "TypeParam", strV(t.Name))
 	case "List":
@@ -456,7 +459,21 @@ func exprToVal(e Expr) runtime.Value {
 	case "Coalesce":
 		return enumRecV("ir.Expr", "Coalesce", "left", exprToVal(*e.Left), "right", exprToVal(*e.Right), "ty", typeRefToVal(e.Ty))
 	case "Try":
-		return enumRecV("ir.Expr", "Try", "val", exprToVal(*e.Val), "kind", strV(e.TryKind), "wrap_core_fail", boolV(e.WrapCoreFail), "ret_ok_ty", typeRefToVal(e.OkTy), "ret_err_ty", typeRefToVal(e.ErrTy), "out_ty", typeRefToVal(e.Ty))
+		return enumRecV("ir.Expr", "Try",
+			"val", exprToVal(*e.Val),
+			"kind", strV(e.TryKind),
+			"wrap_core_fail", boolV(e.WrapCoreFail),
+			"frame", recVal("ir.TryFrame",
+				"file", strV(e.TryFrame.File),
+				"line", intV(int64(e.TryFrame.Line)),
+				"unit", strV(e.TryFrame.Unit),
+				"pkg", strV(e.TryFrame.Pkg),
+				"call", strV(e.TryFrame.Call),
+			),
+			"ret_ok_ty", typeRefToVal(e.OkTy),
+			"ret_err_ty", typeRefToVal(e.ErrTy),
+			"out_ty", typeRefToVal(e.Ty),
+		)
 	case "ListLit":
 		return enumRecV("ir.Expr", "ListLit", "elem_ty", typeRefToVal(e.InnerTy), "elems", listV(mapSlice(e.Elems, exprToVal)))
 	case "MapLit":
@@ -543,18 +560,31 @@ func bridgeImportToVal(bi BridgeImport) runtime.Value {
 
 func bridgeConvToVal(c BridgeConv) runtime.Value {
 	switch c.Kind {
-	case "Direct", "Str", "Bytes", "CoreFail", "ExecResult", "Node":
+	case "Direct", "Str", "Bytes", "CoreFail", "ExecResult", "OpenMode", "SendStatus", "Node":
 		return enumUnitV("ir.BridgeConv", c.Kind)
+	case "RecvStatus":
+		return enumRecV("ir.BridgeConv", "RecvStatus",
+			"dado_inner", typeRefToVal(*c.DadoA),
+			"host_inner", strV(c.HostA),
+			"inner", bridgeConvToVal(*c.SubA),
+		)
 	case "Handle":
 		return enumRecV("ir.BridgeConv", "Handle",
 			"dado_ty", typeRefToVal(*c.DadoTy),
 			"pkg_id", strV(c.PkgID),
 			"type_name", strV(c.TypeName),
 		)
-	case "Codec":
-		return enumRecV("ir.BridgeConv", "Codec",
-			"dado_ty", typeRefToVal(*c.DadoTy),
-			"codec", codecExprToVal(*c.Codec),
+	case "TypeParam":
+		return enumRecV("ir.BridgeConv", "TypeParam",
+			"idx", intV(int64(c.TPIdx)),
+		)
+	case "Struct":
+		return enumRecV("ir.BridgeConv", "Struct",
+			"helper_in", strV(c.HelperIn),
+			"helper_out", strV(c.HelperOut),
+			"dado_args", listV(mapSlice(c.DadoArgs, typeRefToVal)),
+			"host_args", strListV(c.HostArgs),
+			"arg_convs", listV(mapSlice(c.ArgConvs, bridgeConvToVal)),
 		)
 	case "Opt":
 		return enumRecV("ir.BridgeConv", "Opt",
@@ -588,6 +618,42 @@ func bridgeConvToVal(c BridgeConv) runtime.Value {
 		)
 	}
 	return enumUnitV("ir.BridgeConv", "Direct")
+}
+
+func bridgeHelperFieldToVal(f BridgeHelperField) runtime.Value {
+	return recVal("ir.BridgeHelperField",
+		"dado_field_go", strV(f.DadoFieldGo),
+		"host_field_go", strV(f.HostFieldGo),
+		"conv", bridgeConvToVal(f.Conv),
+	)
+}
+
+func bridgeHelperVariantToVal(v BridgeHelperVariant) runtime.Value {
+	tcOpt := noneV()
+	if v.TupleConv != nil {
+		tcOpt = someV(bridgeConvToVal(*v.TupleConv))
+	}
+	return recVal("ir.BridgeHelperVariant",
+		"kind", strV(v.Kind),
+		"dado_var_go", strV(v.DadoVarGo),
+		"host_var_go", strV(v.HostVarGo),
+		"tuple_conv", tcOpt,
+		"fields", listV(mapSlice(v.Fields, bridgeHelperFieldToVal)),
+	)
+}
+
+func bridgeHelperToVal(h BridgeHelper) runtime.Value {
+	return recVal("ir.BridgeHelper",
+		"kind", strV(h.Kind),
+		"in_name", strV(h.InName),
+		"out_name", strV(h.OutName),
+		"pkg_alias", strV(h.PkgAlias),
+		"dado_ty", typeRefToVal(h.DadoTy),
+		"host_ty", strV(h.HostTy),
+		"num_type_params", intV(int64(h.NumTypeParams)),
+		"fields", listV(mapSlice(h.Fields, bridgeHelperFieldToVal)),
+		"variants", listV(mapSlice(h.Variants, bridgeHelperVariantToVal)),
+	)
 }
 
 func bridgeParamToVal(p BridgeParam) runtime.Value {

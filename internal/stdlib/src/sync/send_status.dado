@@ -1,0 +1,6 @@
+type sync.SendStatus "sync.chan_try_send 的非阻塞发送结果"
+enum {
+  Sent,
+  Full,
+  Closed,
+}

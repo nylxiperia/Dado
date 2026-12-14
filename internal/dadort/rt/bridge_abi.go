@@ -141,15 +141,15 @@ type Node struct {
 	Payload  *Node
 }
 
-func NodeNullVal() Node              { return Node{Kind: NodeNull} }
-func NodeBoolVal(v bool) Node        { return Node{Kind: NodeBool, Bool: v} }
-func NodeIntVal(v int64) Node        { return Node{Kind: NodeInt, Int: v} }
-func NodeFloatVal(v float64) Node    { return Node{Kind: NodeFloat, Float: v} }
-func NodeStrVal(v string) Node       { return Node{Kind: NodeStr, Str: v} }
-func NodeBytesVal(v []byte) Node     { return Node{Kind: NodeBytes, Bytes: append([]byte(nil), v...)} }
-func NodeNoneVal() Node              { return Node{Kind: NodeNone} }
-func NodeSomeVal(v Node) Node        { cp := v; return Node{Kind: NodeSome, Inner: &cp} }
-func NodeListVal(xs ...Node) Node    { return Node{Kind: NodeList, List: xs} }
+func NodeNullVal() Node           { return Node{Kind: NodeNull} }
+func NodeBoolVal(v bool) Node     { return Node{Kind: NodeBool, Bool: v} }
+func NodeIntVal(v int64) Node     { return Node{Kind: NodeInt, Int: v} }
+func NodeFloatVal(v float64) Node { return Node{Kind: NodeFloat, Float: v} }
+func NodeStrVal(v string) Node    { return Node{Kind: NodeStr, Str: v} }
+func NodeBytesVal(v []byte) Node  { return Node{Kind: NodeBytes, Bytes: append([]byte(nil), v...)} }
+func NodeNoneVal() Node           { return Node{Kind: NodeNone} }
+func NodeSomeVal(v Node) Node     { cp := v; return Node{Kind: NodeSome, Inner: &cp} }
+func NodeListVal(xs ...Node) Node { return Node{Kind: NodeList, List: xs} }
 func NodeMapVal(es ...NodeMapEntry) Node {
 	return Node{Kind: NodeMap, Map: es}
 }
@@ -304,10 +304,23 @@ func CheckUTF8(bridgeName, s string) string {
 }
 
 func CheckCoreFailUTF8(bridgeName string, f CoreFail) CoreFail {
-	CheckUTF8(bridgeName, f.F_code)
-	CheckUTF8(bridgeName, f.F_msg)
-	if f.F_cause.IsSome() {
-		CheckCoreFailUTF8(bridgeName, f.F_cause.Unwrap())
+	return CheckCoreFailUTF8Depth(bridgeName, f, 0)
+}
+
+func CheckCoreFailUTF8Depth(bridgeName string, f CoreFail, startDepth int) CoreFail {
+	cur := f
+	depth := startDepth
+	for {
+		if depth > maxNodeDepth {
+			RaiseAbort(fmt.Sprintf("[BRIDGE_CONTRACT_VIOLATION] bridge %s 返回的 core.Fail cause 链嵌套深度超过上限 (%d)", bridgeName, maxNodeDepth))
+		}
+		CheckUTF8(bridgeName, cur.F_code)
+		CheckUTF8(bridgeName, cur.F_msg)
+		if !cur.F_cause.IsSome() {
+			break
+		}
+		cur = cur.F_cause.Unwrap()
+		depth++
 	}
 	return f
 }
@@ -481,4 +494,58 @@ func MapMap[K1, V1, K2, V2 any](m Map[K1, V1], fnK func(K1) K2, fnV func(V1) V2)
 		entries[i] = MapEntry[K2, V2]{Key: fnK(en.Key), Val: fnV(en.Val)}
 	}
 	return NewMap(entries...)
+}
+
+func CheckBridgeDepth(bridgeName string, depth int) {
+	if depth > maxNodeDepth {
+		RaiseAbort(fmt.Sprintf("[BRIDGE_CONTRACT_VIOLATION] bridge %s 返回数据结构嵌套深度超过上限 (%d)", bridgeName, maxNodeDepth))
+	}
+}
+
+func CheckOpenMode(bridgeName string, v OpenMode) OpenMode {
+	switch v.(type) {
+	case OpenModeRead, OpenModeWrite, OpenModeAppend, OpenModeReadWrite:
+		return v
+	default:
+		RaiseAbort(fmt.Sprintf("[BRIDGE_CONTRACT_VIOLATION] bridge %s 返回了非法或空/指针 fs.OpenMode 变体 (%T)", bridgeName, v))
+		return OpenModeRead{}
+	}
+}
+
+func CheckSendStatus(bridgeName string, v SendStatus) SendStatus {
+	switch v.(type) {
+	case SendStatusSent, SendStatusFull, SendStatusClosed:
+		return v
+	default:
+		RaiseAbort(fmt.Sprintf("[BRIDGE_CONTRACT_VIOLATION] bridge %s 返回了非法或空/指针 sync.SendStatus 变体 (%T)", bridgeName, v))
+		return SendStatusClosed{}
+	}
+}
+
+func MapRecvStatusIn[D, H any](v RecvStatus[D], fn func(D) H) RecvStatus[H] {
+	switch x := v.(type) {
+	case RecvStatusVal[D]:
+		return RecvStatusVal[H]{V: fn(x.V)}
+	case RecvStatusEmpty[D]:
+		return RecvStatusEmpty[H]{}
+	case RecvStatusClosed[D]:
+		return RecvStatusClosed[H]{}
+	default:
+		RaiseAbort("[BRIDGE_CONTRACT_VIOLATION] 未知 sync.RecvStatus 变体")
+		return RecvStatusClosed[H]{}
+	}
+}
+
+func MapRecvStatusOut[H, D any](bridgeName string, v RecvStatus[H], fn func(H) D) RecvStatus[D] {
+	switch x := v.(type) {
+	case RecvStatusVal[H]:
+		return RecvStatusVal[D]{V: fn(x.V)}
+	case RecvStatusEmpty[H]:
+		return RecvStatusEmpty[D]{}
+	case RecvStatusClosed[H]:
+		return RecvStatusClosed[D]{}
+	default:
+		RaiseAbort(fmt.Sprintf("[BRIDGE_CONTRACT_VIOLATION] bridge %s 返回了非法或空/指针 sync.RecvStatus 变体 (%T)", bridgeName, v))
+		return RecvStatusClosed[D]{}
+	}
 }

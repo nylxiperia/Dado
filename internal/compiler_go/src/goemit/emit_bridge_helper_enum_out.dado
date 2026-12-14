@@ -1,0 +1,40 @@
+pack goemit.emit_bridge_helper_enum_out "生成强类型 Enum 的 host/go/ -> Dado 变体分支安检转换代码行"
+  in (h: ir.BridgeHelper, dado_s: str, dtu: str, htu: str)
+  out list[str]
+{
+  let mut lines: list[str] = list { "\tswitch _hv := _v.(type) {" }
+  for v in h.variants {
+    let dvt = f"{v.dado_var_go}{dtu}"
+    let hvt = f"{h.pkg_alias}.{v.host_var_go}{htu}"
+    list.push(mut items: lines, val: f"\tcase {hvt}:")
+    if v.kind == "Unit" {
+      list.push(mut items: lines, val: f"\t\treturn {dvt}{{}}")
+    } else if v.kind == "Tuple" {
+      let tc = v.tuple_conv ?? ir.BridgeConv.Direct
+      let e = goemit.emit_bridge_out(conv: tc, expr: "_hv.Value", qbridge: "_bn", depth_expr: "_d")
+      list.push(mut items: lines, val: f"\t\treturn {dvt}{{V: {e}}}")
+    } else {
+      let mut fls: list[str] = list {}
+      for f in v.fields {
+        let fe = goemit.emit_bridge_out(
+          conv: f.conv,
+          expr: f"_hv.{f.host_field_go}",
+          qbridge: "_bn",
+          depth_expr: "_d",
+        )
+        list.push(mut items: fls, val: f"{f.dado_field_go}: {fe}")
+      }
+      let fs = str.join(items: fls, sep: ", ")
+      list.push(mut items: lines, val: f"\t\treturn {dvt}{{{fs}}}")
+    }
+  }
+  list.push(mut items: lines, val: "\tdefault:")
+  list.push(
+    mut items: lines,
+    val: "\t\tdado_rt.RaiseAbort(fmt.Sprintf(\"[BRIDGE_CONTRACT_VIOLATION] bridge %s 返回了非法或空/指针枚举变体 (%T)，枚举变体必须为值类型\", _bn, _v))",
+  )
+  list.push(mut items: lines, val: f"\t\tvar _z {dado_s}")
+  list.push(mut items: lines, val: "\t\treturn _z")
+  list.push(mut items: lines, val: "\t}")
+  lines
+}

@@ -92,8 +92,8 @@ func defaultGoHostRegistry() map[string]HostBridgeFn {
 		"go.test.wrong_pkg_handle": func(_ *Runtime, _ map[string]Value, _ map[string]*mutTarget) (Value, error) {
 			return &HandleVal{
 				PackageID: "dep:other",
-				TypeName:  "sync.Box",
-				ID:        "fake-box",
+				TypeName:  "b.MyHandle",
+				ID:        "fake-handle",
 			}, nil
 		},
 	}
@@ -127,7 +127,7 @@ func (rt *Runtime) callBridge(u *ast.Unit, args map[string]Value, mutTargets map
 	}()
 
 	if u.PackageID == loader.PkgStdlib {
-		val, err = rt.callStdlibPrimitive(name, args, mutTargets)
+		val, err = rt.callStdlibPrimitive(name, args, mutTargets, expectedRet)
 	} else {
 		target := rt.Target
 		if target == "" {
@@ -364,11 +364,13 @@ func (rt *Runtime) inspectBridgeValue(bridgeName string, val Value, expected che
 }
 
 // callStdlibPrimitive 仅保留不可再减的最小 Go 原子内置原语
-func (rt *Runtime) callStdlibPrimitive(name string, args map[string]Value, mutTargets map[string]*mutTarget) (Value, error) {
+func (rt *Runtime) callStdlibPrimitive(name string, args map[string]Value, mutTargets map[string]*mutTarget, expectedRet checker.Type) (Value, error) {
 	switch name {
 	// 1. 原始类型转换与调试脱敏原子原语
 	case "core.debug_str":
 		return &StrVal{V: rt.sanitizeValue(args["val"])}, nil
+	case "core.with_cleanup":
+		return rt.primCoreWithCleanup(args["work"].(*FnVal), args["cleanup"].(*FnVal), expectedRet)
 	case "int.to_str":
 		return &StrVal{V: strconv.FormatInt(args["val"].(*IntVal).V, 10)}, nil
 	case "int.to_float":
@@ -405,6 +407,10 @@ func (rt *Runtime) callStdlibPrimitive(name string, args map[string]Value, mutTa
 		return &IntVal{V: int64(utf8.RuneCountInString(sv.V))}, nil
 	case "str.len_bytes":
 		return &IntVal{V: int64(len(args["text"].(*StrVal).V))}, nil
+	case "str.to_lower":
+		return &StrVal{V: strings.ToLower(args["text"].(*StrVal).V)}, nil
+	case "str.to_upper":
+		return &StrVal{V: strings.ToUpper(args["text"].(*StrVal).V)}, nil
 	case "str.slice_chars":
 		sv := args["text"].(*StrVal)
 		s := sv.V
@@ -525,6 +531,45 @@ func (rt *Runtime) callStdlibPrimitive(name string, args map[string]Value, mutTa
 			return &ResVal{IsOk: false, Val: MakeCoreFail("INVALID_UTF8", "字节序列不是合法 UTF-8 编码", nil)}, nil
 		}
 		return &ResVal{IsOk: true, Val: &StrVal{V: string(buf)}}, nil
+	case "bytes.concat":
+		lv := args["items"].(*ListVal)
+		total := 0
+		for _, el := range lv.Elems {
+			rec := el.(*RecordVal)
+			n := len(rec.Fields["raw"].(*ListVal).Elems)
+			if n > math.MaxInt-total {
+				return nil, fmt.Errorf("[INT_OVERFLOW] bytes.concat 总字节长度溢出")
+			}
+			total += n
+		}
+		out := make([]Value, 0, total)
+		for _, el := range lv.Elems {
+			rec := el.(*RecordVal)
+			out = append(out, rec.Fields["raw"].(*ListVal).Elems...)
+		}
+		return &RecordVal{
+			PackageID: loader.PkgStdlib,
+			TypeName:  "bytes.Bytes",
+			Order:     []string{"raw"},
+			Fields:    map[string]Value{"raw": &ListVal{Elems: out}},
+		}, nil
+	case "bytes.slice":
+		rec := args["raw"].(*RecordVal)
+		elems := rec.Fields["raw"].(*ListVal).Elems
+		start := args["start"].(*IntVal).V
+		end := args["end"].(*IntVal).V
+		n := int64(len(elems))
+		if start < 0 || end < 0 || start > end || end > n {
+			return nil, fmt.Errorf("[INDEX_OUT_OF_BOUNDS] bytes.slice 区间越界: start=%d, end=%d, len=%d", start, end, n)
+		}
+		cp := make([]Value, end-start)
+		copy(cp, elems[start:end])
+		return &RecordVal{
+			PackageID: loader.PkgStdlib,
+			TypeName:  "bytes.Bytes",
+			Order:     []string{"raw"},
+			Fields:    map[string]Value{"raw": &ListVal{Elems: cp}},
+		}, nil
 
 	// 4. 容器底层原子原语
 	case "list.len":
@@ -698,4 +743,48 @@ func checkedNeg(a int64) (int64, error) {
 		return 0, fmt.Errorf("[INT_OVERFLOW] 整数取负溢出: -(%d)", a)
 	}
 	return -a, nil
+}
+
+// primCoreWithCleanup 执行 work 并在退出前无条件执行一次 cleanup（正常、err、硬中止均生效且不掩盖主硬中止）。
+// 内部用 recover() 将任何 panic 转为标准 error 返回，严禁漏给 callBridge 的 defer recover() 误吞为 BRIDGE_PANIC。
+func (rt *Runtime) primCoreWithCleanup(work, cleanup *FnVal, expectedRet checker.Type) (Value, error) {
+	var workVal Value
+	var workErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if e, ok := r.(error); ok {
+					workErr = e
+				} else {
+					workErr = fmt.Errorf("%v", r)
+				}
+			}
+		}()
+		workVal, workErr = rt.invokeFn(work, nil, nil, expectedRet)
+	}()
+
+	var cleanErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if e, ok := r.(error); ok {
+					cleanErr = e
+				} else {
+					cleanErr = fmt.Errorf("%v", r)
+				}
+			}
+		}()
+		_, cleanErr = rt.invokeFn(cleanup, nil, nil, checker.TypeUnit)
+	}()
+
+	if workErr != nil {
+		if cleanErr != nil {
+			return nil, fmt.Errorf("%s (cleanup 同样触发硬中止: %s)", workErr.Error(), cleanErr.Error())
+		}
+		return nil, workErr
+	}
+	if cleanErr != nil {
+		return nil, cleanErr
+	}
+	return workVal, nil
 }

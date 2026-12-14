@@ -1,0 +1,3 @@
+bridge sync.on_send[T, R] "为 sync.select 构造通道发送分支（发送成功传 true，通道关闭传 false）"
+  in (ch: sync.Chan[T], val: T, f: fn(bool) -> R)
+  out sync.Case[R]

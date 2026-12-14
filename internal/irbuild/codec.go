@@ -135,6 +135,9 @@ func (b *builder) buildCodecExprForType(ty checker.Type, customSubs map[string]C
 				return CodecExpr{Kind: "Param", Name: pn}
 			}
 		}
+		if b.buildErr == nil {
+			b.buildErr = fmt.Errorf("无法为自由类型参数 %s 合成 core.Codec：缺少对应转接头", t.Name)
+		}
 		return CodecExpr{Kind: "Prim", Name: "unit"}
 	case *checker.ListType:
 		elTy := b.lowerType(t.Elem)
@@ -175,9 +178,10 @@ func (b *builder) buildCodecExprForType(ty checker.Type, customSubs map[string]C
 
 // ensureCompositeCodec 为具体/带参的透明 RecordType、AnonRec 或 EnumType 生成去重的闭合 CodecDecl 配方函数（带防环）。
 func (b *builder) ensureCompositeCodec(ty checker.Type, customSubs map[string]CodecExpr, activeParams map[string]string) CodecExpr {
-	// 收集当前类型内部实际可达的自定义子 Codec 键（过滤无关子键，避免降级为 Unit）
+	// 收集当前类型内部实际可达的非 TypeParam 自定义子 Codec 键（自由 TypeParam 走专属 sc_tp_i 槽位，避免重复参数与 C__unit 降级）
 	ck := checker.CanonicalTypeKey(ty)
 	var customKeys []string
+	customKeySet := make(map[string]bool)
 	customSubTypes := make(map[string]checker.Type)
 	if customSubs != nil {
 		for k := range customSubs {
@@ -185,7 +189,11 @@ func (b *builder) ensureCompositeCodec(ty checker.Type, customSubs map[string]Co
 				continue
 			}
 			if subTy := b.lookupTypeByCanonicalKey(ty, k); subTy != nil {
+				if _, isTP := subTy.(*checker.TypeParam); isTP {
+					continue
+				}
 				customKeys = append(customKeys, k)
+				customKeySet[k] = true
 				customSubTypes[k] = subTy
 			}
 		}
@@ -195,14 +203,21 @@ func (b *builder) ensureCompositeCodec(ty checker.Type, customSubs map[string]Co
 	tpSet := make(map[string]bool)
 	collectTypeParamsOrdered(ty, tpSet, &freeTPs, make(map[checker.Type]bool))
 
+	var tpCodecParams []string
+	tpCodecSet := make(map[string]bool)
+	collectCodecLeafTypeParams(ty, ck, customKeySet, tpCodecSet, &tpCodecParams, make(map[checker.Type]bool))
+
 	// 构建唯一配方键
 	recipeKey := ck
+	for _, tp := range tpCodecParams {
+		recipeKey += "|tp:" + tp
+	}
 	for _, k := range customKeys {
 		recipeKey += "|sub:" + k
 	}
 
 	if goName, exists := b.codecNames[recipeKey]; exists {
-		return b.makeCodecCallExpr(goName, freeTPs, customKeys, customSubs, activeParams)
+		return b.makeCodecCallExpr(goName, freeTPs, tpCodecParams, customKeys, customSubs, activeParams)
 	}
 
 	goName := fmt.Sprintf("C_t%d", len(b.codecNames)+1)
@@ -210,11 +225,13 @@ func (b *builder) ensureCompositeCodec(ty checker.Type, customSubs map[string]Co
 
 	// 准备配方自身的 TypeParams 与 SubParams
 	declTPs := make([]string, len(freeTPs))
-	innerActive := make(map[string]string, len(freeTPs))
-	var subParams []CodecSubParam
 	for i, tp := range freeTPs {
+		declTPs[i] = MangleTypeParam(tp)
+	}
+	innerActive := make(map[string]string, len(tpCodecParams))
+	var subParams []CodecSubParam
+	for i, tp := range tpCodecParams {
 		mtp := MangleTypeParam(tp)
-		declTPs[i] = mtp
 		pName := fmt.Sprintf("sc_tp_%d", i)
 		innerActive[tp] = pName
 		subParams = append(subParams, CodecSubParam{
@@ -303,19 +320,30 @@ func (b *builder) ensureCompositeCodec(ty checker.Type, customSubs map[string]Co
 	}
 
 	b.codecs = append(b.codecs, decl)
-	return b.makeCodecCallExpr(goName, freeTPs, customKeys, customSubs, activeParams)
+	return b.makeCodecCallExpr(goName, freeTPs, tpCodecParams, customKeys, customSubs, activeParams)
 }
 
-func (b *builder) makeCodecCallExpr(goName string, freeTPs, customKeys []string, customSubs map[string]CodecExpr, activeParams map[string]string) CodecExpr {
+func (b *builder) makeCodecCallExpr(goName string, freeTPs, tpCodecParams, customKeys []string, customSubs map[string]CodecExpr, activeParams map[string]string) CodecExpr {
 	typeArgs := make([]TypeRef, len(freeTPs))
-	subArgs := make([]CodecExpr, 0, len(freeTPs)+len(customKeys))
 	for i, tp := range freeTPs {
 		typeArgs[i] = TypeRef{Kind: "TypeParam", Name: MangleTypeParam(tp)}
+	}
+	subArgs := make([]CodecExpr, 0, len(tpCodecParams)+len(customKeys))
+	for _, tp := range tpCodecParams {
 		if activeParams != nil {
 			if pn, ok := activeParams[tp]; ok {
 				subArgs = append(subArgs, CodecExpr{Kind: "Param", Name: pn})
 				continue
 			}
+		}
+		if customSubs != nil {
+			if ce, ok := customSubs[tp]; ok {
+				subArgs = append(subArgs, ce)
+				continue
+			}
+		}
+		if b.buildErr == nil {
+			b.buildErr = fmt.Errorf("无法为自由类型参数 %s 合成 %s 的 core.Codec：缺少对应转接头", tp, goName)
 		}
 		subArgs = append(subArgs, CodecExpr{Kind: "Prim", Name: "unit"})
 	}
@@ -327,6 +355,54 @@ func (b *builder) makeCodecCallExpr(goName string, freeTPs, customKeys []string,
 		GoName:   goName,
 		TypeArgs: typeArgs,
 		SubArgs:  subArgs,
+	}
+}
+
+// collectCodecLeafTypeParams 收集在跳过 customKeySet 委托子类型后，字段/变体载荷中实际作为编码叶子出现的 TypeParam。
+func collectCodecLeafTypeParams(t checker.Type, rootKey string, customKeySet map[string]bool, seenTP map[string]bool, order *[]string, seenType map[checker.Type]bool) {
+	if t == nil || seenType[t] {
+		return
+	}
+	ck := checker.CanonicalTypeKey(t)
+	if ck != rootKey && customKeySet[ck] {
+		return
+	}
+	seenType[t] = true
+	switch x := t.(type) {
+	case *checker.TypeParam:
+		if !seenTP[x.Name] {
+			seenTP[x.Name] = true
+			*order = append(*order, x.Name)
+		}
+	case *checker.ListType:
+		collectCodecLeafTypeParams(x.Elem, rootKey, customKeySet, seenTP, order, seenType)
+	case *checker.MapType:
+		collectCodecLeafTypeParams(x.Key, rootKey, customKeySet, seenTP, order, seenType)
+		collectCodecLeafTypeParams(x.Val, rootKey, customKeySet, seenTP, order, seenType)
+	case *checker.OptType:
+		collectCodecLeafTypeParams(x.Inner, rootKey, customKeySet, seenTP, order, seenType)
+	case *checker.ResType:
+		collectCodecLeafTypeParams(x.Ok, rootKey, customKeySet, seenTP, order, seenType)
+		collectCodecLeafTypeParams(x.Err, rootKey, customKeySet, seenTP, order, seenType)
+	case *checker.RecordType:
+		if x.PackageID == loader.PkgStdlib && (x.FullName == "bytes.Bytes" || x.FullName == "core.Fail") {
+			return
+		}
+		for _, f := range x.Fields {
+			collectCodecLeafTypeParams(f.Type, rootKey, customKeySet, seenTP, order, seenType)
+		}
+	case *checker.EnumType:
+		if x.PackageID == loader.PkgStdlib && x.FullName == "core.Node" {
+			return
+		}
+		for _, v := range x.Variants {
+			if v.TupleType != nil {
+				collectCodecLeafTypeParams(v.TupleType, rootKey, customKeySet, seenTP, order, seenType)
+			}
+			for _, f := range v.Fields {
+				collectCodecLeafTypeParams(f.Type, rootKey, customKeySet, seenTP, order, seenType)
+			}
+		}
 	}
 }
 

@@ -125,8 +125,9 @@ const (
 )
 
 type evalSignal struct {
-	kind flowKind
-	val  Value
+	kind  flowKind
+	val   Value
+	trace *ErrTrace
 }
 
 type HostBridgeFn func(rt *Runtime, args map[string]Value, mutTargets map[string]*mutTarget) (Value, error)
@@ -137,6 +138,7 @@ type sharedState struct {
 	dataMu    sync.RWMutex
 	dataCache map[ast.UnitID]Value
 	handleSeq atomic.Int64
+	shutdown  *ShutdownController
 }
 
 type callFrame struct {
@@ -161,6 +163,7 @@ type Runtime struct {
 	abortOnCancel bool // 仅第 2 层质检包隔离边界开启，在循环/调用入口处抢占超时退出
 	shared        *sharedState
 	curPkgID      string
+	curUnit       *ast.Unit
 	frames        []callFrame
 	callDepth     int
 }
@@ -178,6 +181,7 @@ func New(prog *loader.Program, checked *checker.Result) *Runtime {
 		Ctx:          context.Background(),
 		shared: &sharedState{
 			dataCache: make(map[ast.UnitID]Value),
+			shutdown:  NewShutdownController(),
 		},
 	}
 }
@@ -199,6 +203,7 @@ func (rt *Runtime) withCtx(ctx context.Context) *Runtime {
 		abortOnCancel: rt.abortOnCancel,
 		shared:        rt.shared,
 		curPkgID:      rt.curPkgID,
+		curUnit:       rt.curUnit,
 		frames:        cpFrames,
 	}
 }
@@ -245,11 +250,14 @@ func (rt *Runtime) InvokePack(pkgID, fullName string, args map[string]Value) (Va
 
 func (rt *Runtime) RunTest(u *ast.Unit) error {
 	prevPkg := rt.curPkgID
+	prevUnit := rt.curUnit
 	rt.curPkgID = u.PackageID
+	rt.curUnit = u
 	rt.frames = append(rt.frames, callFrame{packageID: u.PackageID, file: u.File, line: u.Span.Line})
 	defer func() {
 		rt.frames = rt.frames[:len(rt.frames)-1]
 		rt.curPkgID = prevPkg
+		rt.curUnit = prevUnit
 	}()
 	env := NewEnv(nil)
 	_, sig, err := rt.evalBlock(env, u.Body, nil)
@@ -257,7 +265,7 @@ func (rt *Runtime) RunTest(u *ast.Unit) error {
 		return err
 	}
 	if sig.kind == flowTryErr {
-		return fmt.Errorf("测试中 ? 遇到错误: %s", rt.sanitizeValue(sig.val))
+		return fmt.Errorf("%s", rt.formatTestTryErr(sig.val, sig.trace))
 	}
 	return nil
 }
@@ -274,8 +282,13 @@ func (rt *Runtime) evalData(uid ast.UnitID) (Value, error) {
 		return nil, fmt.Errorf("运行时未找到 data 单元 %s", uid)
 	}
 	prevPkg := rt.curPkgID
+	prevUnit := rt.curUnit
 	rt.curPkgID = u.PackageID
-	defer func() { rt.curPkgID = prevPkg }()
+	rt.curUnit = u
+	defer func() {
+		rt.curPkgID = prevPkg
+		rt.curUnit = prevUnit
+	}()
 	v, _, err := rt.evalExpr(NewEnv(nil), u.DataExpr, nil)
 	if err != nil {
 		return nil, err
@@ -301,8 +314,13 @@ func (rt *Runtime) invokeUnitWithRet(u *ast.Unit, args map[string]Value, mutTarg
 	rt.callDepth++
 	defer func() { rt.callDepth-- }()
 	prevPkg := rt.curPkgID
+	prevUnit := rt.curUnit
 	rt.curPkgID = u.PackageID
-	defer func() { rt.curPkgID = prevPkg }()
+	rt.curUnit = u
+	defer func() {
+		rt.curPkgID = prevPkg
+		rt.curUnit = prevUnit
+	}()
 	if u.Kind == ast.UnitBridge {
 		fullArgs := make(map[string]Value, len(u.Params))
 		for k, v := range args {
@@ -355,7 +373,7 @@ func (rt *Runtime) invokeUnitWithRet(u *ast.Unit, args map[string]Value, mutTarg
 		return flow.val, nil
 	}
 	if flow.kind == flowTryErr {
-		return rt.wrapTryErr(flow.val, expectedRet), nil
+		return rt.wrapTryErr(flow.val, flow.trace, expectedRet), nil
 	}
 	return val, nil
 }
@@ -369,10 +387,19 @@ func (rt *Runtime) invokeClosure(fn *FnVal, args map[string]Value, mutTargets ma
 	}
 	rt.callDepth++
 	defer func() { rt.callDepth-- }()
-	if fn.PackageID != "" {
+	if fn.PackageID != "" || fn.EnclosingUnit != nil {
 		prevPkg := rt.curPkgID
-		rt.curPkgID = fn.PackageID
-		defer func() { rt.curPkgID = prevPkg }()
+		prevUnit := rt.curUnit
+		if fn.PackageID != "" {
+			rt.curPkgID = fn.PackageID
+		}
+		if fn.EnclosingUnit != nil {
+			rt.curUnit = fn.EnclosingUnit
+		}
+		defer func() {
+			rt.curPkgID = prevPkg
+			rt.curUnit = prevUnit
+		}()
 	}
 	fnEnv := NewEnv(fn.Closure.Snapshot())
 	for _, p := range fn.Lit.Params {
@@ -408,12 +435,12 @@ func (rt *Runtime) invokeClosure(fn *FnVal, args map[string]Value, mutTargets ma
 		return flow.val, nil
 	}
 	if flow.kind == flowTryErr {
-		return rt.wrapTryErr(flow.val, expectedRet), nil
+		return rt.wrapTryErr(flow.val, flow.trace, expectedRet), nil
 	}
 	return val, nil
 }
 
-func (rt *Runtime) wrapTryErr(errVal Value, expectedRet checker.Type) Value {
+func (rt *Runtime) wrapTryErr(errVal Value, trace *ErrTrace, expectedRet checker.Type) Value {
 	if resTy, ok := expectedRet.(*checker.ResType); ok && checker.IsCoreFail(resTy.Err) {
 		if rec, isRec := errVal.(*RecordVal); !isRec || rec.TypeName != "core.Fail" || (rec.PackageID != "" && rec.PackageID != loader.PkgStdlib) {
 			code := "DOMAIN_ERR"
@@ -429,10 +456,10 @@ func (rt *Runtime) wrapTryErr(errVal Value, expectedRet checker.Type) Value {
 					code = dep + "::" + code
 				}
 			}
-			return &ResVal{IsOk: false, Val: MakeCoreFail(code, msg, nil)}
+			return &ResVal{IsOk: false, Val: MakeCoreFail(code, msg, nil), Trace: trace}
 		}
 	}
-	return &ResVal{IsOk: false, Val: Freeze(errVal)}
+	return &ResVal{IsOk: false, Val: Freeze(errVal), Trace: trace}
 }
 
 // sanitizeValue 递归格式化值，任意层级遇到 sealed type 均截断脱敏，绝不泄漏内部字段
@@ -635,7 +662,7 @@ func (rt *Runtime) evalExpr(env *Env, expr ast.Expr, expectedRet checker.Type) (
 		}
 		return mv, evalSignal{}, nil
 	case *ast.FnLit:
-		return &FnVal{Lit: e, Closure: env.Snapshot(), PackageID: rt.curPkgID}, evalSignal{}, nil
+		return &FnVal{Lit: e, Closure: env.Snapshot(), PackageID: rt.curPkgID, EnclosingUnit: rt.curUnit}, evalSignal{}, nil
 	case *ast.CallExpr:
 		return rt.evalCallExpr(env, e, nil, expectedRet, e)
 	case *ast.PipeExpr:
@@ -667,7 +694,8 @@ func (rt *Runtime) evalExpr(env *Env, expr ast.Expr, expectedRet checker.Type) (
 		}
 		rv := v.(*ResVal)
 		if !rv.IsOk {
-			return Unit, evalSignal{kind: flowTryErr, val: Freeze(rv.Val)}, nil
+			tr := AppendErrTrace(rv.Trace, rt.makeErrFrame(e))
+			return Unit, evalSignal{kind: flowTryErr, val: Freeze(rv.Val), trace: tr}, nil
 		}
 		return Freeze(rv.Val), evalSignal{}, nil
 	case *ast.OkExpr:
@@ -1005,10 +1033,10 @@ func (rt *Runtime) evalAutoArg(env *Env, a *checker.ResolvedAutoArg) (Value, err
 				if err != nil {
 					return nil, err
 				}
-				subVals[k] = sv
+				subVals[k] = Freeze(sv)
 			}
 		}
-		return rt.synthesizeCodec(a.CodecType, subVals), nil
+		return synthesizeCodec(a.CodecType, subVals), nil
 	default:
 		return nil, fmt.Errorf("未知的 auto 转接头求值类型")
 	}
@@ -1103,7 +1131,7 @@ func (rt *Runtime) evalCallExpr(env *Env, e *ast.CallExpr, pipedVal Value, expec
 		if len(paramNames) > 0 {
 			arg = argsMap[paramNames[0]]
 		}
-		res, err := fn.Native(arg)
+		res, err := fn.Native(rt, arg)
 		if err != nil {
 			return nil, evalSignal{}, err
 		}
@@ -1194,7 +1222,7 @@ func (rt *Runtime) invokeFn(fn *FnVal, argsMap map[string]Value, mutTargets map[
 			arg = v
 			break
 		}
-		return fn.Native(Freeze(arg))
+		return fn.Native(rt, Freeze(arg))
 	}
 	if fn.VariantEnum != "" {
 		return &EnumVal{

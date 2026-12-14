@@ -18,17 +18,17 @@ type Value interface {
 
 type IntVal struct{ V int64 }
 
-func (*IntVal) valNode()        {}
+func (*IntVal) valNode()         {}
 func (v *IntVal) String() string { return strconv.FormatInt(v.V, 10) }
 
 type FloatVal struct{ V float64 }
 
-func (*FloatVal) valNode()        {}
+func (*FloatVal) valNode()         {}
 func (v *FloatVal) String() string { return strconv.FormatFloat(v.V, 'g', -1, 64) }
 
 type BoolVal struct{ V bool }
 
-func (*BoolVal) valNode()        {}
+func (*BoolVal) valNode()         {}
 func (v *BoolVal) String() string { return strconv.FormatBool(v.V) }
 
 type StrVal struct {
@@ -45,7 +45,7 @@ func (v *StrVal) getRunes() []rune {
 	return v.runes
 }
 
-func (*StrVal) valNode()        {}
+func (*StrVal) valNode()         {}
 func (v *StrVal) String() string { return v.V }
 
 func (v *StrVal) isASCII() bool {
@@ -64,7 +64,7 @@ func (v *StrVal) isASCII() bool {
 
 type UnitVal struct{}
 
-func (*UnitVal) valNode()        {}
+func (*UnitVal) valNode()         {}
 func (v *UnitVal) String() string { return "()" }
 
 var Unit = &UnitVal{}
@@ -114,8 +114,9 @@ func (v *OptVal) String() string {
 }
 
 type ResVal struct {
-	IsOk bool
-	Val  Value
+	IsOk  bool
+	Val   Value
+	Trace *ErrTrace // 隐藏不可变夹层（ok 路径恒为 nil；== / Codec / match 忽略）
 }
 
 func (*ResVal) valNode() {}
@@ -371,15 +372,17 @@ type AdaptedFnVal struct {
 type FnVal struct {
 	UnitName     string
 	Unit         *ast.Unit
-	Lit          *ast.FnLit
-	Closure      *Env
-	PackageID    string // 匿名闭包定义所在的包 ID（用于标准库回调内精确回溯调用栈）
+	Lit           *ast.FnLit
+	Closure       *Env
+	PackageID     string    // 匿名闭包定义所在的包 ID（用于标准库回调内精确回溯调用栈）
+	EnclosingUnit *ast.Unit // 匿名闭包所在外层单元（用于 ? 错误传播链记录单元名）
 	VariantPkgID string // 1 数据枚举变体所属包 ID
 	VariantEnum  string // 非空表示 1 数据枚举变体构造器（如 pay.Status.Failed）
 	VariantName  string
-	NativeName   string
-	Native       func(arg Value) (Value, error)
-	Adapted      *AdaptedFnVal
+	NativeName       string
+	Native           func(rt *Runtime, arg Value) (Value, error)
+	CodecTargetIsOpt bool // 编译器合成 core.Codec[T?] 标记（用于泛型 pack 内 T = U? 缺键解为 none）
+	Adapted          *AdaptedFnVal
 }
 
 func (*FnVal) valNode() {}
@@ -407,7 +410,7 @@ type HandleVal struct {
 	Data      any
 }
 
-func (*HandleVal) valNode()        {}
+func (*HandleVal) valNode()         {}
 func (v *HandleVal) String() string { return fmt.Sprintf("<handle %s#%s>", v.TypeName, v.ID) }
 
 // HostOverflowIntVal 仅用于测试外部宿主返回超出 64 位有符号整数范围时的门口安检拦截
@@ -415,7 +418,7 @@ type HostOverflowIntVal struct {
 	Raw string
 }
 
-func (*HostOverflowIntVal) valNode()        {}
+func (*HostOverflowIntVal) valNode()         {}
 func (v *HostOverflowIntVal) String() string { return v.Raw }
 
 func formatVal(v Value) string {
@@ -512,7 +515,7 @@ func Clone(v Value) Value {
 		}
 		return &OptVal{IsSome: true, Val: Clone(x.Val)}
 	case *ResVal:
-		return &ResVal{IsOk: x.IsOk, Val: Clone(x.Val)}
+		return &ResVal{IsOk: x.IsOk, Val: Clone(x.Val), Trace: x.Trace}
 	case *ListVal:
 		cp := make([]Value, len(x.Elems))
 		for i, e := range x.Elems {

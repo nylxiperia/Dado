@@ -16,12 +16,14 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	stdruntime "runtime"
 	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -487,6 +489,7 @@ func runNativeApp(prog *loader.Program, res *checker.Result, appName string, cli
 	}
 	cmd := exec.Command(binPath, cliArgs...)
 	cmd.Dir = prog.RootDir
+	configureNativeChildProc(cmd)
 	if opts.Stdin != nil {
 		cmd.Stdin = opts.Stdin
 	} else {
@@ -494,11 +497,40 @@ func runNativeApp(prog *loader.Program, res *checker.Result, appName string, cli
 	}
 	cmd.Stdout = opts.Stdout
 	cmd.Stderr = opts.Stderr
-	if err := cmd.Run(); err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
+	// 底层规范 §1.2：安装局部可清理信号处理器，转发 SIGTERM 并在收到 os.Interrupt 时等待子进程完成两级停机
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(opts.Stderr, "执行原生程序失败: %v\n", err)
+		return 1
+	}
+	proc := cmd.Process
+	waitDone := make(chan struct{})
+	var fwWg sync.WaitGroup
+	fwWg.Add(1)
+	go func() {
+		defer fwWg.Done()
+		for {
+			select {
+			case <-waitDone:
+				return
+			case sig := <-sigCh:
+				if err := forwardNativeChildSignal(proc, sig); err != nil {
+					fmt.Fprintf(opts.Stderr, "向原生子进程转发停机信号失败: %v\n", err)
+				}
+			}
+		}
+	}()
+	runErr := cmd.Wait()
+	close(waitDone)
+	fwWg.Wait()
+	if runErr != nil {
+		if ee, ok := runErr.(*exec.ExitError); ok {
 			return ee.ExitCode()
 		}
-		fmt.Fprintf(opts.Stderr, "执行原生程序失败: %v\n", err)
+		fmt.Fprintf(opts.Stderr, "执行原生程序失败: %v\n", runErr)
 		return 1
 	}
 	return 0

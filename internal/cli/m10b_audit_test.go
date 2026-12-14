@@ -115,10 +115,10 @@ defaults {
   }
 }
 `,
-			"src/abi/mutate_containers.dado": `bridge abi.mutate_containers "宿主尝试原地篡改 List/Map" in (xs: list[int], m: map[str, int]) out int`,
-			"src/abi/send_boom.dado":         `bridge abi.send_boom "接收触发除零 to_node 的类型" in (b: abi.BoomRec) out int!`,
-			"src/abi/panic_bad_utf8.dado":    `bridge abi.panic_bad_utf8 "非 ! 宿主 panic 非法 UTF-8" in () out int`,
-			"src/abi/panic_bad_utf8_res.dado": `bridge abi.panic_bad_utf8_res "T! 宿主 panic 非法 UTF-8" in () out int!`,
+			"src/abi/mutate_containers.dado":   `bridge abi.mutate_containers "宿主尝试原地篡改 List/Map" in (xs: list[int], m: map[str, int]) out int`,
+			"src/abi/send_boom.dado":           `bridge abi.send_boom "接收触发除零 to_node 的显式 core.Node" in (nd: core.Node) out int!`,
+			"src/abi/panic_bad_utf8.dado":      `bridge abi.panic_bad_utf8 "非 ! 宿主 panic 非法 UTF-8" in () out int`,
+			"src/abi/panic_bad_utf8_res.dado":  `bridge abi.panic_bad_utf8_res "T! 宿主 panic 非法 UTF-8" in () out int!`,
 			"src/abi/bad_handle_empty_id.dado": `bridge abi.bad_handle_empty_id "返回空 ID 句柄" in () out abi.Tok`,
 			"src/abi/tamper_handle.dado":       `bridge abi.tamper_handle "返回后尝试在宿主侧篡改原指针" in () out abi.Tok`,
 			"src/abi/check_handle_intact.dado": `bridge abi.check_handle_intact "检查传入句柄未被宿主篡改" in (t: abi.Tok) out str`,
@@ -220,7 +220,7 @@ func BadNodeDepth(_ context.Context) dado_rt.Node {
 	return cur
 }
 
-func EnumMapRoundtrip(ctx context.Context, m dado_rt.Map[dado_rt.Node, int64], probe dado_rt.Node) dado_rt.Map[dado_rt.Node, int64] {
+func EnumMapRoundtrip(ctx context.Context, m dado_rt.Map[Role, int64], probe Role) dado_rt.Map[Role, int64] {
 	v := m.Get(probe)
 	var base int64 = -1
 	if v.IsSome() {
@@ -230,8 +230,8 @@ func EnumMapRoundtrip(ctx context.Context, m dado_rt.Map[dado_rt.Node, int64], p
 	return m
 }
 
-func WrapSecret(_ context.Context, nd dado_rt.Node) dado_rt.Node {
-	return dado_rt.NodeIntVal(nd.Int * 3)
+func WrapSecret(_ context.Context, b SecretBox[int64]) SecretBox[int64] {
+	return SecretBox[int64]{Inner: b.Inner * 3}
 }
 `,
 			"src/main/cli.dado": `app main.cli "Group1 验证"
@@ -266,7 +266,8 @@ func WrapSecret(_ context.Context, nd dado_rt.Node) dado_rt.Node {
   if which == "to_node_abort" {
     let r = task.scope(body: fn(g: task.Group) -> int! {
       let _ = g
-      abi.send_boom(abi.BoomRec { n: 0 })
+      let c = abi.boom_codec()
+      abi.send_boom(c.to_node(abi.BoomRec { n: 0 }))
     })
     ret match r {
       err(let f) => f"{f.code}:{f.msg}",
@@ -861,8 +862,8 @@ dado.Manifest {
   linters: list[str] {}, linter_config: map[str, map[str, str]] {},
 }
 `,
-			"src/x/f.dado":           `bridge x.f "f" in () out int`,
-			"src/main/cli.dado":      `app main.cli "c" in () out int { x.f() }`,
+			"src/x/f.dado":            `bridge x.f "f" in () out int`,
+			"src/main/cli.dado":       `app main.cli "c" in () out int { x.f() }`,
 			"host/go/dado_pkg_gen.go": "package xhost\nimport \"context\"\nfunc F(_ context.Context) int64 { return 1 }\n",
 		})
 		if code, _, bErr := runCLI("--dir", badGenName, "build"); code == 0 || !strings.Contains(bErr, "dado_pkg_gen.go") {

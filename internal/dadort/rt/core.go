@@ -1,6 +1,7 @@
 package dado_rt
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"hash/fnv"
@@ -142,6 +143,9 @@ func Equal(a, b any) bool {
 	case string:
 		y, ok := b.(string)
 		return ok && x == y
+	case []byte:
+		y, ok := b.([]byte)
+		return ok && bytes.Equal(x, y)
 	case Unit:
 		_, ok := b.(Unit)
 		return ok
@@ -175,6 +179,10 @@ func HashValue(v any) uint64 {
 		return 0x2545f4914f6cdd1d
 	case string:
 		return HashString(x)
+	case []byte:
+		h := fnv.New64a()
+		_, _ = h.Write(x)
+		return h.Sum64()
 	case Unit:
 		return 0x9e3779b97f4a7c15
 	case DadoHasher:
@@ -363,6 +371,44 @@ func DivFloat(a, b float64) float64 {
 
 func CoreDebugStr[T any](_ context.Context, val T) string {
 	return DebugStr(val)
+}
+
+func WithCleanup[T any](ctx context.Context, work func(context.Context) T, cleanup func(context.Context) Unit) T {
+	var out T
+	var workPanic any
+	var workPanicked bool
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				workPanic = r
+				workPanicked = true
+			}
+		}()
+		out = work(ctx)
+	}()
+
+	var cleanPanic any
+	var cleanPanicked bool
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				cleanPanic = r
+				cleanPanicked = true
+			}
+		}()
+		cleanup(ctx)
+	}()
+
+	if workPanicked {
+		if cleanPanicked {
+			RaiseAbort(fmt.Sprintf("%s (cleanup 同样触发硬中止: %s)", FormatAbort(workPanic), FormatAbort(cleanPanic)))
+		}
+		panic(workPanic)
+	}
+	if cleanPanicked {
+		panic(cleanPanic)
+	}
+	return out
 }
 
 func IntToStr(_ context.Context, val int64) string {

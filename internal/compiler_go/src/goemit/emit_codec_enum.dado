@@ -8,6 +8,10 @@ pack goemit.emit_codec_enum "生成枚举类型的静态强类型 Codec 函数"
   let tp_decl = goemit.type_params_decl(d.type_params)
   let ta_use = match d.target_ty {
     .Named { let type_args } => goemit.emit_type_args(type_args),
+    .RecvStatus(let inner) => {
+      let s = goemit.emit_type_ref(inner)
+      f"[{s}]"
+    },
     _ => "",
   }
   let tgt = goemit.emit_type_ref(d.target_ty)

@@ -15,6 +15,7 @@ type ir.Program "Dado 前端导出的完整带类型中间表示"
   rank3_adapters: list[ir.Rank3Adapter],
   codecs: list[ir.CodecDecl],
   bridge_imports: list[ir.BridgeImport],
+  bridge_helpers: list[ir.BridgeHelper],
   bridges: list[ir.BridgeDecl],
   units: list[ir.UnitDecl],
 }

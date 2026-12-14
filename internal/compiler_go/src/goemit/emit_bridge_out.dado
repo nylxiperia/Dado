@@ -1,13 +1,21 @@
-pack goemit.emit_bridge_out "生成将 host/go/ 返回值安检并解包为 Dado 类型的 Go 表达式"
-  in (conv: ir.BridgeConv, expr: str, qbridge: str)
+pack goemit.emit_bridge_out "生成将 host/go/ 强类型返回值安检并转换为 Dado 类型的 Go 表达式"
+  in (conv: ir.BridgeConv, expr: str, qbridge: str, depth_expr: str)
   out str
 {
+  let nd = f"({depth_expr})+1"
   match conv {
     .Direct => expr,
     .Str => f"dado_rt.CheckUTF8({qbridge}, {expr})",
     .Bytes => f"dado_rt.BytesFromCopy({expr})",
-    .CoreFail => f"dado_rt.CheckCoreFailUTF8({qbridge}, {expr})",
+    .CoreFail => f"dado_rt.CheckCoreFailUTF8Depth({qbridge}, {expr}, {nd})",
     .ExecResult => f"dado_rt.CheckExecResultUTF8({qbridge}, {expr})",
+    .OpenMode => f"dado_rt.CheckOpenMode({qbridge}, {expr})",
+    .SendStatus => f"dado_rt.CheckSendStatus({qbridge}, {expr})",
+    .RecvStatus { let dado_inner, let host_inner, let inner } => {
+      let di = goemit.emit_type_ref(dado_inner)
+      let body = goemit.emit_bridge_out(conv: inner, expr: "_br", qbridge: qbridge, depth_expr: nd)
+      f"dado_rt.MapRecvStatusOut({qbridge}, {expr}, func(_br {host_inner}) {di} {{ dado_rt.CheckBridgeDepth({qbridge}, {nd}); return {body} }})"
+    },
     .Node => f"C__from_rt_node(dado_rt.ValidateNodeUTF8({qbridge}, {expr}))",
     .Handle { let dado_ty, let pkg_id, let type_name } => {
       let dt = goemit.emit_type_ref(dado_ty)
@@ -15,34 +23,55 @@ pack goemit.emit_bridge_out "生成将 host/go/ 返回值安检并解包为 Dado
       let qt = goemit.quote(type_name)
       f"{dt}{{H: dado_rt.CheckHandle({qbridge}, {expr}, {qp}, {qt})}}"
     },
-    .Codec { let dado_ty, let codec } => {
-      let dt = goemit.emit_type_ref(dado_ty)
-      let ce = goemit.emit_codec_expr(ce: codec, ctx_var: "ctx")
-      f"func(_nd dado_rt.Node) {dt} {{ dado_rt.ValidateNodeUTF8({qbridge}, _nd); _dr := {ce}.F_from_unode(ctx, C__from_rt_node(_nd)); if !_dr.IsOk() {{ dado_rt.RaiseAbort(\"[BRIDGE_CONTRACT_VIOLATION] bridge \" + {qbridge} + \" 返回节点解码失败: \" + _dr.UnwrapErr().F_code + \": \" + _dr.UnwrapErr().F_msg) }}; return _dr.UnwrapOk() }}({expr})"
+    .TypeParam { let idx } => f"fn_{idx}({qbridge}, {expr}, {nd})",
+    .Struct { let helper_out, let dado_args, let host_args, let arg_convs } => {
+      let n = list.len(arg_convs)
+      if n == 0 {
+        ret f"{helper_out}({qbridge}, {expr}, {nd})"
+      }
+      let mut targs: list[str] = list {}
+      let mut fns: list[str] = list {}
+      let mut i = 0
+      while i < n {
+        let dt = goemit.emit_type_ref(list.at(items: dado_args, at: i))
+        let ht = list.at(items: host_args, at: i)
+        let ac = list.at(items: arg_convs, at: i)
+        let ab = goemit.emit_bridge_out(conv: ac, expr: "_ba", qbridge: "_abn", depth_expr: "_ad")
+        list.push(mut items: targs, val: dt)
+        list.push(mut items: targs, val: ht)
+        list.push(
+          mut items: fns,
+          val: f"func(_abn string, _ba {ht}, _ad int) {dt} {{ return {ab} }}",
+        )
+        i = i + 1
+      }
+      let ts = str.join(items: targs, sep: ", ")
+      let fs = str.join(items: fns, sep: ", ")
+      f"{helper_out}[{ts}]({qbridge}, {expr}, {nd}, {fs})"
     },
     .Opt { let dado_inner, let host_inner, let inner } => {
       let di = goemit.emit_type_ref(dado_inner)
-      let body = goemit.emit_bridge_out(conv: inner, expr: "_bi", qbridge: qbridge)
-      f"dado_rt.MapOpt({expr}, func(_bi {host_inner}) {di} {{ return {body} }})"
+      let body = goemit.emit_bridge_out(conv: inner, expr: "_bi", qbridge: qbridge, depth_expr: nd)
+      f"dado_rt.MapOpt({expr}, func(_bi {host_inner}) {di} {{ dado_rt.CheckBridgeDepth({qbridge}, {nd}); return {body} }})"
     },
     .Res { let dado_ok, let dado_err, let host_ok, let host_err, let ok_c, let err_c } => {
       let dok = goemit.emit_type_ref(dado_ok)
       let derr = goemit.emit_type_ref(dado_err)
-      let ob = goemit.emit_bridge_out(conv: ok_c, expr: "_bo", qbridge: qbridge)
-      let eb = goemit.emit_bridge_out(conv: err_c, expr: "_be", qbridge: qbridge)
-      f"dado_rt.MapRes({expr}, func(_bo {host_ok}) {dok} {{ return {ob} }}, func(_be {host_err}) {derr} {{ return {eb} }})"
+      let ob = goemit.emit_bridge_out(conv: ok_c, expr: "_bo", qbridge: qbridge, depth_expr: nd)
+      let eb = goemit.emit_bridge_out(conv: err_c, expr: "_be", qbridge: qbridge, depth_expr: nd)
+      f"dado_rt.MapRes({expr}, func(_bo {host_ok}) {dok} {{ dado_rt.CheckBridgeDepth({qbridge}, {nd}); return {ob} }}, func(_be {host_err}) {derr} {{ dado_rt.CheckBridgeDepth({qbridge}, {nd}); return {eb} }})"
     },
     .List { let dado_elem, let host_elem, let elem } => {
       let de = goemit.emit_type_ref(dado_elem)
-      let body = goemit.emit_bridge_out(conv: elem, expr: "_bl", qbridge: qbridge)
-      f"dado_rt.MapList({expr}, func(_bl {host_elem}) {de} {{ return {body} }})"
+      let body = goemit.emit_bridge_out(conv: elem, expr: "_bl", qbridge: qbridge, depth_expr: nd)
+      f"dado_rt.MapList({expr}, func(_bl {host_elem}) {de} {{ dado_rt.CheckBridgeDepth({qbridge}, {nd}); return {body} }})"
     },
     .Map { let dado_k, let dado_v, let host_k, let host_v, let k, let v } => {
       let dk = goemit.emit_type_ref(dado_k)
       let dv = goemit.emit_type_ref(dado_v)
-      let kb = goemit.emit_bridge_out(conv: k, expr: "_bk", qbridge: qbridge)
-      let vb = goemit.emit_bridge_out(conv: v, expr: "_bv", qbridge: qbridge)
-      f"dado_rt.MapMap({expr}, func(_bk {host_k}) {dk} {{ return {kb} }}, func(_bv {host_v}) {dv} {{ return {vb} }})"
+      let kb = goemit.emit_bridge_out(conv: k, expr: "_bk", qbridge: qbridge, depth_expr: nd)
+      let vb = goemit.emit_bridge_out(conv: v, expr: "_bv", qbridge: qbridge, depth_expr: nd)
+      f"dado_rt.MapMap({expr}, func(_bk {host_k}) {dk} {{ dado_rt.CheckBridgeDepth({qbridge}, {nd}); return {kb} }}, func(_bv {host_v}) {dv} {{ dado_rt.CheckBridgeDepth({qbridge}, {nd}); return {vb} }})"
     },
   }
 }

@@ -26,6 +26,7 @@ enum {
     val: ir.Expr,
     kind: str,
     wrap_core_fail: bool,
+    frame: ir.TryFrame,
     ret_ok_ty: ir.TypeRef,
     ret_err_ty: ir.TypeRef,
     out_ty: ir.TypeRef,

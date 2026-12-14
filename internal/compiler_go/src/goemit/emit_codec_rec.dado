@@ -49,26 +49,15 @@ pack goemit.emit_codec_rec "生成具名记录或匿名记录的静态强类型 
   let mut i = 0
   while i < list.len(d.fields) {
     let fld = list.at(items: d.fields, at: i)
-    let qf = goemit.quote(fld.name)
-    let qmsg = goemit.quote(f"解码 {d.type_name} 缺少必填字段 {fld.name}")
-    let fc = goemit.emit_codec_expr(ce: fld.codec, ctx_var: "c")
-    list.push(mut items: buf, val: f"\t\t\tfn_{i}, ok_{i} := fm[{qf}]")
-    list.push(
-      mut items: buf,
-      val: f"\t\t\tif !ok_{i} {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_FIELD\", {qmsg}, dado_rt.None[dado_rt.CoreFail]())) }}",
+    let flines = goemit.emit_codec_field_dec(
+      target_var: "res",
+      tgt: tgt,
+      fld: fld,
+      idx: i,
+      indent: "\t\t\t",
+      miss_msg: f"解码 {d.type_name} 缺少必填字段 {fld.name}",
     )
-    list.push(
-      mut items: buf,
-      val: f"\t\t\tfr_{i} := {fc}.F_from_unode(c, fn_{i})",
-    )
-    list.push(
-      mut items: buf,
-      val: f"\t\t\tif !fr_{i}.IsOk() {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](fr_{i}.UnwrapErr()) }}",
-    )
-    list.push(
-      mut items: buf,
-      val: f"\t\t\tres.{fld.go_name} = fr_{i}.UnwrapOk()",
-    )
+    goemit.push_all(mut dst: buf, src: flines)
     i = i + 1
   }
   list.push(

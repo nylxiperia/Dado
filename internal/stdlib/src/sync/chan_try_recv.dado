@@ -1,0 +1,3 @@
+bridge sync.chan_try_recv[T] "非阻塞试探从通道接收消息，立即返回 Val(v)、Empty 或 Closed"
+  in (ch: sync.Chan[T])
+  out sync.RecvStatus[T]

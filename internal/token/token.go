@@ -123,6 +123,12 @@ func LookupIdent(s string) Kind {
 	return IDENT
 }
 
+// IsKeyword 判断 token.Kind 是否为 Dado 保留关键字（含 27 核心关键字与 true/false）
+func IsKeyword(k Kind) bool {
+	_, ok := keywords[string(k)]
+	return ok
+}
+
 type Span struct {
 	File   string
 	Line   int

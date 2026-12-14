@@ -215,15 +215,17 @@ func (b *builder) lowerExpr(expr ast.Expr, scope *localScope, expected checker.T
 		xTy := b.resolveExprType(e.X, nil)
 		v := b.lowerExpr(e.X, scope, xTy, curRet)
 		outTy := b.resolveExprType(e, expected)
+		tf := b.makeTryFrame(e)
 		if curRet == nil {
-			// test 顶层上下文的 ?：遇 err 时直接以带错误详情的可捕获 Abort 终止当前测试
+			// test 顶层上下文的 ?：遇 err 时直接以带错误详情与传播链的可捕获 Abort 终止当前测试
 			return Expr{
-				Kind:    "Try",
-				Val:     &v,
-				TryKind: "test_res",
-				OkTy:    TypeRef{Kind: "Unit"},
-				ErrTy:   TypeRef{Kind: "Unit"},
-				Ty:      b.lowerType(outTy),
+				Kind:     "Try",
+				Val:      &v,
+				TryKind:  "test_res",
+				TryFrame: tf,
+				OkTy:     TypeRef{Kind: "Unit"},
+				ErrTy:    TypeRef{Kind: "Unit"},
+				Ty:       b.lowerType(outTy),
 			}
 		}
 		switch xTy.(type) {
@@ -233,12 +235,13 @@ func (b *builder) lowerExpr(expr ast.Expr, scope *localScope, expected checker.T
 				retOk = ro.Inner
 			}
 			return Expr{
-				Kind:    "Try",
-				Val:     &v,
-				TryKind: "opt",
-				OkTy:    b.lowerType(retOk),
-				ErrTy:   TypeRef{Kind: "Unit"},
-				Ty:      b.lowerType(outTy),
+				Kind:     "Try",
+				Val:      &v,
+				TryKind:  "opt",
+				TryFrame: tf,
+				OkTy:     b.lowerType(retOk),
+				ErrTy:    TypeRef{Kind: "Unit"},
+				Ty:       b.lowerType(outTy),
 			}
 		default:
 			var retOk, retErr checker.Type = checker.TypeUnit, checker.TypeUnit
@@ -252,6 +255,7 @@ func (b *builder) lowerExpr(expr ast.Expr, scope *localScope, expected checker.T
 				Val:          &v,
 				TryKind:      "res",
 				WrapCoreFail: wrapCF,
+				TryFrame:     tf,
 				OkTy:         b.lowerType(retOk),
 				ErrTy:        b.lowerType(retErr),
 				Ty:           b.lowerType(outTy),
@@ -559,13 +563,23 @@ func (b *builder) lowerFieldExpr(e *ast.FieldExpr, scope *localScope, expected c
 	return fe
 }
 
+func isBuiltinRuntimeEnum(uid ast.UnitID) bool {
+	if uid.PackageID != loader.PkgStdlib {
+		return false
+	}
+	switch uid.FullName {
+	case "fs.OpenMode", "sync.SendStatus", "sync.RecvStatus":
+		return true
+	}
+	return false
+}
+
 func (b *builder) lowerEnumVariantRef(e *ast.FieldExpr, uid ast.UnitID, enumTmpl *checker.EnumType, expected checker.Type) Expr {
 	v, _ := enumTmpl.VariantByName(e.Field)
 	if v == nil {
 		return Expr{Kind: "UnitLit", Ty: TypeRef{Kind: "Unit"}}
 	}
-	isOpenMode := uid.PackageID == loader.PkgStdlib && uid.FullName == "fs.OpenMode"
-	if !isOpenMode {
+	if !isBuiltinRuntimeEnum(uid) {
 		b.enqueueType(uid)
 	}
 	varGo := MangleEnumVariant(uid, v.Name)
@@ -1250,8 +1264,7 @@ func (b *builder) lowerPattern(pat ast.Pattern, targetTy checker.Type, armScope 
 			return Pattern{Kind: "Wild"}
 		}
 		uid := enumTy.UnitID()
-		isOpenMode := uid.PackageID == loader.PkgStdlib && uid.FullName == "fs.OpenMode"
-		if !isOpenMode {
+		if !isBuiltinRuntimeEnum(uid) {
 			b.enqueueType(uid)
 		}
 		varGo := MangleEnumVariant(uid, p.Variant)
@@ -1309,4 +1322,50 @@ func (b *builder) lowerPattern(pat ast.Pattern, targetTy checker.Type, armScope 
 		return Pattern{Kind: "Record", Fields: fields}
 	}
 	return Pattern{Kind: "Wild"}
+}
+
+func (b *builder) makeTryFrame(e *ast.TryExpr) TryFrame {
+	var file, unitName, pkgLabel string
+	var line int
+	if e != nil {
+		file = e.Span.File
+		line = e.Span.Line
+	}
+	pkgID := b.curUnitPkgID
+	if b.curUnit != nil {
+		unitName = b.curUnit.FullName()
+		if pkgID == "" {
+			pkgID = b.curUnit.PackageID
+		}
+		if file == "" {
+			file = b.curUnit.File
+		}
+	}
+	var pkgRootDir string
+	if pkgID != "" && b.prog != nil {
+		if pkg := b.prog.Packages[pkgID]; pkg != nil {
+			pkgRootDir = pkg.RootDir
+		}
+	}
+	if pkgID == loader.PkgStdlib {
+		pkgLabel = "stdlib"
+	} else if dep := loader.DepNameOf(pkgID); dep != "" {
+		pkgLabel = dep
+	}
+	progRoot := ""
+	if b.prog != nil {
+		progRoot = b.prog.RootDir
+	}
+	relFile := ast.RelSourceFile(progRoot, pkgRootDir, file)
+	call := ""
+	if e != nil {
+		call = ast.TryCallLabel(e.X)
+	}
+	return TryFrame{
+		File: relFile,
+		Line: line,
+		Unit: unitName,
+		Pkg:  pkgLabel,
+		Call: call,
+	}
 }

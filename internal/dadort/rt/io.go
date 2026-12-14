@@ -62,15 +62,24 @@ func (OpenModeReadWrite) DadoFreeze() {}
 // ---------- fs.File 围栏句柄 ----------
 
 type FSFile struct {
-	mu     sync.Mutex
-	f      *os.File
-	closed bool
-	mode   string
+	mu        sync.Mutex
+	f         *os.File
+	closed    bool
+	dirty     bool
+	syncCount int
+	mode      string
 }
 
 func (fh *FSFile) DadoDebugStr() string { return "<handle fs.File>" }
 func (fh *FSFile) DadoString() string   { return "<handle fs.File>" }
 func (fh *FSFile) DadoFreeze()          {}
+
+func (fh *FSFile) SyncCount() int {
+	fh.mu.Lock()
+	n := fh.syncCount
+	fh.mu.Unlock()
+	return n
+}
 
 func (fh *FSFile) close(syncFirst bool) error {
 	fh.mu.Lock()
@@ -80,9 +89,12 @@ func (fh *FSFile) close(syncFirst bool) error {
 	}
 	fh.closed = true
 	var firstErr error
-	if syncFirst && fh.mode != "Read" && fh.f != nil {
+	if syncFirst && fh.dirty && fh.mode != "Read" && fh.f != nil {
+		fh.syncCount++
 		if err := fh.f.Sync(); err != nil {
 			firstErr = err
+		} else {
+			fh.dirty = false
 		}
 	}
 	if fh.f != nil {
@@ -161,7 +173,14 @@ func FSRemove(_ context.Context, path string) Res[Unit, CoreFail] {
 	return Ok[Unit, CoreFail](Unit{})
 }
 
-func FSWithOpen[T any](ctx context.Context, path string, mode OpenMode, f func(context.Context, *FSFile) Res[T, CoreFail]) Res[T, CoreFail] {
+func FSRename(_ context.Context, from, to string) Res[Unit, CoreFail] {
+	if err := os.Rename(from, to); err != nil {
+		return Err[Unit, CoreFail](MakeFail("FS_RENAME", err.Error(), None[CoreFail]()))
+	}
+	return Ok[Unit, CoreFail](Unit{})
+}
+
+func FSWithOpen[T any](ctx context.Context, path string, mode OpenMode, f func(context.Context, *FSFile) Res[T, CoreFail], syncOnClose bool) Res[T, CoreFail] {
 	modeName := mode.openModeName()
 	var flag int
 	switch modeName {
@@ -180,7 +199,8 @@ func FSWithOpen[T any](ctx context.Context, path string, mode OpenMode, f func(c
 	if err != nil {
 		return Err[T, CoreFail](MakeFail("FS_OPEN", err.Error(), None[CoreFail]()))
 	}
-	fh := &FSFile{f: osFile, mode: modeName}
+	// Write 模式发生新建或截断，dirty 初值为 true；其余模式初值为 false
+	fh := &FSFile{f: osFile, mode: modeName, dirty: modeName == "Write"}
 	var res Res[T, CoreFail]
 	panicked := true
 	defer func() {
@@ -191,7 +211,7 @@ func FSWithOpen[T any](ctx context.Context, path string, mode OpenMode, f func(c
 	res = f(ctx, fh)
 	panicked = false
 	if res.IsOk() {
-		if closeErr := fh.close(true); closeErr != nil {
+		if closeErr := fh.close(syncOnClose); closeErr != nil {
 			return Err[T, CoreFail](MakeFail("FS_CLOSE", closeErr.Error(), None[CoreFail]()))
 		}
 		return res
@@ -232,6 +252,9 @@ func FSWrite(_ context.Context, file *FSFile, raw Bytes) Res[int64, CoreFail] {
 		return Err[int64, CoreFail](MakeFail("FS_CLOSED", "文件句柄已关闭或已离开 fs.with_open 围栏", None[CoreFail]()))
 	}
 	n, err := file.f.Write(raw.Data)
+	if n > 0 || err == nil {
+		file.dirty = true
+	}
 	if err != nil {
 		return Err[int64, CoreFail](MakeFail("FS_WRITE", err.Error(), None[CoreFail]()))
 	}
@@ -248,9 +271,11 @@ func FSFlush(_ context.Context, file *FSFile) Res[Unit, CoreFail] {
 		return Err[Unit, CoreFail](MakeFail("FS_CLOSED", "文件句柄已关闭或已离开 fs.with_open 围栏", None[CoreFail]()))
 	}
 	if file.mode != "Read" {
+		file.syncCount++
 		if err := file.f.Sync(); err != nil {
 			return Err[Unit, CoreFail](MakeFail("FS_FLUSH", err.Error(), None[CoreFail]()))
 		}
+		file.dirty = false
 	}
 	return Ok[Unit, CoreFail](Unit{})
 }

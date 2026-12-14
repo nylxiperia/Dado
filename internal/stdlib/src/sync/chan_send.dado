@@ -1,3 +1,3 @@
-bridge sync.chan_send[T] "向排队信箱发送消息（支持取消与关闭检测）"
-  in  (ch: sync.Chan[T], val: T)
+bridge sync.chan_send[T] "向排队信箱发送消息（支持可选超时、取消与关闭检测）"
+  in (ch: sync.Chan[T], val: T, timeout_ms: int? = none)
   out ()!

@@ -93,6 +93,12 @@ func stageHostGoBridges(genDir, mainRootDir string, imports []irbuild.BridgeImpo
 		if err := os.WriteFile(filepath.Join(dstDir, "dado_pkg_gen.go"), []byte(genPkgFile), 0644); err != nil {
 			return "", "", fmt.Errorf("写入 %s/dado_pkg_gen.go 失败: %w", dstDir, err)
 		}
+		// 注入构建期全包自动生成的强类型桥接结构体、枚举与编译期签名断言（底层规范 2.1）
+		if bi.BridgeGenGo != "" {
+			if err := os.WriteFile(filepath.Join(dstDir, "dado_bridge_gen.go"), []byte(bi.BridgeGenGo), 0644); err != nil {
+				return "", "", fmt.Errorf("写入 %s/dado_bridge_gen.go 失败: %w", dstDir, err)
+			}
+		}
 		if err := appendGoModAndSum(bi.PkgID, bi.HostGoDir); err != nil {
 			return "", "", err
 		}
@@ -544,7 +550,7 @@ func copyHostGoDir(srcDir, dstDir string) (string, error) {
 			return nil
 		}
 		isTop := !strings.Contains(filepath.ToSlash(rel), "/")
-		if isTop && strings.EqualFold(base, "dado_pkg_gen.go") {
+		if isTop && (strings.EqualFold(base, "dado_pkg_gen.go") || strings.EqualFold(base, "dado_bridge_gen.go")) {
 			return fmt.Errorf("host/go/ 禁止自定义保留文件名 %s（该文件由 Dado 编译器自动生成）", base)
 		}
 		raw, err := os.ReadFile(path)

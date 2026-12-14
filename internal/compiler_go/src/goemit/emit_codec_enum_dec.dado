@@ -12,7 +12,8 @@ pack goemit.emit_codec_enum_dec "生成枚举 Codec 的 from_node 解码逻辑"
     f"\t\t\tcase {v}Str: tag = x.V",
     f"\t\t\tcase {v}Record, {v}Map:",
     f"\t\t\t\tfm, fe := C__extract_fields(nd); if fe != nil {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](*fe) }}",
-    f"\t\t\t\ttn, ok := fm[\"$tag\"].({v}Str); if !ok {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_TAG\", \"缺少 $tag\", dado_rt.None[dado_rt.CoreFail]())) }}",
+    f"\t\t\t\ttagNd, hasTag := fm[\"$tag\"]; if !hasTag {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_TAG\", \"缺少 $tag\", dado_rt.None[dado_rt.CoreFail]())) }}",
+    f"\t\t\t\ttn, ok := tagNd.({v}Str); if !ok {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"$tag 必须为字符串\", dado_rt.None[dado_rt.CoreFail]())) }}",
     "\t\t\t\ttag = tn.V; if vn, hv := fm[\"$val\"]; hv { pay = vn; hasPay = true } else { pay = nd; hasPay = true }",
     f"\t\t\tdefault: return dado_rt.Err[{tgt}, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_TYPE_MISMATCH\", \"期望枚举节点\", dado_rt.None[dado_rt.CoreFail]()))",
     "\t\t\t}",
@@ -57,20 +58,15 @@ pack goemit.emit_codec_enum_dec "生成枚举 Codec 的 from_node 解码逻辑"
       let mut i = 0
       while i < list.len(vr.fields) {
         let fld = list.at(items: vr.fields, at: i)
-        let qf = goemit.quote(fld.name)
-        let fc = goemit.emit_codec_expr(ce: fld.codec, ctx_var: "c")
-        list.push(
-          mut items: buf,
-          val: f"\t\t\t\tfn_{i}, ok_{i} := fm[{qf}]; if !ok_{i} {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_FIELD\", \"缺少字段\", dado_rt.None[dado_rt.CoreFail]())) }}",
+        let flines = goemit.emit_codec_field_dec(
+          target_var: "ev",
+          tgt: tgt,
+          fld: fld,
+          idx: i,
+          indent: "\t\t\t\t",
+          miss_msg: f"解码 {d.type_name}.{vr.name} 缺少必填字段 {fld.name}",
         )
-        list.push(
-          mut items: buf,
-          val: f"\t\t\t\tfr_{i} := {fc}.F_from_unode(c, fn_{i}); if !fr_{i}.IsOk() {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](fr_{i}.UnwrapErr()) }}",
-        )
-        list.push(
-          mut items: buf,
-          val: f"\t\t\t\tev.{fld.go_name} = fr_{i}.UnwrapOk()",
-        )
+        goemit.push_all(mut dst: buf, src: flines)
         i = i + 1
       }
       list.push(

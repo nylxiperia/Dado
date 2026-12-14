@@ -115,3 +115,11 @@ func StrJoin(_ context.Context, items List[string], sep string) string {
 	}
 	return sb.String()
 }
+
+func StrToLower(_ context.Context, text string) string {
+	return strings.ToLower(text)
+}
+
+func StrToUpper(_ context.Context, text string) string {
+	return strings.ToUpper(text)
+}

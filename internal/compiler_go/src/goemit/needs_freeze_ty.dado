@@ -11,6 +11,7 @@ pack goemit.needs_freeze_ty "判断目标类型是否可能包含需要 COW 冻�
     .Bytes => false,
     .ExecResult => false,
     .OpenMode => false,
+    .SendStatus => false,
     .Handle {} => false,
     .Fn {} => false,
     .Rank3(_) => false,

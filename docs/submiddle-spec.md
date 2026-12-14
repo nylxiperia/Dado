@@ -13,12 +13,13 @@
 | --- | --- | --- |
 | 并发任务组 | `task.scope[T](body: fn(task.Group) -> T!, ...)` | 无法凭空拿到 `task.Group`，离开回调必取消并等完所有子任务 |
 | 共享状态锁 | `sync.box_update[T, R](box:, f: fn(mut val: T) -> R)` | 无法手动加锁忘解锁，遇硬中止自动解锁并回滚快照 |
-| 文件 / 连接资源 | **`fs.with_open[T](path:, mode:, f: fn(fs.File) -> T!) -> T!`** | **不暴露裸 `fs.open`/`fs.close`**，只能通过围栏回调拿到 `fs.File`；无论正常结束、`?` 提前报错还是硬中止，底层宿主均保证立即关闭句柄 |
+| 文件 / 连接资源 | **`fs.with_open[T](path:, mode:, f: fn(fs.File) -> T!, sync: bool = false) -> T!`** | **不暴露裸 `fs.open`/`fs.close`**，只能通过围栏回调拿到 `fs.File`；无论正常结束、`?` 提前报错还是硬中止，底层宿主均保证立即关闭句柄 |
 
 ### 1.2 围栏回调收尾细则（内置 `fs.with_open` 及未来外部 `db.with_conn` 等通用约定）
 1. **零嵌套 `T!`**：回调返回 `T!`，内部可直接顺滑使用 `fs.read(...)?` / `fs.write(...)?`，外层 `fs.with_open` 同样返回 `T!`；
-2. **退出刷盘与错误不掩盖**：
-   - 若 `f` 正常返回 `ok(v)`，在关闭句柄前检查并上报刷盘/关闭错误（转为 `err(core.Fail)`）；
+2. **退出关闭、按需刷盘与错误不掩盖**：
+   - 默认 `sync: bool = false`（与 Go/Rust/Python/C 一致，高速默认关闭时不自动 `fsync`；需要落盘保证时显式传 `sync: true` 或调 `fs.flush`，详情见 [bottom-spec.md](bottom-spec.md) §1.4）；
+   - 若 `f` 正常返回 `ok(v)`，在关闭句柄前按 `sync` 与脏标记按需刷盘并检查上报刷盘/关闭错误（转为 `err(core.Fail)`）；
    - 若 `f` 返回 `err(e)` 或触发硬中止，底层仍无条件关闭句柄，同时**保留主错误/主硬中止**不被关闭错误覆盖；
    - 若句柄被非法存出闭包并在回调结束后再次操作，返回 `err(core.Fail { code: "FS_CLOSED", ... })`。
 
@@ -35,13 +36,13 @@
   - `sealed type fs.File` 并登记进 `checker.go` 的 **`isHandle`** 名单（禁 `==`/`!=`、禁 `map` 键、禁 `Codec` 自动合成、`core.debug_str` 确定性输出 `<handle fs.File>`）；
   - 底层包裹带 `sync.Mutex` 的安全结构（并发跨任务传输 `-race` 安全）；
   - 打开模式使用强类型 `enum fs.OpenMode { Read, Write, Append, ReadWrite }`（零魔法字符串）；
-  - **仅通过 `fs.with_open[T]` 获取**（不暴露易漏关的裸 `fs.open`/`fs.close`）；回调正常返回 `ok(v)` 时自动刷盘并关闭，返回 `err` 或硬中止时自动关闭且不覆盖主错误；提供 `fs.flush(file: fs.File) -> ()!` 供中途显式刷盘；句柄在回调外或关闭后再读写返回 `err(core.Fail { code: "FS_CLOSED", ... })`。
+  - **仅通过 `fs.with_open[T]` 获取**（不暴露易漏关的裸 `fs.open`/`fs.close`）；默认 `sync: bool = false`（仅可靠关闭，显式传 `sync: true` 且句柄有未刷写修改时在关闭前自动 `fsync`），返回 `err` 或硬中止时自动关闭且不覆盖主错误；提供 `fs.flush(file: fs.File) -> ()!` 供中途显式刷盘；句柄在回调外或关闭后再读写返回 `err(core.Fail { code: "FS_CLOSED", ... })`。
 
 ### 2.2 `fs.*` 与 `sys.*` 标准清单（严格遵守 M5 §1.1 命名铁律）
 - **`fs.*`**：
   - 便捷一次性操作：`fs.read_text(path: str) -> str!`、`fs.write_text(path: str, text: str) -> ()!`、`fs.read_bytes(path: str) -> bytes.Bytes!`、`fs.write_bytes(path: str, raw: bytes.Bytes) -> ()!`；
   - 目录与元信息：`fs.exists(path: str) -> bool`、`fs.list_dir(path: str) -> list[str]!`（按字典序稳定返回）、`fs.mkdir_all(path: str) -> ()!`、`fs.remove(path: str) -> ()!`、`fs.path_join(items: list[str]) -> str`（纯 Dado `pack`）；
-  - 围栏流式句柄：`fs.with_open[T](path: str, mode: fs.OpenMode, f: fn(fs.File) -> T!) -> T!`、`fs.read(file: fs.File, max_bytes: int) -> bytes.Bytes!`、`fs.write(file: fs.File, raw: bytes.Bytes) -> int!`、`fs.flush(file: fs.File) -> ()!`；
+  - 围栏流式句柄：`fs.with_open[T](path: str, mode: fs.OpenMode, f: fn(fs.File) -> T!, sync: bool = false) -> T!`、`fs.read(file: fs.File, max_bytes: int) -> bytes.Bytes!`、`fs.write(file: fs.File, raw: bytes.Bytes) -> int!`、`fs.flush(file: fs.File) -> ()!`；
   - 相对路径统一相对 `rt.WorkDir` 解析（不再以 `os.Stat` 成功为前提）。
 - **`sys.*`**：
   - 终端与环境：`sys.print(text: str) -> ()`、`sys.eprint(text: str) -> ()`、`sys.read_stdin() -> str!`、`sys.env(key: str) -> str?`、`sys.args() -> list[str]`、`sys.clock_now() -> int`（Unix 毫秒）；
@@ -75,7 +76,7 @@
 | 递归打破点（`Opt`/`Res`/`Enum`/`List`/`Map`） | `dado_rt.Opt[T]`（`ptr *T`）、`dado_rt.Res[T, E]`、`Enum`（Go `interface` + 变体值/指针结构体）、`dado_rt.List[T]` / `dado_rt.Map[K, V]`（堆上数据块 + 单调 `shared atomic.Bool` COW） |
 | `mut` 形参与嵌套路径 `mut r.a.b` | `mut x: T` 编为 `x *T`，`mut r.a.b` 直接编为 `&r.F_a.F_b`；值复制副本通过 `Freeze` 冻结底层 COW 容器，嵌套修改绝不串台 |
 | 深度 `==` 与有序 `map[K, V]` | 每个生成类型实现 `DadoEqual(any) bool` 与 `DadoHash() uint64`（忽略 `shared atomic.Bool`）；`dado_rt.Map[K, V]` 用 `entries` 切片保插入序 + `map[uint64][]int` 哈希桶实现 O(1) 查找且零 Go `comparable` 限制 |
-| `core.debug_str[T]` 与 `sealed` 脱敏 | 每个类型生成 `DadoDebugStr() string`（`sealed` 直接返回 `"<FullName> (sealed)"`，句柄返回 `"<handle TypeName>"`，函数返回 `"<fn>"`，零 `reflect`） |
+| `core.debug_str[T]` 与 `sealed` 脱敏 | 每个类型生成 `DadoDebugStr() string`（`sealed` 直接返回 `"auth.ApiToken (sealed)"` 格式，无尖括号，句柄返回 `"<handle TypeName>"`，函数返回 `"<fn>"`，零 `reflect`） |
 | `core.Codec[T]` 自动编解码 | 从 Typed IR 的闭合 `Codec` 配方表生成静态强类型 `to_node`/`from_node` 函数（零 `reflect`） |
 | 普通泛型 `[T]` vs 第 3 阶 `fn[T]` | 普通泛型直接生成 **Go 1.18+ 原生泛型**；第 3 阶多态 `fn[T]` 由前端收集闭世界具体实例化元组，生成多方法 Go `interface` + 零大小适配器结构体（支持入 `map`/`list` 与 `mut`） |
 | `AdaptedFnVal` | 外层 IIFE 立即捕获已解析 `= auto` 转接头，内层闭包每次调用重新求值被省略的 `= default` 表达式 |
@@ -86,10 +87,10 @@
 
 ### 3.3 自定义 `host/go/` 外部 `bridge` 协议与编译运行无缝切换
 1. **目录与清单约定**：任何项目或外部依赖库可将配套 Go 桥接源码放在自身根目录的 **`host/go/`**（可选自带 `host/go/go.mod` 引入 Go 第三方包），并在自身 `dado.dado` 的 `bridges` 中显式声明映射（如 `"http.listen": map { "host": "go", "func": "Listen" }`，绝不自动扫描猜函数）。
-2. **公开稳定的 `dado_rt` 桥接 ABI（零循环依赖）**：
+2. **公开稳定的 `dado_rt` 桥接 ABI 与构建期自动注入强类型结构体（零循环依赖）**：
    - `dado_rt` 为独立叶子包，生成代码与各 `host/go/` 共同导入它；
-   - 宿主 Go 函数首参固定为 `ctx context.Context`；基础类型（`int64`/`float64`/`bool`/`string`/`[]byte`）、`Opt`/`Res`/`List`/`Map` 与 `dado_rt.Handle` 原生直传；用户自定义 `type` 经 `dado_rt.Node` 跨边界传输（由调用侧生成代码自动编解码，宿主代码永不耦合内部改名细节）；
-   - 每个 `bridge` 调用由生成代码包裹**自动安全跳板**：`defer recover()` 捕获崩溃转为 `[BRIDGE_PANIC]` / `[BRIDGE_CONTRACT_VIOLATION]`、校验所有返回字符串合法 UTF-8、核对句柄 `PackageID + TypeName` 标签。
+   - 宿主 Go 函数首参固定为 `ctx context.Context`；基础类型（`int64`/`float64`/`bool`/`string`/`[]byte`）、`Opt`/`Res`/`List`/`Map` 与 `*dado_rt.Handle` 原生直传；用户自定义 `type`（含带句柄记录、泛型记录与枚举）在构建期自动注入强类型导出 Go 结构体/接口至 `.dado/build/bridges/<pkgSlug>/dado_bridge_gen.go`（显式声明 `core.Node` 时仍走 `dado_rt.Node`；详情见 [bottom-spec.md](bottom-spec.md) §2.1）；
+   - 每个 `bridge` 调用由生成代码包裹**自动安全跳板**：输入求值与转换位于 `recover()` 之外，`defer recover()` 捕获宿主崩溃转为 `[BRIDGE_PANIC]` / `[BRIDGE_CONTRACT_VIOLATION]`，输出方向递归校验所有嵌套字符串合法 UTF-8、句柄 `ID + PackageID + TypeName` 标签、值类型枚举变体及 512 层深度上限。
 3. **多依赖 `host/go/go.mod` 合并**：
    - 将每个含 `host/go/` 的包隔离复制到 `.dado/build/bridges/<pkgSlug>/` 独立子包；
    - 按 Go MVS 规则合并各依赖 `require`（同一模块取最高 semver；**拒绝所有非主项目依赖中的 `replace` 指令**（无论本地路径或远程模块）并报错提示，仅允许主项目 `host/go/go.mod` 显式接管 `replace`）。

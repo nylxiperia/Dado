@@ -1,4 +1,4 @@
-pack goemit.emit_bridge_in "生成将 Dado 值封送为 host/go/ ABI 参数的 Go 表达式"
+pack goemit.emit_bridge_in "生成将 Dado 值封送为 host/go/ 强类型 ABI 参数的 Go 表达式"
   in (conv: ir.BridgeConv, expr: str)
   out str
 {
@@ -8,11 +8,43 @@ pack goemit.emit_bridge_in "生成将 Dado 值封送为 host/go/ ABI 参数的 G
     .Bytes => f"dado_rt.BytesCopySlice({expr})",
     .CoreFail => expr,
     .ExecResult => expr,
+    .OpenMode => expr,
+    .SendStatus => expr,
+    .RecvStatus { let dado_inner, let host_inner, let inner } => {
+      let di = goemit.emit_type_ref(dado_inner)
+      let body = goemit.emit_bridge_in(conv: inner, expr: "_br")
+      if body == "_br" {
+        ret expr
+      }
+      f"dado_rt.MapRecvStatusIn({expr}, func(_br {di}) {host_inner} {{ return {body} }})"
+    },
     .Node => f"C__to_rt_node({expr})",
     .Handle {} => f"dado_rt.CloneHandle(({expr}).H)",
-    .Codec { let codec } => {
-      let ce = goemit.emit_codec_expr(ce: codec, ctx_var: "ctx")
-      f"C__to_rt_node({ce}.F_to_unode(ctx, {expr}))"
+    .TypeParam { let idx } => f"fn_{idx}({expr})",
+    .Struct { let helper_in, let dado_args, let host_args, let arg_convs } => {
+      let n = list.len(arg_convs)
+      if n == 0 {
+        ret f"{helper_in}({expr})"
+      }
+      let mut targs: list[str] = list {}
+      let mut fns: list[str] = list {}
+      let mut i = 0
+      while i < n {
+        let dt = goemit.emit_type_ref(list.at(items: dado_args, at: i))
+        let ht = list.at(items: host_args, at: i)
+        let ac = list.at(items: arg_convs, at: i)
+        let ab = goemit.emit_bridge_in(conv: ac, expr: "_ba")
+        list.push(mut items: targs, val: dt)
+        list.push(mut items: targs, val: ht)
+        list.push(
+          mut items: fns,
+          val: f"func(_ba {dt}) {ht} {{ return {ab} }}",
+        )
+        i = i + 1
+      }
+      let ts = str.join(items: targs, sep: ", ")
+      let fs = str.join(items: fns, sep: ", ")
+      f"{helper_in}[{ts}]({expr}, {fs})"
     },
     .Opt { let dado_inner, let host_inner, let inner } => {
       let di = goemit.emit_type_ref(dado_inner)

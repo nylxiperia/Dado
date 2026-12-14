@@ -1,0 +1,3 @@
+bridge sync.chan_try_send[T] "非阻塞试探向通道发送消息，立即返回 Sent、Full 或 Closed"
+  in (ch: sync.Chan[T], val: T)
+  out sync.SendStatus

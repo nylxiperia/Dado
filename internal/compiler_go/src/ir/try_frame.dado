@@ -1,0 +1,8 @@
+type ir.TryFrame "错误传播帧静态元信息"
+{
+  file: str,
+  line: int,
+  unit: str,
+  pkg: str,
+  call: str,
+}

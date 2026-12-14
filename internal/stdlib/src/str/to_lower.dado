@@ -1,0 +1,3 @@
+bridge str.to_lower "按 Unicode 规则将字符串转为小写"
+  in (text: str)
+  out str

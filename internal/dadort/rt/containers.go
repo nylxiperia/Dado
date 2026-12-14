@@ -3,6 +3,7 @@ package dado_rt
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -10,9 +11,15 @@ import (
 
 // ---------- Opt[T] ----------
 
+type DadoOptMarker interface {
+	DadoIsOpt()
+}
+
 type Opt[T any] struct {
 	ptr *T
 }
+
+func (Opt[T]) DadoIsOpt() {}
 
 func None[T any]() Opt[T] {
 	return Opt[T]{}
@@ -77,9 +84,10 @@ func (o Opt[T]) DadoFreeze() {
 // ---------- Res[T, E] ----------
 
 type Res[T any, E any] struct {
-	ok  bool
-	val *T
-	err *E
+	ok    bool
+	val   *T
+	err   *E
+	trace *ErrTrace // 隐藏不可变夹层（ok 路径恒为 nil；== / DadoHash / Codec / match 忽略）
 }
 
 func Ok[T any, E any](v T) Res[T, E] {
@@ -94,8 +102,15 @@ func Err[T any, E any](e E) Res[T, E] {
 	return Res[T, E]{ok: false, err: &cp}
 }
 
-func (r Res[T, E]) IsOk() bool     { return r.ok }
-func (r Res[T, E]) IsResErr() bool { return !r.ok }
+func ErrWithTrace[T any, E any](e E, trace *ErrTrace) Res[T, E] {
+	FreezeVal(e)
+	cp := e
+	return Res[T, E]{ok: false, err: &cp, trace: trace}
+}
+
+func (r Res[T, E]) IsOk() bool          { return r.ok }
+func (r Res[T, E]) IsResErr() bool      { return !r.ok }
+func (r Res[T, E]) ErrTrace() *ErrTrace { return r.trace }
 
 func (r Res[T, E]) UnwrapOk() T {
 	if !r.ok || r.val == nil {
@@ -628,4 +643,39 @@ func BytesToStr(_ context.Context, raw Bytes) Res[string, CoreFail] {
 		return Err[string, CoreFail](MakeFail("INVALID_UTF8", "字节序列不是合法 UTF-8 编码", None[CoreFail]()))
 	}
 	return Ok[string, CoreFail](string(raw.Data))
+}
+
+func BytesConcat(_ context.Context, items List[Bytes]) Bytes {
+	es := items.rawElems()
+	total := 0
+	for _, b := range es {
+		n := len(b.Data)
+		if n > math.MaxInt-total {
+			RaiseAbort("[INT_OVERFLOW] bytes.concat 总字节长度溢出")
+		}
+		total += n
+	}
+	if total == 0 {
+		return Bytes{}
+	}
+	buf := make([]byte, total)
+	off := 0
+	for _, b := range es {
+		off += copy(buf[off:], b.Data)
+	}
+	return Bytes{Data: buf}
+}
+
+func BytesSlice(_ context.Context, raw Bytes, start, end int64) Bytes {
+	n := int64(len(raw.Data))
+	if start < 0 || end < 0 || start > end || end > n {
+		RaiseAbort(fmt.Sprintf("[INDEX_OUT_OF_BOUNDS] bytes.slice 区间越界: start=%d, end=%d, len=%d", start, end, n))
+	}
+	if start == end {
+		return Bytes{}
+	}
+	// 必须独立拷贝，避免小切片永久钉死大底层数组
+	buf := make([]byte, end-start)
+	copy(buf, raw.Data[start:end])
+	return Bytes{Data: buf}
 }

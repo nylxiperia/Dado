@@ -28,7 +28,7 @@ pack goemit.emit_expr_try "转译 ?? 空合并与 ? 早退表达式"
       list.push(mut items: pre, val: "}")
       goemit.ExprOut { prelude: pre, expr: res_v }
     },
-    .Try { let val, let kind, let wrap_core_fail, let ret_ok_ty, let ret_err_ty } => {
+    .Try { let val, let kind, let wrap_core_fail, let frame, let ret_ok_ty, let ret_err_ty } => {
       let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
       if vo.expr == "" {
         ret vo
@@ -38,10 +38,15 @@ pack goemit.emit_expr_try "转译 ?? 空合并与 ? 早退表达式"
       let mut pre = vo.prelude
       list.push(mut items: pre, val: f"{tv} := {vo.expr}")
       let ok_s = goemit.emit_type_ref(ret_ok_ty)
+      let qf = goemit.quote(frame.file)
+      let qu = goemit.quote(frame.unit)
+      let qp = goemit.quote(frame.pkg)
+      let qc = goemit.quote(frame.call)
+      let tr_expr = f"dado_rt.AppendErrTrace({tv}.ErrTrace(), dado_rt.ErrFrame{{File: {qf}, Line: {frame.line}, Unit: {qu}, PkgLabel: {qp}, Call: {qc}}})"
       if kind == "test_res" {
         list.push(
           mut items: pre,
-          val: f"if !{tv}.IsOk() {{ dado_rt.RaiseAbort(\"测试中 ? 遇到错误: \" + dado_rt.DebugStr({tv}.UnwrapErr())) }}",
+          val: f"if !{tv}.IsOk() {{ dado_rt.RaiseAbort(dado_rt.FormatTestTryErr({tv}.UnwrapErr(), {tr_expr})) }}",
         )
         ret goemit.ExprOut { prelude: pre, expr: f"{tv}.UnwrapOk()" }
       }
@@ -55,13 +60,13 @@ pack goemit.emit_expr_try "转译 ?? 空合并与 ? 早退表达式"
       if wrap_core_fail {
         list.push(
           mut items: pre,
-          val: f"if !{tv}.IsOk() {{ return dado_rt.Err[{ok_s}, dado_rt.CoreFail](dado_rt.WrapTryErr({tv}.UnwrapErr())) }}",
+          val: f"if !{tv}.IsOk() {{ return dado_rt.ErrWithTrace[{ok_s}, dado_rt.CoreFail](dado_rt.WrapTryErr({tv}.UnwrapErr()), {tr_expr}) }}",
         )
       } else {
         let err_s = goemit.emit_type_ref(ret_err_ty)
         list.push(
           mut items: pre,
-          val: f"if !{tv}.IsOk() {{ return dado_rt.Err[{ok_s}, {err_s}]({tv}.UnwrapErr()) }}",
+          val: f"if !{tv}.IsOk() {{ return dado_rt.ErrWithTrace[{ok_s}, {err_s}]({tv}.UnwrapErr(), {tr_expr}) }}",
         )
       }
       goemit.ExprOut { prelude: pre, expr: f"{tv}.UnwrapOk()" }

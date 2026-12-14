@@ -129,28 +129,28 @@ type MemberRef struct {
 }
 
 type Result struct {
-	Types               map[ast.UnitID]Type                    // type UnitID -> resolved Type (template)
-	UnitSigs            map[ast.UnitID]*FnType                 // pack/bridge/app UnitID -> FnType
-	DataTypes           map[ast.UnitID]Type                    // data UnitID -> Type (template)
-	DataTypeParams      map[ast.UnitID][]string                // data UnitID -> TypeParams
-	TypeDefaults        map[string]TypeDefaults                // typeKey -> contract UnitID -> impl UnitID
+	Types               map[ast.UnitID]Type     // type UnitID -> resolved Type (template)
+	UnitSigs            map[ast.UnitID]*FnType  // pack/bridge/app UnitID -> FnType
+	DataTypes           map[ast.UnitID]Type     // data UnitID -> Type (template)
+	DataTypeParams      map[ast.UnitID][]string // data UnitID -> TypeParams
+	TypeDefaults        map[string]TypeDefaults // typeKey -> contract UnitID -> impl UnitID
 	AutoArgs            map[ast.Expr]map[string]*ResolvedAutoArg
-	AdaptedFns          map[ast.Expr]*AdaptedFnInfo            // FieldExpr/GenericInstExpr -> 尾部默认/= auto 适配方案
-	UnitAutoRefs        map[ast.UnitID][]*ResolvedAutoArg      // unit UnitID -> resolved auto adapters (供纯度穿透与 callers)
-	ExprTypes           map[ast.Expr]Type                      // 表达式类型表
-	LetTypes            map[*ast.LetStmt]Type                  // let 绑定声明/推导类型表（支持 Never 赋值等场景）
-	ExprUnits           map[ast.Expr]ast.UnitID                // 表达式解析出的规范 UnitID（供运行时零歧义查找）
-	CallTypeArgs        map[ast.Expr][]Type                    // 泛型调用解析出的类型实参（供 IR 生成）
-	InstTypeArgs        map[ast.Expr][]Type                    // 泛型值/data/显式实例化解析出的类型实参（供 IR 生成）
-	Rank3Insts          map[string][][]Type                    // 第 3 阶 fn[T] 闭世界具体调用类型实参集合
-	PatUnits            map[ast.Pattern]ast.UnitID             // 模式中具名记录类型解析出的规范 UnitID
-	PureCheckTargets    map[ast.Expr]ast.UnitID                // assert.is_pure(area.name) 目标单元 UnitID
-	Bridges             map[ast.UnitID]string                  // 目标宿主下的外部 bridge UnitID -> 宿主符号名
-	ResolvedMainSymbols map[string]string                      // 主项目直接依赖解析出的符号绑定（供 dado.lock.dado 锁定）
-	Manifest            *ManifestInfo                          // 项目根目录 dado.dado 清单（若有）
+	AdaptedFns          map[ast.Expr]*AdaptedFnInfo       // FieldExpr/GenericInstExpr -> 尾部默认/= auto 适配方案
+	UnitAutoRefs        map[ast.UnitID][]*ResolvedAutoArg // unit UnitID -> resolved auto adapters (供纯度穿透与 callers)
+	ExprTypes           map[ast.Expr]Type                 // 表达式类型表
+	LetTypes            map[*ast.LetStmt]Type             // let 绑定声明/推导类型表（支持 Never 赋值等场景）
+	ExprUnits           map[ast.Expr]ast.UnitID           // 表达式解析出的规范 UnitID（供运行时零歧义查找）
+	CallTypeArgs        map[ast.Expr][]Type               // 泛型调用解析出的类型实参（供 IR 生成）
+	InstTypeArgs        map[ast.Expr][]Type               // 泛型值/data/显式实例化解析出的类型实参（供 IR 生成）
+	Rank3Insts          map[string][][]Type               // 第 3 阶 fn[T] 闭世界具体调用类型实参集合
+	PatUnits            map[ast.Pattern]ast.UnitID        // 模式中具名记录类型解析出的规范 UnitID
+	PureCheckTargets    map[ast.Expr]ast.UnitID           // assert.is_pure(area.name) 目标单元 UnitID
+	Bridges             map[ast.UnitID]string             // 目标宿主下的外部 bridge UnitID -> 宿主符号名
+	ResolvedMainSymbols map[string]string                 // 主项目直接依赖解析出的符号绑定（供 dado.lock.dado 锁定）
+	Manifest            *ManifestInfo                     // 项目根目录 dado.dado 清单（若有）
 	Purity              map[ast.UnitID]*PurityInfo
 	Callers             map[ast.UnitID][]CallerRef
-	MemberRefs          map[MemberKey][]MemberRef              // Type.field / Enum.Variant 精准成员引用侧表
+	MemberRefs          map[MemberKey][]MemberRef // Type.field / Enum.Variant 精准成员引用侧表
 	Diagnostics         []Diagnostic
 }
 
@@ -330,6 +330,13 @@ func (c *Checker) resolveUnitInPkgDetailed(pkgID, fullName string, sp token.Span
 		c.errorf(sp, "AMBIGUOUS_SYMBOL", "符号 %s 在多个直接依赖中存在冲突（候选依赖: %s）；请在 dado.dado 的 aliases 中显式指定映射（例如 %q: \"%s::%s\"）",
 			fullName, strings.Join(out.Candidates, ", "), fullName, out.Candidates[0], fullName)
 		return nil, false, true
+	case loader.ResolveInternalForbidden:
+		depHint := out.DepName
+		if len(out.Candidates) > 1 {
+			depHint = strings.Join(out.Candidates, ", ")
+		}
+		c.errorf(sp, "INTERNAL_UNIT_FORBIDDEN", "禁止跨包访问外部依赖 (%s) 的私有内部单元 %s（src/internal/ 仅限所属包内部可见）", depHint, fullName)
+		return nil, false, true
 	case loader.ResolveNotFound:
 		return nil, false, false
 	default:
@@ -402,7 +409,7 @@ func CheckWithTarget(prog *loader.Program, target string) *Result {
 			c.typeUnits[uid] = u
 			switch td := u.TypeDef.(type) {
 			case *ast.RecordTypeDef:
-				isHandle := (u.PackageID == loader.PkgStdlib && (u.FullName() == "task.Group" || u.FullName() == "task.Job" || u.FullName() == "sync.Box" || u.FullName() == "sync.Chan" || u.FullName() == "fs.File")) ||
+				isHandle := (u.PackageID == loader.PkgStdlib && (u.FullName() == "task.Group" || u.FullName() == "task.Job" || u.FullName() == "sync.Box" || u.FullName() == "sync.Chan" || u.FullName() == "sync.Case" || u.FullName() == "fs.File")) ||
 					(u.Sealed && (len(td.Fields) == 0 || (len(td.Fields) == 1 && td.Fields[0].Name == "_handle")))
 				c.res.Types[uid] = &RecordType{
 					FullName:   u.FullName(),
@@ -484,6 +491,9 @@ func CheckWithTarget(prog *loader.Program, target string) *Result {
 
 	// Pass 1e: 校验所有 type 底部的 defaults { ... } 登记（单一真相源）
 	c.validateTypeDefaults()
+
+	// Pass 1e+: 校验公开单元签名（含类型别名、data 与 defaults 契约/子依赖）严禁泄漏 src/internal/ 私有类型（底层规范 2.3）
+	c.checkInternalTypeLeaks()
 
 	// Pass 1f: 统一校验 data 内延迟的顶层 AdaptedFn (= auto 解析) 与纯 fn(...) 函数体（此时所有 builtin 与用户 type defaults 已 100% 就绪）
 	for _, da := range c.deferredDataAdapts {

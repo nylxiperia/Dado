@@ -2,16 +2,55 @@ package cli
 
 import (
 	"dado/internal/format"
+	"dado/internal/stdlib"
+	"dado/internal/token"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-func cmdInit(dir, projectName string, opts Options) int {
+// deriveSafeLibArea 根据项目名自动推导安全合法的 --lib 初始领域名（底层规范 3.3 第 5 项）：
+// 转为小写 snake_case、剔除非 [a-z0-9_] 字符、避开 27 关键字、全部 stdlib 领域名及 "internal"，无效时回退 "pkg"。
+func deriveSafeLibArea(projectName string) string {
+	var b strings.Builder
+	prevUnderscore := false
+	for _, r := range strings.ToLower(strings.TrimSpace(projectName)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevUnderscore = false
+		} else if r == '_' || r == '-' || r == '.' || r == ' ' || r == '/' {
+			if b.Len() > 0 && !prevUnderscore {
+				b.WriteByte('_')
+				prevUnderscore = true
+			}
+		}
+	}
+	area := strings.Trim(b.String(), "_")
+	if area == "" {
+		return "pkg"
+	}
+	if area[0] < 'a' || area[0] > 'z' {
+		return "pkg"
+	}
+	if area == "internal" || token.IsKeyword(token.LookupIdent(area)) {
+		return "pkg"
+	}
+	if entries, err := fs.ReadDir(stdlib.FS, "src"); err == nil {
+		for _, e := range entries {
+			if e.IsDir() && e.Name() == area {
+				return "pkg"
+			}
+		}
+	}
+	return area
+}
+
+func cmdInit(dir, projectName string, isLib bool, opts Options) int {
 	name := strings.TrimSpace(projectName)
 	if name == "" {
-		fmt.Fprintln(opts.Stderr, "项目名称不能为空；用法: dado [--dir <项目目录>] init <项目名>")
+		printInitUsage(opts.Stderr)
 		return 1
 	}
 
@@ -46,11 +85,7 @@ func cmdInit(dir, projectName string, opts Options) int {
 		return 1
 	}
 
-	mainAreaDir := filepath.Join(srcDir, "main")
-
 	quotedName := ddonQuote(name)
-	greeting := ddonQuote("hello from " + name)
-
 	rawManifest := fmt.Sprintf(`data dado.manifest "项目清单"
 dado.Manifest {
   name: %s,
@@ -63,27 +98,53 @@ dado.Manifest {
 }
 `, quotedName)
 
-	rawCLI := fmt.Sprintf(`app main.cli "命令行入口"
+	type genFile struct {
+		rel       string
+		path      string
+		raw       string
+		formatted string
+	}
+
+	var areaDir string
+	var files []genFile
+	if isLib {
+		area := deriveSafeLibArea(name)
+		areaDir = filepath.Join(srcDir, area)
+		rawHello := fmt.Sprintf(`pack %s.hello "示例公开工具函数"
+  in (name: str)
+  out str
+{
+  f"hello, {name}"
+}
+`, area)
+		rawTest := fmt.Sprintf(`test %s.hello_test "库冒烟测试" {
+  assert.eq(actual: %s.hello("dado"), expect: "hello, dado")
+}
+`, area, area)
+		files = []genFile{
+			{rel: "dado.dado", path: manifestPath, raw: rawManifest},
+			{rel: fmt.Sprintf("src/%s/hello.dado", area), path: filepath.Join(areaDir, "hello.dado"), raw: rawHello},
+			{rel: fmt.Sprintf("src/%s/hello_test.dado", area), path: filepath.Join(areaDir, "hello_test.dado"), raw: rawTest},
+		}
+	} else {
+		areaDir = filepath.Join(srcDir, "main")
+		greeting := ddonQuote("hello from " + name)
+		rawCLI := fmt.Sprintf(`app main.cli "命令行入口"
   in ()
   out str
 {
   %s
 }
 `, greeting)
-
-	rawTest := fmt.Sprintf(`test main.cli_test "命令行入口冒烟测试" {
+		rawTest := fmt.Sprintf(`test main.cli_test "命令行入口冒烟测试" {
   assert.eq(actual: main.cli(), expect: %s)
 }
 `, greeting)
-
-	files := []struct {
-		path      string
-		raw       string
-		formatted string
-	}{
-		{path: manifestPath, raw: rawManifest},
-		{path: filepath.Join(mainAreaDir, "cli.dado"), raw: rawCLI},
-		{path: filepath.Join(mainAreaDir, "cli_test.dado"), raw: rawTest},
+		files = []genFile{
+			{rel: "dado.dado", path: manifestPath, raw: rawManifest},
+			{rel: "src/main/cli.dado", path: filepath.Join(areaDir, "cli.dado"), raw: rawCLI},
+			{rel: "src/main/cli_test.dado", path: filepath.Join(areaDir, "cli_test.dado"), raw: rawTest},
+		}
 	}
 
 	// 先在内存中完成全部 3 个文件的语法校验与格式化，确认无误后再触碰磁盘
@@ -96,7 +157,7 @@ dado.Manifest {
 		files[i].formatted = formatted
 	}
 
-	if err := os.MkdirAll(mainAreaDir, 0755); err != nil {
+	if err := os.MkdirAll(areaDir, 0755); err != nil {
 		fmt.Fprintf(opts.Stderr, "创建目录失败: %v\n", err)
 		return 1
 	}
@@ -108,9 +169,13 @@ dado.Manifest {
 		}
 	}
 
-	fmt.Fprintf(opts.Stdout, "已初始化 Dado 项目 %q (%s)\n", name, targetDir)
-	fmt.Fprintln(opts.Stdout, "  dado.dado")
-	fmt.Fprintln(opts.Stdout, "  src/main/cli.dado")
-	fmt.Fprintln(opts.Stdout, "  src/main/cli_test.dado")
+	if isLib {
+		fmt.Fprintf(opts.Stdout, "已初始化 Dado 库项目 %q (%s)\n", name, targetDir)
+	} else {
+		fmt.Fprintf(opts.Stdout, "已初始化 Dado 项目 %q (%s)\n", name, targetDir)
+	}
+	for _, f := range files {
+		fmt.Fprintf(opts.Stdout, "  %s\n", f.rel)
+	}
 	return 0
 }

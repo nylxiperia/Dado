@@ -1,18 +1,23 @@
 package cli
 
 import (
+	"context"
 	"dado/internal/ast"
 	"dado/internal/checker"
+	"dado/internal/irbuild"
 	"dado/internal/loader"
 	"dado/internal/runtime"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -139,17 +144,28 @@ func Run(args []string, opts Options) int {
 		return cmdFmt(dir, hasExplicitDir, checkOnly, paths, outFmt, opts)
 	case "init":
 		dir, _, _, extra := extractCommonFlags(globalDir, hasGlobalDir, globalTarget, hasGlobalTarget, rest)
+		isLib := false
+		var posArgs []string
 		for _, a := range extra {
+			if a == "-h" || a == "--help" {
+				printInitUsage(opts.Stdout)
+				return 0
+			}
+			if a == "--lib" {
+				isLib = true
+				continue
+			}
 			if strings.HasPrefix(a, "-") {
 				fmt.Fprintf(opts.Stderr, "init 未知选项: %s\n", a)
 				return 1
 			}
+			posArgs = append(posArgs, a)
 		}
-		if len(extra) != 1 {
-			fmt.Fprintln(opts.Stderr, "用法: dado [--dir <项目目录>] init <项目名>")
+		if len(posArgs) != 1 {
+			printInitUsage(opts.Stderr)
 			return 1
 		}
-		return cmdInit(dir, extra[0], opts)
+		return cmdInit(dir, posArgs[0], isLib, opts)
 	case "test":
 		dir, target, outFmt, extra := extractCommonFlags(globalDir, hasGlobalDir, globalTarget, hasGlobalTarget, rest)
 		for _, a := range extra {
@@ -196,14 +212,22 @@ func Run(args []string, opts Options) int {
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Dado v2 极简内核 CLI")
 	fmt.Fprintln(w, "用法:")
-	fmt.Fprintln(w, "  dado [--dir <path>] init <项目名>")
+	fmt.Fprintln(w, "  dado [--dir <path>] init [--lib] <项目名>   （在 --dir 默认当前目录原地初始化，不自动创建 <项目名>/ 子目录）")
 	fmt.Fprintln(w, "  dado [--dir <path>] fmt [--check] [path...]")
 	fmt.Fprintln(w, "  dado [--dir <path>] check [--frozen] [--target <host>] [--data|--json]")
-	fmt.Fprintln(w, "  dado [--dir <path>] find [关键词...] [--kind <kind>] [--in <Type>] [--out <Type>] [--limit N] [--page P] [--all] [--data|--json]")
+	fmt.Fprintln(w, "  dado [--dir <path>] find [关键词...] [--kind <kind>] [--in <Type>] [--out <Type>] [--host go] [--limit N] [--page P] [--all] [--data|--json]")
 	fmt.Fprintln(w, "  dado [--dir <path>] callers <领域.名称 | 领域.类型.成员> [--data|--json]")
 	fmt.Fprintln(w, "  dado [--dir <path>] test [名称或前缀] [--target <host>] [--data|--json]")
 	fmt.Fprintln(w, "  dado [--dir <path>] [--target <host>] run <app名> [--参数 值 ...]")
 	fmt.Fprintln(w, "  dado [--dir <path>] build [<app名>] [-o <输出路径>] [--emit-ir <文件>] [--keep-gen <目录>] [--data|--json]")
+}
+
+func printInitUsage(w io.Writer) {
+	fmt.Fprintln(w, "用法: dado [--dir <项目目录>] init [--lib] <项目名>")
+	fmt.Fprintln(w, "说明:")
+	fmt.Fprintln(w, "  - 在 --dir（默认当前目录）原地初始化项目骨架，不自动创建 <项目名>/ 子目录")
+	fmt.Fprintln(w, "  - 默认生成带 app 入口的应用骨架（src/main/cli.dado）")
+	fmt.Fprintln(w, "  - 传入 --lib 时生成无 app 入口的复用库骨架（根据项目名自动推导安全领域名 src/<area>/hello.dado）")
 }
 
 func extractCommonFlags(defaultDir string, hasGlobalDir bool, defaultTarget string, hasGlobalTarget bool, args []string) (string, string, outputFormat, []string) {
@@ -248,6 +272,7 @@ type findOptions struct {
 	kindFilter   string
 	inFilter     string
 	outFilter    string
+	hostTarget   string
 	limit        int
 	page         int
 	includeTests bool
@@ -285,6 +310,23 @@ func parseFindOptions(args []string) (findOptions, error) {
 			i++
 		case strings.HasPrefix(a, "--out="):
 			fo.outFilter = strings.TrimPrefix(a, "--out=")
+		case a == "--host":
+			if i+1 >= len(args) {
+				return fo, fmt.Errorf("--host 缺少目标宿主名（如 go）")
+			}
+			h := strings.ToLower(strings.TrimSpace(args[i+1]))
+			if h != "go" {
+				return fo, fmt.Errorf("--host 目前仅支持 go，实际得到: %q", args[i+1])
+			}
+			fo.hostTarget = h
+			i++
+		case strings.HasPrefix(a, "--host="):
+			rawH := strings.TrimPrefix(a, "--host=")
+			h := strings.ToLower(strings.TrimSpace(rawH))
+			if h != "go" {
+				return fo, fmt.Errorf("--host 目前仅支持 go，实际得到: %q", rawH)
+			}
+			fo.hostTarget = h
 		case a == "--limit":
 			if i+1 >= len(args) {
 				return fo, fmt.Errorf("--limit 缺少整数值")
@@ -516,6 +558,8 @@ type findItem struct {
 	IsPure      bool     `json:"is_pure"`
 	Callers     int      `json:"callers"`
 	File        string   `json:"file"`
+	Defaults    []string `json:"defaults,omitempty"`
+	HostGo      string   `json:"host_go,omitempty"`
 }
 
 func cmdFind(dir, target string, fo findOptions, opts Options) int {
@@ -527,11 +571,12 @@ func cmdFind(dir, target string, fo findOptions, opts Options) int {
 	inFilter := normalizeTypeSigForFilter(fo.inFilter)
 	outFilter := normalizeTypeSigForFilter(fo.outFilter)
 	depConflicts := prog.MainDepConflicts()
+	pkgSchemas := make(map[string]*irbuild.PkgBridgeSchema)
 
 	var matched []findItem
 	for _, u := range prog.Units {
-		// 规范 4.2：隐藏外部依赖内部的 test
-		if u.Kind == ast.UnitTest && u.PackageID != loader.PkgMain {
+		// 规范 4.2 & 底层规范 2.3：隐藏外部依赖内部的 test 与 src/internal/ 私有单元
+		if (u.Kind == ast.UnitTest || u.Area == "internal") && u.PackageID != loader.PkgMain {
 			continue
 		}
 		kindLabel := string(u.Kind)
@@ -626,6 +671,31 @@ func cmdFind(dir, target string, fo findOptions, opts Options) int {
 				bizCallers++
 			}
 		}
+		hostGoInfo := ""
+		if fo.hostTarget == "go" && u.Kind == ast.UnitBridge && u.PackageID != loader.PkgStdlib {
+			sc, cached := pkgSchemas[u.PackageID]
+			if !cached {
+				sc = irbuild.BuildPkgBridgeSchemaBestEffort(prog, res, u.PackageID)
+				pkgSchemas[u.PackageID] = sc
+			}
+			if sc != nil {
+				hostGoInfo = irbuild.RenderBridgeFindInfo(sc, uid)
+			}
+		}
+		var typeDefaults []string
+		if u.Kind == ast.UnitType {
+			if defs := res.TypeDefaults[uid.String()]; len(defs) > 0 {
+				typeDefaults = make([]string, 0, len(defs))
+				for cID := range defs {
+					label := cID.FullName
+					if dep := loader.DepNameOf(cID.PackageID); dep != "" {
+						label = dep + "::" + label
+					}
+					typeDefaults = append(typeDefaults, label)
+				}
+				sort.Strings(typeDefaults)
+			}
+		}
 		matched = append(matched, findItem{
 			Kind:        kindLabel,
 			Name:        u.FullName(),
@@ -639,6 +709,8 @@ func cmdFind(dir, target string, fo findOptions, opts Options) int {
 			IsPure:      isPure,
 			Callers:     bizCallers,
 			File:        displayFile,
+			Defaults:    typeDefaults,
+			HostGo:      hostGoInfo,
 		})
 	}
 
@@ -681,9 +753,20 @@ func cmdFind(dir, target string, fo findOptions, opts Options) int {
 			for j, a := range it.Aliases {
 				aliasStrs[j] = ddonQuote(a)
 			}
-			items[i] = fmt.Sprintf("rec { kind: %s, name: %s, package: %s, aliases: %s, conflict: %t, doc: %s, sig: %s, purity: %s, is_pure: %t, callers: %d, file: %s }",
+			extraParts := ""
+			if len(it.Defaults) > 0 {
+				defStrs := make([]string, len(it.Defaults))
+				for j, d := range it.Defaults {
+					defStrs[j] = ddonQuote(d)
+				}
+				extraParts += fmt.Sprintf(", defaults: %s", ddonList(defStrs))
+			}
+			if it.HostGo != "" {
+				extraParts += fmt.Sprintf(", host_go: %s", ddonQuote(it.HostGo))
+			}
+			items[i] = fmt.Sprintf("rec { kind: %s, name: %s, package: %s, aliases: %s, conflict: %t, doc: %s, sig: %s, purity: %s, is_pure: %t, callers: %d, file: %s%s }",
 				ddonQuote(it.Kind), ddonQuote(it.DisplayName), ddonQuote(it.Package), ddonList(aliasStrs), it.Conflict,
-				ddonQuote(it.Doc), ddonQuote(it.Sig), ddonQuote(it.Purity), it.IsPure, it.Callers, ddonQuote(it.File))
+				ddonQuote(it.Doc), ddonQuote(it.Sig), ddonQuote(it.Purity), it.IsPure, it.Callers, ddonQuote(it.File), extraParts)
 		}
 		fmt.Fprintf(opts.Stdout, "rec { total: %d, page: %d, limit: %d, degraded: %t, items: %s }\n",
 			total, fo.page, fo.limit, errCount > 0, ddonList(items))
@@ -724,12 +807,18 @@ func cmdFind(dir, target string, fo findOptions, opts Options) int {
 			if it.Purity != "" {
 				tagStr += " [" + it.Purity + "]"
 			}
+			if len(it.Defaults) > 0 {
+				tagStr += " [defaults: " + strings.Join(it.Defaults, ", ") + "]"
+			}
 			tagStr += fmt.Sprintf(" [被调 %d 次]", it.Callers)
 			fmt.Fprintf(opts.Stdout, "%-11s %-28s %q%s\n", it.Kind, it.DisplayName, it.Doc, tagStr)
 			if it.Sig != "" {
 				fmt.Fprintf(opts.Stdout, "            %s  (%s)\n", it.Sig, it.File)
 			} else {
 				fmt.Fprintf(opts.Stdout, "            (%s)\n", it.File)
+			}
+			if it.HostGo != "" {
+				fmt.Fprint(opts.Stdout, it.HostGo)
 			}
 		}
 	}
@@ -877,8 +966,16 @@ func cmdCallers(dir, hostTarget, target string, outFmt outputFormat, opts Option
 		if targetU == nil {
 			targetU = prog.ByID[ast.UnitID{PackageID: "dep:" + depName, FullName: unitFullName}]
 		}
+		if targetU != nil && targetU.Area == "internal" && targetU.PackageID != loader.PkgMain {
+			fmt.Fprintf(opts.Stderr, "[INTERNAL_UNIT_FORBIDDEN] 禁止查询外部依赖 %q 的私有内部单元 %s（src/internal/ 仅限所属包内部可见）\n", depName, unitFullName)
+			return 1
+		}
 	} else {
 		out := prog.ResolveInPkg(loader.PkgMain, unitFullName)
+		if out.Kind == loader.ResolveInternalForbidden {
+			fmt.Fprintf(opts.Stderr, "[INTERNAL_UNIT_FORBIDDEN] 禁止查询外部依赖的私有内部单元 %s（src/internal/ 仅限所属包内部可见）\n", unitFullName)
+			return 1
+		}
 		if out.Kind == loader.ResolveAmbiguous {
 			fmt.Fprintf(opts.Stderr, "单元 %q 在多个直接依赖中存在冲突（%s），请使用 <dep>::%s 指定目标\n", unitFullName, strings.Join(out.Candidates, ", "), target)
 			return 1
@@ -1206,6 +1303,36 @@ func cmdRun(dir, hostTarget, appName string, cliArgs []string, opts Options) int
 	rt.Stdout = opts.Stdout
 	rt.Stderr = opts.Stderr
 	rt.Args = passThroughArgs
+
+	// 底层规范 §1.2：解释器入口安装局部可清理的两级停机信号处理器（defer signal.Stop 防污染 Go 单测）
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	rt.Ctx = runCtx
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	sigDone := make(chan struct{})
+	var sigWg sync.WaitGroup
+	sigWg.Add(1)
+	go func() {
+		defer sigWg.Done()
+		for {
+			select {
+			case <-sigDone:
+				return
+			case <-sigCh:
+				if rt.HandleShutdownSignal(cancelRun) {
+					signal.Stop(sigCh)
+					os.Exit(130)
+				}
+			}
+		}
+	}()
+	defer func() {
+		signal.Stop(sigCh)
+		close(sigDone)
+		sigWg.Wait()
+		cancelRun()
+	}()
+
 	val, err := rt.RunApp(appName, valArgs)
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "运行时错误: %v\n", err)
@@ -1215,6 +1342,9 @@ func cmdRun(dir, hostTarget, appName string, cliArgs []string, opts Options) int
 		fmt.Fprintln(opts.Stdout, val.String())
 	}
 	if rv, isRes := val.(*runtime.ResVal); isRes && !rv.IsOk {
+		if traceText := runtime.FormatErrTrace(rv.Trace); traceText != "" {
+			fmt.Fprintln(opts.Stderr, traceText)
+		}
 		return 1
 	}
 	return 0

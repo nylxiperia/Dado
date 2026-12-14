@@ -1,0 +1,75 @@
+pack goemit.emit_codec_field_dec "生成单个记录/变体字段的解码代码行（可选字段 T? 与泛型 Opt 缺键自动解为 none）"
+  in (
+    target_var: str,
+    tgt: str,
+    fld: ir.CodecField,
+    idx: int,
+    indent: str,
+    miss_msg: str,
+  )
+  out list[str]
+{
+  let qf = goemit.quote(fld.name)
+  let qmsg = goemit.quote(miss_msg)
+  let fc = goemit.emit_codec_expr(ce: fld.codec, ctx_var: "c")
+  let mut buf: list[str] = list { f"{indent}fn_{idx}, ok_{idx} := fm[{qf}]" }
+  match fld.ty {
+    .Opt(_) => {
+      list.push(mut items: buf, val: f"{indent}if ok_{idx} {{")
+      list.push(
+        mut items: buf,
+        val: f"{indent}\tfr_{idx} := {fc}.F_from_unode(c, fn_{idx})",
+      )
+      list.push(
+        mut items: buf,
+        val: f"{indent}\tif !fr_{idx}.IsOk() {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](fr_{idx}.UnwrapErr()) }}",
+      )
+      list.push(
+        mut items: buf,
+        val: f"{indent}\t{target_var}.{fld.go_name} = fr_{idx}.UnwrapOk()",
+      )
+      list.push(mut items: buf, val: f"{indent}}}")
+    },
+    .TypeParam(let tp_name) => {
+      list.push(mut items: buf, val: f"{indent}if !ok_{idx} {{")
+      list.push(mut items: buf, val: f"{indent}\tvar _z_{idx} {tp_name}")
+      list.push(
+        mut items: buf,
+        val: f"{indent}\tif _, _isOpt := any(_z_{idx}).(dado_rt.DadoOptMarker); !_isOpt {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_FIELD\", {qmsg}, dado_rt.None[dado_rt.CoreFail]())) }}",
+      )
+      list.push(mut items: buf, val: f"{indent}}} else {{")
+      list.push(
+        mut items: buf,
+        val: f"{indent}\tfr_{idx} := {fc}.F_from_unode(c, fn_{idx})",
+      )
+      list.push(
+        mut items: buf,
+        val: f"{indent}\tif !fr_{idx}.IsOk() {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](fr_{idx}.UnwrapErr()) }}",
+      )
+      list.push(
+        mut items: buf,
+        val: f"{indent}\t{target_var}.{fld.go_name} = fr_{idx}.UnwrapOk()",
+      )
+      list.push(mut items: buf, val: f"{indent}}}")
+    },
+    _ => {
+      list.push(
+        mut items: buf,
+        val: f"{indent}if !ok_{idx} {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_FIELD\", {qmsg}, dado_rt.None[dado_rt.CoreFail]())) }}",
+      )
+      list.push(
+        mut items: buf,
+        val: f"{indent}fr_{idx} := {fc}.F_from_unode(c, fn_{idx})",
+      )
+      list.push(
+        mut items: buf,
+        val: f"{indent}if !fr_{idx}.IsOk() {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](fr_{idx}.UnwrapErr()) }}",
+      )
+      list.push(
+        mut items: buf,
+        val: f"{indent}{target_var}.{fld.go_name} = fr_{idx}.UnwrapOk()",
+      )
+    },
+  }
+  buf
+}

@@ -49,6 +49,7 @@ type builder struct {
 	hasNodeBridge bool
 	isTestRunner  bool
 	curUnitPkgID  string
+	curUnit       *ast.Unit
 	typeSub       map[string]checker.Type
 
 	unitQueued map[ast.UnitID]bool
@@ -73,7 +74,10 @@ type builder struct {
 	codecs     []CodecDecl
 
 	bridgeImportMap map[string]string
+	pkgSchemas      map[string]*PkgBridgeSchema
 	bridgeImports   []BridgeImport
+	bridgeHelperMap map[string]bridgeHelperPair
+	bridgeHelpers   []BridgeHelper
 	bridges         []BridgeDecl
 
 	buildErr error
@@ -124,6 +128,7 @@ func Build(prog *loader.Program, checked *checker.Result, appName string) (*Prog
 		Rank3Adapters: b.rank3Adapters,
 		Codecs:        b.codecs,
 		BridgeImports: b.bridgeImports,
+		BridgeHelpers: b.bridgeHelpers,
 		Bridges:       b.bridges,
 		Units:         b.units,
 	}, nil
@@ -171,6 +176,7 @@ func BuildTests(prog *loader.Program, checked *checker.Result) (*Program, error)
 		Rank3Adapters: b.rank3Adapters,
 		Codecs:        b.codecs,
 		BridgeImports: b.bridgeImports,
+		BridgeHelpers: b.bridgeHelpers,
 		Bridges:       b.bridges,
 		Units:         b.units,
 	}, nil
@@ -189,6 +195,8 @@ func newBuilder(prog *loader.Program, checked *checker.Result) *builder {
 		rank3AdapterNames: make(map[string]string),
 		codecNames:        make(map[string]string),
 		bridgeImportMap:   make(map[string]string),
+		pkgSchemas:        make(map[string]*PkgBridgeSchema),
+		bridgeHelperMap:   make(map[string]bridgeHelperPair),
 	}
 }
 
@@ -197,6 +205,7 @@ func (b *builder) sortOutputs() {
 	sort.Slice(b.anonRecs, func(i, j int) bool { return b.anonRecs[i].GoName < b.anonRecs[j].GoName })
 	sort.Slice(b.units, func(i, j int) bool { return b.units[i].GoName < b.units[j].GoName })
 	sort.Slice(b.bridgeImports, func(i, j int) bool { return b.bridgeImports[i].Alias < b.bridgeImports[j].Alias })
+	sort.Slice(b.bridgeHelpers, func(i, j int) bool { return b.bridgeHelpers[i].InName < b.bridgeHelpers[j].InName })
 	sort.Slice(b.bridges, func(i, j int) bool { return b.bridges[i].GoName < b.bridges[j].GoName })
 }
 
@@ -287,8 +296,13 @@ func (b *builder) processUnit(uid ast.UnitID) {
 		return
 	}
 	prevPkg := b.curUnitPkgID
+	prevUnit := b.curUnit
 	b.curUnitPkgID = uid.PackageID
-	defer func() { b.curUnitPkgID = prevPkg }()
+	b.curUnit = u
+	defer func() {
+		b.curUnitPkgID = prevPkg
+		b.curUnit = prevUnit
+	}()
 
 	switch u.Kind {
 	case ast.UnitBridge:

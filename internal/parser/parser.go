@@ -84,6 +84,21 @@ func (p *Parser) expect(k token.Kind) (token.Token, bool) {
 	return p.cur(), false
 }
 
+// expectIdentNoKeyword 期望标识符；若命中保留关键字则仅报 1 条清晰错误、消费该 token 并返回占位标识符继续解析，防止级联解析雪崩（底层规范 3.3）。
+func (p *Parser) expectIdentNoKeyword(role string) (token.Token, bool) {
+	tok := p.cur()
+	if tok.Kind == token.IDENT {
+		return p.advance(), true
+	}
+	if token.IsKeyword(tok.Kind) {
+		p.errorf(tok.Span, "关键字 %q 不能用作%s", tok.Literal, role)
+		p.advance()
+		return token.Token{Kind: token.IDENT, Literal: "__invalid_" + tok.Literal, Span: tok.Span}, true
+	}
+	p.errorf(tok.Span, "期望%s，实际得到 %q (%s)", role, tok.Literal, tok.Kind)
+	return tok, false
+}
+
 func (p *Parser) errorf(sp token.Span, format string, args ...any) {
 	p.errors = append(p.errors, fmt.Sprintf("%s: 语法错误: %s", sp.String(), fmt.Sprintf(format, args...)))
 }
@@ -294,7 +309,7 @@ func (p *Parser) parseRecordFields() ([]ast.RecordField, token.Span) {
 	p.expect(token.LBRACE)
 	var fields []ast.RecordField
 	for p.cur().Kind != token.RBRACE && p.cur().Kind != token.EOF {
-		nameTok, ok := p.expect(token.IDENT)
+		nameTok, ok := p.expectIdentNoKeyword("字段名")
 		if !ok {
 			p.advance()
 			continue
@@ -357,7 +372,7 @@ func (p *Parser) parseParamList() []ast.Param {
 	for p.cur().Kind != token.RPAREN && p.cur().Kind != token.EOF {
 		sp := p.cur().Span
 		isMut := p.match(token.MUT)
-		nameTok, ok := p.expect(token.IDENT)
+		nameTok, ok := p.expectIdentNoKeyword("参数名")
 		if !ok {
 			p.advance()
 			continue
@@ -508,6 +523,11 @@ func (p *Parser) parseFnTypeExpr() ast.TypeExpr {
 			p.advance() // ':'
 			ty := p.parseTypeExpr()
 			params = append(params, ast.FnParamType{Mut: isMut, Name: nameTok.Literal, Type: ty, Span: pSpan})
+		} else if token.IsKeyword(p.cur().Kind) && p.peek(1).Kind == token.COLON {
+			nameTok, _ := p.expectIdentNoKeyword("参数名")
+			p.advance() // ':'
+			ty := p.parseTypeExpr()
+			params = append(params, ast.FnParamType{Mut: isMut, Name: nameTok.Literal, Type: ty, Span: pSpan})
 		} else {
 			ty := p.parseTypeExpr()
 			params = append(params, ast.FnParamType{Mut: isMut, Type: ty, Span: pSpan})
@@ -568,7 +588,7 @@ func (p *Parser) parseLetStmt() *ast.LetStmt {
 	sp := p.cur().Span
 	p.expect(token.LET)
 	isMut := p.match(token.MUT)
-	nameTok, _ := p.expect(token.IDENT)
+	nameTok, _ := p.expectIdentNoKeyword("变量名")
 	var ty ast.TypeExpr
 	if p.match(token.COLON) {
 		ty = p.parseTypeExpr()
@@ -859,7 +879,7 @@ func (p *Parser) parseRecordLitFields() ([]ast.RecordFieldInit, token.Span) {
 
 	var fields []ast.RecordFieldInit
 	for p.cur().Kind != token.RBRACE && p.cur().Kind != token.EOF {
-		nameTok, ok := p.expect(token.IDENT)
+		nameTok, ok := p.expectIdentNoKeyword("字段名")
 		if !ok {
 			p.advance()
 			continue
@@ -1240,7 +1260,7 @@ func (p *Parser) parsePattern() ast.Pattern {
 		return &ast.RecordPat{Fields: fields, Span: tok.Span}
 	case token.LET:
 		p.advance()
-		nameTok, _ := p.expect(token.IDENT)
+		nameTok, _ := p.expectIdentNoKeyword("绑定变量名")
 		if nameTok.Literal == "_" {
 			p.errorf(nameTok.Span, "忽略兜底请直接写 _，无需 let _")
 			return &ast.WildcardPat{Span: tok.Span}
@@ -1319,7 +1339,7 @@ func (p *Parser) parseFieldPats() []ast.FieldPat {
 		if p.cur().Kind == token.LET {
 			// 同名简写 `{ let amount }` => `{ amount: let amount }`
 			p.advance()
-			nameTok, _ := p.expect(token.IDENT)
+			nameTok, _ := p.expectIdentNoKeyword("绑定变量名")
 			if nameTok.Literal == "_" {
 				p.errorf(nameTok.Span, "忽略字段无需写出（开放字段匹配默认忽略），请勿写 let _")
 				continue
@@ -1331,7 +1351,7 @@ func (p *Parser) parseFieldPats() []ast.FieldPat {
 				Span:      sp,
 			})
 		} else {
-			nameTok, ok := p.expect(token.IDENT)
+			nameTok, ok := p.expectIdentNoKeyword("字段名")
 			if !ok {
 				p.advance()
 				continue
@@ -1357,7 +1377,7 @@ func (p *Parser) parseFieldPats() []ast.FieldPat {
 func (p *Parser) parseForExpr() *ast.ForExpr {
 	sp := p.cur().Span
 	p.expect(token.FOR)
-	varTok, _ := p.expect(token.IDENT)
+	varTok, _ := p.expectIdentNoKeyword("循环变量名")
 	p.expect(token.IN)
 	iter := p.parseExprNoBraceCtor()
 	body := p.parseBlock()

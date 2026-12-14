@@ -12,6 +12,11 @@ pack goemit.emit_type_ref "将 ir.TypeRef 转译为 Go 类型表达式"
     .CoreFail => "dado_rt.CoreFail",
     .ExecResult => "dado_rt.ExecResult",
     .OpenMode => "dado_rt.OpenMode",
+    .SendStatus => "dado_rt.SendStatus",
+    .RecvStatus(let inner) => {
+      let s = goemit.emit_type_ref(inner)
+      f"dado_rt.RecvStatus[{s}]"
+    },
     .TypeParam(let name) => name,
     .List(let el) => {
       let s = goemit.emit_type_ref(el)

@@ -3,6 +3,7 @@ package dado_rt
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -19,11 +20,50 @@ func clampMsDuration(ms int64) time.Duration {
 
 // ---------- 结构化并发 task.* ----------
 
-type jobStatus interface {
-	isObserved() bool
-	isAborted() bool
-	isFailFastFailed() bool
-	errFail() (CoreFail, bool)
+const maxUnobserved = 256
+
+const (
+	overflowNone uint8 = iota
+	overflowAbort
+	overflowFailFast
+)
+
+type activeBoxKey struct{}
+
+type activeBoxNode struct {
+	box  any
+	prev *activeBoxNode
+}
+
+func hasActiveBox(ctx context.Context, box any) bool {
+	if ctx == nil || box == nil {
+		return false
+	}
+	for cur, _ := ctx.Value(activeBoxKey{}).(*activeBoxNode); cur != nil; cur = cur.prev {
+		if cur.box == box {
+			return true
+		}
+	}
+	return false
+}
+
+func withActiveBox(ctx context.Context, box any) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	prev, _ := ctx.Value(activeBoxKey{}).(*activeBoxNode)
+	return context.WithValue(ctx, activeBoxKey{}, &activeBoxNode{box: box, prev: prev})
+}
+
+type unobservedFail struct {
+	fail    CoreFail
+	trace   *ErrTrace
+	aborted bool
+}
+
+type tracedFail struct {
+	fail  CoreFail
+	trace *ErrTrace
 }
 
 type TaskGroup struct {
@@ -32,27 +72,124 @@ type TaskGroup struct {
 	wg      sync.WaitGroup
 	timedUp func() bool
 
-	mu       sync.Mutex
-	closed   bool
-	firstErr *CoreFail
-	jobs     []jobStatus
+	mu                    sync.Mutex
+	closed                bool
+	firstErr              *tracedFail
+	nextJobID             uint64
+	unobserved            map[uint64]unobservedFail
+	stickyAbort           *unobservedFail
+	overflowAbortCount    int
+	stickyFailFast        *unobservedFail
+	overflowFailFastCount int
 }
 
 func (g *TaskGroup) DadoDebugStr() string { return "<handle task.Group>" }
 func (g *TaskGroup) DadoString() string   { return "<handle task.Group>" }
 func (g *TaskGroup) DadoFreeze()          {}
 
-func (g *TaskGroup) recordFirstErr(f CoreFail) {
+func (g *TaskGroup) UnobservedLen() int {
+	g.mu.Lock()
+	n := len(g.unobserved)
+	g.mu.Unlock()
+	return n
+}
+
+func (g *TaskGroup) recordUnobserved(jobID uint64, f CoreFail, trace *ErrTrace, aborted bool) uint8 {
 	FreezeVal(f)
 	g.mu.Lock()
-	if g.firstErr == nil {
-		cp := f
-		g.firstErr = &cp
+	defer g.mu.Unlock()
+	if g.unobserved == nil {
+		g.unobserved = make(map[uint64]unobservedFail)
+	}
+	if len(g.unobserved) < maxUnobserved {
+		g.unobserved[jobID] = unobservedFail{fail: f, trace: trace, aborted: aborted}
+		return overflowNone
+	}
+	if aborted {
+		g.overflowAbortCount++
+		if g.stickyAbort == nil {
+			cp := unobservedFail{fail: f, trace: trace, aborted: true}
+			g.stickyAbort = &cp
+		}
+		return overflowAbort
+	}
+	g.overflowFailFastCount++
+	if g.stickyFailFast == nil {
+		cp := unobservedFail{fail: f, trace: trace, aborted: false}
+		g.stickyFailFast = &cp
+	}
+	return overflowFailFast
+}
+
+func (g *TaskGroup) markObserved(jobID uint64, overflowKind uint8) {
+	g.mu.Lock()
+	if g.unobserved != nil {
+		delete(g.unobserved, jobID)
+	}
+	switch overflowKind {
+	case overflowAbort:
+		if g.overflowAbortCount > 0 {
+			g.overflowAbortCount--
+			if g.overflowAbortCount == 0 {
+				g.stickyAbort = nil
+			}
+		}
+	case overflowFailFast:
+		if g.overflowFailFastCount > 0 {
+			g.overflowFailFastCount--
+			if g.overflowFailFastCount == 0 {
+				g.stickyFailFast = nil
+			}
+		}
 	}
 	g.mu.Unlock()
 }
 
-func (g *TaskGroup) getFirstErr() *CoreFail {
+func (g *TaskGroup) unobservedChildError() *tracedFail {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var abortID uint64
+	var abortFail *tracedFail
+	var ffID uint64
+	var ffFail *tracedFail
+	for id, uf := range g.unobserved {
+		if uf.aborted {
+			if abortFail == nil || id < abortID {
+				abortID = id
+				abortFail = &tracedFail{fail: uf.fail, trace: uf.trace}
+			}
+		} else {
+			if ffFail == nil || id < ffID {
+				ffID = id
+				ffFail = &tracedFail{fail: uf.fail, trace: uf.trace}
+			}
+		}
+	}
+	if abortFail != nil {
+		return abortFail
+	}
+	if g.stickyAbort != nil {
+		return &tracedFail{fail: g.stickyAbort.fail, trace: g.stickyAbort.trace}
+	}
+	if ffFail != nil {
+		return ffFail
+	}
+	if g.stickyFailFast != nil {
+		return &tracedFail{fail: g.stickyFailFast.fail, trace: g.stickyFailFast.trace}
+	}
+	return nil
+}
+
+func (g *TaskGroup) recordFirstErr(f CoreFail, trace *ErrTrace) {
+	FreezeVal(f)
+	g.mu.Lock()
+	if g.firstErr == nil {
+		g.firstErr = &tracedFail{fail: f, trace: trace}
+	}
+	g.mu.Unlock()
+}
+
+func (g *TaskGroup) getFirstErr() *tracedFail {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.firstErr == nil {
@@ -70,25 +207,24 @@ func (g *TaskGroup) isClosed() bool {
 }
 
 type TaskJob[T any] struct {
-	done             chan struct{}
-	res              Res[T, CoreFail]
-	aborted          bool
-	failFast         bool
-	failedBeforeExit bool
-	observed         atomic.Bool
+	id           uint64
+	group        *TaskGroup
+	done         chan struct{}
+	res          Res[T, CoreFail]
+	aborted      bool
+	failFast     bool
+	overflowKind uint8
+	observed     atomic.Bool
 }
 
-func (j *TaskJob[T]) DadoDebugStr() string  { return "<handle task.Job>" }
-func (j *TaskJob[T]) DadoString() string    { return "<handle task.Job>" }
-func (j *TaskJob[T]) DadoFreeze()           {}
-func (j *TaskJob[T]) isObserved() bool      { return j.observed.Load() }
-func (j *TaskJob[T]) isAborted() bool       { return j.aborted }
-func (j *TaskJob[T]) isFailFastFailed() bool { return j.failFast && j.failedBeforeExit }
-func (j *TaskJob[T]) errFail() (CoreFail, bool) {
-	if !j.res.IsOk() {
-		return j.res.UnwrapErr(), true
+func (j *TaskJob[T]) DadoDebugStr() string { return "<handle task.Job>" }
+func (j *TaskJob[T]) DadoString() string   { return "<handle task.Job>" }
+func (j *TaskJob[T]) DadoFreeze()          {}
+
+func (j *TaskJob[T]) markObserved() {
+	if j.observed.CompareAndSwap(false, true) && j.group != nil {
+		j.group.markObserved(j.id, j.overflowKind)
 	}
-	return CoreFail{}, false
 }
 
 func cancelFail(ctx context.Context, msg string) CoreFail {
@@ -143,41 +279,20 @@ func TaskScope[T any](parentCtx context.Context, body func(context.Context, *Tas
 
 	if out.IsOk() {
 		// 检查是否存在未被 await 观测到的子任务硬中止或 fail_fast 失败
-		var unobservedAbort *CoreFail
-		var unobservedFailFast *CoreFail
-		grp.mu.Lock()
-		jobs := append([]jobStatus(nil), grp.jobs...)
-		grp.mu.Unlock()
-		for _, j := range jobs {
-			if j.isObserved() {
-				continue
-			}
-			if f, isErr := j.errFail(); isErr {
-				if j.isAborted() && unobservedAbort == nil {
-					cp := f
-					unobservedAbort = &cp
-				} else if j.isFailFastFailed() && unobservedFailFast == nil {
-					cp := f
-					unobservedFailFast = &cp
-				}
-			}
-		}
-		if unobservedAbort != nil {
-			return Err[T, CoreFail](*unobservedAbort)
-		}
-		if unobservedFailFast != nil {
-			return Err[T, CoreFail](*unobservedFailFast)
+		if unobs := grp.unobservedChildError(); unobs != nil {
+			return ErrWithTrace[T, CoreFail](unobs.fail, unobs.trace)
 		}
 		return out
 	}
 
-	if fe := grp.getFirstErr(); fe != nil {
-		if out.UnwrapErr().F_code == "TASK_CANCELLED" {
-			return Err[T, CoreFail](*fe)
+	errCode := out.UnwrapErr().F_code
+	if errCode == "TASK_CANCELLED" || errCode == "TASK_TIMEOUT" {
+		if fe := grp.getFirstErr(); fe != nil {
+			return ErrWithTrace[T, CoreFail](fe.fail, fe.trace)
 		}
-	}
-	if grp.timedUp() && out.UnwrapErr().F_code == "TASK_CANCELLED" {
-		return Err[T, CoreFail](MakeFail("TASK_TIMEOUT", "任务组执行超时", None[CoreFail]()))
+		if grp.timedUp() && errCode == "TASK_CANCELLED" {
+			return Err[T, CoreFail](MakeFail("TASK_TIMEOUT", "任务组执行超时", None[CoreFail]()))
+		}
 	}
 	return out
 }
@@ -194,8 +309,10 @@ func TaskSpawn[T any](_ context.Context, group *TaskGroup, work func(context.Con
 		close(job.done)
 		return job
 	}
+	group.nextJobID++
+	job.id = group.nextJobID
+	job.group = group
 	group.wg.Add(1)
-	group.jobs = append(group.jobs, job)
 	group.mu.Unlock()
 
 	go func() {
@@ -218,8 +335,10 @@ func TaskSpawn[T any](_ context.Context, group *TaskGroup, work func(context.Con
 			fail := MakeFail("TASK_ABORTED", *abortMsg, None[CoreFail]())
 			job.aborted = true
 			job.res = Err[T, CoreFail](fail)
+			// 必须在 close(job.done) 之前登记未观测硬中止（happens-before 保证）
+			job.overflowKind = group.recordUnobserved(job.id, fail, nil, true)
 			if failFast {
-				group.recordFirstErr(fail)
+				group.recordFirstErr(fail, nil)
 				group.cancel()
 			}
 			return
@@ -230,8 +349,8 @@ func TaskSpawn[T any](_ context.Context, group *TaskGroup, work func(context.Con
 			errCode := out.UnwrapErr().F_code
 			isCancelErr := errCode == "TASK_CANCELLED" || errCode == "TASK_TIMEOUT"
 			if !isCancelErr || !group.isClosed() {
-				job.failedBeforeExit = true
-				group.recordFirstErr(out.UnwrapErr())
+				job.overflowKind = group.recordUnobserved(job.id, out.UnwrapErr(), out.ErrTrace(), false)
+				group.recordFirstErr(out.UnwrapErr(), out.ErrTrace())
 			}
 			group.cancel()
 		}
@@ -242,19 +361,19 @@ func TaskSpawn[T any](_ context.Context, group *TaskGroup, work func(context.Con
 func TaskAwait[T any](ctx context.Context, job *TaskJob[T]) Res[T, CoreFail] {
 	select {
 	case <-job.done:
-		job.observed.Store(true)
+		job.markObserved()
 		return job.res
 	default:
 	}
 	if ctx != nil {
 		select {
 		case <-job.done:
-			job.observed.Store(true)
+			job.markObserved()
 			return job.res
 		case <-ctx.Done():
 			select {
 			case <-job.done:
-				job.observed.Store(true)
+				job.markObserved()
 				return job.res
 			default:
 				return Err[T, CoreFail](cancelFail(ctx, "等待子任务时已被取消或超时"))
@@ -262,7 +381,7 @@ func TaskAwait[T any](ctx context.Context, job *TaskJob[T]) Res[T, CoreFail] {
 		}
 	}
 	<-job.done
-	job.observed.Store(true)
+	job.markObserved()
 	return job.res
 }
 
@@ -298,10 +417,10 @@ func TaskSleepMs(ctx context.Context, ms int64) Res[Unit, CoreFail] {
 	return Ok[Unit, CoreFail](Unit{})
 }
 
-// ---------- sync.Box[T] (O(1) 拷贝 + panic 自动回滚) ----------
+// ---------- sync.Box[T] (读写共享锁 + O(1) 拷贝 + panic 自动回滚) ----------
 
 type SyncBox[T any] struct {
-	mu  sync.Mutex
+	mu  sync.RWMutex
 	val T
 }
 
@@ -314,38 +433,186 @@ func SyncBoxNew[T any](_ context.Context, val T) *SyncBox[T] {
 	return &SyncBox[T]{val: val}
 }
 
+func SyncBoxGet[T any](ctx context.Context, box *SyncBox[T]) T {
+	if hasActiveBox(ctx, box) {
+		RaiseAbort("[BOX_REENTRANT] 禁止在 sync.box_update 回调内对同一个 sync.Box 重入调用 sync.box_get")
+	}
+	box.mu.RLock()
+	v := box.val
+	box.mu.RUnlock()
+	return v
+}
+
 func SyncBoxUpdate[T any, R any](ctx context.Context, box *SyncBox[T], f func(context.Context, *T) R) R {
+	if hasActiveBox(ctx, box) {
+		RaiseAbort("[BOX_REENTRANT] 禁止在 sync.box_update 回调内对同一个 sync.Box 重入调用 sync.box_update")
+	}
 	box.mu.Lock()
 	defer box.mu.Unlock()
 	tmp := box.val // 值拷贝；底层 List/Map 已冻结，遇硬中止直接丢弃 tmp 即 O(1) 回滚
-	res := f(ctx, &tmp)
+	res := f(withActiveBox(ctx, box), &tmp)
 	FreezeVal(tmp)
 	box.val = tmp
 	FreezeVal(res)
 	return res
 }
 
-// ---------- sync.Chan[T] (无数据竞态互斥队列，支持取消与关闭) ----------
+// ---------- sync.SendStatus & sync.RecvStatus[T] ----------
 
-type chanSender[T any] struct {
-	val  T
-	done chan bool
+type SendStatus interface {
+	DadoValue
+	sendStatusMarker()
 }
 
-type chanRecvResult[T any] struct {
-	val T
-	ok  bool
+type SendStatusSent struct{}
+type SendStatusFull struct{}
+type SendStatusClosed struct{}
+
+func (SendStatusSent) sendStatusMarker()   {}
+func (SendStatusFull) sendStatusMarker()   {}
+func (SendStatusClosed) sendStatusMarker() {}
+
+func (SendStatusSent) DadoEqual(o any) bool   { _, ok := o.(SendStatusSent); return ok }
+func (SendStatusFull) DadoEqual(o any) bool   { _, ok := o.(SendStatusFull); return ok }
+func (SendStatusClosed) DadoEqual(o any) bool { _, ok := o.(SendStatusClosed); return ok }
+
+func (SendStatusSent) DadoHash() uint64   { return HashString("stdlib::sync.SendStatus.Sent") }
+func (SendStatusFull) DadoHash() uint64   { return HashString("stdlib::sync.SendStatus.Full") }
+func (SendStatusClosed) DadoHash() uint64 { return HashString("stdlib::sync.SendStatus.Closed") }
+
+func (SendStatusSent) DadoDebugStr() string   { return "sync.SendStatus.Sent" }
+func (SendStatusFull) DadoDebugStr() string   { return "sync.SendStatus.Full" }
+func (SendStatusClosed) DadoDebugStr() string { return "sync.SendStatus.Closed" }
+
+func (SendStatusSent) DadoString() string   { return "sync.SendStatus.Sent" }
+func (SendStatusFull) DadoString() string   { return "sync.SendStatus.Full" }
+func (SendStatusClosed) DadoString() string { return "sync.SendStatus.Closed" }
+
+func (SendStatusSent) DadoFreeze()   {}
+func (SendStatusFull) DadoFreeze()   {}
+func (SendStatusClosed) DadoFreeze() {}
+
+type RecvStatus[T any] interface {
+	DadoValue
+	recvStatusMarker()
+}
+
+type RecvStatusVal[T any] struct {
+	V T
+}
+type RecvStatusEmpty[T any] struct{}
+type RecvStatusClosed[T any] struct{}
+
+func (RecvStatusVal[T]) recvStatusMarker()    {}
+func (RecvStatusEmpty[T]) recvStatusMarker()  {}
+func (RecvStatusClosed[T]) recvStatusMarker() {}
+
+func (v RecvStatusVal[T]) DadoEqual(o any) bool {
+	x, ok := o.(RecvStatusVal[T])
+	return ok && Equal(v.V, x.V)
+}
+func (RecvStatusEmpty[T]) DadoEqual(o any) bool  { _, ok := o.(RecvStatusEmpty[T]); return ok }
+func (RecvStatusClosed[T]) DadoEqual(o any) bool { _, ok := o.(RecvStatusClosed[T]); return ok }
+
+func (v RecvStatusVal[T]) DadoHash() uint64 {
+	return HashCombine(HashString("stdlib::sync.RecvStatus.Val"), HashValue(v.V))
+}
+func (RecvStatusEmpty[T]) DadoHash() uint64  { return HashString("stdlib::sync.RecvStatus.Empty") }
+func (RecvStatusClosed[T]) DadoHash() uint64 { return HashString("stdlib::sync.RecvStatus.Closed") }
+
+func (v RecvStatusVal[T]) DadoDebugStr() string {
+	return "sync.RecvStatus.Val(" + DebugStr(v.V) + ")"
+}
+func (RecvStatusEmpty[T]) DadoDebugStr() string  { return "sync.RecvStatus.Empty" }
+func (RecvStatusClosed[T]) DadoDebugStr() string { return "sync.RecvStatus.Closed" }
+
+func (v RecvStatusVal[T]) DadoString() string {
+	return "sync.RecvStatus.Val(" + FormatVal(v.V) + ")"
+}
+func (RecvStatusEmpty[T]) DadoString() string  { return "sync.RecvStatus.Empty" }
+func (RecvStatusClosed[T]) DadoString() string { return "sync.RecvStatus.Closed" }
+
+func (v RecvStatusVal[T]) DadoFreeze()  { FreezeVal(v.V) }
+func (RecvStatusEmpty[T]) DadoFreeze()  {}
+func (RecvStatusClosed[T]) DadoFreeze() {}
+
+// ---------- sync.Chan[T] (无数据竞态互斥队列，与 sync.select 共用 waiter + CAS 协议) ----------
+
+var nextChanID atomic.Uint64
+
+type waitToken struct {
+	ready   chan struct{}
+	claimed atomic.Bool
+	winIdx  int // 仅由赢得 claimed CAS 的协程在 close(ready) 前写入
+}
+
+func newWaitToken() *waitToken {
+	return &waitToken{ready: make(chan struct{}), winIdx: -1}
+}
+
+func waitOnToken(ctx context.Context, tok *waitToken, timeoutMs Opt[int64]) (ready bool, cancelled bool, timedOut bool) {
+	select {
+	case <-tok.ready:
+		return true, false, false
+	default:
+	}
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	if timeoutMs.IsSome() && timeoutMs.Unwrap() > 0 {
+		timer = time.NewTimer(clampMsDuration(timeoutMs.Unwrap()))
+		defer timer.Stop()
+		timerC = timer.C
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	select {
+	case <-tok.ready:
+		return true, false, false
+	case <-ctxDone:
+		if tok.claimed.CompareAndSwap(false, true) {
+			return false, true, false
+		}
+		<-tok.ready
+		return true, false, false
+	case <-timerC:
+		ctxCancelled := ctx != nil && ctx.Err() != nil
+		if tok.claimed.CompareAndSwap(false, true) {
+			if ctxCancelled {
+				return false, true, false
+			}
+			return false, false, true
+		}
+		<-tok.ready
+		return true, false, false
+	}
+}
+
+type chanSender[T any] struct {
+	val       T
+	tok       *waitToken
+	caseIdx   int
+	delivered bool
 }
 
 type chanReceiver[T any] struct {
-	done chan chanRecvResult[T]
+	tok     *waitToken
+	caseIdx int
+	val     T
+	ok      bool
 }
 
 type SyncChan[T any] struct {
+	id       uint64
+	readOnly bool
+	onClose  func()
 	mu       sync.Mutex
 	closed   bool
 	cap      int
-	buf      []T
+	buf      []T // cap > 0 时按需分配的定长环形缓冲
+	head     int
+	count    int
 	sendWait []*chanSender[T]
 	recvWait []*chanReceiver[T]
 }
@@ -353,6 +620,36 @@ type SyncChan[T any] struct {
 func (c *SyncChan[T]) DadoDebugStr() string { return "<handle sync.Chan>" }
 func (c *SyncChan[T]) DadoString() string   { return "<handle sync.Chan>" }
 func (c *SyncChan[T]) DadoFreeze()          {}
+func (c *SyncChan[T]) chanID() uint64       { return c.id }
+func (c *SyncChan[T]) lock()                { c.mu.Lock() }
+func (c *SyncChan[T]) unlock()              { c.mu.Unlock() }
+
+func (c *SyncChan[T]) removeByTokenLocked(tok *waitToken) {
+	if len(c.sendWait) > 0 {
+		dst := c.sendWait[:0]
+		for _, s := range c.sendWait {
+			if s.tok != tok {
+				dst = append(dst, s)
+			}
+		}
+		for i := len(dst); i < len(c.sendWait); i++ {
+			c.sendWait[i] = nil
+		}
+		c.sendWait = dst
+	}
+	if len(c.recvWait) > 0 {
+		dst := c.recvWait[:0]
+		for _, r := range c.recvWait {
+			if r.tok != tok {
+				dst = append(dst, r)
+			}
+		}
+		for i := len(dst); i < len(c.recvWait); i++ {
+			c.recvWait[i] = nil
+		}
+		c.recvWait = dst
+	}
+}
 
 func SyncChanNew[T any](_ context.Context, capN int64) *SyncChan[T] {
 	if capN < 0 {
@@ -361,13 +658,15 @@ func SyncChanNew[T any](_ context.Context, capN int64) *SyncChan[T] {
 	if capN > 65536 {
 		capN = 65536
 	}
-	return &SyncChan[T]{cap: int(capN)}
+	return &SyncChan[T]{id: nextChanID.Add(1), cap: int(capN)}
 }
 
 func (c *SyncChan[T]) removeSenderLocked(target *chanSender[T]) bool {
 	for i, s := range c.sendWait {
 		if s == target {
-			c.sendWait = append(c.sendWait[:i], c.sendWait[i+1:]...)
+			copy(c.sendWait[i:], c.sendWait[i+1:])
+			c.sendWait[len(c.sendWait)-1] = nil
+			c.sendWait = c.sendWait[:len(c.sendWait)-1]
 			return true
 		}
 	}
@@ -377,150 +676,252 @@ func (c *SyncChan[T]) removeSenderLocked(target *chanSender[T]) bool {
 func (c *SyncChan[T]) removeReceiverLocked(target *chanReceiver[T]) bool {
 	for i, r := range c.recvWait {
 		if r == target {
-			c.recvWait = append(c.recvWait[:i], c.recvWait[i+1:]...)
+			copy(c.recvWait[i:], c.recvWait[i+1:])
+			c.recvWait[len(c.recvWait)-1] = nil
+			c.recvWait = c.recvWait[:len(c.recvWait)-1]
 			return true
 		}
 	}
 	return false
 }
 
-func SyncChanClose[T any](_ context.Context, ch *SyncChan[T]) Unit {
-	ch.mu.Lock()
-	if !ch.closed {
-		ch.closed = true
-		for _, s := range ch.sendWait {
-			s.done <- false
+func (c *SyncChan[T]) popLiveReceiverLocked() *chanReceiver[T] {
+	for len(c.recvWait) > 0 {
+		r := c.recvWait[0]
+		c.recvWait[0] = nil
+		c.recvWait = c.recvWait[1:]
+		if r.tok.claimed.CompareAndSwap(false, true) {
+			return r
 		}
-		ch.sendWait = nil
-		for _, r := range ch.recvWait {
-			r.done <- chanRecvResult[T]{ok: false}
-		}
-		ch.recvWait = nil
 	}
-	ch.mu.Unlock()
+	c.recvWait = nil
+	return nil
+}
+
+func (c *SyncChan[T]) popLiveSenderLocked() *chanSender[T] {
+	for len(c.sendWait) > 0 {
+		s := c.sendWait[0]
+		c.sendWait[0] = nil
+		c.sendWait = c.sendWait[1:]
+		if s.tok.claimed.CompareAndSwap(false, true) {
+			return s
+		}
+	}
+	c.sendWait = nil
+	return nil
+}
+
+func (c *SyncChan[T]) trySendLocked(val T) (sent bool, closed bool) {
+	if c.closed {
+		return false, true
+	}
+	if r := c.popLiveReceiverLocked(); r != nil {
+		r.val = val
+		r.ok = true
+		r.tok.winIdx = r.caseIdx
+		close(r.tok.ready)
+		return true, false
+	}
+	if c.count < c.cap {
+		if c.buf == nil {
+			c.buf = make([]T, c.cap)
+		}
+		tail := (c.head + c.count) % c.cap
+		c.buf[tail] = val
+		c.count++
+		return true, false
+	}
+	return false, false
+}
+
+func (c *SyncChan[T]) tryRecvLocked() (val T, gotVal bool, closed bool) {
+	if c.count > 0 {
+		v := c.buf[c.head]
+		var zero T
+		c.buf[c.head] = zero
+		c.head = (c.head + 1) % c.cap
+		c.count--
+		if s := c.popLiveSenderLocked(); s != nil {
+			tail := (c.head + c.count) % c.cap
+			c.buf[tail] = s.val
+			c.count++
+			s.delivered = true
+			s.tok.winIdx = s.caseIdx
+			close(s.tok.ready)
+		}
+		return v, true, false
+	}
+	if s := c.popLiveSenderLocked(); s != nil {
+		v := s.val
+		s.delivered = true
+		s.tok.winIdx = s.caseIdx
+		close(s.tok.ready)
+		return v, true, false
+	}
+	if c.closed {
+		var zero T
+		return zero, false, true
+	}
+	var zero T
+	return zero, false, false
+}
+
+func (c *SyncChan[T]) closeLockedWake() func() {
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	cb := c.onClose
+	c.onClose = nil
+	for _, s := range c.sendWait {
+		if s.tok.claimed.CompareAndSwap(false, true) {
+			s.delivered = false
+			s.tok.winIdx = s.caseIdx
+			close(s.tok.ready)
+		}
+	}
+	c.sendWait = nil
+	for _, r := range c.recvWait {
+		if r.tok.claimed.CompareAndSwap(false, true) {
+			r.ok = false
+			r.tok.winIdx = r.caseIdx
+			close(r.tok.ready)
+		}
+	}
+	c.recvWait = nil
+	return cb
+}
+
+func (c *SyncChan[T]) closeChan() {
+	c.mu.Lock()
+	cb := c.closeLockedWake()
+	c.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+func SyncChanClose[T any](_ context.Context, ch *SyncChan[T]) Unit {
+	ch.closeChan()
 	return Unit{}
 }
 
-func SyncChanSend[T any](ctx context.Context, ch *SyncChan[T], val T) Res[Unit, CoreFail] {
-	FreezeVal(val)
-	if TaskIsCancelled(ctx) {
-		return Err[Unit, CoreFail](cancelFail(ctx, "发送至通道前任务已取消"))
+func SyncChanTrySend[T any](_ context.Context, ch *SyncChan[T], val T) SendStatus {
+	if ch.readOnly {
+		RaiseAbort("[CHAN_READONLY] 禁止向只读停机通道写入数据")
 	}
+	FreezeVal(val)
 	ch.mu.Lock()
-	if ch.closed {
+	sent, closed := ch.trySendLocked(val)
+	ch.mu.Unlock()
+	if closed {
+		return SendStatusClosed{}
+	}
+	if sent {
+		return SendStatusSent{}
+	}
+	return SendStatusFull{}
+}
+
+func SyncChanTryRecv[T any](_ context.Context, ch *SyncChan[T]) RecvStatus[T] {
+	ch.mu.Lock()
+	v, gotVal, closed := ch.tryRecvLocked()
+	ch.mu.Unlock()
+	if gotVal {
+		return RecvStatusVal[T]{V: v}
+	}
+	if closed {
+		return RecvStatusClosed[T]{}
+	}
+	return RecvStatusEmpty[T]{}
+}
+
+func SyncChanSend[T any](ctx context.Context, ch *SyncChan[T], val T, timeoutMs Opt[int64]) Res[Unit, CoreFail] {
+	if ch.readOnly {
+		RaiseAbort("[CHAN_READONLY] 禁止向只读停机通道写入数据")
+	}
+	if timeoutMs.IsSome() && timeoutMs.Unwrap() < 0 {
+		return Err[Unit, CoreFail](MakeFail("CHAN_INVALID_TIMEOUT", fmt.Sprintf("timeout_ms 不能为负数: %d", timeoutMs.Unwrap()), None[CoreFail]()))
+	}
+	FreezeVal(val)
+	ch.mu.Lock()
+	sent, closed := ch.trySendLocked(val)
+	if closed {
 		ch.mu.Unlock()
 		return Err[Unit, CoreFail](MakeFail("CHAN_CLOSED", "通道已关闭，无法发送数据", None[CoreFail]()))
 	}
-	if len(ch.recvWait) > 0 {
-		r := ch.recvWait[0]
-		ch.recvWait = ch.recvWait[1:]
-		ch.mu.Unlock()
-		r.done <- chanRecvResult[T]{val: val, ok: true}
-		return Ok[Unit, CoreFail](Unit{})
-	}
-	if len(ch.buf) < ch.cap {
-		ch.buf = append(ch.buf, val)
+	if sent {
 		ch.mu.Unlock()
 		return Ok[Unit, CoreFail](Unit{})
 	}
-	waiter := &chanSender[T]{val: val, done: make(chan bool, 1)}
+	if TaskIsCancelled(ctx) {
+		ch.mu.Unlock()
+		return Err[Unit, CoreFail](cancelFail(ctx, "向通道发送时任务已取消或超时"))
+	}
+	if timeoutMs.IsSome() && timeoutMs.Unwrap() == 0 {
+		ch.mu.Unlock()
+		return Err[Unit, CoreFail](MakeFail("CHAN_TIMEOUT", "向通道发送超时", None[CoreFail]()))
+	}
+	tok := newWaitToken()
+	waiter := &chanSender[T]{val: val, tok: tok, caseIdx: 0}
 	ch.sendWait = append(ch.sendWait, waiter)
 	ch.mu.Unlock()
 
-	select {
-	case delivered := <-waiter.done:
-		if !delivered {
-			return Err[Unit, CoreFail](MakeFail("CHAN_CLOSED", "通道已关闭，无法发送数据", None[CoreFail]()))
+	ready, cancelled, _ := waitOnToken(ctx, tok, timeoutMs)
+	if !ready {
+		ch.mu.Lock()
+		ch.removeSenderLocked(waiter)
+		ch.mu.Unlock()
+		if cancelled {
+			return Err[Unit, CoreFail](cancelFail(ctx, "向通道发送时任务已取消或超时"))
 		}
-		return Ok[Unit, CoreFail](Unit{})
-	default:
+		return Err[Unit, CoreFail](MakeFail("CHAN_TIMEOUT", "向通道发送超时", None[CoreFail]()))
 	}
-
-	if ctx != nil {
-		select {
-		case delivered := <-waiter.done:
-			if !delivered {
-				return Err[Unit, CoreFail](MakeFail("CHAN_CLOSED", "通道已关闭，无法发送数据", None[CoreFail]()))
-			}
-			return Ok[Unit, CoreFail](Unit{})
-		case <-ctx.Done():
-			ch.mu.Lock()
-			removed := ch.removeSenderLocked(waiter)
-			ch.mu.Unlock()
-			if removed {
-				return Err[Unit, CoreFail](cancelFail(ctx, "发送至通道时任务已取消"))
-			}
-			if !<-waiter.done {
-				return Err[Unit, CoreFail](MakeFail("CHAN_CLOSED", "通道已关闭，无法发送数据", None[CoreFail]()))
-			}
-			return Ok[Unit, CoreFail](Unit{})
-		}
-	}
-	if !<-waiter.done {
-		return Err[Unit, CoreFail](MakeFail("CHAN_CLOSED", "通道已关闭，无法发送数据", None[CoreFail]()))
+	if !waiter.delivered {
+		return Err[Unit, CoreFail](MakeFail("CHAN_CLOSED", "通道在发送期间被关闭", None[CoreFail]()))
 	}
 	return Ok[Unit, CoreFail](Unit{})
 }
 
-func SyncChanRecv[T any](ctx context.Context, ch *SyncChan[T]) Res[Opt[T], CoreFail] {
+func SyncChanRecv[T any](ctx context.Context, ch *SyncChan[T], timeoutMs Opt[int64]) Res[Opt[T], CoreFail] {
+	if timeoutMs.IsSome() && timeoutMs.Unwrap() < 0 {
+		return Err[Opt[T], CoreFail](MakeFail("CHAN_INVALID_TIMEOUT", fmt.Sprintf("timeout_ms 不能为负数: %d", timeoutMs.Unwrap()), None[CoreFail]()))
+	}
 	ch.mu.Lock()
-	if len(ch.buf) > 0 {
-		v := ch.buf[0]
-		ch.buf = ch.buf[1:]
-		if len(ch.sendWait) > 0 {
-			s := ch.sendWait[0]
-			ch.sendWait = ch.sendWait[1:]
-			ch.buf = append(ch.buf, s.val)
-			ch.mu.Unlock()
-			s.done <- true
-			return Ok[Opt[T], CoreFail](Some(v))
-		}
+	v, gotVal, closed := ch.tryRecvLocked()
+	if gotVal {
 		ch.mu.Unlock()
 		return Ok[Opt[T], CoreFail](Some(v))
 	}
-	if len(ch.sendWait) > 0 {
-		s := ch.sendWait[0]
-		ch.sendWait = ch.sendWait[1:]
-		ch.mu.Unlock()
-		s.done <- true
-		return Ok[Opt[T], CoreFail](Some(s.val))
-	}
-	if ch.closed {
+	if closed {
 		ch.mu.Unlock()
 		return Ok[Opt[T], CoreFail](None[T]())
 	}
 	if TaskIsCancelled(ctx) {
 		ch.mu.Unlock()
-		return Err[Opt[T], CoreFail](cancelFail(ctx, "从通道接收前任务已取消"))
+		return Err[Opt[T], CoreFail](cancelFail(ctx, "从通道接收时任务已取消或超时"))
 	}
-	waiter := &chanReceiver[T]{done: make(chan chanRecvResult[T], 1)}
+	if timeoutMs.IsSome() && timeoutMs.Unwrap() == 0 {
+		ch.mu.Unlock()
+		return Err[Opt[T], CoreFail](MakeFail("CHAN_TIMEOUT", "从通道接收超时", None[CoreFail]()))
+	}
+	tok := newWaitToken()
+	waiter := &chanReceiver[T]{tok: tok, caseIdx: 0}
 	ch.recvWait = append(ch.recvWait, waiter)
 	ch.mu.Unlock()
 
-	if ctx != nil {
-		select {
-		case res := <-waiter.done:
-			if !res.ok {
-				return Ok[Opt[T], CoreFail](None[T]())
-			}
-			return Ok[Opt[T], CoreFail](Some(res.val))
-		case <-ctx.Done():
-			ch.mu.Lock()
-			removed := ch.removeReceiverLocked(waiter)
-			ch.mu.Unlock()
-			if removed {
-				return Err[Opt[T], CoreFail](cancelFail(ctx, "从通道接收时任务已取消"))
-			}
-			res := <-waiter.done
-			if !res.ok {
-				return Ok[Opt[T], CoreFail](None[T]())
-			}
-			return Ok[Opt[T], CoreFail](Some(res.val))
+	ready, cancelled, _ := waitOnToken(ctx, tok, timeoutMs)
+	if !ready {
+		ch.mu.Lock()
+		ch.removeReceiverLocked(waiter)
+		ch.mu.Unlock()
+		if cancelled {
+			return Err[Opt[T], CoreFail](cancelFail(ctx, "从通道接收时任务已取消或超时"))
 		}
+		return Err[Opt[T], CoreFail](MakeFail("CHAN_TIMEOUT", "从通道接收超时", None[CoreFail]()))
 	}
-	res := <-waiter.done
-	if !res.ok {
+	if !waiter.ok {
 		return Ok[Opt[T], CoreFail](None[T]())
 	}
-	return Ok[Opt[T], CoreFail](Some(res.val))
+	return Ok[Opt[T], CoreFail](Some(waiter.val))
 }

@@ -11,10 +11,10 @@ import (
 // ---------- Go 侧 IR 结构定义（与 internal/compiler_go/src/ir/*.dado 1:1 精确同构） ----------
 
 type TypeRef struct {
-	Kind       string // Int, Float, Bool, Str, Unit, Bytes, CoreFail, ExecResult, OpenMode, TypeParam, List, Map, Opt, Res, Named, AnonRec, Handle, Fn, Rank3
+	Kind       string // Int, Float, Bool, Str, Unit, Bytes, CoreFail, ExecResult, OpenMode, SendStatus, RecvStatus, TypeParam, List, Map, Opt, Res, Named, AnonRec, Handle, Fn, Rank3
 	Name       string // TypeParam / Rank3 go_name
 	GoName     string // Named / AnonRec go_name
-	HandleKind string // TaskGroup, TaskJob, SyncBox, SyncChan, FSFile
+	HandleKind string // TaskGroup, TaskJob, SyncBox, SyncChan, SyncCase, FSFile
 	Inner      *TypeRef
 	KeyTy      *TypeRef
 	ValTy      *TypeRef
@@ -215,53 +215,62 @@ type AutoCapture struct {
 	Val    Expr
 }
 
+type TryFrame struct {
+	File string
+	Line int
+	Unit string
+	Pkg  string
+	Call string
+}
+
 type Expr struct {
-	Kind          string
-	IntVal        int64
-	FloatRaw      string
-	BoolVal       bool
-	StrVal        string
-	GoName        string
-	GoField       string
-	VariantGo     string
-	MethodName    string
-	AdapterGo     string
-	Op            string
-	TryKind       string // opt, res
-	WrapCoreFail  bool
-	IsMutPtr      bool
-	IsMap         bool
-	NeedsFreeze   bool
-	Ty            TypeRef
-	InnerTy       TypeRef
-	OkTy          TypeRef
-	ErrTy         TypeRef
-	OperandTy     TypeRef
-	ParamTy       TypeRef
-	RetTy         TypeRef
-	TargetTy      TypeRef
-	TypeArgs      []TypeRef
-	Val           *Expr
-	Left          *Expr
-	Right         *Expr
-	Target        *Expr
-	Callee        *Expr
-	Cond          *Expr
-	Iter          *Expr
-	Elems         []Expr
-	Entries       []MapEntry
-	Fields        []FieldInit
-	CallArgs      []CallArg
-	EvalOrder     []int
-	AssertLoc     string
-	Params        []ParamDecl
-	KeptParams    []ParamDecl
-	Captures      []AutoCapture
-	Block         *Block
-	ThenBlk       *Block
-	ElseBlk       *Block
-	Arms          []MatchArm
-	Codec         *CodecExpr
+	Kind         string
+	IntVal       int64
+	FloatRaw     string
+	BoolVal      bool
+	StrVal       string
+	GoName       string
+	GoField      string
+	VariantGo    string
+	MethodName   string
+	AdapterGo    string
+	Op           string
+	TryKind      string // opt, res, test_res
+	WrapCoreFail bool
+	TryFrame     TryFrame
+	IsMutPtr     bool
+	IsMap        bool
+	NeedsFreeze  bool
+	Ty           TypeRef
+	InnerTy      TypeRef
+	OkTy         TypeRef
+	ErrTy        TypeRef
+	OperandTy    TypeRef
+	ParamTy      TypeRef
+	RetTy        TypeRef
+	TargetTy     TypeRef
+	TypeArgs     []TypeRef
+	Val          *Expr
+	Left         *Expr
+	Right        *Expr
+	Target       *Expr
+	Callee       *Expr
+	Cond         *Expr
+	Iter         *Expr
+	Elems        []Expr
+	Entries      []MapEntry
+	Fields       []FieldInit
+	CallArgs     []CallArg
+	EvalOrder    []int
+	AssertLoc    string
+	Params       []ParamDecl
+	KeptParams   []ParamDecl
+	Captures     []AutoCapture
+	Block        *Block
+	ThenBlk      *Block
+	ElseBlk      *Block
+	Arms         []MatchArm
+	Codec        *CodecExpr
 }
 
 type UnitDecl struct {
@@ -296,6 +305,7 @@ type Program struct {
 	Rank3Adapters []Rank3Adapter
 	Codecs        []CodecDecl
 	BridgeImports []BridgeImport
+	BridgeHelpers []BridgeHelper
 	Bridges       []BridgeDecl
 	Units         []UnitDecl
 }
@@ -312,7 +322,7 @@ func needsFreezeType(ty checker.Type) bool {
 		}
 		return true
 	case *checker.EnumType:
-		if t.PackageID == loader.PkgStdlib && t.FullName == "fs.OpenMode" {
+		if t.PackageID == loader.PkgStdlib && (t.FullName == "fs.OpenMode" || t.FullName == "sync.SendStatus") {
 			return false
 		}
 		return true
@@ -377,6 +387,8 @@ func (b *builder) lowerType(ty checker.Type) TypeRef {
 				return TypeRef{Kind: "Handle", HandleKind: "SyncBox", TypeArgs: b.lowerTypeList(t.TypeArgs, t.TypeParams)}
 			case "sync.Chan":
 				return TypeRef{Kind: "Handle", HandleKind: "SyncChan", TypeArgs: b.lowerTypeList(t.TypeArgs, t.TypeParams)}
+			case "sync.Case":
+				return TypeRef{Kind: "Handle", HandleKind: "SyncCase", TypeArgs: b.lowerTypeList(t.TypeArgs, t.TypeParams)}
 			case "fs.File":
 				return TypeRef{Kind: "Handle", HandleKind: "FSFile"}
 			}
@@ -389,8 +401,20 @@ func (b *builder) lowerType(ty checker.Type) TypeRef {
 			TypeArgs: b.lowerTypeList(t.TypeArgs, t.TypeParams),
 		}
 	case *checker.EnumType:
-		if t.PackageID == loader.PkgStdlib && t.FullName == "fs.OpenMode" {
-			return TypeRef{Kind: "OpenMode"}
+		if t.PackageID == loader.PkgStdlib {
+			switch t.FullName {
+			case "fs.OpenMode":
+				return TypeRef{Kind: "OpenMode"}
+			case "sync.SendStatus":
+				return TypeRef{Kind: "SendStatus"}
+			case "sync.RecvStatus":
+				ta := b.lowerTypeList(t.TypeArgs, t.TypeParams)
+				in := TypeRef{Kind: "Unit"}
+				if len(ta) == 1 {
+					in = ta[0]
+				}
+				return TypeRef{Kind: "RecvStatus", Inner: &in}
+			}
 		}
 		uid := t.UnitID()
 		if uid.PackageID == loader.PkgStdlib && uid.FullName == "core.Node" {
@@ -467,7 +491,8 @@ func (b *builder) enqueueType(uid ast.UnitID) {
 	if uid.PackageID == loader.PkgStdlib {
 		switch uid.FullName {
 		case "bytes.Bytes", "core.Fail", "sys.ExecResult", "fs.OpenMode",
-			"task.Group", "task.Job", "sync.Box", "sync.Chan", "fs.File":
+			"sync.SendStatus", "sync.RecvStatus",
+			"task.Group", "task.Job", "sync.Box", "sync.Chan", "sync.Case", "fs.File":
 			return
 		}
 	}

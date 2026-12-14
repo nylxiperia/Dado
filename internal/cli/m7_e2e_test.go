@@ -55,12 +55,12 @@ core.Ord[util.Id] {
     if a.raw < b.raw { -1 } else if a.raw > b.raw { 1 } else { 0 }
   },
 }`,
-			"src/util/pad.dado": `pack util.pad "A 库填充" in (s: str) out str { "A:" + s }`,
+			"src/util/pad.dado":           `pack util.pad "A 库填充" in (s: str) out str { "A:" + s }`,
 			"src/util/conflict_only.dado": `pack util.conflict_only "未设别名的冲突符号" in () out int { 1 }`,
-			"src/util/err.dado": `type util.Err "A 库领域错误" enum { Bad }`,
-			"src/util/fail_it.dado": `pack util.fail_it "返回 A 库领域错误" in () out int ! util.Err { err(util.Err.Bad) }`,
-			"src/sec/token.dado": `sealed type sec.Token "A 库封存令牌" { secret: str }`,
-			"src/sec/make.dado": `pack sec.make "构造封存令牌" in (s: str) out sec.Token { sec.Token { secret: s } }`,
+			"src/util/err.dado":           `type util.Err "A 库领域错误" enum { Bad }`,
+			"src/util/fail_it.dado":       `pack util.fail_it "返回 A 库领域错误" in () out int ! util.Err { err(util.Err.Bad) }`,
+			"src/sec/token.dado":          `sealed type sec.Token "A 库封存令牌" { secret: str }`,
+			"src/sec/make.dado":           `pack sec.make "构造封存令牌" in (s: str) out sec.Token { sec.Token { secret: s } }`,
 			"src/util/internal_test.dado": `test util.internal_test "外部依赖内部测试，应被 dado find 隐藏" {
   assert.eq(actual: util.pad("x"), expect: "A:x")
 }`,
@@ -79,7 +79,7 @@ core.Ord[util.Id] {
     if a.raw > b.raw { -1 } else if a.raw < b.raw { 1 } else { 0 }
   },
 }`,
-			"src/util/pad.dado": `pack util.pad "B 库填充" in (s: str) out str { "B:" + s }`,
+			"src/util/pad.dado":           `pack util.pad "B 库填充" in (s: str) out str { "B:" + s }`,
 			"src/util/conflict_only.dado": `pack util.conflict_only "未设别名的冲突符号" in () out int { 2 }`,
 		})
 
@@ -250,8 +250,8 @@ dado.Manifest {
 			"src/util/pad.dado": `pack util.pad "A" in (s: str) out str { "A:" + s }`,
 		})
 		writeFilesAt(t, libBDir, map[string]string{
-			"src/util/pad.dado":   `pack util.pad "B" in (s: str) out str { "B:" + s }`,
-			"src/extra/one.dado":  `pack extra.one "B 独有" in () out int { 1 }`,
+			"src/util/pad.dado":  `pack util.pad "B" in (s: str) out str { "B:" + s }`,
+			"src/extra/one.dado": `pack extra.one "B 独有" in () out int { 1 }`,
 		})
 		writeFilesAt(t, appDir, map[string]string{
 			"dado.dado": `data dado.manifest "初始仅依赖 lib_a"
@@ -793,7 +793,8 @@ dado.Manifest {
   linters: list[str] {},
   linter_config: map[str, map[str, str]] {},
 }`,
-					"src/b/evil.dado": `bridge b.evil "伪造跨库句柄" in () out sync.Box[int]`,
+					"src/b/my_handle.dado": `sealed type b.MyHandle "自定义句柄" {}`,
+					"src/b/evil.dado":      `bridge b.evil "伪造跨库句柄" in () out b.MyHandle`,
 					"src/b/t_test.dado": `test b.t_test "验证" {
   let _ = b.evil()
 }`,

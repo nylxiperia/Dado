@@ -52,7 +52,7 @@
 
 1. **`dado test` 精准诊断与过滤单跑**：
    - **失败行号定位**：运行时在每个 goroutine 的 `Runtime` 实例上维护独立 `frames []callFrame`（`withCtx` 拷贝一份，保证并发安全）；触发 `assert.fail` 时向上回溯至**最深的非 `stdlib` 调用帧**，精准报告用户测试文件与行号（而非 `stdlib/src/assert/eq.dado:6`）。
-   - **打印真实值（防 `sealed` 泄密且确定性）**：新增纯计算内置原语 `core.debug_str[T](val: T) -> str`（无 `EqParams` 约束，复用 `sanitizeValue` 将任意深度 `sealed type` 脱敏为 `<TypeName> (sealed)`，句柄与函数确定性输出 `<handle TypeName>` / `<fn>`，绝不泄露递增编号或地址），让纯 Dado 的 `assert.eq` / `assert.ne` / `assert.is_err_eq` 失败时清晰打印 `actual` 与 `expect`。
+   - **打印真实值（防 `sealed` 泄密且确定性）**：新增纯计算内置原语 `core.debug_str[T](val: T) -> str`（无 `EqParams` 约束，复用 `sanitizeValue` 将任意深度 `sealed type` 脱敏为 `"auth.ApiToken (sealed)"` 格式，无尖括号，句柄与函数确定性输出 `<handle TypeName>` / `<fn>`，绝不泄露递增编号或地址），让纯 Dado 的 `assert.eq` / `assert.ne` / `assert.is_err_eq` 失败时清晰打印 `actual` 与 `expect`。
    - **按名/前缀单跑**：支持 `dado test <name_or_prefix>`（如 `dado test mini.eval_test` 或 `dado test mini.`）。
 2. **`dado find` 与编译报错提效**：
    - **热度排纯**：默认 `dado find` 隐藏 `test` 包且 `[被调 N 次]` **只统计正式业务单元（`pack`/`app`/`data`/`type`）的调用**，彻底排除 `test` 与 `assert.is_pure` 污染；显式 `--kind test` 时只搜 `test` 包（`dado callers` 仍照常列出 `test` 以免改封面漏改测试）。

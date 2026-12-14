@@ -1,0 +1,3 @@
+bridge sync.select[R] "同时等待多个异构通道的收发分支，支持可选超时与任务取消"
+  in (cases: list[sync.Case[R]], timeout_ms: int? = none)
+  out R?!

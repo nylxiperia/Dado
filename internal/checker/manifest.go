@@ -118,7 +118,9 @@ func (c *Checker) checkManifestAndBridges(target string) {
 						c.errorf(pkg.ManifestUnit.Span, "BRIDGE_EMPTY_SYMBOL", "dado.dado 中 bridges[%q][%q] 的宿主符号不能为空", target, bridgeName)
 					}
 					out := c.prog.ResolveInPkg(pkgID, bridgeName)
-					if out.Kind == loader.ResolveNotFound || out.Kind == loader.ResolveAmbiguous || out.Unit == nil || out.Unit.Kind != ast.UnitBridge {
+					if out.Kind == loader.ResolveInternalForbidden {
+						c.errorf(pkg.ManifestUnit.Span, "INTERNAL_UNIT_FORBIDDEN", "dado.dado 的 bridges[%q] 禁止绑定外部依赖的私有内部单元 %q（src/internal/ 仅限所属包内部可见）", target, bridgeName)
+					} else if out.Kind == loader.ResolveNotFound || out.Kind == loader.ResolveAmbiguous || out.Unit == nil || out.Unit.Kind != ast.UnitBridge {
 						c.errorf(pkg.ManifestUnit.Span, "BRIDGE_UNKNOWN_UNIT", "dado.dado 的 bridges[%q] 引用了不存在或非 bridge 的单元 %q", target, bridgeName)
 					} else if out.Unit.PackageID == loader.PkgStdlib {
 						c.errorf(pkg.ManifestUnit.Span, "BRIDGE_STDLIB_FORBIDDEN", "dado.dado 禁止重绑定内置标准库原子原语 %q", bridgeName)
@@ -131,6 +133,9 @@ func (c *Checker) checkManifestAndBridges(target string) {
 			}
 		}
 	}
+
+	// 4. 分层前移校验自定义 bridge 的 FFI 契约与 Go 宿主目录/符号（底层规范 3.3 第 1 项）
+	c.validateExternalBridges(target)
 }
 
 func (c *Checker) validatePackageAliases(pkg *loader.PackageInfo, mi *ManifestInfo, mUnit *ast.Unit) {
@@ -170,6 +175,10 @@ func (c *Checker) validatePackageAliases(pkg *loader.PackageInfo, mi *ManifestIn
 			c.errorf(mUnit.Span, "INVALID_ALIAS", "dado.dado 中别名 %q 禁止引用外部依赖的 test 单元 %s", localName, targetName)
 			continue
 		}
+		if targetU.Area == "internal" {
+			c.errorf(mUnit.Span, "INTERNAL_UNIT_FORBIDDEN", "dado.dado 中别名 %q 禁止引用外部依赖 %q 的私有内部单元 %s（src/internal/ 仅限所属包内部可见）", localName, depName, targetName)
+			continue
+		}
 	}
 }
 
@@ -194,6 +203,10 @@ func (c *Checker) checkLinters() {
 	mSpan := c.prog.ManifestUnit.Span
 	for _, lName := range c.res.Manifest.Linters {
 		out := c.prog.ResolveInPkg(loader.PkgMain, lName)
+		if out.Kind == loader.ResolveInternalForbidden {
+			c.errorf(mSpan, "INTERNAL_UNIT_FORBIDDEN", "质检包 %s 属于外部依赖的私有内部单元（src/internal/ 仅限所属包内部可见）", lName)
+			continue
+		}
 		if out.Kind == loader.ResolveAmbiguous {
 			c.errorf(mSpan, "AMBIGUOUS_SYMBOL", "质检包 %s 在多个直接依赖中存在冲突（%s），请在 aliases 中显式指定", lName, strings.Join(out.Candidates, ", "))
 			continue

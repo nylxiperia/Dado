@@ -76,40 +76,35 @@ import (
 type memStore struct {
 	mu     sync.Mutex
 	prefix string
-	items  map[string]dado_rt.Node
+	items  map[string]User
 }
 
 func Open(_ context.Context, prefix string) *dado_rt.Handle {
 	return dado_rt.NewHandle(DadoPackageID, "kv.Store", &memStore{
 		prefix: prefix,
-		items:  make(map[string]dado_rt.Node),
+		items:  make(map[string]User),
 	})
 }
 
-func PutUser(_ context.Context, h *dado_rt.Handle, key string, user dado_rt.Node) dado_rt.Res[dado_rt.Unit, dado_rt.CoreFail] {
+func PutUser(_ context.Context, h *dado_rt.Handle, key string, user User) dado_rt.Res[dado_rt.Unit, dado_rt.CoreFail] {
 	st := h.Data.(*memStore)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	// 在 Go 侧读取并微调 name 字段（加 prefix）验证 Node 结构可读可写
-	fields := append([]dado_rt.NodeField(nil), user.Fields...)
-	for i := range fields {
-		if fields[i].Name == "name" && fields[i].Val.Kind == dado_rt.NodeStr {
-			fields[i].Val = dado_rt.NodeStrVal(st.prefix + fields[i].Val.Str)
-		}
-	}
-	st.items[key] = dado_rt.NodeRecordVal(user.TypeName, fields...)
+	// M12 强类型注入结构体：直接读写字段，零 Node 拆箱样板
+	user.Name = st.prefix + user.Name
+	st.items[key] = user
 	return dado_rt.Ok[dado_rt.Unit, dado_rt.CoreFail](dado_rt.Unit{})
 }
 
-func GetUser(_ context.Context, h *dado_rt.Handle, key string) dado_rt.Opt[dado_rt.Node] {
+func GetUser(_ context.Context, h *dado_rt.Handle, key string) dado_rt.Opt[User] {
 	st := h.Data.(*memStore)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	nd, ok := st.items[key]
+	u, ok := st.items[key]
 	if !ok {
-		return dado_rt.None[dado_rt.Node]()
+		return dado_rt.None[User]()
 	}
-	return dado_rt.Some(nd)
+	return dado_rt.Some(u)
 }
 
 func EchoBytes(_ context.Context, raw []byte) []byte {
@@ -235,14 +230,14 @@ dado.Manifest {
   linter_config: map[str, map[str, str]] {},
 }
 `,
-			"src/sec/conn.dado": `sealed type sec.Conn "句柄" {}`,
-			"src/sec/item.dado": `type sec.Item "结构" { id: int }`,
-			"src/sec/panic_res.dado": `bridge sec.panic_res "T! 宿主 panic" in () out int!`,
-			"src/sec/panic_raw.dado": `bridge sec.panic_raw "非 ! 宿主 panic" in () out int`,
-			"src/sec/bad_utf8.dado": `bridge sec.bad_utf8 "返回非法 UTF-8" in () out str`,
+			"src/sec/conn.dado":           `sealed type sec.Conn "句柄" {}`,
+			"src/sec/item.dado":           `type sec.Item "结构" { id: int }`,
+			"src/sec/panic_res.dado":      `bridge sec.panic_res "T! 宿主 panic" in () out int!`,
+			"src/sec/panic_raw.dado":      `bridge sec.panic_raw "非 ! 宿主 panic" in () out int`,
+			"src/sec/bad_utf8.dado":       `bridge sec.bad_utf8 "返回非法 UTF-8" in () out str`,
 			"src/sec/bad_handle_pkg.dado": `bridge sec.bad_handle_pkg "错误 PackageID 句柄" in () out sec.Conn`,
 			"src/sec/bad_handle_nil.dado": `bridge sec.bad_handle_nil "空句柄" in () out sec.Conn`,
-			"src/sec/bad_node.dado": `bridge sec.bad_node "畸形 Node" in () out sec.Item`,
+			"src/sec/bad_node.dado":       `bridge sec.bad_node "畸形 Node" in () out core.Node`,
 			"host/go/evil.go": `package evil
 
 import (
@@ -271,7 +266,7 @@ func BadHandleNil(_ context.Context) *dado_rt.Handle {
 }
 
 func BadNode(_ context.Context) dado_rt.Node {
-	return dado_rt.NodeRecordVal("sec.Item", dado_rt.NodeField{Name: "id", Val: dado_rt.NodeStrVal("not-an-int")})
+	return dado_rt.Node{Kind: dado_rt.NodeSome, Inner: nil}
 }
 `,
 			"src/main/cli.dado": `app main.cli "跳板安检验证"
@@ -515,7 +510,7 @@ dado.Manifest {
   linter_config: map[str, map[str, str]] {},
 }
 `,
-			"src/ext/tag.dado": `bridge ext.tag "宿主标签" in () out str`,
+			"src/ext/tag.dado":      `bridge ext.tag "宿主标签" in () out str`,
 			"src/ext/pure_add.dado": `pack ext.pure_add "纯计算" in (a: int, b: int) out int { a + b }`,
 			"host/go/tag.go": `package taghost
 

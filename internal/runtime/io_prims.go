@@ -19,10 +19,12 @@ import (
 )
 
 type fsFileHandle struct {
-	mu     sync.Mutex
-	f      *os.File
-	closed bool
-	mode   string // "Read", "Write", "Append", "ReadWrite"
+	mu        sync.Mutex
+	f         *os.File
+	closed    bool
+	dirty     bool
+	syncCount int
+	mode      string // "Read", "Write", "Append", "ReadWrite"
 }
 
 func (fh *fsFileHandle) closeLocked(syncFirst bool) error {
@@ -31,9 +33,12 @@ func (fh *fsFileHandle) closeLocked(syncFirst bool) error {
 	}
 	fh.closed = true
 	var firstErr error
-	if syncFirst && fh.mode != "Read" && fh.f != nil {
+	if syncFirst && fh.dirty && fh.mode != "Read" && fh.f != nil {
+		fh.syncCount++
 		if err := fh.f.Sync(); err != nil {
 			firstErr = err
+		} else {
+			fh.dirty = false
 		}
 	}
 	if fh.f != nil {
@@ -55,10 +60,20 @@ func (rt *Runtime) resolveFSPath(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	if filepath.IsAbs(raw) || rt.WorkDir == "" {
-		return filepath.Clean(raw)
+	// 严禁调用 filepath.Clean / filepath.Join，避免提前折叠 missing/../a.txt 这类经由不存在中间目录的相对路径，
+	// 保证解释器与原生二进制直调 os.* 的路径解析语义 100% 一致。
+	if filepath.IsAbs(raw) || filepath.VolumeName(raw) != "" || rt.WorkDir == "" {
+		return raw
 	}
-	return filepath.Join(rt.WorkDir, raw)
+	if cwd, err := os.Getwd(); err == nil {
+		if absWD, err2 := filepath.Abs(rt.WorkDir); err2 == nil && absWD == cwd {
+			return raw
+		}
+	}
+	if strings.HasSuffix(rt.WorkDir, string(filepath.Separator)) || strings.HasSuffix(rt.WorkDir, "/") {
+		return rt.WorkDir + raw
+	}
+	return rt.WorkDir + string(filepath.Separator) + raw
 }
 
 func makeBytesVal(data []byte) *RecordVal {
@@ -160,9 +175,21 @@ func (rt *Runtime) callIOPrimitive(name string, args map[string]Value) (Value, b
 		}
 		return &ResVal{IsOk: true, Val: Unit}, true, nil
 
+	case "fs.rename":
+		src := rt.resolveFSPath(args["from"].(*StrVal).V)
+		dst := rt.resolveFSPath(args["to"].(*StrVal).V)
+		if err := os.Rename(src, dst); err != nil {
+			return &ResVal{IsOk: false, Val: MakeCoreFail("FS_RENAME", err.Error(), nil)}, true, nil
+		}
+		return &ResVal{IsOk: true, Val: Unit}, true, nil
+
 	// ---------- fs.* 围栏流式句柄 ----------
 	case "fs.with_open":
-		v, err := rt.primFSWithOpen(args["path"].(*StrVal).V, args["mode"].(*EnumVal), args["f"].(*FnVal))
+		syncOnClose := false
+		if sv, ok := args["sync"].(*BoolVal); ok {
+			syncOnClose = sv.V
+		}
+		v, err := rt.primFSWithOpen(args["path"].(*StrVal).V, args["mode"].(*EnumVal), args["f"].(*FnVal), syncOnClose)
 		return v, true, err
 
 	case "fs.read":
@@ -202,6 +229,9 @@ func (rt *Runtime) callIOPrimitive(name string, args map[string]Value) (Value, b
 			return &ResVal{IsOk: false, Val: MakeCoreFail("FS_CLOSED", "文件句柄已关闭或已离开 fs.with_open 围栏", nil)}, true, nil
 		}
 		n, err := fh.f.Write(data)
+		if n > 0 || err == nil {
+			fh.dirty = true
+		}
 		if err != nil {
 			return &ResVal{IsOk: false, Val: MakeCoreFail("FS_WRITE", err.Error(), nil)}, true, nil
 		}
@@ -219,9 +249,11 @@ func (rt *Runtime) callIOPrimitive(name string, args map[string]Value) (Value, b
 			return &ResVal{IsOk: false, Val: MakeCoreFail("FS_CLOSED", "文件句柄已关闭或已离开 fs.with_open 围栏", nil)}, true, nil
 		}
 		if fh.mode != "Read" {
+			fh.syncCount++
 			if err := fh.f.Sync(); err != nil {
 				return &ResVal{IsOk: false, Val: MakeCoreFail("FS_FLUSH", err.Error(), nil)}, true, nil
 			}
+			fh.dirty = false
 		}
 		return &ResVal{IsOk: true, Val: Unit}, true, nil
 
@@ -282,12 +314,21 @@ func (rt *Runtime) callIOPrimitive(name string, args map[string]Value) (Value, b
 	case "sys.exec":
 		v, err := rt.primSysExec(args["cmd"].(*StrVal).V, args["args"].(*ListVal), args["timeout_ms"].(*IntVal).V)
 		return v, true, err
+
+	case "sys.stop_chan":
+		ch := rt.shared.shutdown.Subscribe()
+		return &HandleVal{
+			PackageID: loader.PkgStdlib,
+			TypeName:  "sync.Chan",
+			ID:        rt.newHandleID("stop_chan"),
+			Data:      ch,
+		}, true, nil
 	}
 	return nil, false, nil
 }
 
-// primFSWithOpen 实现统一围栏防泄漏文件回调：正常 ok(v) 刷盘+关闭并上报关闭错；err/硬中止无条件关闭且保留主错误
-func (rt *Runtime) primFSWithOpen(rawPath string, modeEnum *EnumVal, cb *FnVal) (Value, error) {
+// primFSWithOpen 实现统一围栏防泄漏文件回调：默认 sync: false 仅可靠关闭，sync: true 时按脏标记刷盘并关闭；err/硬中止无条件关闭且保留主错误
+func (rt *Runtime) primFSWithOpen(rawPath string, modeEnum *EnumVal, cb *FnVal, syncOnClose bool) (Value, error) {
 	p := rt.resolveFSPath(rawPath)
 	var flag int
 	switch modeEnum.Variant {
@@ -308,7 +349,8 @@ func (rt *Runtime) primFSWithOpen(rawPath string, modeEnum *EnumVal, cb *FnVal) 
 		return &ResVal{IsOk: false, Val: MakeCoreFail("FS_OPEN", err.Error(), nil)}, nil
 	}
 
-	fh := &fsFileHandle{f: f, mode: modeEnum.Variant}
+	// Write 模式发生新建或截断，dirty 初值为 true；其余模式初值为 false
+	fh := &fsFileHandle{f: f, mode: modeEnum.Variant, dirty: modeEnum.Variant == "Write"}
 	handle := &HandleVal{
 		PackageID: loader.PkgStdlib,
 		TypeName:  "fs.File",
@@ -341,8 +383,8 @@ func (rt *Runtime) primFSWithOpen(rawPath string, modeEnum *EnumVal, cb *FnVal) 
 		return out, nil
 	}
 
-	// 回调正常返回 ok(v)：先刷盘（可写模式）再关闭，若失败则转为 err(core.Fail) 上报
-	if closeErr := fh.close(true); closeErr != nil {
+	// 回调正常返回 ok(v)：按 syncOnClose 与 dirty 标记决定是否刷盘，再关闭；失败则转为 err(core.Fail) 上报
+	if closeErr := fh.close(syncOnClose); closeErr != nil {
 		return &ResVal{IsOk: false, Val: MakeCoreFail("FS_CLOSE", closeErr.Error(), nil)}, nil
 	}
 	return out, nil

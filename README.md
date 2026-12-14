@@ -41,7 +41,7 @@ go build ./cmd/dado
 
 | 命令 | 说明 |
 | --- | --- |
-| `dado init <name>` | 初始化新项目目录与 `dado.dado` 清单 |
+| `dado init [--lib] <name>` | 在 `--dir` 原地初始化应用或复用库骨架与 `dado.dado` 清单 |
 | `dado check` | 运行类型、借用、语义与质检包检查 |
 | `dado test [prefix]` | 执行全部或按前缀过滤的 `test` 单元 |
 | `dado run <domain.app>` | 解释运行 `app` 入口并透传后续参数 |
@@ -56,6 +56,8 @@ go build ./cmd/dado
 - [次顶层设计规范](docs/subtop-spec.md)：类型系统、模式匹配、独享可变借用与语法细则
 - [中层设计规范](docs/middle-spec.md)：标准库公约、多项目依赖与第 2 层质检包协议
 - [次中层设计规范](docs/submiddle-spec.md)：原生编译流水线、最小 IO 与大项目检索工具链
+- [底层设计规范](docs/bottom-spec.md)：长驻并发底盘、强类型 `host/go/` 桥接与排错工具链
+- [`host/go/` 外部桥接开发指南](docs/host-go-guide.md)：Go 外部桥接清单接线、自动注入强类型结构体、句柄围栏与安全边界
 
 ## 示例项目
 

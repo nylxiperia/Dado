@@ -1,0 +1,66 @@
+pack goemit.emit_bridge_helper_out "生成强类型 Record/AnonRec/Enum 的 host/go/ -> Dado 命名安检转换函数（含 512 深度保护与值类型枚举校验）"
+  in (h: ir.BridgeHelper)
+  out str
+{
+  let dado_s = goemit.emit_type_ref(h.dado_ty)
+  let mut tp_decls: list[str] = list {}
+  let mut dt_uses: list[str] = list {}
+  let mut ht_uses: list[str] = list {}
+  let mut params: list[str] = list { "_bn string", f"_v {h.host_ty}", "_d int" }
+  let mut i = 0
+  while i < h.num_type_params {
+    list.push(mut items: tp_decls, val: f"DT_{i} any")
+    list.push(mut items: tp_decls, val: f"HT_{i} any")
+    list.push(mut items: dt_uses, val: f"DT_{i}")
+    list.push(mut items: ht_uses, val: f"HT_{i}")
+    list.push(
+      mut items: params,
+      val: f"fn_{i} func(string, HT_{i}, int) DT_{i}",
+    )
+    i = i + 1
+  }
+  let tpd = if h.num_type_params > 0 {
+    f"[{str.join(items: tp_decls, sep: ", ")}]"
+  } else {
+    ""
+  }
+  let dtu = if h.num_type_params > 0 {
+    f"[{str.join(items: dt_uses, sep: ", ")}]"
+  } else {
+    ""
+  }
+  let htu = if h.num_type_params > 0 {
+    f"[{str.join(items: ht_uses, sep: ", ")}]"
+  } else {
+    ""
+  }
+  let ps = str.join(items: params, sep: ", ")
+  let mut lines: list[str] = list {
+    f"func {h.out_name}{tpd}({ps}) {dado_s} {{",
+    "\tdado_rt.CheckBridgeDepth(_bn, _d)",
+  }
+  if h.kind == "Enum" {
+    let enum_lines = goemit.emit_bridge_helper_enum_out(h: h, dado_s: dado_s, dtu: dtu, htu: htu)
+    goemit.push_all(mut dst: lines, src: enum_lines)
+  } else {
+    let mut fls: list[str] = list {}
+    for f in h.fields {
+      let fe = goemit.emit_bridge_out(
+        conv: f.conv,
+        expr: f"_v.{f.host_field_go}",
+        qbridge: "_bn",
+        depth_expr: "_d",
+      )
+      list.push(mut items: fls, val: f"\t\t{f.dado_field_go}: {fe},")
+    }
+    if list.len(fls) == 0 {
+      list.push(mut items: lines, val: f"\treturn {dado_s}{{}}")
+    } else {
+      list.push(mut items: lines, val: f"\treturn {dado_s}{{")
+      goemit.push_all(mut dst: lines, src: fls)
+      list.push(mut items: lines, val: "\t}")
+    }
+  }
+  list.push(mut items: lines, val: "}")
+  str.join(items: lines, sep: "\n")
+}

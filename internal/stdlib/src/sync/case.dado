@@ -1,0 +1,2 @@
+sealed type sync.Case[R] "sync.select 的单个待命收发分支"
+{}

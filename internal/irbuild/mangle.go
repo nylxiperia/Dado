@@ -56,8 +56,15 @@ func MangleVariant(typeGo, variant string) string {
 }
 
 func MangleEnumVariant(uid ast.UnitID, variant string) string {
-	if uid.PackageID == loader.PkgStdlib && uid.FullName == "fs.OpenMode" {
-		return "dado_rt.OpenMode" + variant
+	if uid.PackageID == loader.PkgStdlib {
+		switch uid.FullName {
+		case "fs.OpenMode":
+			return "dado_rt.OpenMode" + variant
+		case "sync.SendStatus":
+			return "dado_rt.SendStatus" + variant
+		case "sync.RecvStatus":
+			return "dado_rt.RecvStatus" + variant
+		}
 	}
 	return MangleVariant(MangleUnit(uid), variant)
 }
@@ -105,66 +112,79 @@ func MangleBridgePkg(pkgID string) string {
 }
 
 var stdlibBridgeGoMap = map[string]string{
-	"core.debug_str":    "dado_rt.CoreDebugStr",
-	"int.to_str":        "dado_rt.IntToStr",
-	"int.to_float":      "dado_rt.IntToFloat",
-	"float.to_str":      "dado_rt.FloatToStr",
-	"float.to_int":      "dado_rt.FloatToInt",
-	"str.to_int":        "dado_rt.StrToInt",
-	"str.to_float":      "dado_rt.StrToFloat",
-	"str.len_chars":     "dado_rt.StrLenChars",
-	"str.len_bytes":     "dado_rt.StrLenBytes",
-	"str.slice_chars":   "dado_rt.StrSliceChars",
-	"str.from_code":     "dado_rt.StrFromCode",
-	"str.code_at":       "dado_rt.StrCodeAt",
-	"str.join":          "dado_rt.StrJoin",
-	"bytes.len":         "dado_rt.BytesLen",
-	"bytes.at":          "dado_rt.BytesAt",
-	"bytes.from_str":    "dado_rt.BytesFromStr",
-	"bytes.from_list":   "dado_rt.BytesFromList",
-	"bytes.to_str":      "dado_rt.BytesToStr",
-	"list.len":          "dado_rt.ListLen",
-	"list.at":           "dado_rt.ListAt",
-	"list.push":         "dado_rt.ListPush",
-	"list.pop":          "dado_rt.ListPop",
-	"list.set":          "dado_rt.ListSet",
-	"map.len":           "dado_rt.MapLen",
-	"map.get":           "dado_rt.MapGet",
-	"map.set":           "dado_rt.MapSet",
-	"map.del":           "dado_rt.MapDel",
-	"map.keys":          "dado_rt.MapKeys",
-	"assert.fail":       "dado_rt.AssertFail",
-	"fs.read_text":      "dado_rt.FSReadText",
-	"fs.write_text":     "dado_rt.FSWriteText",
-	"fs.read_bytes":     "dado_rt.FSReadBytes",
-	"fs.write_bytes":    "dado_rt.FSWriteBytes",
-	"fs.exists":         "dado_rt.FSExists",
-	"fs.list_dir":       "dado_rt.FSListDir",
-	"fs.mkdir_all":      "dado_rt.FSMkdirAll",
-	"fs.remove":         "dado_rt.FSRemove",
-	"fs.with_open":      "dado_rt.FSWithOpen",
-	"fs.read":           "dado_rt.FSRead",
-	"fs.write":          "dado_rt.FSWrite",
-	"fs.flush":          "dado_rt.FSFlush",
-	"sys.print":         "dado_rt.SysPrint",
-	"sys.eprint":        "dado_rt.SysEprint",
-	"sys.read_stdin":    "dado_rt.SysReadStdin",
-	"sys.env":           "dado_rt.SysEnv",
-	"sys.args":          "dado_rt.SysArgs",
-	"sys.clock_now":     "dado_rt.SysClockNow",
-	"sys.exec":          "dado_rt.SysExec",
-	"task.scope":        "dado_rt.TaskScope",
-	"task.spawn":        "dado_rt.TaskSpawn",
-	"task.await":        "dado_rt.TaskAwait",
-	"task.cancel":       "dado_rt.TaskCancel",
-	"task.is_cancelled": "dado_rt.TaskIsCancelled",
-	"task.sleep_ms":     "dado_rt.TaskSleepMs",
-	"sync.box_new":      "dado_rt.SyncBoxNew",
-	"sync.box_update":   "dado_rt.SyncBoxUpdate",
-	"sync.chan_new":     "dado_rt.SyncChanNew",
-	"sync.chan_send":    "dado_rt.SyncChanSend",
-	"sync.chan_recv":    "dado_rt.SyncChanRecv",
-	"sync.chan_close":   "dado_rt.SyncChanClose",
+	"core.debug_str":     "dado_rt.CoreDebugStr",
+	"core.with_cleanup":  "dado_rt.WithCleanup",
+	"int.to_str":         "dado_rt.IntToStr",
+	"int.to_float":       "dado_rt.IntToFloat",
+	"float.to_str":       "dado_rt.FloatToStr",
+	"float.to_int":       "dado_rt.FloatToInt",
+	"str.to_int":         "dado_rt.StrToInt",
+	"str.to_float":       "dado_rt.StrToFloat",
+	"str.len_chars":      "dado_rt.StrLenChars",
+	"str.len_bytes":      "dado_rt.StrLenBytes",
+	"str.slice_chars":    "dado_rt.StrSliceChars",
+	"str.from_code":      "dado_rt.StrFromCode",
+	"str.code_at":        "dado_rt.StrCodeAt",
+	"str.join":           "dado_rt.StrJoin",
+	"str.to_lower":       "dado_rt.StrToLower",
+	"str.to_upper":       "dado_rt.StrToUpper",
+	"bytes.len":          "dado_rt.BytesLen",
+	"bytes.at":           "dado_rt.BytesAt",
+	"bytes.from_str":     "dado_rt.BytesFromStr",
+	"bytes.from_list":    "dado_rt.BytesFromList",
+	"bytes.to_str":       "dado_rt.BytesToStr",
+	"bytes.concat":       "dado_rt.BytesConcat",
+	"bytes.slice":        "dado_rt.BytesSlice",
+	"list.len":           "dado_rt.ListLen",
+	"list.at":            "dado_rt.ListAt",
+	"list.push":          "dado_rt.ListPush",
+	"list.pop":           "dado_rt.ListPop",
+	"list.set":           "dado_rt.ListSet",
+	"map.len":            "dado_rt.MapLen",
+	"map.get":            "dado_rt.MapGet",
+	"map.set":            "dado_rt.MapSet",
+	"map.del":            "dado_rt.MapDel",
+	"map.keys":           "dado_rt.MapKeys",
+	"assert.fail":        "dado_rt.AssertFail",
+	"fs.read_text":       "dado_rt.FSReadText",
+	"fs.write_text":      "dado_rt.FSWriteText",
+	"fs.read_bytes":      "dado_rt.FSReadBytes",
+	"fs.write_bytes":     "dado_rt.FSWriteBytes",
+	"fs.exists":          "dado_rt.FSExists",
+	"fs.list_dir":        "dado_rt.FSListDir",
+	"fs.mkdir_all":       "dado_rt.FSMkdirAll",
+	"fs.remove":          "dado_rt.FSRemove",
+	"fs.rename":          "dado_rt.FSRename",
+	"fs.with_open":       "dado_rt.FSWithOpen",
+	"fs.read":            "dado_rt.FSRead",
+	"fs.write":           "dado_rt.FSWrite",
+	"fs.flush":           "dado_rt.FSFlush",
+	"sys.print":          "dado_rt.SysPrint",
+	"sys.eprint":         "dado_rt.SysEprint",
+	"sys.read_stdin":     "dado_rt.SysReadStdin",
+	"sys.env":            "dado_rt.SysEnv",
+	"sys.args":           "dado_rt.SysArgs",
+	"sys.clock_now":      "dado_rt.SysClockNow",
+	"sys.exec":           "dado_rt.SysExec",
+	"sys.stop_chan":      "dado_rt.SysStopChan",
+	"task.scope":         "dado_rt.TaskScope",
+	"task.spawn":         "dado_rt.TaskSpawn",
+	"task.await":         "dado_rt.TaskAwait",
+	"task.cancel":        "dado_rt.TaskCancel",
+	"task.is_cancelled":  "dado_rt.TaskIsCancelled",
+	"task.sleep_ms":      "dado_rt.TaskSleepMs",
+	"sync.box_new":       "dado_rt.SyncBoxNew",
+	"sync.box_get":       "dado_rt.SyncBoxGet",
+	"sync.box_update":    "dado_rt.SyncBoxUpdate",
+	"sync.chan_new":      "dado_rt.SyncChanNew",
+	"sync.chan_try_send": "dado_rt.SyncChanTrySend",
+	"sync.chan_try_recv": "dado_rt.SyncChanTryRecv",
+	"sync.chan_send":     "dado_rt.SyncChanSend",
+	"sync.chan_recv":     "dado_rt.SyncChanRecv",
+	"sync.chan_close":    "dado_rt.SyncChanClose",
+	"sync.on_recv":       "dado_rt.SyncOnRecv",
+	"sync.on_send":       "dado_rt.SyncOnSend",
+	"sync.select":        "dado_rt.SyncSelect",
 }
 
 func stdlibBridgeGoName(uid ast.UnitID) (string, bool) {
@@ -181,7 +201,7 @@ func isReadOnlyNoFreezeBridge(uid ast.UnitID) bool {
 		return false
 	}
 	switch uid.FullName {
-	case "list.len", "list.at", "map.len", "map.get", "bytes.len", "bytes.at":
+	case "list.len", "list.at", "map.len", "map.get", "bytes.len", "bytes.at", "bytes.concat", "bytes.slice":
 		return true
 	}
 	return false

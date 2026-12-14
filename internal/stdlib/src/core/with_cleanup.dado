@@ -1,0 +1,3 @@
+bridge core.with_cleanup[T] "执行 work 并在退出时无条件执行 cleanup（正常、报错与硬中止均生效且保留原硬中止）"
+  in (work: fn() -> T, cleanup: fn() -> ())
+  out T

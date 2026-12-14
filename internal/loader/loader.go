@@ -57,6 +57,7 @@ const (
 	ResolveDirectDep
 	ResolveLockedDep
 	ResolveAmbiguous
+	ResolveInternalForbidden
 )
 
 type ResolveOutcome struct {
@@ -101,6 +102,9 @@ func (p *Program) ResolveInPkg(fromPkgID, fullName string) ResolveOutcome {
 			if valid {
 				if depPkgID, hasDep := pkg.Deps[depName]; hasDep {
 					if u, exists := p.ByID[ast.UnitID{PackageID: depPkgID, FullName: targetName}]; exists && u.Kind != ast.UnitTest {
+						if u.Area == "internal" {
+							return ResolveOutcome{Kind: ResolveInternalForbidden, Unit: u, DepName: depName, Candidates: []string{depName}}
+						}
 						return ResolveOutcome{Kind: ResolveAlias, Unit: u, DepName: depName}
 					}
 				}
@@ -130,13 +134,21 @@ func (p *Program) ResolveInPkg(fromPkgID, fullName string) ResolveOutcome {
 		unit    *ast.Unit
 	}
 	var cands []depCand
+	var internalDeps []string
 	for _, dn := range depNames {
 		depPkgID := pkg.Deps[dn]
 		if u, ok := p.ByID[ast.UnitID{PackageID: depPkgID, FullName: fullName}]; ok && u.Kind != ast.UnitTest {
+			if u.Area == "internal" {
+				internalDeps = append(internalDeps, dn)
+				continue
+			}
 			cands = append(cands, depCand{depName: dn, unit: u})
 		}
 	}
 	if len(cands) == 0 {
+		if len(internalDeps) > 0 {
+			return ResolveOutcome{Kind: ResolveInternalForbidden, DepName: internalDeps[0], Candidates: internalDeps}
+		}
 		return ResolveOutcome{Kind: ResolveNotFound}
 	}
 	if len(cands) == 1 {
@@ -232,7 +244,7 @@ func (p *Program) MainDepConflicts() map[string][]string {
 			continue
 		}
 		for full, u := range depPkg.UnitsByName {
-			if u.Kind == ast.UnitTest {
+			if u.Kind == ast.UnitTest || u.Area == "internal" {
 				continue
 			}
 			byName[full] = append(byName[full], dn)
