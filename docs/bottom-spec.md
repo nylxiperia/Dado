@@ -14,13 +14,13 @@
   1. 彻底移除全量 `jobs` 切片；活跃子任务计数继续由 `wg sync.WaitGroup` 负责。
   2. 新增受 `group.mu` 保护的有界未观测异常登记结构：
      - `unobserved map[uint64]unobservedFail`（仅存储 `CoreFail`、`aborted bool` 与可选 `trace *ErrTrace`，**绝不持有 `TaskJob[T]` 对象及其成功值 `T`**）；
-     - 常数上限 `maxUnobserved = 256` 及 2 个 O(1) 固定溢出槽位 `stickyAbort *unobservedFail`（配活跃溢出计数 `overflowAbortCount`）、`stickyFailFast *unobservedFail`（配活跃溢出计数 `overflowFailFastCount`），同时在每个 `TaskJob` 上记录进入溢出区的标记 `overflowKind`（`0`=未溢出、`1`=abort 溢出、`2`=failFast 溢出）。
+     - 常数上限 `maxUnobserved = 256` 及 2 个 O(1) 固定溢出槽位 `stickyAbort *unobservedFail`（配 `stickyAbortJobID`、`stickyAbortObserved` 与活跃溢出计数 `overflowAbortCount`）、`stickyFailFast *unobservedFail`（配 `stickyFailFastJobID`、`stickyFailFastObserved` 与活跃溢出计数 `overflowFailFastCount`），同时在每个 `TaskJob` 上记录进入溢出区的标记 `overflowKind`（`0`=未溢出、`1`=abort 溢出、`2`=failFast 溢出）。
   3. **无竞态 happens-before 协议**（严禁在 `<-job.done` 之前抢先置 `observed = true`）：
      - 每个子任务分配全局/组内单调递增 `jobID uint64`；
      - 子任务正常返回 `ok(...)`，或 `fail_fast: false` 返回普通 `err(...)`（非硬中止）：**不登记，0 字节滞留**；
-     - 子任务触发硬中止（`aborted`），或 `fail_fast: true` 且返回非退出期取消的 `err(...)`：在 **`close(job.done)` 之前**持 `group.mu` 锁登记并写回 `job.overflowKind`——若 `len(unobserved) < maxUnobserved` 则写入 `unobserved[jobID]`；否则不再向 map 增键，递增对应 `overflow*Count` 并仅在对应 `stickyAbort` / `stickyFailFast` 为空时钉住首条溢出异常；
-     - `task.await(job)` **仅在 `<-job.done` 成功返回后**（外层 `ctx.Done()` 提前返回绝不修改观测状态），若 `job.observed.CompareAndSwap(false, true)` 为真，持 `group.mu` 执行 `delete(group.unobserved, job.id)`；若 `job.overflowKind != 0` 则扣减对应 `overflow*Count`，计数归 0 时立即清空对应 `sticky* = nil`（保证 `task.settle` 等批量全部观测 257+ 个异常任务时绝不误报未观测错）。
-  4. `task.scope` 退出 `wg.Wait()` 后扫描 `stickyAbort` / `unobserved` / `stickyFailFast`：优先返回未观测硬中止，其次返回未观测 `fail_fast` 错误（并保留其 `trace`），正常流量与百万次未观测硬中止下内存均严格 **O(1)** 且绝不吞错。
+     - 子任务触发硬中止（`aborted`），或 `fail_fast: true` 且返回非退出期取消的 `err(...)`：在 **`close(job.done)` 之前**持 `group.mu` 锁登记并写回 `job.overflowKind`——若 `len(unobserved) < maxUnobserved` 则写入 `unobserved[jobID]`；否则不再向 map 增键，递增对应 `overflow*Count` 并仅在对应 `stickyAbort` / `stickyFailFast` 为空时钉住首条溢出异常及对应 `sticky*JobID`；
+     - `task.await(job)` **仅在 `<-job.done` 成功返回后**（外层 `ctx.Done()` 提前返回绝不修改观测状态），若 `job.observed.CompareAndSwap(false, true)` 为真，持 `group.mu` 执行 `delete(group.unobserved, job.id)`；若 `job.overflowKind != 0` 且命中 `sticky*JobID` 则标记对应 `sticky*Observed = true`，同时扣减对应 `overflow*Count`，计数归 0 时立即清空对应 `sticky* = nil`（保证 `task.settle` 等批量全部观测 257+ 个异常任务时绝不误报未观测错）。
+  4. `task.scope` 退出 `wg.Wait()` 后扫描 `unobserved` / `overflowAbortCount` / `overflowFailFastCount`：优先返回未观测硬中止，其次返回未观测 `fail_fast` 错误（并保留其 `trace`）；若退出时溢出计数仍 `> 0` 且代表槽位对应的 `sticky*JobID` 已被 `await` 观测，则返回明确的溢出汇总错误（如 `TASK_ABORTED` + `"存在 N 个未观测溢出硬中止子任务"`，`trace = nil`），绝不错误归责于已被观测的旧任务；正常流量与百万次未观测硬中止下内存均严格 **O(1)** 且绝不吞错。
 
 ### 1.2 零超时两级自然排空优雅停机
 - **设计原则**：拒绝在应用代码中拍脑袋硬编码“善后超时秒数”；把“**礼貌打烊（停接新客、水渠自然流干）**”与“**紧急清场（强制取消卡死任务）**”拆为两级信号，且让不关心停机的普通脚本零额外代码开箱即用。
@@ -41,7 +41,7 @@
     - 第 2 次信号 → 升级为取消根 `ctx`（踢醒死锁或外部网络黑洞中的所有阻塞点）；
     - 第 3 次信号 → 立即解除信号拦截并强制退出（退出码 `130`）。
   - **`dado run` 托管原生子进程信号契约**：
-    - `runNativeApp` 执行缓存原生二进制子进程期间，父进程安装局部可清理的 `signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)`（`defer signal.Stop(sigCh)` 防污染 Go 单测）；Unix 下将子进程放入独立进程组（`Setpgid: true`）并由父进程 1:1 转发 `SIGINT`/`SIGTERM`（杜绝进程组群发信号双次投递跳过第 1 级打烊）；Windows 下转发 `SIGTERM` 并在收到控制台 `os.Interrupt` 时父进程不自杀，持续等待子进程完成两级停机退出并透传其退出码（避免父进程提前死亡导致子进程成为孤儿）。
+    - `runNativeApp` 执行缓存原生二进制子进程期间，父进程安装局部可清理的 `signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)`（`defer signal.Stop(sigCh)` 防污染 Go 单测）；Unix 下将子进程放入独立进程组（`Setpgid: true`）并由父进程 1:1 转发 `SIGINT`/`SIGTERM`（杜绝进程组群发信号双次投递跳过第 1 级打烊）；Windows 下不原生投递 POSIX `SIGTERM`，由系统控制台自动向进程组广播 `CTRL_C_EVENT` / `os.Interrupt` 生效，父进程收到 `os.Interrupt` 时不自杀，持续等待子进程完成两级停机退出并透传其退出码（避免父进程提前死亡导致子进程成为孤儿）。
     - 解释器模式 `cmdRun` 同样使用局部 `signal.Notify` + `defer signal.Stop` 清理，严禁污染进程全局信号处理器。
 
 ### 1.3 并发补齐：`sync.Box` 读写锁 + `sync.Chan` 防反压与零关键字 `sync.select`
@@ -96,7 +96,7 @@
 > **版本演进说明**：本节将自定义 `type` 跨 `host/go/` 边界的 ABI 从 M10b 的通用树 `dado_rt.Node` 正式升级为**构建时自动注入强类型 Go 结构体**（显式声明 `core.Node` 时仍映射 `dado_rt.Node`）。M12 同步更新 `docs/submiddle-spec.md` §3.3 并原子迁移既有 `m10b_e2e_test.go` / `m10b_audit_test.go`。
 
 - **注入位置与全包非 DCE 生成铁律（防 `undefined` 编译失败）**：
-  - 沿用 `dado_pkg_gen.go` 注入模式，编译器在构建临时目录 `.dado/build/bridges/<pkgSlug>/` 自动生成 **`dado_bridge_gen.go`**，使用与该包 `host/go/` 非 `_test.go` 源码完全一致的 `package <name>`（检查该目录下全部非 `_test.go` 文件须属同一非 `main` 包名，否则报错）。
+  - 沿用 `dado_pkg_gen.go` 注入模式，编译器在构建临时目录 `<genDir>/bridges/<slug>/` 自动生成 **`dado_bridge_gen.go`**，使用与该包 `host/go/` 非 `_test.go` 源码完全一致的 `package <name>`（检查该目录下全部非 `_test.go` 文件须属同一非 `main` 包名，否则报错）。
   - **源码目录零污染**：用户的 `host/go/` 目录不落地任何自动生成文件；同时禁止用户手写保留名 `dado_pkg_gen.go` 与 `dado_bridge_gen.go`。
   - **全包全量生成铁律**：只要包 `P` 进入 `BridgeImports`（被当前构建导入了 `host/go/`），其 `dado_bridge_gen.go` **必须基于包 `P` 在 `dado.dado` 中绑定的全部 Go `bridge`** 生成全量结构体定义与编译期函数签名断言，**绝不受目标 `app` 侧 DCE 裁剪影响**（`main/bridges.go` 的跳板函数仍可按可达集裁剪）。
 - **跨边界类型映射表与安全边界**：
@@ -108,7 +108,7 @@
 | 自定义空句柄 `sealed type`（`IsHandle == true`） | `*dado_rt.Handle` | **允许自由嵌套在 Record/Enum/List/Map/Opt/Res 中**；输出方向强制校验非空 `ID + PackageID + TypeName` |
 | 非句柄 `sealed type`（`Sealed && !IsHandle`，如 `auth.ApiToken`） | **仅允许同包且同领域过桥**（映射为导出 Go `struct`） | **跨包或跨领域一律编译期拒绝 `[BRIDGE_SEALED_FORBIDDEN]`**，杜绝外部 `host/go/` 绕过 `sealed` 窃取私有字段 |
 | `T?` / `T!E` / `list[T]` / `map[K,V]` | `dado_rt.Opt[G]` / `dado_rt.Res[G, GE]` / `dado_rt.List[G]` / `dado_rt.Map[GK, GV]` | 递归映射；输入前递归分离 COW 存储，输出后递归重建并冻结 |
-| 具名 `Record`（含带句柄的 Record，如 `http.Incoming`） | 导出 Go `struct` | 脱离 `core.Codec`（不再报 `[CODEC_FORBIDDEN_HANDLE]`）；泛型具名 `Record`（如 `Page[T]`）生成 Go 原生泛型 `type Page[T any] struct`；类型别名 `type A = B` 透明展开至 `B` |
+| 具名 `Record`（含带句柄的 Record，如 `http.Incoming`） | 导出 Go `struct` | 脱离 `core.Codec`（不再报 `[CODEC_FORBIDDEN_HANDLE]`）；泛型具名 `Record`（如 `Page[T]`）生成 Go 原生泛型 `type Page[T any] struct`；类型别名 `type demo.MaybeInt "说明" int?` 透明展开至底层类型 |
 | 匿名 `rec { ... }` | 自动生成规范命名的导出 Go `struct`（字段按字母序稳定排列） | 推荐外部库优先使用具名 `type` |
 | 具名 `Enum`（无载荷 / 单载荷 / 记录载荷 / 递归 / 泛型） | 导出 Go `interface` + 值接收者变体 `struct` | 泛型具名 `Enum` 生成 Go 原生泛型接口与变体；**单载荷（tuple）变体唯一导出字段名锁定为 `Value`**（如 `type ErrNotFound struct { Value string }`） |
 
@@ -149,7 +149,7 @@
 - **静态校验、加载器与工具链全链路闭环**：
   1. **加载器过滤**：`loader.ResolveInPkg` 与 `loader.MainDepConflicts` 在跨包解析与冲突收集时跳过外部依赖的 `u.Area == "internal"`（多个依赖各自拥有 `src/internal/` 互不冲突、绝不误报 `[冲突]` 或 `ResolveAmbiguous`）；
   2. **跨包访问拦截**：外部包任何引用依赖库 `internal.*`（直接调用、类型引用、构造、匹配、`<dep>::internal.*`、`aliases` 映射）均报 **`[INTERNAL_UNIT_FORBIDDEN]`**；
-  3. **公开签名防泄漏（含类型别名与 `defaults`）**：公开单元（`u.Area != "internal"`）的外部签名——包括 `pack`/`bridge`/`app` 形参与返回类型、公开 `type` 字段/变体载荷、**公开类型别名 `type pub.A = internal.B`**、`data` 声明类型、以及公开 `type` 的 `defaults` **契约类型及其 `= auto` 子依赖**——若直接或递归引用本包 `internal.*` 类型，均报 **`[INTERNAL_TYPE_LEAK]`**；
+  3. **公开签名防泄漏（含类型别名与 `defaults`）**：公开单元（`u.Area != "internal"`）的外部签名——包括 `pack`/`bridge`/`app` 形参与返回类型、公开 `type` 字段/变体载荷、**公开类型别名 `type pub.Alias "说明" internal.Secret`**、`data` 声明类型、以及公开 `type` 的 `defaults` **契约类型及其 `= auto` 子依赖**——若直接或递归引用本包 `internal.*` 类型，均报 **`[INTERNAL_TYPE_LEAK]`**；
      - 允许公开 `type` 的 `defaults` 将**公开契约的实现单元**放在本包 `internal.*`（如 `defaults { core.Display: internal.req_disp }`，前提是契约本身及 `= auto` 子依赖均不含 `internal` 类型），并允许公开 `pack` 的形参默认值表达式引用本包 `internal.*`（求值在被调包上下文完成且不泄漏类型）；
   4. **工具链彻底隐藏**：`dado find` 对外部依赖隐藏 `internal.*`；`dado callers` 显式拒绝查询外部依赖的 `<dep>::internal.*` 目标（本包内可正常查本包 `internal.*`）。
 

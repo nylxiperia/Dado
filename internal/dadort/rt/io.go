@@ -54,6 +54,11 @@ func (OpenModeWrite) DadoString() string     { return "fs.OpenMode.Write" }
 func (OpenModeAppend) DadoString() string    { return "fs.OpenMode.Append" }
 func (OpenModeReadWrite) DadoString() string { return "fs.OpenMode.ReadWrite" }
 
+func (OpenModeRead) DadoErrCode() string      { return "fs.OpenMode.Read" }
+func (OpenModeWrite) DadoErrCode() string     { return "fs.OpenMode.Write" }
+func (OpenModeAppend) DadoErrCode() string    { return "fs.OpenMode.Append" }
+func (OpenModeReadWrite) DadoErrCode() string { return "fs.OpenMode.ReadWrite" }
+
 func (OpenModeRead) DadoFreeze()      {}
 func (OpenModeWrite) DadoFreeze()     {}
 func (OpenModeAppend) DadoFreeze()    {}
@@ -310,6 +315,8 @@ func (r ExecResult) DadoString() string {
 	return fmt.Sprintf("sys.ExecResult { exit_code: %d, stdout: %s, stderr: %s }",
 		r.F_exit_ucode, FormatVal(r.F_stdout), FormatVal(r.F_stderr))
 }
+
+func (r ExecResult) DadoErrCode() string { return "sys.ExecResult" }
 
 func (r ExecResult) DadoFreeze() {}
 

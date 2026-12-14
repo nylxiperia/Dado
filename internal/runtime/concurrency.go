@@ -73,16 +73,20 @@ type taskGroup struct {
 	wg      sync.WaitGroup
 	timedUp func() bool
 
-	mu                    sync.Mutex
-	closed                bool
-	firstErr              Value
-	firstErrTrace         *ErrTrace
-	nextJobID             uint64
-	unobserved            map[uint64]unobservedFail
-	stickyAbort           *unobservedFail
-	overflowAbortCount    int
-	stickyFailFast        *unobservedFail
-	overflowFailFastCount int
+	mu                     sync.Mutex
+	closed                 bool
+	firstErr               Value
+	firstErrTrace          *ErrTrace
+	nextJobID              uint64
+	unobserved             map[uint64]unobservedFail
+	stickyAbort            *unobservedFail
+	stickyAbortJobID       uint64
+	stickyAbortObserved    bool
+	overflowAbortCount     int
+	stickyFailFast         *unobservedFail
+	stickyFailFastJobID    uint64
+	stickyFailFastObserved bool
+	overflowFailFastCount  int
 }
 
 func (g *taskGroup) recordUnobserved(jobID uint64, errVal Value, trace *ErrTrace, aborted bool) uint8 {
@@ -101,6 +105,8 @@ func (g *taskGroup) recordUnobserved(jobID uint64, errVal Value, trace *ErrTrace
 		if g.stickyAbort == nil {
 			cp := unobservedFail{errVal: frozen, trace: trace, aborted: true}
 			g.stickyAbort = &cp
+			g.stickyAbortJobID = jobID
+			g.stickyAbortObserved = false
 		}
 		return overflowAbort
 	}
@@ -108,6 +114,8 @@ func (g *taskGroup) recordUnobserved(jobID uint64, errVal Value, trace *ErrTrace
 	if g.stickyFailFast == nil {
 		cp := unobservedFail{errVal: frozen, trace: trace, aborted: false}
 		g.stickyFailFast = &cp
+		g.stickyFailFastJobID = jobID
+		g.stickyFailFastObserved = false
 	}
 	return overflowFailFast
 }
@@ -119,17 +127,27 @@ func (g *taskGroup) markObserved(jobID uint64, overflowKind uint8) {
 	}
 	switch overflowKind {
 	case overflowAbort:
+		if g.stickyAbort != nil && jobID == g.stickyAbortJobID {
+			g.stickyAbortObserved = true
+		}
 		if g.overflowAbortCount > 0 {
 			g.overflowAbortCount--
 			if g.overflowAbortCount == 0 {
 				g.stickyAbort = nil
+				g.stickyAbortJobID = 0
+				g.stickyAbortObserved = false
 			}
 		}
 	case overflowFailFast:
+		if g.stickyFailFast != nil && jobID == g.stickyFailFastJobID {
+			g.stickyFailFastObserved = true
+		}
 		if g.overflowFailFastCount > 0 {
 			g.overflowFailFastCount--
 			if g.overflowFailFastCount == 0 {
 				g.stickyFailFast = nil
+				g.stickyFailFastJobID = 0
+				g.stickyFailFastObserved = false
 			}
 		}
 	}
@@ -636,14 +654,26 @@ func (g *taskGroup) unobservedChildError() *ResVal {
 	if abortErr != nil {
 		return &ResVal{IsOk: false, Val: abortErr, Trace: abortTrace}
 	}
-	if g.stickyAbort != nil {
-		return &ResVal{IsOk: false, Val: g.stickyAbort.errVal, Trace: g.stickyAbort.trace}
+	if g.overflowAbortCount > 0 {
+		if g.stickyAbort != nil && !g.stickyAbortObserved {
+			return &ResVal{IsOk: false, Val: g.stickyAbort.errVal, Trace: g.stickyAbort.trace}
+		}
+		return &ResVal{
+			IsOk: false,
+			Val:  MakeCoreFail("TASK_ABORTED", fmt.Sprintf("存在 %d 个未观测溢出硬中止子任务", g.overflowAbortCount), nil),
+		}
 	}
 	if ffErr != nil {
 		return &ResVal{IsOk: false, Val: ffErr, Trace: ffTrace}
 	}
-	if g.stickyFailFast != nil {
-		return &ResVal{IsOk: false, Val: g.stickyFailFast.errVal, Trace: g.stickyFailFast.trace}
+	if g.overflowFailFastCount > 0 {
+		if g.stickyFailFast != nil && !g.stickyFailFastObserved {
+			return &ResVal{IsOk: false, Val: g.stickyFailFast.errVal, Trace: g.stickyFailFast.trace}
+		}
+		return &ResVal{
+			IsOk: false,
+			Val:  MakeCoreFail("TASK_FAILED", fmt.Sprintf("存在 %d 个未观测溢出 fail_fast 失败子任务", g.overflowFailFastCount), nil),
+		}
 	}
 	return nil
 }

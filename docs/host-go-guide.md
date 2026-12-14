@@ -22,13 +22,15 @@ my_http/
 
 **硬约束（均在 `dado check` 阶段即刻校验）**：
 - `host/go/` 顶层必须至少包含 1 个非 `_test.go` 的 `.go` 源文件，且全部非 `_test.go` 文件属于**同一个非 `main` Go 包名**。
-- 严禁手写保留文件名 **`dado_pkg_gen.go`** 与 **`dado_bridge_gen.go`**（二者仅在构建目录 `.dado/build/bridges/<pkgSlug>/` 自动注入，绝不污染 `host/go/` 源码目录）。
+- 严禁手写保留文件名 **`dado_pkg_gen.go`** 与 **`dado_bridge_gen.go`**（二者仅在构建目录 `<genDir>/bridges/<slug>/` 自动注入，绝不污染 `host/go/` 源码目录）。
 
 ---
 
 ## 2. `dado.dado` 清单显式接线
 
-`dado.dado` 主推按宿主目标分组的嵌套写法（亦兼容旧式单层 `"host"` / 扁平键）：
+`dado.dado` 的 `bridges` 支持两种等价的显式映射格式：
+1. **按宿主目标分表（推荐）**：`"go": map { "http.reply": "Reply" }`
+2. **按桥接名逐条声明**：`"http.reply": map { "host": "go", "func": "Reply" }`
 
 ```dado
 data dado.manifest "HTTP 外部桥接库"
@@ -50,7 +52,7 @@ dado.Manifest {
 }
 ```
 
-> 宿主函数名必须是导出的 Go 标识符（首字母大写，仅含字母/数字/下划线）。
+> 宿主函数名必须是导出的 Go 标识符（首字母大写，仅含字母/数字/下划线），且禁止绑定保留符号 `DadoPackageID`。
 
 ---
 
@@ -120,7 +122,12 @@ pack http.with_server[T] "启动 HTTP 服务并在退出或硬中止时自动关
   let srv = internal.listen(addr)?
   core.with_cleanup(
     work: fn() -> T! { body(srv) },
-    cleanup: fn() -> () { internal.close(srv) },
+    cleanup: fn() -> () {
+      match internal.close(srv) {
+        ok(_) => (),
+        err(_) => (),
+      }
+    },
   )
 }
 ```

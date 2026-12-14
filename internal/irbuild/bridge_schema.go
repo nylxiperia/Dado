@@ -322,10 +322,17 @@ func buildPkgBridgeSchema(prog *loader.Program, checked *checker.Result, pkgID s
 				continue
 			}
 		}
+		hostFunc := checked.Bridges[uid]
+		if hostFunc == "DadoPackageID" {
+			if bestEffort {
+				continue
+			}
+			return nil, fmt.Errorf("[BRIDGE_RESERVED_GO_SYMBOL] bridge %s 禁止绑定保留宿主符号 %q（该常量由编译器自动注入）", bu.FullName(), hostFunc)
+		}
 		entry := PkgBridgeEntry{
 			UID:      uid,
 			FullName: bu.FullName(),
-			HostFunc: checked.Bridges[uid],
+			HostFunc: hostFunc,
 			Params:   make([]PkgBridgeParam, len(bu.Params)),
 			RetType:  sig.Return,
 		}

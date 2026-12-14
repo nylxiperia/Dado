@@ -128,6 +128,7 @@ var stdlibBridgeGoMap = map[string]string{
 	"str.join":           "dado_rt.StrJoin",
 	"str.to_lower":       "dado_rt.StrToLower",
 	"str.to_upper":       "dado_rt.StrToUpper",
+	"str.chars":          "dado_rt.StrChars",
 	"bytes.len":          "dado_rt.BytesLen",
 	"bytes.at":           "dado_rt.BytesAt",
 	"bytes.from_str":     "dado_rt.BytesFromStr",

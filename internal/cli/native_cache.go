@@ -69,6 +69,7 @@ func buildNativeBinary(
 	irProg *irbuild.Program,
 	genDir, rawKeepGen, projectDir string,
 	isExplicitGen bool,
+	retainGenDir bool,
 	absOutBin string,
 	emitIRPath string,
 ) (emitMs int64, goBuildMs int64, err error) {
@@ -157,7 +158,10 @@ func buildNativeBinary(
 	outBytes, err := cmd.CombinedOutput()
 	goBuildMs = time.Since(tGoStart).Milliseconds()
 	if err != nil {
-		return emitMs, goBuildMs, fmt.Errorf("go build 编译失败（生成目录保留于 %s）:\n%s\n%w", genDir, string(outBytes), err)
+		if retainGenDir {
+			return emitMs, goBuildMs, fmt.Errorf("go build 编译失败（生成目录保留于 %s）:\n%s\n%w", genDir, string(outBytes), err)
+		}
+		return emitMs, goBuildMs, fmt.Errorf("go build 编译失败:\n%s\n%w", string(outBytes), err)
 	}
 	return emitMs, goBuildMs, nil
 }
@@ -459,12 +463,15 @@ func ensureCachedNativeBin(prog *loader.Program, res *checker.Result, mode, appN
 		return "", false, fmt.Errorf("IR 构建失败: %w", err)
 	}
 
-	// 每次冷启动构建使用进程独占临时目录，彻底避免并发进程互相删除 gen 目录
-	genDir := filepath.Join(cacheDir, fmt.Sprintf("gen.%d.%d", os.Getpid(), time.Now().UnixNano()))
+	// 每次冷启动构建使用短系统临时目录，既避免并发进程互相删除，又防止 Windows 长项目路径叠加超长导致 go build 失败
+	genDir, err := os.MkdirTemp("", "dado-gen-*")
+	if err != nil {
+		return "", false, fmt.Errorf("创建临时构建目录失败: %w", err)
+	}
 	defer os.RemoveAll(genDir)
 
 	tmpBin := binPath + fmt.Sprintf(".tmp.%d.%d", os.Getpid(), time.Now().UnixNano())
-	if _, _, err := buildNativeBinary(irProg, genDir, "", prog.RootDir, false, tmpBin, ""); err != nil {
+	if _, _, err := buildNativeBinary(irProg, genDir, "", prog.RootDir, false, false, tmpBin, ""); err != nil {
 		_ = os.Remove(tmpBin)
 		return "", false, err
 	}

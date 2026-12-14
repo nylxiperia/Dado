@@ -22,7 +22,7 @@ pack goemit.emit_codec_field_dec "生成单个记录/变体字段的解码代码
       )
       list.push(
         mut items: buf,
-        val: f"{indent}\tif !fr_{idx}.IsOk() {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](fr_{idx}.UnwrapErr()) }}",
+        val: f"{indent}\tif !fr_{idx}.IsOk() {{ return dado_rt.ForwardErr[{tgt}](fr_{idx}) }}",
       )
       list.push(
         mut items: buf,
@@ -44,7 +44,7 @@ pack goemit.emit_codec_field_dec "生成单个记录/变体字段的解码代码
       )
       list.push(
         mut items: buf,
-        val: f"{indent}\tif !fr_{idx}.IsOk() {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](fr_{idx}.UnwrapErr()) }}",
+        val: f"{indent}\tif !fr_{idx}.IsOk() {{ return dado_rt.ForwardErr[{tgt}](fr_{idx}) }}",
       )
       list.push(
         mut items: buf,
@@ -63,7 +63,7 @@ pack goemit.emit_codec_field_dec "生成单个记录/变体字段的解码代码
       )
       list.push(
         mut items: buf,
-        val: f"{indent}if !fr_{idx}.IsOk() {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](fr_{idx}.UnwrapErr()) }}",
+        val: f"{indent}if !fr_{idx}.IsOk() {{ return dado_rt.ForwardErr[{tgt}](fr_{idx}) }}",
       )
       list.push(
         mut items: buf,

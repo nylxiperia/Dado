@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"dado/internal/ast"
+	"dado/internal/checker"
 	"dado/internal/loader"
 	"fmt"
 	"strconv"
@@ -366,23 +367,25 @@ type AdaptedFnVal struct {
 	Target     *ast.Unit        // 被适配的目标 pack / bridge
 	KeptParams []string         // 保留的前 k 个目标真实形参名（支持 1 参别名重映射）
 	AutoVals   map[string]Value // 在适配点捕获的尾部 = auto 转接头快照
+	TypeArgs   []checker.Type   // 适配点解析并替换后的泛型类型实参
 }
 
 // FnVal 统一表示顶层 pack/bridge/app 名片、匿名闭包、1 数据枚举变体构造器、适配名片或编译器合成原生函数（core.Codec）
 type FnVal struct {
-	UnitName     string
-	Unit         *ast.Unit
+	UnitName      string
+	Unit          *ast.Unit
 	Lit           *ast.FnLit
 	Closure       *Env
-	PackageID     string    // 匿名闭包定义所在的包 ID（用于标准库回调内精确回溯调用栈）
-	EnclosingUnit *ast.Unit // 匿名闭包所在外层单元（用于 ? 错误传播链记录单元名）
-	VariantPkgID string // 1 数据枚举变体所属包 ID
-	VariantEnum  string // 非空表示 1 数据枚举变体构造器（如 pay.Status.Failed）
-	VariantName  string
-	NativeName       string
-	Native           func(rt *Runtime, arg Value) (Value, error)
-	CodecTargetIsOpt bool // 编译器合成 core.Codec[T?] 标记（用于泛型 pack 内 T = U? 缺键解为 none）
-	Adapted          *AdaptedFnVal
+	PackageID     string                  // 匿名闭包定义所在的包 ID（用于标准库回调内精确回溯调用栈）
+	EnclosingUnit *ast.Unit               // 匿名闭包所在外层单元（用于 ? 错误传播链记录单元名）
+	TypeSub       map[string]checker.Type // 闭包捕获的外层泛型类型参数替换表
+	BoundTypeArgs []checker.Type          // GenericInstExpr 显式绑定的泛型类型实参
+	VariantPkgID  string                  // 1 数据枚举变体所属包 ID
+	VariantEnum   string                  // 非空表示 1 数据枚举变体构造器（如 pay.Status.Failed）
+	VariantName   string
+	NativeName    string
+	Native        func(rt *Runtime, arg Value) (Value, error)
+	Adapted       *AdaptedFnVal
 }
 
 func (*FnVal) valNode() {}

@@ -7,6 +7,7 @@ import (
 	"dado/internal/loader"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -48,6 +49,49 @@ func TestM11_Interpreter_A1_A2_A4_WhiteBox(t *testing.T) {
 	}
 	if rv := g.unobservedChildError(); rv != nil {
 		t.Fatalf("全部 320 项均已观测后不应再报未观测错误: %v", rv)
+	}
+
+	// 1a. P1-2: 258 任务溢出且观测 #1..#257（含代表溢出任务 #257），未观测 #258 时不得归责已观测任务 #257
+	g2 := &taskGroup{}
+	tr257 := AppendErrTrace(nil, ErrFrame{File: "src/a/b.dado", Line: 257, Unit: "a.b", Call: "job257"})
+	kinds2 := make([]uint8, 259)
+	for i := uint64(1); i <= 258; i++ {
+		var tr *ErrTrace
+		if i == 257 {
+			tr = tr257
+		}
+		kinds2[i] = g2.recordUnobserved(i, MakeCoreFail("TASK_ABORTED", "job-"+string(rune('0'+(i%10))), nil), tr, true)
+	}
+	for i := uint64(1); i <= 257; i++ {
+		g2.markObserved(i, kinds2[i])
+	}
+	unobs2 := g2.unobservedChildError()
+	if unobs2 == nil || unobs2.IsOk {
+		t.Fatalf("存在 1 个未观测溢出任务 #258 时应返回错误")
+	}
+	if unobs2.Trace != nil {
+		t.Fatalf("代表任务 #257 已被观测，不应误沿用其 trace: %+v", unobs2.Trace)
+	}
+	failRec := unobs2.Val.(*RecordVal)
+	if failRec.Fields["code"].(*StrVal).V != "TASK_ABORTED" || failRec.Fields["msg"].(*StrVal).V != "存在 1 个未观测溢出硬中止子任务" {
+		t.Fatalf("溢出汇总错误不符预期: %v", failRec)
+	}
+
+	// P2-3: 解释器 64 层与 65 层 cause 链截断验证
+	makeInterpChain := func(depth int) *RecordVal {
+		cur := MakeCoreFail("E_LEAF", "leaf", nil)
+		for i := depth - 1; i >= 1; i-- {
+			cur = MakeCoreFail("E_WRAP", "wrap", cur)
+		}
+		return cur
+	}
+	if s := formatCoreFailCausesVal(makeInterpChain(64)); s == "" {
+		t.Fatalf("64 层 cause 链不应为空")
+	} else if strings.Contains(s, "更多 cause 链已截断") {
+		t.Fatalf("64 层 cause 链不应截断")
+	}
+	if s := formatCoreFailCausesVal(makeInterpChain(65)); !strings.Contains(s, "... (更多 cause 链已截断)") {
+		t.Fatalf("65 层 cause 链应输出截断提示:\n%s", s)
 	}
 
 	// 1b. P1-5: 全部订阅者提前退订后，第 1 次信号直接取消根 ctx（不进入空打烊）

@@ -7,24 +7,29 @@ import (
 	"fmt"
 )
 
+func makeCodecErrRes(code, msg string) *ResVal {
+	return &ResVal{IsOk: false, Val: MakeCoreFail(code, msg, nil)}
+}
+
 // synthesizeCodec 为透明 type 合成 core.Codec[T] = { to_node, from_node }（规范 3.3）
 // 编译器/运行时内核 0 行 JSON 代码，仅做 Dado Value <-> core.Node 通用结构树转换。
 // 严禁捕获创建者 *Runtime，每次调用必须使用传入的当前协程 *Runtime 以免并发数据竞态。
-func synthesizeCodec(targetTy checker.Type, subCodecs map[string]Value) *RecordVal {
+func synthesizeCodec(targetTy checker.Type, subCodecs map[string]Value, typeSub map[string]checker.Type) *RecordVal {
 	toNodeFn := &FnVal{
 		NativeName: "to_node[" + targetTy.String() + "]",
 		Native: func(callRT *Runtime, arg Value) (Value, error) {
 			return callRT.encodeToNode(arg, targetTy, subCodecs)
 		},
 	}
-	_, targetIsOpt := targetTy.(*checker.OptType)
 	fromNodeFn := &FnVal{
-		NativeName:       "from_node[" + targetTy.String() + "]",
-		CodecTargetIsOpt: targetIsOpt,
+		NativeName: "from_node[" + targetTy.String() + "]",
 		Native: func(callRT *Runtime, arg Value) (Value, error) {
-			v, fail := callRT.decodeFromNode(arg, targetTy, subCodecs)
-			if fail != nil {
-				return &ResVal{IsOk: false, Val: fail}, nil
+			v, errRes, err := callRT.decodeFromNode(arg, targetTy, subCodecs, typeSub)
+			if err != nil {
+				return nil, err
+			}
+			if errRes != nil {
+				return errRes, nil
 			}
 			return &ResVal{IsOk: true, Val: v}, nil
 		},
@@ -52,14 +57,14 @@ func (rt *Runtime) callCustomCodecToNode(codecVal Value, v Value) (Value, error)
 	return rt.invokeFnSingleArg(fn, v)
 }
 
-func (rt *Runtime) callCustomCodecFromNode(codecVal Value, node Value) (Value, *RecordVal, error) {
+func (rt *Runtime) callCustomCodecFromNode(codecVal Value, node Value) (Value, *ResVal, error) {
 	rec, ok := codecVal.(*RecordVal)
 	if !ok {
-		return nil, MakeCoreFail("CODEC_ERROR", "自定义 core.Codec 不是记录类型", nil), nil
+		return nil, makeCodecErrRes("CODEC_ERROR", "自定义 core.Codec 不是记录类型"), nil
 	}
 	fn, ok := rec.Fields["from_node"].(*FnVal)
 	if !ok {
-		return nil, MakeCoreFail("CODEC_ERROR", "自定义 core.Codec 缺少 from_node 函数", nil), nil
+		return nil, makeCodecErrRes("CODEC_ERROR", "自定义 core.Codec 缺少 from_node 函数"), nil
 	}
 	res, err := rt.invokeFnSingleArg(fn, node)
 	if err != nil {
@@ -67,13 +72,13 @@ func (rt *Runtime) callCustomCodecFromNode(codecVal Value, node Value) (Value, *
 	}
 	rv, ok := res.(*ResVal)
 	if !ok {
-		return nil, MakeCoreFail("CODEC_ERROR", "自定义 core.Codec.from_node 未返回 T!", nil), nil
+		return nil, makeCodecErrRes("CODEC_ERROR", "自定义 core.Codec.from_node 未返回 T!"), nil
 	}
 	if !rv.IsOk {
-		if f, ok := rv.Val.(*RecordVal); ok {
-			return nil, f, nil
+		if _, ok := rv.Val.(*RecordVal); ok {
+			return nil, rv, nil
 		}
-		return nil, MakeCoreFail("CODEC_ERROR", fmt.Sprintf("%s", rv.Val), nil), nil
+		return nil, &ResVal{IsOk: false, Val: MakeCoreFail("CODEC_ERROR", fmt.Sprintf("%s", rv.Val), nil), Trace: rv.Trace}, nil
 	}
 	return rv.Val, nil, nil
 }
@@ -259,19 +264,15 @@ func (rt *Runtime) encodeToNode(val Value, ty checker.Type, subCodecs map[string
 	return nil, fmt.Errorf("无法编码类型 %s 为 core.Node", ty)
 }
 
-func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[string]Value) (Value, *RecordVal) {
+func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[string]Value, typeSub map[string]checker.Type) (Value, *ResVal, error) {
 	if subCodecs != nil {
 		if custom, ok := subCodecs[checker.CanonicalTypeKey(ty)]; ok {
-			v, fail, err := rt.callCustomCodecFromNode(custom, nodeVal)
-			if err != nil {
-				return nil, MakeCoreFail("CODEC_DECODE", err.Error(), nil)
-			}
-			return v, fail
+			return rt.callCustomCodecFromNode(custom, nodeVal)
 		}
 	}
 	node, ok := nodeVal.(*EnumVal)
 	if !ok || node.TypeName != "core.Node" {
-		return nil, MakeCoreFail("CODEC_DECODE", fmt.Sprintf("期望 core.Node，实际得到 %s", nodeVal), nil)
+		return nil, makeCodecErrRes("CODEC_DECODE", fmt.Sprintf("期望 core.Node，实际得到 %s", nodeVal)), nil
 	}
 
 	switch t := ty.(type) {
@@ -279,66 +280,66 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 		switch t.Kind {
 		case checker.PrimInt:
 			if node.Variant == "Int" {
-				return Freeze(node.TupleVal), nil
+				return Freeze(node.TupleVal), nil, nil
 			}
-			return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 int，实际节点为 core.Node.%s", node.Variant), nil)
+			return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 int，实际节点为 core.Node.%s", node.Variant)), nil
 		case checker.PrimFloat:
 			if node.Variant == "Float" {
-				return Freeze(node.TupleVal), nil
+				return Freeze(node.TupleVal), nil, nil
 			}
 			if node.Variant == "Int" {
-				return &FloatVal{V: float64(node.TupleVal.(*IntVal).V)}, nil
+				return &FloatVal{V: float64(node.TupleVal.(*IntVal).V)}, nil, nil
 			}
-			return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 float，实际节点为 core.Node.%s", node.Variant), nil)
+			return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 float，实际节点为 core.Node.%s", node.Variant)), nil
 		case checker.PrimBool:
 			if node.Variant == "Bool" {
-				return Freeze(node.TupleVal), nil
+				return Freeze(node.TupleVal), nil, nil
 			}
-			return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 bool，实际节点为 core.Node.%s", node.Variant), nil)
+			return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 bool，实际节点为 core.Node.%s", node.Variant)), nil
 		case checker.PrimStr:
 			if node.Variant == "Str" {
-				return Freeze(node.TupleVal), nil
+				return Freeze(node.TupleVal), nil, nil
 			}
-			return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 str，实际节点为 core.Node.%s", node.Variant), nil)
+			return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 str，实际节点为 core.Node.%s", node.Variant)), nil
 		case checker.PrimUnit:
 			if node.Variant == "Null" {
-				return Unit, nil
+				return Unit, nil, nil
 			}
-			return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 () / Null，实际节点为 core.Node.%s", node.Variant), nil)
+			return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 () / Null，实际节点为 core.Node.%s", node.Variant)), nil
 		}
 
 	case *checker.OptType:
 		if node.Variant == "None" || node.Variant == "Null" {
-			return &OptVal{IsSome: false}, nil
+			return &OptVal{IsSome: false}, nil, nil
 		}
 		if node.Variant == "Some" {
-			v, fail := rt.decodeFromNode(node.TupleVal, t.Inner, subCodecs)
-			if fail != nil {
-				return nil, fail
+			v, failRes, err := rt.decodeFromNode(node.TupleVal, t.Inner, subCodecs, typeSub)
+			if err != nil || failRes != nil {
+				return nil, failRes, err
 			}
-			return &OptVal{IsSome: true, Val: v}, nil
+			return &OptVal{IsSome: true, Val: v}, nil, nil
 		}
 		// 兼容 JSON 直接值（如 JSON 里的 42 直接解码为 int? -> some(42)）
-		v, fail := rt.decodeFromNode(nodeVal, t.Inner, subCodecs)
-		if fail != nil {
-			return nil, fail
+		v, failRes, err := rt.decodeFromNode(nodeVal, t.Inner, subCodecs, typeSub)
+		if err != nil || failRes != nil {
+			return nil, failRes, err
 		}
-		return &OptVal{IsSome: true, Val: v}, nil
+		return &OptVal{IsSome: true, Val: v}, nil, nil
 
 	case *checker.ListType:
 		if node.Variant != "List" {
-			return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 list（core.Node.List），实际得到 core.Node.%s", node.Variant), nil)
+			return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 list（core.Node.List），实际得到 core.Node.%s", node.Variant)), nil
 		}
 		lv := node.TupleVal.(*ListVal)
 		elems := make([]Value, len(lv.Elems))
 		for i, el := range lv.Elems {
-			v, fail := rt.decodeFromNode(el, t.Elem, subCodecs)
-			if fail != nil {
-				return nil, fail
+			v, failRes, err := rt.decodeFromNode(el, t.Elem, subCodecs, typeSub)
+			if err != nil || failRes != nil {
+				return nil, failRes, err
 			}
 			elems[i] = v
 		}
-		return &ListVal{Elems: elems}, nil
+		return &ListVal{Elems: elems}, nil, nil
 
 	case *checker.MapType:
 		if node.Variant == "Map" {
@@ -346,17 +347,17 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 			mv := &MapVal{}
 			for _, item := range lv.Elems {
 				entry := item.(*RecordVal)
-				kv, fail := rt.decodeFromNode(entry.Fields["k"], t.Key, subCodecs)
-				if fail != nil {
-					return nil, fail
+				kv, failRes, err := rt.decodeFromNode(entry.Fields["k"], t.Key, subCodecs, typeSub)
+				if err != nil || failRes != nil {
+					return nil, failRes, err
 				}
-				vv, fail := rt.decodeFromNode(entry.Fields["v"], t.Val, subCodecs)
-				if fail != nil {
-					return nil, fail
+				vv, failRes, err := rt.decodeFromNode(entry.Fields["v"], t.Val, subCodecs, typeSub)
+				if err != nil || failRes != nil {
+					return nil, failRes, err
 				}
 				mv.Set(kv, vv)
 			}
-			return mv, nil
+			return mv, nil, nil
 		}
 		if node.Variant == "Record" {
 			// 允许将 JSON 对象（Record 节点）解码为 map[str, V]
@@ -364,19 +365,19 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 			mv := &MapVal{}
 			for _, item := range lv.Elems {
 				fRec := item.(*RecordVal)
-				kv, fail := rt.decodeFromNode(makeNodeTuple("Str", fRec.Fields["name"]), t.Key, subCodecs)
-				if fail != nil {
-					return nil, fail
+				kv, failRes, err := rt.decodeFromNode(makeNodeTuple("Str", fRec.Fields["name"]), t.Key, subCodecs, typeSub)
+				if err != nil || failRes != nil {
+					return nil, failRes, err
 				}
-				vv, fail := rt.decodeFromNode(fRec.Fields["val"], t.Val, subCodecs)
-				if fail != nil {
-					return nil, fail
+				vv, failRes, err := rt.decodeFromNode(fRec.Fields["val"], t.Val, subCodecs, typeSub)
+				if err != nil || failRes != nil {
+					return nil, failRes, err
 				}
 				mv.Set(kv, vv)
 			}
-			return mv, nil
+			return mv, nil, nil
 		}
-		return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 map（core.Node.Map），实际得到 core.Node.%s", node.Variant), nil)
+		return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 map（core.Node.Map），实际得到 core.Node.%s", node.Variant)), nil
 
 	case *checker.ResType:
 		var tag string
@@ -391,15 +392,15 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 		case "Record", "Map":
 			fm, fail := extractNodeFieldMap(node)
 			if fail != nil {
-				return nil, fail
+				return nil, &ResVal{IsOk: false, Val: fail}, nil
 			}
 			tagNode, ok := fm["$tag"]
 			if !ok {
-				return nil, MakeCoreFail("CODEC_MISSING_TAG", "解码 T! 缺少 $tag 字段", nil)
+				return nil, makeCodecErrRes("CODEC_MISSING_TAG", "解码 T! 缺少 $tag 字段"), nil
 			}
 			tagEnum, ok := tagNode.(*EnumVal)
 			if !ok || tagEnum.Variant != "Str" {
-				return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", "T! 的 $tag 必须为字符串", nil)
+				return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", "T! 的 $tag 必须为字符串"), nil
 			}
 			tag = tagEnum.TupleVal.(*StrVal).V
 			if valNode, hasVal := fm["$val"]; hasVal {
@@ -408,31 +409,31 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 				payload = nodeVal
 			}
 		default:
-			return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 T! 变体或对象节点，实际得到 core.Node.%s", node.Variant), nil)
+			return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 T! 变体或对象节点，实际得到 core.Node.%s", node.Variant)), nil
 		}
 		if payload == nil {
-			return nil, MakeCoreFail("CODEC_MISSING_PAYLOAD", "T! 节点缺少载荷", nil)
+			return nil, makeCodecErrRes("CODEC_MISSING_PAYLOAD", "T! 节点缺少载荷"), nil
 		}
 		if tag == "ok" {
-			v, fail := rt.decodeFromNode(payload, t.Ok, subCodecs)
-			if fail != nil {
-				return nil, fail
+			v, failRes, err := rt.decodeFromNode(payload, t.Ok, subCodecs, typeSub)
+			if err != nil || failRes != nil {
+				return nil, failRes, err
 			}
-			return &ResVal{IsOk: true, Val: v}, nil
+			return &ResVal{IsOk: true, Val: v}, nil, nil
 		}
 		if tag == "err" {
-			v, fail := rt.decodeFromNode(payload, t.Err, subCodecs)
-			if fail != nil {
-				return nil, fail
+			v, failRes, err := rt.decodeFromNode(payload, t.Err, subCodecs, typeSub)
+			if err != nil || failRes != nil {
+				return nil, failRes, err
 			}
-			return &ResVal{IsOk: false, Val: v}, nil
+			return &ResVal{IsOk: false, Val: v}, nil, nil
 		}
-		return nil, MakeCoreFail("CODEC_UNKNOWN_VARIANT", fmt.Sprintf("未知 T! 标签 %q", tag), nil)
+		return nil, makeCodecErrRes("CODEC_UNKNOWN_VARIANT", fmt.Sprintf("未知 T! 标签 %q", tag)), nil
 
 	case *checker.RecordType:
 		if t.FullName == "bytes.Bytes" {
 			if node.Variant == "Bytes" {
-				return Freeze(node.TupleVal), nil
+				return Freeze(node.TupleVal), nil, nil
 			}
 			if node.Variant == "List" {
 				lv := node.TupleVal.(*ListVal)
@@ -440,11 +441,11 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 				for i, el := range lv.Elems {
 					en, ok := el.(*EnumVal)
 					if !ok || en.Variant != "Int" {
-						return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", "bytes.Bytes 数组元素必须为整数", nil)
+						return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", "bytes.Bytes 数组元素必须为整数"), nil
 					}
 					bv := en.TupleVal.(*IntVal).V
 					if bv < 0 || bv > 255 {
-						return nil, MakeCoreFail("CODEC_RANGE", fmt.Sprintf("字节值越界: %d (要求 0..255)", bv), nil)
+						return nil, makeCodecErrRes("CODEC_RANGE", fmt.Sprintf("字节值越界: %d (要求 0..255)", bv)), nil
 					}
 					elems[i] = &IntVal{V: bv}
 				}
@@ -453,13 +454,13 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 					TypeName:  "bytes.Bytes",
 					Order:     []string{"raw"},
 					Fields:    map[string]Value{"raw": &ListVal{Elems: elems}},
-				}, nil
+				}, nil, nil
 			}
-			return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 bytes.Bytes，实际得到 core.Node.%s", node.Variant), nil)
+			return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望 bytes.Bytes，实际得到 core.Node.%s", node.Variant)), nil
 		}
 		fieldMap, fail := extractNodeFieldMap(node)
 		if fail != nil {
-			return nil, fail
+			return nil, &ResVal{IsOk: false, Val: fail}, nil
 		}
 		rec := &RecordVal{
 			PackageID: t.PackageID,
@@ -467,28 +468,32 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 			Order:     make([]string, 0, len(t.Fields)),
 			Fields:    make(map[string]Value, len(t.Fields)),
 		}
+		dispName := t.FullName
+		if dispName == "" {
+			dispName = "rec"
+		}
 		for _, f := range t.Fields {
 			fvNode, exists := fieldMap[f.Name]
 			if !exists {
-				if isOptionalCodecField(f.Type, subCodecs) {
+				if isOptionalCodecField(f.Type, typeSub) {
 					rec.Order = append(rec.Order, f.Name)
 					rec.Fields[f.Name] = &OptVal{IsSome: false}
 					continue
 				}
-				return nil, MakeCoreFail("CODEC_MISSING_FIELD", fmt.Sprintf("解码 %s 缺少必填字段 %q", t, f.Name), nil)
+				return nil, makeCodecErrRes("CODEC_MISSING_FIELD", fmt.Sprintf("解码 %s 缺少必填字段 %q", dispName, f.Name)), nil
 			}
-			fv, fail := rt.decodeFromNode(fvNode, f.Type, subCodecs)
-			if fail != nil {
-				return nil, fail
+			fv, failRes, err := rt.decodeFromNode(fvNode, f.Type, subCodecs, typeSub)
+			if err != nil || failRes != nil {
+				return nil, failRes, err
 			}
 			rec.Order = append(rec.Order, f.Name)
 			rec.Fields[f.Name] = fv
 		}
-		return rec, nil
+		return rec, nil, nil
 
 	case *checker.EnumType:
 		if t.FullName == "core.Node" {
-			return Freeze(nodeVal), nil
+			return Freeze(nodeVal), nil, nil
 		}
 		var tag string
 		var payload Value
@@ -506,15 +511,15 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 			// 兼容 JSON 变体对象：{"$tag": "Failed", "$val": "..."} 或 {"$tag": "Paid", "amount": 100, ...}
 			fm, fail := extractNodeFieldMap(node)
 			if fail != nil {
-				return nil, fail
+				return nil, &ResVal{IsOk: false, Val: fail}, nil
 			}
 			tagNode, ok := fm["$tag"]
 			if !ok {
-				return nil, MakeCoreFail("CODEC_MISSING_TAG", fmt.Sprintf("解码枚举 %s 缺少 $tag 字段", t.FullName), nil)
+				return nil, makeCodecErrRes("CODEC_MISSING_TAG", fmt.Sprintf("解码枚举 %s 缺少 $tag 字段", t.FullName)), nil
 			}
 			tagEnum, ok := tagNode.(*EnumVal)
 			if !ok || tagEnum.Variant != "Str" {
-				return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("枚举 %s 的 $tag 必须为字符串", t.FullName), nil)
+				return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("枚举 %s 的 $tag 必须为字符串", t.FullName)), nil
 			}
 			tag = tagEnum.TupleVal.(*StrVal).V
 			if valNode, hasVal := fm["$val"]; hasVal {
@@ -523,36 +528,36 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 				payload = nodeVal
 			}
 		default:
-			return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望枚举 %s 节点，实际得到 core.Node.%s", t.FullName, node.Variant), nil)
+			return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("期望枚举 %s 节点，实际得到 core.Node.%s", t.FullName, node.Variant)), nil
 		}
 
 		vSpec, exists := t.VariantByName(tag)
 		if !exists {
-			return nil, MakeCoreFail("CODEC_UNKNOWN_VARIANT", fmt.Sprintf("枚举 %s 不存在变体 %q", t.FullName, tag), nil)
+			return nil, makeCodecErrRes("CODEC_UNKNOWN_VARIANT", fmt.Sprintf("枚举 %s 不存在变体 %q", t.FullName, tag)), nil
 		}
 		switch vSpec.Kind {
 		case ast.VariantUnit:
-			return &EnumVal{PackageID: t.PackageID, TypeName: t.FullName, Variant: tag, Kind: ast.VariantUnit}, nil
+			return &EnumVal{PackageID: t.PackageID, TypeName: t.FullName, Variant: tag, Kind: ast.VariantUnit}, nil, nil
 		case ast.VariantTuple:
 			if payload == nil {
-				return nil, MakeCoreFail("CODEC_MISSING_PAYLOAD", fmt.Sprintf("枚举变体 %s.%s 缺少载荷", t.FullName, tag), nil)
+				return nil, makeCodecErrRes("CODEC_MISSING_PAYLOAD", fmt.Sprintf("枚举变体 %s.%s 缺少载荷", t.FullName, tag)), nil
 			}
-			pv, fail := rt.decodeFromNode(payload, vSpec.TupleType, subCodecs)
-			if fail != nil {
-				return nil, fail
+			pv, failRes, err := rt.decodeFromNode(payload, vSpec.TupleType, subCodecs, typeSub)
+			if err != nil || failRes != nil {
+				return nil, failRes, err
 			}
-			return &EnumVal{PackageID: t.PackageID, TypeName: t.FullName, Variant: tag, Kind: ast.VariantTuple, TupleVal: pv}, nil
+			return &EnumVal{PackageID: t.PackageID, TypeName: t.FullName, Variant: tag, Kind: ast.VariantTuple, TupleVal: pv}, nil, nil
 		case ast.VariantRecord:
 			if payload == nil {
-				return nil, MakeCoreFail("CODEC_MISSING_PAYLOAD", fmt.Sprintf("枚举记录变体 %s.%s 缺少字段载荷", t.FullName, tag), nil)
+				return nil, makeCodecErrRes("CODEC_MISSING_PAYLOAD", fmt.Sprintf("枚举记录变体 %s.%s 缺少字段载荷", t.FullName, tag)), nil
 			}
 			payEnum, ok := payload.(*EnumVal)
 			if !ok {
-				return nil, MakeCoreFail("CODEC_TYPE_MISMATCH", fmt.Sprintf("枚举记录变体 %s.%s 载荷不是 core.Node", t.FullName, tag), nil)
+				return nil, makeCodecErrRes("CODEC_TYPE_MISMATCH", fmt.Sprintf("枚举记录变体 %s.%s 载荷不是 core.Node", t.FullName, tag)), nil
 			}
 			fm, fail := extractNodeFieldMap(payEnum)
 			if fail != nil {
-				return nil, fail
+				return nil, &ResVal{IsOk: false, Val: fail}, nil
 			}
 			ev := &EnumVal{
 				PackageID: t.PackageID,
@@ -565,40 +570,32 @@ func (rt *Runtime) decodeFromNode(nodeVal Value, ty checker.Type, subCodecs map[
 			for _, f := range vSpec.Fields {
 				fvNode, exists := fm[f.Name]
 				if !exists {
-					if isOptionalCodecField(f.Type, subCodecs) {
+					if isOptionalCodecField(f.Type, typeSub) {
 						ev.Order = append(ev.Order, f.Name)
 						ev.Fields[f.Name] = &OptVal{IsSome: false}
 						continue
 					}
-					return nil, MakeCoreFail("CODEC_MISSING_FIELD", fmt.Sprintf("解码 %s.%s 缺少字段 %q", t.FullName, tag, f.Name), nil)
+					return nil, makeCodecErrRes("CODEC_MISSING_FIELD", fmt.Sprintf("解码 %s.%s 缺少必填字段 %q", t.FullName, tag, f.Name)), nil
 				}
-				fv, fail := rt.decodeFromNode(fvNode, f.Type, subCodecs)
-				if fail != nil {
-					return nil, fail
+				fv, failRes, err := rt.decodeFromNode(fvNode, f.Type, subCodecs, typeSub)
+				if err != nil || failRes != nil {
+					return nil, failRes, err
 				}
 				ev.Order = append(ev.Order, f.Name)
 				ev.Fields[f.Name] = fv
 			}
-			return ev, nil
+			return ev, nil, nil
 		}
 	}
-	return nil, MakeCoreFail("CODEC_DECODE", fmt.Sprintf("无法解码为类型 %s", ty), nil)
+	return nil, makeCodecErrRes("CODEC_DECODE", fmt.Sprintf("无法解码为类型 %s", ty)), nil
 }
 
-func isOptionalCodecField(ty checker.Type, subCodecs map[string]Value) bool {
-	if _, isOpt := ty.(*checker.OptType); isOpt {
-		return true
+func isOptionalCodecField(ty checker.Type, typeSub map[string]checker.Type) bool {
+	if len(typeSub) > 0 {
+		ty = checker.Substitute(ty, typeSub)
 	}
-	if _, isTP := ty.(*checker.TypeParam); isTP && subCodecs != nil {
-		if custom, ok := subCodecs[checker.CanonicalTypeKey(ty)]; ok {
-			if rec, ok := custom.(*RecordVal); ok {
-				if fn, ok := rec.Fields["from_node"].(*FnVal); ok && fn.CodecTargetIsOpt {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	_, isOpt := ty.(*checker.OptType)
+	return isOpt
 }
 
 func extractNodeFieldMap(node *EnumVal) (map[string]Value, *RecordVal) {

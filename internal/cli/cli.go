@@ -562,6 +562,41 @@ type findItem struct {
 	HostGo      string   `json:"host_go,omitempty"`
 }
 
+// redactExternalInternalPurity 在 dado find 面向主项目展示与检索索引中脱敏外部依赖的 src/internal/ 桥接名，
+// 保持纯度结论（不纯）与公开桥接可见，同时绝不泄露或索引外部 dep::internal.* 内部函数名。
+func redactExternalInternalPurity(pi *checker.PurityInfo) string {
+	if pi == nil {
+		return ""
+	}
+	if len(pi.Bridges) == 0 {
+		return pi.Label()
+	}
+	seen := make(map[string]bool, len(pi.Bridges))
+	out := make([]string, 0, len(pi.Bridges))
+	for _, b := range pi.Bridges {
+		label := b
+		if idx := strings.Index(b, "::"); idx > 0 && strings.HasPrefix(b[idx+2:], "internal.") {
+			label = b[:idx] + "::<internal>"
+		}
+		if !seen[label] {
+			seen[label] = true
+			out = append(out, label)
+		}
+	}
+	sort.Strings(out)
+	return "涉及: " + strings.Join(out, ", ")
+}
+
+func isExternalInternalCaller(prog *loader.Program, callerID ast.UnitID) bool {
+	if callerID.PackageID == "" || callerID.PackageID == loader.PkgMain || callerID.PackageID == loader.PkgStdlib {
+		return false
+	}
+	if u := prog.ByID[callerID]; u != nil {
+		return u.Area == "internal"
+	}
+	return strings.HasPrefix(callerID.FullName, "internal.")
+}
+
 func cmdFind(dir, target string, fo findOptions, opts Options) int {
 	prog, res, errCount, ok := loadForQuery(dir, target, opts.Stderr)
 	if !ok {
@@ -607,7 +642,7 @@ func cmdFind(dir, target string, fo findOptions, opts Options) int {
 		isPure := true
 		if u.Kind == ast.UnitPack || u.Kind == ast.UnitApp || u.Kind == ast.UnitBridge || u.Kind == ast.UnitData {
 			if pi := res.Purity[uid]; pi != nil {
-				purityLabel = pi.Label()
+				purityLabel = redactExternalInternalPurity(pi)
 				isPure = pi.IsPure()
 			}
 		}
@@ -667,7 +702,7 @@ func cmdFind(dir, target string, fo findOptions, opts Options) int {
 		}
 		bizCallers := 0
 		for _, r := range res.Callers[uid] {
-			if r.CallerKind != ast.UnitTest {
+			if r.CallerKind != ast.UnitTest && !isExternalInternalCaller(prog, r.CallerID) {
 				bizCallers++
 			}
 		}
@@ -1020,7 +1055,7 @@ func cmdCallers(dir, hostTarget, target string, outFmt outputFormat, opts Option
 		mrefs := res.MemberRefs[memberKey]
 		items := make([]callerItem, 0, len(mrefs))
 		for _, r := range mrefs {
-			if r.CallerName == "" {
+			if r.CallerName == "" || isExternalInternalCaller(prog, r.CallerID) {
 				continue
 			}
 			displayFile := r.File
@@ -1072,7 +1107,7 @@ func cmdCallers(dir, hostTarget, target string, outFmt outputFormat, opts Option
 	refs := res.Callers[targetU.ID()]
 	items := make([]callerItem, 0, len(refs))
 	for _, r := range refs {
-		if r.CallerName == "" {
+		if r.CallerName == "" || isExternalInternalCaller(prog, r.CallerID) {
 			continue
 		}
 		displayFile := r.File

@@ -67,3 +67,58 @@ func TestM13_ErrTraceTruncationParity(t *testing.T) {
 		t.Fatalf("ok 路径 trace 必须恒为 nil")
 	}
 }
+
+func TestM13_AuditUnit_DadoErrCode_MapRes_CauseCap(t *testing.T) {
+	// P0-4: 内置镜像类型 DadoErrCode()
+	cases := []struct {
+		v    any
+		want string
+	}{
+		{rt.SendStatusSent{}, "sync.SendStatus.Sent"},
+		{rt.SendStatusFull{}, "sync.SendStatus.Full"},
+		{rt.SendStatusClosed{}, "sync.SendStatus.Closed"},
+		{rt.RecvStatusVal[int64]{V: 7}, "sync.RecvStatus.Val"},
+		{rt.RecvStatusEmpty[int64]{}, "sync.RecvStatus.Empty"},
+		{rt.RecvStatusClosed[int64]{}, "sync.RecvStatus.Closed"},
+		{rt.OpenModeRead{}, "fs.OpenMode.Read"},
+		{rt.OpenModeWrite{}, "fs.OpenMode.Write"},
+		{rt.OpenModeAppend{}, "fs.OpenMode.Append"},
+		{rt.OpenModeReadWrite{}, "fs.OpenMode.ReadWrite"},
+		{rt.ExecResult{F_exit_ucode: 1, F_stdout: "a", F_stderr: "b"}, "sys.ExecResult"},
+		{rt.Bytes{Data: []byte{1, 2}}, "bytes.Bytes"},
+	}
+	for _, tc := range cases {
+		cf := rt.WrapTryErr(tc.v)
+		if cf.F_code != tc.want {
+			t.Fatalf("WrapTryErr(%T) code=%q, want %q", tc.v, cf.F_code, tc.want)
+		}
+	}
+
+	// P1-3: MapRes 保留隐藏 ErrTrace
+	tr := rt.AppendErrTrace(nil, rt.ErrFrame{File: "src/a/b.dado", Line: 10, Unit: "a.b", Call: "a.leaf()"})
+	rErr := rt.ErrWithTrace[int64, string]("bad", tr)
+	mapped := rt.MapRes(rErr, func(x int64) int64 { return x + 1 }, func(s string) string { return "wrap:" + s })
+	if mapped.IsOk() || mapped.UnwrapErr() != "wrap:bad" {
+		t.Fatalf("MapRes 映射错误载荷异常: %+v", mapped)
+	}
+	if mapped.ErrTrace() != tr {
+		t.Fatalf("MapRes 丢失原 Res 的 ErrTrace")
+	}
+
+	// P2-3: 64 层 cause 不截断，65 层 cause 输出明确截断提示（解释器与原生对齐）
+	makeNativeChain := func(depth int) rt.CoreFail {
+		cur := rt.MakeFail(fmt.Sprintf("E%d", depth), fmt.Sprintf("m%d", depth), rt.None[rt.CoreFail]())
+		for i := depth - 1; i >= 1; i-- {
+			cur = rt.MakeFail(fmt.Sprintf("E%d", i), fmt.Sprintf("m%d", i), rt.Some(cur))
+		}
+		return cur
+	}
+	s64 := rt.FormatTestTryErr(makeNativeChain(64), nil)
+	if strings.Contains(s64, "更多 cause 链已截断") {
+		t.Fatalf("64 层 cause 不应截断:\n%s", s64)
+	}
+	s65 := rt.FormatTestTryErr(makeNativeChain(65), nil)
+	if !strings.Contains(s65, "... (更多 cause 链已截断)") {
+		t.Fatalf("65 层 cause 应输出截断提示:\n%s", s65)
+	}
+}

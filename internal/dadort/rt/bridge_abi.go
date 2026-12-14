@@ -469,7 +469,7 @@ func MapRes[A, B, C, D any](r Res[A, B], fnOk func(A) C, fnErr func(B) D) Res[C,
 	if r.IsOk() {
 		return Ok[C, D](fnOk(r.UnwrapOk()))
 	}
-	return Err[C, D](fnErr(r.UnwrapErr()))
+	return ErrWithTrace[C, D](fnErr(r.UnwrapErr()), r.ErrTrace())
 }
 
 func MapList[A, B any](l List[A], fn func(A) B) List[B] {

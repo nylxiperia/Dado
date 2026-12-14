@@ -1,0 +1,3 @@
+bridge str.chars "将字符串单趟拆分为 Unicode 字符列表（O(N)）"
+  in (text: str)
+  out list[str]

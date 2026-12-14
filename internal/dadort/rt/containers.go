@@ -108,6 +108,11 @@ func ErrWithTrace[T any, E any](e E, trace *ErrTrace) Res[T, E] {
 	return Res[T, E]{ok: false, err: &cp, trace: trace}
 }
 
+// ForwardErr 在解码器/容器转发内层业务错误时原样保留隐藏 ? 错误传播链。
+func ForwardErr[T any, U any, E any](src Res[U, E]) Res[T, E] {
+	return ErrWithTrace[T, E](src.UnwrapErr(), src.ErrTrace())
+}
+
 func (r Res[T, E]) IsOk() bool          { return r.ok }
 func (r Res[T, E]) IsResErr() bool      { return !r.ok }
 func (r Res[T, E]) ErrTrace() *ErrTrace { return r.trace }
@@ -608,6 +613,8 @@ func (b Bytes) DadoString() string {
 	}
 	return "bytes.Bytes { raw: list { " + strings.Join(parts, ", ") + " } }"
 }
+
+func (b Bytes) DadoErrCode() string { return "bytes.Bytes" }
 
 func (b Bytes) DadoFreeze() {}
 

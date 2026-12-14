@@ -164,6 +164,7 @@ type Runtime struct {
 	shared        *sharedState
 	curPkgID      string
 	curUnit       *ast.Unit
+	typeSub       map[string]checker.Type
 	frames        []callFrame
 	callDepth     int
 }
@@ -204,6 +205,7 @@ func (rt *Runtime) withCtx(ctx context.Context) *Runtime {
 		shared:        rt.shared,
 		curPkgID:      rt.curPkgID,
 		curUnit:       rt.curUnit,
+		typeSub:       rt.typeSub,
 		frames:        cpFrames,
 	}
 }
@@ -300,11 +302,37 @@ func (rt *Runtime) evalData(uid ast.UnitID) (Value, error) {
 	return frozen, nil
 }
 
+func (rt *Runtime) subTypes(ts []checker.Type) []checker.Type {
+	if len(ts) == 0 || len(rt.typeSub) == 0 {
+		return ts
+	}
+	out := make([]checker.Type, len(ts))
+	for i, t := range ts {
+		out[i] = checker.Substitute(t, rt.typeSub)
+	}
+	return out
+}
+
+func buildTypeSub(params []string, args []checker.Type) map[string]checker.Type {
+	if len(params) == 0 || len(args) != len(params) {
+		return nil
+	}
+	m := make(map[string]checker.Type, len(params))
+	for i, p := range params {
+		m[p] = args[i]
+	}
+	return m
+}
+
 func (rt *Runtime) invokeUnit(u *ast.Unit, args map[string]Value, mutTargets map[string]*mutTarget) (Value, error) {
 	return rt.invokeUnitWithRet(u, args, mutTargets, nil)
 }
 
 func (rt *Runtime) invokeUnitWithRet(u *ast.Unit, args map[string]Value, mutTargets map[string]*mutTarget, callRetTy checker.Type) (Value, error) {
+	return rt.invokeUnitWithTypes(u, args, mutTargets, callRetTy, nil)
+}
+
+func (rt *Runtime) invokeUnitWithTypes(u *ast.Unit, args map[string]Value, mutTargets map[string]*mutTarget, callRetTy checker.Type, callTA []checker.Type) (Value, error) {
 	if rt.abortOnCancel && rt.Ctx != nil && rt.Ctx.Err() != nil {
 		return nil, errTaskCancelled
 	}
@@ -315,11 +343,14 @@ func (rt *Runtime) invokeUnitWithRet(u *ast.Unit, args map[string]Value, mutTarg
 	defer func() { rt.callDepth-- }()
 	prevPkg := rt.curPkgID
 	prevUnit := rt.curUnit
+	prevTypeSub := rt.typeSub
 	rt.curPkgID = u.PackageID
 	rt.curUnit = u
+	rt.typeSub = buildTypeSub(u.TypeParams, callTA)
 	defer func() {
 		rt.curPkgID = prevPkg
 		rt.curUnit = prevUnit
+		rt.typeSub = prevTypeSub
 	}()
 	if u.Kind == ast.UnitBridge {
 		fullArgs := make(map[string]Value, len(u.Params))
@@ -387,18 +418,23 @@ func (rt *Runtime) invokeClosure(fn *FnVal, args map[string]Value, mutTargets ma
 	}
 	rt.callDepth++
 	defer func() { rt.callDepth-- }()
-	if fn.PackageID != "" || fn.EnclosingUnit != nil {
+	if fn.PackageID != "" || fn.EnclosingUnit != nil || fn.TypeSub != nil {
 		prevPkg := rt.curPkgID
 		prevUnit := rt.curUnit
+		prevTypeSub := rt.typeSub
 		if fn.PackageID != "" {
 			rt.curPkgID = fn.PackageID
 		}
 		if fn.EnclosingUnit != nil {
 			rt.curUnit = fn.EnclosingUnit
 		}
+		if fn.TypeSub != nil {
+			rt.typeSub = fn.TypeSub
+		}
 		defer func() {
 			rt.curPkgID = prevPkg
 			rt.curUnit = prevUnit
+			rt.typeSub = prevTypeSub
 		}()
 	}
 	fnEnv := NewEnv(fn.Closure.Snapshot())
@@ -627,12 +663,23 @@ func (rt *Runtime) evalExpr(env *Env, expr ast.Expr, expectedRet checker.Type) (
 		}
 		return Freeze(v), evalSignal{}, nil
 	case *ast.GenericInstExpr:
-		// 泛型类型实参在编译期已校验完毕，运行时擦除直接求值目标表达式；若为尾部默认/= auto 适配点则构造 AdaptedFnVal
+		// 泛型类型实参在编译期已校验完毕；记录实参映射供运行时合成 Codec 精确识别真实字段类型
 		if info := rt.Checked.AdaptedFns[e]; info != nil {
 			fn, err := rt.makeAdaptedFnVal(env, info)
 			return fn, evalSignal{}, err
 		}
-		return rt.evalExpr(env, e.X, expectedRet)
+		v, sig, err := rt.evalExpr(env, e.X, expectedRet)
+		if err != nil || sig.kind != flowNone {
+			return v, sig, err
+		}
+		if fn, ok := v.(*FnVal); ok {
+			if instArgs := rt.subTypes(rt.Checked.InstTypeArgs[e]); len(instArgs) > 0 {
+				cp := *fn
+				cp.BoundTypeArgs = instArgs
+				return &cp, evalSignal{}, nil
+			}
+		}
+		return v, evalSignal{}, nil
 	case *ast.FieldExpr:
 		return rt.evalFieldExpr(env, e, expectedRet)
 	case *ast.RecordLit:
@@ -662,7 +709,7 @@ func (rt *Runtime) evalExpr(env *Env, expr ast.Expr, expectedRet checker.Type) (
 		}
 		return mv, evalSignal{}, nil
 	case *ast.FnLit:
-		return &FnVal{Lit: e, Closure: env.Snapshot(), PackageID: rt.curPkgID, EnclosingUnit: rt.curUnit}, evalSignal{}, nil
+		return &FnVal{Lit: e, Closure: env.Snapshot(), PackageID: rt.curPkgID, EnclosingUnit: rt.curUnit, TypeSub: rt.typeSub}, evalSignal{}, nil
 	case *ast.CallExpr:
 		return rt.evalCallExpr(env, e, nil, expectedRet, e)
 	case *ast.PipeExpr:
@@ -1023,7 +1070,7 @@ func (rt *Runtime) evalAutoArg(env *Env, a *checker.ResolvedAutoArg) (Value, err
 			}
 			subVals[k] = sv
 		}
-		return rt.invokeUnit(u, subVals, nil)
+		return rt.invokeUnitWithTypes(u, subVals, nil, nil, rt.subTypes(a.TypeArgs))
 	case checker.AutoArgSynthCodec:
 		var subVals map[string]Value
 		if len(a.SubArgs) > 0 {
@@ -1036,7 +1083,7 @@ func (rt *Runtime) evalAutoArg(env *Env, a *checker.ResolvedAutoArg) (Value, err
 				subVals[k] = Freeze(sv)
 			}
 		}
-		return synthesizeCodec(a.CodecType, subVals), nil
+		return synthesizeCodec(a.CodecType, subVals, rt.typeSub), nil
 	default:
 		return nil, fmt.Errorf("未知的 auto 转接头求值类型")
 	}
@@ -1163,10 +1210,17 @@ func (rt *Runtime) evalCallExpr(env *Env, e *ast.CallExpr, pipedVal Value, expec
 
 	var res Value
 	var callRetTy checker.Type
+	var callTA []checker.Type
 	if callNode != nil && rt.Checked.ExprTypes != nil {
 		callRetTy = rt.Checked.ExprTypes[callNode]
 	}
-	res, err = rt.invokeFn(fn, argsMap, mutTargets, callRetTy)
+	if callNode != nil && rt.Checked.CallTypeArgs != nil {
+		callTA = rt.subTypes(rt.Checked.CallTypeArgs[callNode])
+	}
+	if len(callTA) == 0 && len(fn.BoundTypeArgs) > 0 {
+		callTA = fn.BoundTypeArgs
+	}
+	res, err = rt.invokeFnWithTypes(fn, argsMap, mutTargets, callRetTy, callTA)
 	if err != nil {
 		return nil, evalSignal{}, err
 	}
@@ -1194,11 +1248,16 @@ func (rt *Runtime) makeAdaptedFnVal(env *Env, info *checker.AdaptedFnInfo) (*FnV
 			Target:     u,
 			KeptParams: info.KeptParams,
 			AutoVals:   autoVals,
+			TypeArgs:   rt.subTypes(info.TypeArgs),
 		},
 	}, nil
 }
 
 func (rt *Runtime) invokeFn(fn *FnVal, argsMap map[string]Value, mutTargets map[string]*mutTarget, callRetTy checker.Type) (Value, error) {
+	return rt.invokeFnWithTypes(fn, argsMap, mutTargets, callRetTy, fn.BoundTypeArgs)
+}
+
+func (rt *Runtime) invokeFnWithTypes(fn *FnVal, argsMap map[string]Value, mutTargets map[string]*mutTarget, callRetTy checker.Type, callTA []checker.Type) (Value, error) {
 	if fn.Adapted != nil {
 		fullArgs := make(map[string]Value, len(fn.Adapted.Target.Params))
 		for k, v := range argsMap {
@@ -1207,11 +1266,15 @@ func (rt *Runtime) invokeFn(fn *FnVal, argsMap map[string]Value, mutTargets map[
 		for k, av := range fn.Adapted.AutoVals {
 			fullArgs[k] = Freeze(av)
 		}
-		// 未传入且非 = auto 的尾部默认参数由 invokeUnitWithRet 在每次调用时重新求值，绝不冻结副作用表达式
-		return rt.invokeUnitWithRet(fn.Adapted.Target, fullArgs, mutTargets, callRetTy)
+		ta := fn.Adapted.TypeArgs
+		if len(ta) == 0 {
+			ta = callTA
+		}
+		// 未传入且非 = auto 的尾部默认参数由 invokeUnitWithTypes 在每次调用时重新求值，绝不冻结副作用表达式
+		return rt.invokeUnitWithTypes(fn.Adapted.Target, fullArgs, mutTargets, callRetTy, ta)
 	}
 	if fn.Unit != nil {
-		return rt.invokeUnitWithRet(fn.Unit, argsMap, mutTargets, callRetTy)
+		return rt.invokeUnitWithTypes(fn.Unit, argsMap, mutTargets, callRetTy, callTA)
 	}
 	if fn.Lit != nil {
 		return rt.invokeClosure(fn, argsMap, mutTargets)

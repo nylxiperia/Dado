@@ -161,6 +161,10 @@ func formatCoreFailCausesVal(errVal Value) string {
 		if !ok || next.TypeName != "core.Fail" {
 			break
 		}
+		if depth == 63 {
+			b.WriteString("\n  ... (更多 cause 链已截断)")
+			break
+		}
 		cur = next
 	}
 	return b.String()

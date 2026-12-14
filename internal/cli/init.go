@@ -11,8 +11,18 @@ import (
 	"strings"
 )
 
+func isWindowsReservedDeviceName(s string) bool {
+	switch s {
+	case "con", "prn", "aux", "nul",
+		"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+		"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
+		return true
+	}
+	return false
+}
+
 // deriveSafeLibArea 根据项目名自动推导安全合法的 --lib 初始领域名（底层规范 3.3 第 5 项）：
-// 转为小写 snake_case、剔除非 [a-z0-9_] 字符、避开 27 关键字、全部 stdlib 领域名及 "internal"，无效时回退 "pkg"。
+// 转为小写 snake_case、剔除非 [a-z0-9_] 字符、避开 27 关键字、Windows 保留设备名、全部 stdlib 领域名及 "internal"，无效时回退 "pkg"。
 func deriveSafeLibArea(projectName string) string {
 	var b strings.Builder
 	prevUnderscore := false
@@ -34,7 +44,7 @@ func deriveSafeLibArea(projectName string) string {
 	if area[0] < 'a' || area[0] > 'z' {
 		return "pkg"
 	}
-	if area == "internal" || token.IsKeyword(token.LookupIdent(area)) {
+	if area == "internal" || isWindowsReservedDeviceName(area) || token.IsKeyword(token.LookupIdent(area)) {
 		return "pkg"
 	}
 	if entries, err := fs.ReadDir(stdlib.FS, "src"); err == nil {
@@ -157,16 +167,45 @@ dado.Manifest {
 		files[i].formatted = formatted
 	}
 
+	// 记录本次新创建的目录（仅在写入失败时按逆序清理空目录，绝不删除用户原有目录或文件）
+	var createdDirs []string
+	var collectMissingDirs func(p string)
+	collectMissingDirs = func(p string) {
+		clean := filepath.Clean(p)
+		if _, err := os.Stat(clean); err == nil {
+			return
+		}
+		parent := filepath.Dir(clean)
+		if parent != clean {
+			collectMissingDirs(parent)
+		}
+		createdDirs = append(createdDirs, clean)
+	}
+	collectMissingDirs(areaDir)
+
+	var writtenFiles []string
+	rollback := func() {
+		for i := len(writtenFiles) - 1; i >= 0; i-- {
+			_ = os.Remove(writtenFiles[i])
+		}
+		for i := len(createdDirs) - 1; i >= 0; i-- {
+			_ = os.Remove(createdDirs[i])
+		}
+	}
+
 	if err := os.MkdirAll(areaDir, 0755); err != nil {
+		rollback()
 		fmt.Fprintf(opts.Stderr, "创建目录失败: %v\n", err)
 		return 1
 	}
 
 	for _, f := range files {
 		if err := os.WriteFile(f.path, []byte(f.formatted), 0644); err != nil {
+			rollback()
 			fmt.Fprintf(opts.Stderr, "写入文件 %s 失败: %v\n", f.path, err)
 			return 1
 		}
+		writtenFiles = append(writtenFiles, f.path)
 	}
 
 	if isLib {

@@ -114,7 +114,13 @@ func cmdBuild(dir, hostTarget string, bo buildOptions, opts Options) int {
 	isExplicitGen := bo.keepGen != ""
 	genDir := bo.keepGen
 	if genDir == "" {
-		genDir = filepath.Join(dir, ".dado", "build", sanitizeBuildSlug(appName))
+		tmpGen, mkErr := os.MkdirTemp("", "dado-build-*")
+		if mkErr != nil {
+			fmt.Fprintf(opts.Stderr, "创建临时构建目录失败: %v\n", mkErr)
+			return 1
+		}
+		defer os.RemoveAll(tmpGen)
+		genDir = tmpGen
 	} else if !filepath.IsAbs(genDir) && dir != "" && dir != "." {
 		genDir = filepath.Join(dir, genDir)
 	}
@@ -136,7 +142,7 @@ func cmdBuild(dir, hostTarget string, bo buildOptions, opts Options) int {
 	}
 
 	// 2-4. 纯 Dado 转译 + host/go/ 隔离拷贝与 go.mod MVS 合并 + go build
-	emitMs, goBuildMs, err := buildNativeBinary(irProg, genDir, bo.keepGen, dir, isExplicitGen, absOutBin, irPath)
+	emitMs, goBuildMs, err := buildNativeBinary(irProg, genDir, bo.keepGen, dir, isExplicitGen, isExplicitGen, absOutBin, irPath)
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "%v\n", err)
 		return 1

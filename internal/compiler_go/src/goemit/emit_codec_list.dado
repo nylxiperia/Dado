@@ -19,7 +19,7 @@ pack goemit.emit_codec_list "生成 list[T] 泛型 Codec 辅助函数"
     "\t\t\tvar res dado_rt.List[T]",
     "\t\t\tfor _, el := range lv.V.Elems() {",
     "\t\t\t\tr := sub.F_from_unode(c, el)",
-    "\t\t\t\tif !r.IsOk() { return dado_rt.Err[dado_rt.List[T], dado_rt.CoreFail](r.UnwrapErr()) }",
+    "\t\t\t\tif !r.IsOk() { return dado_rt.ForwardErr[dado_rt.List[T]](r) }",
     "\t\t\t\tdado_rt.ListPush(c, &res, r.UnwrapOk())",
     "\t\t\t}",
     "\t\t\treturn dado_rt.Ok[dado_rt.List[T], dado_rt.CoreFail](res)",

@@ -72,15 +72,19 @@ type TaskGroup struct {
 	wg      sync.WaitGroup
 	timedUp func() bool
 
-	mu                    sync.Mutex
-	closed                bool
-	firstErr              *tracedFail
-	nextJobID             uint64
-	unobserved            map[uint64]unobservedFail
-	stickyAbort           *unobservedFail
-	overflowAbortCount    int
-	stickyFailFast        *unobservedFail
-	overflowFailFastCount int
+	mu                     sync.Mutex
+	closed                 bool
+	firstErr               *tracedFail
+	nextJobID              uint64
+	unobserved             map[uint64]unobservedFail
+	stickyAbort            *unobservedFail
+	stickyAbortJobID       uint64
+	stickyAbortObserved    bool
+	overflowAbortCount     int
+	stickyFailFast         *unobservedFail
+	stickyFailFastJobID    uint64
+	stickyFailFastObserved bool
+	overflowFailFastCount  int
 }
 
 func (g *TaskGroup) DadoDebugStr() string { return "<handle task.Group>" }
@@ -110,6 +114,8 @@ func (g *TaskGroup) recordUnobserved(jobID uint64, f CoreFail, trace *ErrTrace, 
 		if g.stickyAbort == nil {
 			cp := unobservedFail{fail: f, trace: trace, aborted: true}
 			g.stickyAbort = &cp
+			g.stickyAbortJobID = jobID
+			g.stickyAbortObserved = false
 		}
 		return overflowAbort
 	}
@@ -117,6 +123,8 @@ func (g *TaskGroup) recordUnobserved(jobID uint64, f CoreFail, trace *ErrTrace, 
 	if g.stickyFailFast == nil {
 		cp := unobservedFail{fail: f, trace: trace, aborted: false}
 		g.stickyFailFast = &cp
+		g.stickyFailFastJobID = jobID
+		g.stickyFailFastObserved = false
 	}
 	return overflowFailFast
 }
@@ -128,17 +136,27 @@ func (g *TaskGroup) markObserved(jobID uint64, overflowKind uint8) {
 	}
 	switch overflowKind {
 	case overflowAbort:
+		if g.stickyAbort != nil && jobID == g.stickyAbortJobID {
+			g.stickyAbortObserved = true
+		}
 		if g.overflowAbortCount > 0 {
 			g.overflowAbortCount--
 			if g.overflowAbortCount == 0 {
 				g.stickyAbort = nil
+				g.stickyAbortJobID = 0
+				g.stickyAbortObserved = false
 			}
 		}
 	case overflowFailFast:
+		if g.stickyFailFast != nil && jobID == g.stickyFailFastJobID {
+			g.stickyFailFastObserved = true
+		}
 		if g.overflowFailFastCount > 0 {
 			g.overflowFailFastCount--
 			if g.overflowFailFastCount == 0 {
 				g.stickyFailFast = nil
+				g.stickyFailFastJobID = 0
+				g.stickyFailFastObserved = false
 			}
 		}
 	}
@@ -168,14 +186,24 @@ func (g *TaskGroup) unobservedChildError() *tracedFail {
 	if abortFail != nil {
 		return abortFail
 	}
-	if g.stickyAbort != nil {
-		return &tracedFail{fail: g.stickyAbort.fail, trace: g.stickyAbort.trace}
+	if g.overflowAbortCount > 0 {
+		if g.stickyAbort != nil && !g.stickyAbortObserved {
+			return &tracedFail{fail: g.stickyAbort.fail, trace: g.stickyAbort.trace}
+		}
+		return &tracedFail{
+			fail: MakeFail("TASK_ABORTED", fmt.Sprintf("存在 %d 个未观测溢出硬中止子任务", g.overflowAbortCount), None[CoreFail]()),
+		}
 	}
 	if ffFail != nil {
 		return ffFail
 	}
-	if g.stickyFailFast != nil {
-		return &tracedFail{fail: g.stickyFailFast.fail, trace: g.stickyFailFast.trace}
+	if g.overflowFailFastCount > 0 {
+		if g.stickyFailFast != nil && !g.stickyFailFastObserved {
+			return &tracedFail{fail: g.stickyFailFast.fail, trace: g.stickyFailFast.trace}
+		}
+		return &tracedFail{
+			fail: MakeFail("TASK_FAILED", fmt.Sprintf("存在 %d 个未观测溢出 fail_fast 失败子任务", g.overflowFailFastCount), None[CoreFail]()),
+		}
 	}
 	return nil
 }
@@ -488,6 +516,10 @@ func (SendStatusSent) DadoString() string   { return "sync.SendStatus.Sent" }
 func (SendStatusFull) DadoString() string   { return "sync.SendStatus.Full" }
 func (SendStatusClosed) DadoString() string { return "sync.SendStatus.Closed" }
 
+func (SendStatusSent) DadoErrCode() string   { return "sync.SendStatus.Sent" }
+func (SendStatusFull) DadoErrCode() string   { return "sync.SendStatus.Full" }
+func (SendStatusClosed) DadoErrCode() string { return "sync.SendStatus.Closed" }
+
 func (SendStatusSent) DadoFreeze()   {}
 func (SendStatusFull) DadoFreeze()   {}
 func (SendStatusClosed) DadoFreeze() {}
@@ -531,6 +563,10 @@ func (v RecvStatusVal[T]) DadoString() string {
 }
 func (RecvStatusEmpty[T]) DadoString() string  { return "sync.RecvStatus.Empty" }
 func (RecvStatusClosed[T]) DadoString() string { return "sync.RecvStatus.Closed" }
+
+func (v RecvStatusVal[T]) DadoErrCode() string  { return "sync.RecvStatus.Val" }
+func (RecvStatusEmpty[T]) DadoErrCode() string  { return "sync.RecvStatus.Empty" }
+func (RecvStatusClosed[T]) DadoErrCode() string { return "sync.RecvStatus.Closed" }
 
 func (v RecvStatusVal[T]) DadoFreeze()  { FreezeVal(v.V) }
 func (RecvStatusEmpty[T]) DadoFreeze()  {}

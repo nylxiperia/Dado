@@ -371,7 +371,11 @@ func (p *Parser) parseParamList() []ast.Param {
 	var params []ast.Param
 	for p.cur().Kind != token.RPAREN && p.cur().Kind != token.EOF {
 		sp := p.cur().Span
-		isMut := p.match(token.MUT)
+		isMut := false
+		if p.cur().Kind == token.MUT && p.peek(1).Kind != token.COLON && p.peek(1).Kind != token.ASSIGN {
+			isMut = true
+			p.advance()
+		}
 		nameTok, ok := p.expectIdentNoKeyword("参数名")
 		if !ok {
 			p.advance()
@@ -517,7 +521,11 @@ func (p *Parser) parseFnTypeExpr() ast.TypeExpr {
 	var params []ast.FnParamType
 	for p.cur().Kind != token.RPAREN && p.cur().Kind != token.EOF {
 		pSpan := p.cur().Span
-		isMut := p.match(token.MUT)
+		isMut := false
+		if p.cur().Kind == token.MUT && p.peek(1).Kind != token.COLON {
+			isMut = true
+			p.advance()
+		}
 		if p.cur().Kind == token.IDENT && p.peek(1).Kind == token.COLON {
 			nameTok := p.advance()
 			p.advance() // ':'
@@ -587,7 +595,11 @@ func (p *Parser) parseStmt() ast.Stmt {
 func (p *Parser) parseLetStmt() *ast.LetStmt {
 	sp := p.cur().Span
 	p.expect(token.LET)
-	isMut := p.match(token.MUT)
+	isMut := false
+	if p.cur().Kind == token.MUT && p.peek(1).Kind != token.ASSIGN && p.peek(1).Kind != token.COLON {
+		isMut = true
+		p.advance()
+	}
 	nameTok, _ := p.expectIdentNoKeyword("变量名")
 	var ty ast.TypeExpr
 	if p.match(token.COLON) {

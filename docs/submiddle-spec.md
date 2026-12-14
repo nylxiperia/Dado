@@ -89,10 +89,10 @@
 1. **目录与清单约定**：任何项目或外部依赖库可将配套 Go 桥接源码放在自身根目录的 **`host/go/`**（可选自带 `host/go/go.mod` 引入 Go 第三方包），并在自身 `dado.dado` 的 `bridges` 中显式声明映射（如 `"http.listen": map { "host": "go", "func": "Listen" }`，绝不自动扫描猜函数）。
 2. **公开稳定的 `dado_rt` 桥接 ABI 与构建期自动注入强类型结构体（零循环依赖）**：
    - `dado_rt` 为独立叶子包，生成代码与各 `host/go/` 共同导入它；
-   - 宿主 Go 函数首参固定为 `ctx context.Context`；基础类型（`int64`/`float64`/`bool`/`string`/`[]byte`）、`Opt`/`Res`/`List`/`Map` 与 `*dado_rt.Handle` 原生直传；用户自定义 `type`（含带句柄记录、泛型记录与枚举）在构建期自动注入强类型导出 Go 结构体/接口至 `.dado/build/bridges/<pkgSlug>/dado_bridge_gen.go`（显式声明 `core.Node` 时仍走 `dado_rt.Node`；详情见 [bottom-spec.md](bottom-spec.md) §2.1）；
+   - 宿主 Go 函数首参固定为 `ctx context.Context`；基础类型（`int64`/`float64`/`bool`/`string`/`[]byte`）、`Opt`/`Res`/`List`/`Map` 与 `*dado_rt.Handle` 原生直传；用户自定义 `type`（含带句柄记录、泛型记录与枚举）在构建期自动注入强类型导出 Go 结构体/接口至 `<genDir>/bridges/<slug>/dado_bridge_gen.go`（显式声明 `core.Node` 时仍走 `dado_rt.Node`；详情见 [bottom-spec.md](bottom-spec.md) §2.1）；
    - 每个 `bridge` 调用由生成代码包裹**自动安全跳板**：输入求值与转换位于 `recover()` 之外，`defer recover()` 捕获宿主崩溃转为 `[BRIDGE_PANIC]` / `[BRIDGE_CONTRACT_VIOLATION]`，输出方向递归校验所有嵌套字符串合法 UTF-8、句柄 `ID + PackageID + TypeName` 标签、值类型枚举变体及 512 层深度上限。
 3. **多依赖 `host/go/go.mod` 合并**：
-   - 将每个含 `host/go/` 的包隔离复制到 `.dado/build/bridges/<pkgSlug>/` 独立子包；
+   - 将每个含 `host/go/` 的包隔离复制到 `<genDir>/bridges/<slug>/` 独立子包；
    - 按 Go MVS 规则合并各依赖 `require`（同一模块取最高 semver；**拒绝所有非主项目依赖中的 `replace` 指令**（无论本地路径或远程模块）并报错提示，仅允许主项目 `host/go/go.mod` 显式接管 `replace`）。
 4. **`dado run` / `dado test` 无缝切换**：
    - 仅使用内置标准库时继续走解释器毫秒级秒跑；

@@ -39,7 +39,7 @@ pack goemit.emit_codec_enum_dec "生成枚举 Codec 的 from_node 解码逻辑"
       )
       list.push(
         mut items: buf,
-        val: f"\t\t\t\tr := {tc}.F_from_unode(c, pay); if !r.IsOk() {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](r.UnwrapErr()) }}",
+        val: f"\t\t\t\tr := {tc}.F_from_unode(c, pay); if !r.IsOk() {{ return dado_rt.ForwardErr[{tgt}](r) }}",
       )
       list.push(
         mut items: buf,
@@ -64,7 +64,7 @@ pack goemit.emit_codec_enum_dec "生成枚举 Codec 的 from_node 解码逻辑"
           fld: fld,
           idx: i,
           indent: "\t\t\t\t",
-          miss_msg: f"解码 {d.type_name}.{vr.name} 缺少必填字段 {fld.name}",
+          miss_msg: f"解码 {d.type_name}.{vr.name} 缺少必填字段 \"{fld.name}\"",
         )
         goemit.push_all(mut dst: buf, src: flines)
         i = i + 1

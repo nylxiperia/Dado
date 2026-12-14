@@ -123,3 +123,21 @@ func StrToLower(_ context.Context, text string) string {
 func StrToUpper(_ context.Context, text string) string {
 	return strings.ToUpper(text)
 }
+
+func StrChars(_ context.Context, text string) List[string] {
+	if len(text) == 0 {
+		return List[string]{}
+	}
+	out := make([]string, 0, len(text))
+	for i := 0; i < len(text); {
+		if text[i] < utf8.RuneSelf {
+			out = append(out, text[i:i+1])
+			i++
+		} else {
+			_, w := utf8.DecodeRuneInString(text[i:])
+			out = append(out, text[i:i+w])
+			i += w
+		}
+	}
+	return NewList(out...)
+}

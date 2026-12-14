@@ -154,7 +154,9 @@ func (c *Checker) validateExternalBridges(target string) {
 		// 严格执行第二层 Go 宿主符号与 host/go/ 目录校验
 		for _, b := range wired {
 			sym := c.res.Bridges[b.ID()]
-			if !IsValidGoExportedIdent(sym) {
+			if sym == "DadoPackageID" {
+				c.errorf(b.Span, "BRIDGE_RESERVED_GO_SYMBOL", "bridge %s 禁止绑定保留宿主符号 %q（该常量由编译器自动注入）", b.FullName(), sym)
+			} else if !IsValidGoExportedIdent(sym) {
 				c.errorf(b.Span, "BRIDGE_INVALID_GO_SYMBOL", "bridge %s 绑定的 Go 宿主函数名 %q 必须是导出的 Go 标识符（首字母大写，仅含字母/数字/下划线）", b.FullName(), sym)
 			}
 		}

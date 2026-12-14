@@ -216,7 +216,7 @@ func (b *builder) lowerExpr(expr ast.Expr, scope *localScope, expected checker.T
 		v := b.lowerExpr(e.X, scope, xTy, curRet)
 		outTy := b.resolveExprType(e, expected)
 		tf := b.makeTryFrame(e)
-		if curRet == nil {
+		if b.inTestTop && curRet == nil {
 			// test 顶层上下文的 ?：遇 err 时直接以带错误详情与传播链的可捕获 Abort 终止当前测试
 			return Expr{
 				Kind:     "Try",
@@ -321,7 +321,10 @@ func (b *builder) lowerExpr(expr ast.Expr, scope *localScope, expected checker.T
 		if ft != nil {
 			retTy = ft.Return
 		}
+		prevTestTop := b.inTestTop
+		b.inTestTop = false
 		body := b.lowerBlock(e.Body, fnScope, retTy, retTy)
+		b.inTestTop = prevTestTop
 		return Expr{
 			Kind:   "FnLit",
 			Params: params,
@@ -910,8 +913,10 @@ func (b *builder) lowerCallExpr(e *ast.CallExpr, pipedExpr ast.Expr, scope *loca
 				}
 			} else if p.Default != nil {
 				var de Expr
-				b.withTypeSub(sig.TypeParams, callTA, func() {
-					de = b.lowerExpr(p.Default, nil, pTy, nil)
+				b.withUnitContext(u, func() {
+					b.withTypeSub(sig.TypeParams, callTA, func() {
+						de = b.lowerExpr(p.Default, nil, pTy, nil)
+					})
 				})
 				callArgs[i] = CallArg{
 					IsMut:       false,
@@ -1119,8 +1124,10 @@ func (b *builder) lowerResolvedAutoArg(arg *checker.ResolvedAutoArg, needTy chec
 				callArgs[i] = CallArg{Val: b.lowerResolvedAutoArg(arg.SubArgs[p.Name], pTy, scope)}
 			} else if p.Default != nil {
 				var de Expr
-				b.withTypeSub(sig.TypeParams, ta, func() {
-					de = b.lowerExpr(p.Default, nil, pTy, nil)
+				b.withUnitContext(u, func() {
+					b.withTypeSub(sig.TypeParams, ta, func() {
+						de = b.lowerExpr(p.Default, nil, pTy, nil)
+					})
 				})
 				callArgs[i] = CallArg{Val: de}
 			}
@@ -1198,8 +1205,10 @@ func (b *builder) lowerAdaptedFn(expr ast.Expr, info *checker.AdaptedFnInfo, sco
 		} else if p.Default != nil {
 			// 在内层闭包体中每次调用重新求值默认表达式（绝不提前冻结）
 			var de Expr
-			b.withTypeSub(sig.TypeParams, ta, func() {
-				de = b.lowerExpr(p.Default, nil, pTy, nil)
+			b.withUnitContext(u, func() {
+				b.withTypeSub(sig.TypeParams, ta, func() {
+					de = b.lowerExpr(p.Default, nil, pTy, nil)
+				})
 			})
 			callArgs[i] = CallArg{
 				Val:         de,

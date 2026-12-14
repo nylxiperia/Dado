@@ -48,6 +48,7 @@ type builder struct {
 	hasCodecs     bool
 	hasNodeBridge bool
 	isTestRunner  bool
+	inTestTop     bool
 	curUnitPkgID  string
 	curUnit       *ast.Unit
 	typeSub       map[string]checker.Type
@@ -262,6 +263,21 @@ func (b *builder) subTypes(ts []checker.Type) []checker.Type {
 	return out
 }
 
+func (b *builder) withUnitContext(u *ast.Unit, fn func()) {
+	prevPkg := b.curUnitPkgID
+	prevUnit := b.curUnit
+	prevTestTop := b.inTestTop
+	if u != nil {
+		b.curUnitPkgID = u.PackageID
+		b.curUnit = u
+	}
+	b.inTestTop = false
+	fn()
+	b.curUnitPkgID = prevPkg
+	b.curUnit = prevUnit
+	b.inTestTop = prevTestTop
+}
+
 func (b *builder) withTypeSub(params []string, resolvedArgs []checker.Type, fn func()) {
 	prev := b.typeSub
 	if len(params) == 0 || len(resolvedArgs) != len(params) {
@@ -327,7 +343,10 @@ func (b *builder) processUnit(uid ast.UnitID) {
 		})
 	case ast.UnitTest:
 		scope := newLocalScope(nil)
+		prevTestTop := b.inTestTop
+		b.inTestTop = true
 		blk := b.lowerBlock(u.Body, scope, checker.TypeUnit, nil)
+		b.inTestTop = prevTestTop
 		b.units = append(b.units, UnitDecl{
 			Kind:    "test",
 			GoName:  MangleUnit(uid),
@@ -385,7 +404,10 @@ func (b *builder) buildAppParams(u *ast.Unit, sig *checker.FnType) []ParamDecl {
 			HasDefault: p.Default != nil,
 		}
 		if p.Default != nil {
-			de := b.lowerExpr(p.Default, nil, pTy, nil)
+			var de Expr
+			b.withUnitContext(u, func() {
+				de = b.lowerExpr(p.Default, nil, pTy, nil)
+			})
 			pd.DefaultExpr = &de
 		}
 		switch t := pTy.(type) {

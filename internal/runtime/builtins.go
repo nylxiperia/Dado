@@ -404,7 +404,34 @@ func (rt *Runtime) callStdlibPrimitive(name string, args map[string]Value, mutTa
 		if sv.isASCII() {
 			return &IntVal{V: int64(len(sv.V))}, nil
 		}
-		return &IntVal{V: int64(utf8.RuneCountInString(sv.V))}, nil
+		return &IntVal{V: int64(len(sv.getRunes()))}, nil
+	case "str.chars":
+		sv := args["text"].(*StrVal)
+		s := sv.V
+		if len(s) == 0 {
+			return &ListVal{}, nil
+		}
+		if sv.isASCII() {
+			elems := make([]Value, len(s))
+			for i := 0; i < len(s); i++ {
+				ch := &StrVal{V: s[i : i+1]}
+				ch.asciiState.Store(1)
+				elems[i] = ch
+			}
+			return &ListVal{Elems: elems}, nil
+		}
+		runes := sv.getRunes()
+		elems := make([]Value, len(runes))
+		for i, r := range runes {
+			ch := &StrVal{V: string(r)}
+			if r < utf8.RuneSelf {
+				ch.asciiState.Store(1)
+			} else {
+				ch.asciiState.Store(2)
+			}
+			elems[i] = ch
+		}
+		return &ListVal{Elems: elems}, nil
 	case "str.len_bytes":
 		return &IntVal{V: int64(len(args["text"].(*StrVal).V))}, nil
 	case "str.to_lower":

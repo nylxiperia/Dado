@@ -215,6 +215,7 @@ type Checker struct {
 	inTest     bool
 	inLoop     bool
 	inData     bool
+	inDefault  bool
 	deferCheck bool // Pass 1d / Pass 2a 期间延迟校验跨泛型约束，待全项目收敛后统一验证
 
 	typeUnits        map[ast.UnitID]*ast.Unit
@@ -575,7 +576,12 @@ func CheckWithTarget(prog *loader.Program, target string) *Result {
 			for i, p := range u.Params {
 				pTy := sig.Params[i].Type
 				if p.Default != nil {
+					prevRet, prevTest, prevDef := c.curRet, c.inTest, c.inDefault
+					c.curRet = nil
+					c.inTest = false
+					c.inDefault = true
 					defTy := c.checkExpr(NewScope(nil, false), p.Default, pTy)
+					c.curRet, c.inTest, c.inDefault = prevRet, prevTest, prevDef
 					c.checkAssignableWithRank3(pTy, defTy, exprSpan(p.Default, p.Span), fmt.Sprintf("参数 %q 默认值类型 %s 与参数类型 %s 不兼容", p.Name, defTy, pTy))
 				}
 				scope.Define(&Binding{Name: p.Name, Type: pTy, Mut: p.Mut, IsAuto: p.IsAuto})
@@ -591,7 +597,12 @@ func CheckWithTarget(prog *loader.Program, target string) *Result {
 			for i, p := range u.Params {
 				if p.Default != nil {
 					pTy := sig.Params[i].Type
+					prevRet, prevTest, prevDef := c.curRet, c.inTest, c.inDefault
+					c.curRet = nil
+					c.inTest = false
+					c.inDefault = true
 					defTy := c.checkExpr(NewScope(nil, false), p.Default, pTy)
+					c.curRet, c.inTest, c.inDefault = prevRet, prevTest, prevDef
 					c.checkAssignableWithRank3(pTy, defTy, exprSpan(p.Default, p.Span), fmt.Sprintf("参数 %q 默认值类型 %s 与参数类型 %s 不兼容", p.Name, defTy, pTy))
 				}
 			}
@@ -3085,15 +3096,17 @@ func (c *Checker) checkFnLit(parent *Scope, e *ast.FnLit) Type {
 	for i, p := range e.Params {
 		fnScope.Define(&Binding{Name: p.Name, Type: ft.Params[i].Type, Mut: p.Mut})
 	}
-	prevRet, prevLoop, prevData := c.curRet, c.inLoop, c.inData
+	prevRet, prevLoop, prevData, prevDef, prevTest := c.curRet, c.inLoop, c.inData, c.inDefault, c.inTest
 	c.curRet = ft.Return
 	c.inLoop = false
 	c.inData = false
+	c.inDefault = false
+	c.inTest = false
 	bodyTy := c.checkBlock(fnScope, e.Body, ft.Return)
 	if !blockAlwaysReturns(e.Body) {
 		c.checkAssignableWithRank3(ft.Return, bodyTy, exprSpan(e.Body, e.Span), fmt.Sprintf("匿名函数返回类型期望 %s，实际得到 %s", ft.Return, bodyTy))
 	}
-	c.curRet, c.inLoop, c.inData = prevRet, prevLoop, prevData
+	c.curRet, c.inLoop, c.inData, c.inDefault, c.inTest = prevRet, prevLoop, prevData, prevDef, prevTest
 	return ft
 }
 
@@ -3625,6 +3638,10 @@ func (c *Checker) checkTryExpr(scope *Scope, e *ast.TryExpr) Type {
 	if !ok {
 		c.errorf(e.Span, "TRY_NON_RESULT", "? 只能用于 T! / T ! E 失败类型，实际得到 %s", xt)
 		return TypeInvalid
+	}
+	if c.inDefault {
+		c.errorf(e.Span, "TRY_IN_DEFAULT_FORBIDDEN", "禁止在形参默认值顶层表达式中使用 ?（如需失败传播请放入匿名函数体内）")
+		return res.Ok
 	}
 	if c.inTest && c.curRet == nil {
 		return res.Ok
