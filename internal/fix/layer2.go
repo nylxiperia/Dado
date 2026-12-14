@@ -13,7 +13,7 @@ type pkgTarget struct {
 }
 
 // stdlibSynonymMap 严格对照 internal/stdlib/src/ 真实封面映射高频误写。
-// 仅当原 area.name 在本工程、外部依赖与标准库中均不存在时才触发。
+// 仅当原 area.name 在本工程、显式别名、外部依赖与标准库中均不存在时才触发。
 var stdlibSynonymMap = map[string]pkgTarget{
 	// str
 	"str.length":      {area: "str", name: "len_chars"},
@@ -215,7 +215,8 @@ func lookupMethodRewrite(recvTy checker.Type, method string) (methodRewrite, boo
 }
 
 type localBinding struct {
-	stmt *ast.LetStmt // nil 表示形参 / for 变量 / match 绑定（绝不可升级 mut）
+	stmt     *ast.LetStmt // 非 nil 表示当前函数内可升级 mut 的局部 let 声明
+	paramMut bool         // true 表示显式声明为 mut 的函数/闭包形参
 }
 
 type varScope struct {
@@ -237,6 +238,13 @@ func (s *varScope) define(name string, stmt *ast.LetStmt) {
 		return
 	}
 	s.vars[name] = localBinding{stmt: stmt}
+}
+
+func (s *varScope) defineParam(name string, isMut bool) {
+	if name == "" || name == "_" {
+		return
+	}
+	s.vars[name] = localBinding{paramMut: isMut}
 }
 
 func (s *varScope) isLocal(name string) bool {
@@ -278,7 +286,7 @@ func fixUnitLayer2(prog *loader.Program, res *checker.Result, u *ast.Unit) bool 
 	// Pass A: 同义词纠偏 + 方法调用转包调用 + 2+ 参数自动补齐命名参数
 	rootScope := newVarScope(nil, true)
 	for _, p := range u.Params {
-		rootScope.define(p.Name, nil)
+		rootScope.defineParam(p.Name, p.Mut)
 	}
 	switch u.Kind {
 	case ast.UnitPack, ast.UnitApp, ast.UnitTest:
@@ -294,7 +302,7 @@ func fixUnitLayer2(prog *loader.Program, res *checker.Result, u *ast.Unit) bool 
 	// Pass B: 同作用域局部变量补 mut（在 Pass A 后执行以同步覆盖方法改写与命名补全引入的 mut 实参）
 	mutScope := newVarScope(nil, true)
 	for _, p := range u.Params {
-		mutScope.define(p.Name, nil)
+		mutScope.defineParam(p.Name, p.Mut)
 	}
 	switch u.Kind {
 	case ast.UnitPack, ast.UnitApp, ast.UnitTest:
@@ -350,9 +358,14 @@ func (f *l2Fixer) walkExpr(expr ast.Expr, sc *varScope, pipedCall bool) {
 		}
 		if !pipedCall {
 			if fe, ok := e.Callee.(*ast.FieldExpr); ok {
+				// 先自底向上递归改写接收者链并传播返回类型，使任意深度链式方法调用单轮一次收敛
+				f.walkExpr(fe.X, sc, false)
 				if f.tryRewriteMethodCall(e, fe, sc) {
 					return
 				}
+				f.tryFixStdlibSynonym(fe, sc)
+				f.tryCompleteNamedArgs(e, sc, false)
+				return
 			}
 		}
 		f.walkExpr(e.Callee, sc, false)
@@ -385,7 +398,7 @@ func (f *l2Fixer) walkExpr(expr ast.Expr, sc *varScope, pipedCall bool) {
 	case *ast.FnLit:
 		fnSc := newVarScope(sc, true)
 		for _, p := range e.Params {
-			fnSc.define(p.Name, nil)
+			fnSc.defineParam(p.Name, p.Mut)
 		}
 		f.walkBlockExpr(e.Body, fnSc)
 
@@ -449,7 +462,7 @@ func (f *l2Fixer) walkExpr(expr ast.Expr, sc *varScope, pipedCall bool) {
 	}
 }
 
-// tryFixStdlibSynonym 规则 2.1：高频标准库同义词纠偏（仅原符号在全项目均不存在时触发）。
+// tryFixStdlibSynonym 规则 2.1：高频标准库同义词纠偏（仅原符号在全项目与显式别名中均不存在时触发）。
 func (f *l2Fixer) tryFixStdlibSynonym(fe *ast.FieldExpr, sc *varScope) bool {
 	id, ok := fe.X.(*ast.IdentExpr)
 	if !ok {
@@ -463,6 +476,11 @@ func (f *l2Fixer) tryFixStdlibSynonym(fe *ast.FieldExpr, sc *varScope) bool {
 	if !hasSyn {
 		return false
 	}
+	if pkg := f.prog.Packages[f.unit.PackageID]; pkg != nil {
+		if _, hasExplicitAlias := pkg.Aliases[full]; hasExplicitAlias {
+			return false
+		}
+	}
 	if f.prog.ResolveInPkg(f.unit.PackageID, full).Kind != loader.ResolveNotFound {
 		return false
 	}
@@ -475,7 +493,7 @@ func (f *l2Fixer) tryFixStdlibSynonym(fe *ast.FieldExpr, sc *varScope) bool {
 	return true
 }
 
-// tryRewriteMethodCall 规则 2.2：核心内置类型方法调用转包调用（绝不误改记录真实字段）。
+// tryRewriteMethodCall 规则 2.2：核心内置类型方法调用转包调用（绝不误改记录真实字段与不可写接收者）。
 func (f *l2Fixer) tryRewriteMethodCall(call *ast.CallExpr, fe *ast.FieldExpr, sc *varScope) bool {
 	recv := fe.X
 
@@ -505,16 +523,14 @@ func (f *l2Fixer) tryRewriteMethodCall(call *ast.CallExpr, fe *ast.FieldExpr, sc
 	if sc.isLocal(rw.pkgArea) {
 		return false
 	}
-	// 变异方法仅当接收者为可赋值局部左值时改写，绝不对临时表达式或全局 data 改写
+	// 变异方法仅当接收者为当前函数内可写左值（局部 let 变量或显式 mut 形参）时改写，
+	// 绝不对临时表达式、非 mut 形参、for 循环变量、match 绑定或跨闭包外层变量改写
 	if rw.recvMut && !isAssignableLValue(recv, sc) {
 		return false
 	}
 	if len(call.Args) != len(rw.extraParams) {
 		return false
 	}
-
-	// 确认会改写后再递归清洗接收者子表达式，避免与外层 Callee 遍历重复访问
-	f.walkExpr(recv, sc, false)
 
 	var newArgs []ast.CallArg
 	recvArg := ast.CallArg{
@@ -572,11 +588,64 @@ func (f *l2Fixer) tryRewriteMethodCall(call *ast.CallExpr, fe *ast.FieldExpr, sc
 		Span:  fe.Span,
 	}
 	call.Args = newArgs
+	if retTy := f.inferRewrittenMethodReturnType(rw, newArgs); retTy != nil {
+		f.res.ExprTypes[call] = retTy
+	}
 	f.changed = true
 	return true
 }
 
-// tryCompleteNamedArgs 规则 2.3：2+ 参纯位置调用自动补齐命名参数（含 mut 左值）。
+func (f *l2Fixer) inferRewrittenMethodReturnType(rw methodRewrite, args []ast.CallArg) checker.Type {
+	out := f.prog.ResolveInPkg(f.unit.PackageID, rw.pkgArea+"."+rw.pkgName)
+	if out.Unit == nil {
+		return nil
+	}
+	sig := f.res.UnitSigs[out.Unit.ID()]
+	if sig == nil || sig.Return == nil {
+		return nil
+	}
+	if len(sig.TypeParams) == 0 {
+		return sig.Return
+	}
+	if _, isPrim := sig.Return.(*checker.PrimType); isPrim {
+		return sig.Return
+	}
+	tpSet := make(map[string]bool, len(sig.TypeParams))
+	for _, tp := range sig.TypeParams {
+		tpSet[tp] = true
+	}
+	mapping := make(map[string]checker.Type, len(sig.TypeParams))
+	for i, a := range args {
+		var pSpec *checker.ParamType
+		if a.Name != "" {
+			for idx := range sig.Params {
+				if sig.Params[idx].Name == a.Name {
+					pSpec = &sig.Params[idx]
+					break
+				}
+			}
+		} else if i < len(sig.Params) {
+			pSpec = &sig.Params[i]
+		}
+		if pSpec == nil {
+			continue
+		}
+		argTy := f.res.ExprTypes[a.Value]
+		if argTy == nil || checker.IsInvalid(argTy) || checker.IsUnknown(argTy) {
+			continue
+		}
+		_ = checker.UnifyGeneric(pSpec.Type, argTy, tpSet, mapping)
+	}
+	for _, tp := range sig.TypeParams {
+		resolved, ok := mapping[tp]
+		if !ok || resolved == nil || checker.IsInvalid(resolved) || checker.IsUnknown(resolved) {
+			return nil
+		}
+	}
+	return checker.Substitute(sig.Return, mapping)
+}
+
+// tryCompleteNamedArgs 规则 2.3：2+ 参纯位置调用自动补齐命名参数（含安全 mut 左值与非尾部默认参数消歧）。
 func (f *l2Fixer) tryCompleteNamedArgs(call *ast.CallExpr, sc *varScope, piped bool) bool {
 	offset := 0
 	if piped {
@@ -631,6 +700,21 @@ func (f *l2Fixer) tryCompleteNamedArgs(call *ast.CallExpr, sc *varScope, piped b
 		}
 	}
 
+	// 若省略了部分默认参数且前段区间中也包含默认参数（如 sys.exec(cmd, args = ..., timeout_ms = ...)），
+	// 必须校验按前缀位对齐类型兼容且不存在其他等价合法子序列，严禁错位补名或瞎猜
+	hasEarlierDefault := false
+	for i := range call.Args {
+		if fnTy.Params[offset+i].HasDefault {
+			hasEarlierDefault = true
+			break
+		}
+	}
+	if totalArgs < maxNonAuto && hasEarlierDefault {
+		if !f.isUniquePrefixDefaultMatch(fnTy, offset, maxNonAuto, call.Args) {
+			return false
+		}
+	}
+
 	for i := range call.Args {
 		p := fnTy.Params[offset+i]
 		call.Args[i].Name = p.Name
@@ -641,6 +725,87 @@ func (f *l2Fixer) tryCompleteNamedArgs(call *ast.CallExpr, sc *varScope, piped b
 	}
 	f.changed = true
 	return true
+}
+
+func (f *l2Fixer) isUniquePrefixDefaultMatch(fnTy *checker.FnType, offset, maxNonAuto int, args []ast.CallArg) bool {
+	if maxNonAuto-offset > 16 {
+		return false
+	}
+	argTys := make([]checker.Type, len(args))
+	for i, a := range args {
+		ty := f.res.ExprTypes[a.Value]
+		if ty == nil || checker.IsInvalid(ty) || checker.IsUnknown(ty) {
+			return false
+		}
+		argTys[i] = ty
+	}
+
+	tpSet := make(map[string]bool, len(fnTy.TypeParams))
+	for _, tp := range fnTy.TypeParams {
+		tpSet[tp] = true
+	}
+
+	matchesSubseq := func(paramIndices []int) bool {
+		mapping := make(map[string]checker.Type, len(fnTy.TypeParams))
+		for i, pIdx := range paramIndices {
+			p := fnTy.Params[pIdx]
+			if !p.Mut && args[i].Mut {
+				return false
+			}
+			if !checker.UnifyGeneric(p.Type, argTys[i], tpSet, mapping) {
+				return false
+			}
+		}
+		return true
+	}
+
+	prefix := make([]int, len(args))
+	for i := range args {
+		prefix[i] = offset + i
+	}
+	if !matchesSubseq(prefix) {
+		return false
+	}
+
+	// 检查是否存在跳过前段默认参数、但同样覆盖全部必填参数且类型兼容的替代子序列
+	altFound := false
+	cur := make([]int, 0, len(args))
+	var search func(pIdx int)
+	search = func(pIdx int) {
+		if altFound {
+			return
+		}
+		if pIdx == maxNonAuto {
+			if len(cur) != len(args) {
+				return
+			}
+			isPrefix := true
+			for i, idx := range cur {
+				if idx != offset+i {
+					isPrefix = false
+					break
+				}
+			}
+			if !isPrefix && matchesSubseq(cur) {
+				altFound = true
+			}
+			return
+		}
+		remSlots := len(args) - len(cur)
+		remParams := maxNonAuto - pIdx
+		// 选当前形参 pIdx
+		if remSlots > 0 && remSlots <= remParams {
+			cur = append(cur, pIdx)
+			search(pIdx + 1)
+			cur = cur[:len(cur)-1]
+		}
+		// 跳过当前形参（仅允许跳过带默认值的可选形参）
+		if fnTy.Params[pIdx].HasDefault && remSlots <= remParams-1 {
+			search(pIdx + 1)
+		}
+	}
+	search(offset)
+	return !altFound
 }
 
 func (f *l2Fixer) resolveCallFnType(callee ast.Expr) *checker.FnType {
@@ -732,7 +897,7 @@ func (f *l2Fixer) upgradeMutExpr(expr ast.Expr, sc *varScope) {
 	case *ast.FnLit:
 		fnSc := newVarScope(sc, true)
 		for _, p := range e.Params {
-			fnSc.define(p.Name, nil)
+			fnSc.defineParam(p.Name, p.Mut)
 		}
 		f.upgradeMutBlock(e.Body, fnSc)
 	case *ast.UnaryExpr:
@@ -819,10 +984,14 @@ func definePatternBinds(pat ast.Pattern, sc *varScope) {
 	}
 }
 
-// isAssignableLValue 判断表达式是否为可赋值局部左值（局部标识符或以局部标识符为根的字段链）。
+// isAssignableLValue 判断表达式是否为当前函数内合法可借改的局部左值（局部 let 变量或显式 mut 形参为根的静态路径）。
 func isAssignableLValue(e ast.Expr, sc *varScope) bool {
 	root := rootIdentName(e)
-	return root != "" && sc != nil && sc.isLocal(root)
+	if root == "" || sc == nil {
+		return false
+	}
+	b, ok := sc.lookupWithinFn(root)
+	return ok && (b.stmt != nil || b.paramMut)
 }
 
 func rootIdentName(e ast.Expr) string {

@@ -97,8 +97,8 @@ func cleanHashComments(src string) (string, bool) {
 			b.WriteString(src[start:i])
 			continue
 		}
-		// f"..." 插值字符串起始
-		if ch == 'f' && i+1 < n && src[i+1] == '"' {
+		// f"..." 插值字符串起始（严格位于标识符起始边界，防止误将 diff"..." 当作 f"..."）
+		if ch == 'f' && i+1 < n && src[i+1] == '"' && !hasPrecedingIdentRune(src, i) {
 			b.WriteString(`f"`)
 			fstack = append(fstack, l1FStrFrame{inExpr: false})
 			i += 2
@@ -121,6 +121,22 @@ func cleanHashComments(src string) (string, bool) {
 					break
 				}
 				i++
+			}
+			b.WriteString(src[start:i])
+			continue
+		}
+		// 完整扫描标识符，保持与词法器一致的 token 边界
+		r, sz := utf8.DecodeRuneInString(src[i:])
+		if r == '_' || unicode.IsLetter(r) {
+			start := i
+			i += sz
+			for i < n {
+				r2, sz2 := utf8.DecodeRuneInString(src[i:])
+				if r2 == '_' || unicode.IsLetter(r2) || unicode.IsDigit(r2) {
+					i += sz2
+				} else {
+					break
+				}
 			}
 			b.WriteString(src[start:i])
 			continue
@@ -174,6 +190,14 @@ func cleanHashComments(src string) (string, bool) {
 		return src, false
 	}
 	return b.String(), true
+}
+
+func hasPrecedingIdentRune(src string, pos int) bool {
+	if pos <= 0 {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(src[:pos])
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
 // stripTopImports 清理文件顶部单元头（pack/type/sealed/data/bridge/app/test）之前误写的 import / use 行。
@@ -553,9 +577,10 @@ const (
 )
 
 type l1BraceFrame struct {
-	kind         l1BraceKind
-	parenDepth   int
-	bracketDepth int
+	kind           l1BraceKind
+	parenDepth     int
+	bracketDepth   int
+	inMatchArmBody bool
 }
 
 type l1ParenKind int
@@ -568,10 +593,19 @@ const (
 
 type l1ParenFrame struct {
 	kind         l1ParenKind
-	inDefault    bool // in (...) 中遇到 = 后进入默认值表达式区
+	isTypeFn     bool // true 表示类型位置 fn(...) -> ... 的形参括号，绝不写入值闭包形参栈
+	inDefault    bool // in (...) / fn(...) 中遇到 = 后进入默认值表达式区
 	expectParam  bool // 下一个 ident 为形参名
 	braceDepth   int
 	bracketDepth int
+}
+
+type l1FnHead struct {
+	braceDepth   int
+	parenDepth   int
+	bracketDepth int
+	inRetType    bool
+	params       []string
 }
 
 func cleanDialectTokens(src string) (string, bool) {
@@ -584,9 +618,14 @@ func cleanDialectTokens(src string) (string, bool) {
 	var unitKind string
 	inUnitHeader := true
 	inUnitTypeParams := false
+	inUnitOutType := false
 
 	var braceStack []l1BraceFrame
 	var parenStack []l1ParenFrame
+	var fnHeadStack []l1FnHead
+	topLevelBracketDepth := 0
+	totalBracketDepth := 0
+
 	var scopeStack []map[string]bool
 	pushScope := func() {
 		scopeStack = append(scopeStack, make(map[string]bool))
@@ -594,6 +633,11 @@ func cleanDialectTokens(src string) (string, bool) {
 	popScope := func() {
 		if len(scopeStack) > 1 {
 			scopeStack = scopeStack[:len(scopeStack)-1]
+		}
+	}
+	resetTopScope := func() {
+		if len(scopeStack) > 1 {
+			scopeStack[len(scopeStack)-1] = make(map[string]bool)
 		}
 	}
 	defineLocal := func(name string) {
@@ -612,25 +656,31 @@ func cleanDialectTokens(src string) (string, bool) {
 	}
 	pushScope() // 顶层单元作用域
 
-	// 追踪控制流头部，以准确判断紧随其后的 { 是代码块还是 match 块，绝不误判为记录字面量
-	ctrlHeadKind := "" // "if" | "while" | "for" | "match" | "fn" | "else"
+	// 追踪 if / while / for / match / else 控制流头部（及 for 的待注入循环变量）
+	ctrlHeadKind := "" // "if" | "while" | "for" | "match" | "else"
+	ctrlHeadBrace := 0
 	ctrlHeadParen := 0
 	ctrlHeadBracket := 0
+	pendingForVar := ""
 
-	// 追踪 fn[...](...) -> 以便在 match 内绝不误改 fn 的 -> 返回箭头，并暂存 fn 参数名用于其块作用域
+	// 追踪 fn[...](...) -> 以便在 match 内绝不误改 fn 的 -> 返回箭头，并按栈隔离值闭包形参
 	awaitFnParen := false
+	awaitFnIsType := false
 	fnTypeBracketDepth := 0
 	justClosedFnParams := false
-	var pendingFnParams []string
+	justClosedValueFnParams := false
 
-	// 追踪刚在 let 语句的类型标注中（冒号后、等号前）
+	// 追踪 let/const/var 语句的类型标注区（冒号后、等号前）
 	inLetTypeAnn := false
+	letTypeAnnBrace := 0
+	letTypeAnnParen := 0
+	letTypeAnnBracket := 0
 
 	curBraceKind := func() l1BraceKind {
+		if unitKind == "type" {
+			return l1BraceTypeDecl
+		}
 		if len(braceStack) == 0 {
-			if unitKind == "type" {
-				return l1BraceTypeDecl
-			}
 			return l1BraceDataLit
 		}
 		return braceStack[len(braceStack)-1].kind
@@ -643,7 +693,7 @@ func cleanDialectTokens(src string) (string, bool) {
 	}
 	curBracketDepth := func() int {
 		if len(braceStack) == 0 {
-			return 0
+			return topLevelBracketDepth
 		}
 		return braceStack[len(braceStack)-1].bracketDepth
 	}
@@ -653,6 +703,22 @@ func cleanDialectTokens(src string) (string, bool) {
 		}
 		top := parenStack[len(parenStack)-1]
 		return (top.kind == l1ParenUnitIn || top.kind == l1ParenFnParams) && !top.inDefault
+	}
+	inActiveFnRetType := func() bool {
+		if len(fnHeadStack) == 0 {
+			return false
+		}
+		top := fnHeadStack[len(fnHeadStack)-1]
+		return top.inRetType && len(braceStack) >= top.braceDepth
+	}
+	inTypePos := func() bool {
+		return curBraceKind() == l1BraceTypeDecl ||
+			inUnitTypeParams ||
+			inUnitOutType ||
+			inParamNameOrTypePos() ||
+			inLetTypeAnn ||
+			totalBracketDepth > 0 ||
+			inActiveFnRetType()
 	}
 
 	// 识别文件顶部单元类型
@@ -693,27 +759,78 @@ func cleanDialectTokens(src string) (string, bool) {
 		prev := prevText(i)
 		next := nextText(i)
 
-		// 处理 match 内的 -> 箭头（须在清除 justClosedFnParams 前检查）
+		// match 顶层无逗号换行进入下一条分支时，自动重置上一条分支的模式绑定作用域
+		if len(braceStack) > 0 && braceStack[len(braceStack)-1].kind == l1BraceMatch &&
+			braceStack[len(braceStack)-1].inMatchArmBody &&
+			curParenDepth() == 0 && curBracketDepth() == 0 &&
+			tok.text != "}" && tok.text != "," &&
+			i > 0 && tok.line > toks[i-1].line &&
+			!isTrailingContinueOp(toks[i-1].text) && tok.text != "|>" && tok.text != "else" {
+			braceStack[len(braceStack)-1].inMatchArmBody = false
+			resetTopScope()
+		}
+
+		// 处理 match 内的 -> 箭头（须在清除 justClosedFnParams 前检查）及值闭包 -> 返回类型进入标记
 		if tok.text == "->" {
 			if curBraceKind() == l1BraceMatch && curParenDepth() == 0 && curBracketDepth() == 0 && !justClosedFnParams {
 				edits = append(edits, byteEdit{start: tok.start, end: tok.end, repl: "=>"})
-				if ctrlHeadKind != "" && curParenDepth() == ctrlHeadParen && curBracketDepth() == ctrlHeadBracket {
-					ctrlHeadKind = ""
+				if len(braceStack) > 0 && braceStack[len(braceStack)-1].kind == l1BraceMatch {
+					braceStack[len(braceStack)-1].inMatchArmBody = true
 				}
+				if ctrlHeadKind != "" && len(braceStack) == ctrlHeadBrace && curParenDepth() == ctrlHeadParen && curBracketDepth() == ctrlHeadBracket {
+					ctrlHeadKind = ""
+					pendingForVar = ""
+				}
+			} else if justClosedValueFnParams && len(fnHeadStack) > 0 {
+				fnHeadStack[len(fnHeadStack)-1].inRetType = true
 			}
 			justClosedFnParams = false
+			justClosedValueFnParams = false
 			continue
 		}
 
-		// 更新 justClosedFnParams
 		justClosedFnParams = false
+		justClosedValueFnParams = false
 
-		// 清理在 match 守卫或 fn 类型标注之后结束的 ctrlHeadKind
+		// data 单元头在顶层文档字符串之后即结束，后续即为 DataExpr（可为纯 fn 闭包或数据字面量）
+		if inUnitHeader && unitKind == "data" && tok.kind == l1Str &&
+			len(braceStack) == 0 && len(parenStack) == 0 && totalBracketDepth == 0 {
+			inUnitHeader = false
+			continue
+		}
+
+		// 跟踪 pack / bridge / app 顶层 out 返回类型区
+		if inUnitHeader && (unitKind == "pack" || unitKind == "bridge" || unitKind == "app") &&
+			len(braceStack) == 0 && len(parenStack) == 0 && totalBracketDepth == 0 && tok.text == "out" {
+			inUnitOutType = true
+			continue
+		}
+
+		// match 顶层 => 与 , 的分支状态与作用域隔离，以及清理失效的 ctrlHead / fnHead
+		if tok.text == "=>" && len(braceStack) > 0 && braceStack[len(braceStack)-1].kind == l1BraceMatch &&
+			curParenDepth() == 0 && curBracketDepth() == 0 {
+			braceStack[len(braceStack)-1].inMatchArmBody = true
+		}
+		if tok.text == "," && len(braceStack) > 0 && braceStack[len(braceStack)-1].kind == l1BraceMatch &&
+			curParenDepth() == 0 && curBracketDepth() == 0 {
+			braceStack[len(braceStack)-1].inMatchArmBody = false
+			resetTopScope()
+		}
 		if (tok.text == "=>" || tok.text == "=" || tok.text == "," || tok.text == ";") &&
-			ctrlHeadKind != "" && curParenDepth() == ctrlHeadParen && curBracketDepth() == ctrlHeadBracket {
-			if tok.text == "=>" || ctrlHeadKind == "fn" {
+			ctrlHeadKind != "" && len(braceStack) == ctrlHeadBrace && curParenDepth() == ctrlHeadParen && curBracketDepth() == ctrlHeadBracket {
+			if tok.text == "=>" {
 				ctrlHeadKind = ""
-				pendingFnParams = nil
+				pendingForVar = ""
+			}
+		}
+		if tok.text == "=>" || tok.text == "=" || tok.text == "," || tok.text == ";" {
+			for len(fnHeadStack) > 0 {
+				top := fnHeadStack[len(fnHeadStack)-1]
+				if len(braceStack) == top.braceDepth && curParenDepth() == top.parenDepth && curBracketDepth() == top.bracketDepth {
+					fnHeadStack = fnHeadStack[:len(fnHeadStack)-1]
+				} else {
+					break
+				}
 			}
 		}
 
@@ -729,7 +846,7 @@ func cleanDialectTokens(src string) (string, bool) {
 		}
 
 		// 跟踪单元泛型参数 [T, U]
-		if inUnitHeader && len(braceStack) == 0 && len(parenStack) == 0 {
+		if inUnitHeader && !inUnitOutType && len(braceStack) == 0 && len(parenStack) == 0 {
 			if tok.text == "[" {
 				inUnitTypeParams = true
 			} else if tok.text == "]" {
@@ -743,15 +860,17 @@ func cleanDialectTokens(src string) (string, bool) {
 		switch tok.text {
 		case "(":
 			pk := l1ParenNormal
+			isTypeFn := false
 			if awaitFnParen && fnTypeBracketDepth == 0 {
 				pk = l1ParenFnParams
+				isTypeFn = awaitFnIsType
 				awaitFnParen = false
-				pendingFnParams = nil
-			} else if inUnitHeader && len(braceStack) == 0 && prev == "in" {
+			} else if inUnitHeader && !inUnitOutType && len(braceStack) == 0 && prev == "in" {
 				pk = l1ParenUnitIn
 			}
 			parenStack = append(parenStack, l1ParenFrame{
 				kind:         pk,
+				isTypeFn:     isTypeFn,
 				expectParam:  pk == l1ParenUnitIn || pk == l1ParenFnParams,
 				braceDepth:   len(braceStack),
 				bracketDepth: curBracketDepth(),
@@ -766,43 +885,102 @@ func cleanDialectTokens(src string) (string, bool) {
 				parenStack = parenStack[:len(parenStack)-1]
 				if top.kind == l1ParenFnParams {
 					justClosedFnParams = true
+					justClosedValueFnParams = !top.isTypeFn
 				}
 			}
 			if len(braceStack) > 0 && braceStack[len(braceStack)-1].parenDepth > 0 {
 				braceStack[len(braceStack)-1].parenDepth--
 			}
+			for len(fnHeadStack) > 0 && curParenDepth() < fnHeadStack[len(fnHeadStack)-1].parenDepth {
+				fnHeadStack = fnHeadStack[:len(fnHeadStack)-1]
+			}
 			continue
 		case "[":
+			totalBracketDepth++
 			if len(braceStack) > 0 {
 				braceStack[len(braceStack)-1].bracketDepth++
+			} else {
+				topLevelBracketDepth++
 			}
 			continue
 		case "]":
+			if totalBracketDepth > 0 {
+				totalBracketDepth--
+			}
 			if len(braceStack) > 0 && braceStack[len(braceStack)-1].bracketDepth > 0 {
 				braceStack[len(braceStack)-1].bracketDepth--
+			} else if len(braceStack) == 0 && topLevelBracketDepth > 0 {
+				topLevelBracketDepth--
+			}
+			for len(fnHeadStack) > 0 && curBracketDepth() < fnHeadStack[len(fnHeadStack)-1].bracketDepth {
+				fnHeadStack = fnHeadStack[:len(fnHeadStack)-1]
 			}
 			continue
 		case "{":
 			if tok.kind == l1FStrExprStart {
 				continue
 			}
-			inLetTypeAnn = false
-			wasFnHead := ctrlHeadKind == "fn" && curParenDepth() == ctrlHeadParen && curBracketDepth() == ctrlHeadBracket
-			bk := classifyLBrace(toks, i, unitKind, inUnitHeader, len(braceStack), ctrlHeadKind, ctrlHeadParen, ctrlHeadBracket, curParenDepth(), curBracketDepth())
-			if len(braceStack) == 0 {
+
+			// 1. 判断是否命中值闭包 fn(...) -> RetType { body } 的函数体起始（须排除返回类型中的 rec { ... }）
+			matchedFnBody := false
+			var fnBodyParams []string
+			if len(fnHeadStack) > 0 {
+				top := fnHeadStack[len(fnHeadStack)-1]
+				if len(braceStack) == top.braceDepth && curParenDepth() == top.parenDepth && curBracketDepth() == top.bracketDepth && prev != "rec" {
+					matchedFnBody = true
+					fnBodyParams = top.params
+					fnHeadStack = fnHeadStack[:len(fnHeadStack)-1]
+				}
+			}
+
+			// 2. 判断是否为单元头最终落地到单元体（必须不在圆括号/方括号内，且排除 out rec { ... } 中的记录类型花括号）
+			isUnitBodyBrace := inUnitHeader && len(braceStack) == 0 && len(parenStack) == 0 && totalBracketDepth == 0 &&
+				!(inUnitOutType && prev == "rec")
+
+			var bk l1BraceKind
+			var injectForVar string
+			if unitKind == "type" {
+				bk = l1BraceTypeDecl
+				if isUnitBodyBrace {
+					inUnitHeader = false
+				}
+			} else if matchedFnBody {
+				bk = l1BraceCode
+				if isUnitBodyBrace {
+					inUnitHeader = false
+					inUnitOutType = false
+				}
+			} else if (inUnitOutType || inActiveFnRetType() || inParamNameOrTypePos() || inLetTypeAnn) && prev == "rec" {
+				bk = l1BraceTypeDecl
+			} else if isUnitBodyBrace {
 				inUnitHeader = false
+				inUnitOutType = false
+				bk = l1BraceCode
+			} else {
+				bk = classifyLBrace(
+					toks, i,
+					ctrlHeadKind, ctrlHeadBrace, ctrlHeadParen, ctrlHeadBracket,
+					len(braceStack), curParenDepth(), curBracketDepth(),
+				)
+				if ctrlHeadKind != "" && len(braceStack) == ctrlHeadBrace && curParenDepth() == ctrlHeadParen && curBracketDepth() == ctrlHeadBracket {
+					if ctrlHeadKind == "for" {
+						injectForVar = pendingForVar
+					}
+					ctrlHeadKind = ""
+					pendingForVar = ""
+				}
 			}
-			if ctrlHeadKind != "" && curParenDepth() == ctrlHeadParen && curBracketDepth() == ctrlHeadBracket {
-				ctrlHeadKind = ""
-			}
+
 			braceStack = append(braceStack, l1BraceFrame{kind: bk})
 			if bk == l1BraceCode || bk == l1BraceMatch {
 				pushScope()
-				if wasFnHead && len(pendingFnParams) > 0 {
-					for _, pn := range pendingFnParams {
+				if matchedFnBody {
+					for _, pn := range fnBodyParams {
 						defineLocal(pn)
 					}
-					pendingFnParams = nil
+				}
+				if injectForVar != "" {
+					defineLocal(injectForVar)
 				}
 			}
 			continue
@@ -810,13 +988,18 @@ func cleanDialectTokens(src string) (string, bool) {
 			if tok.kind == l1FStrExprEnd {
 				continue
 			}
-			inLetTypeAnn = false
 			if len(braceStack) > 0 {
 				top := braceStack[len(braceStack)-1]
 				braceStack = braceStack[:len(braceStack)-1]
 				if top.kind == l1BraceCode || top.kind == l1BraceMatch {
 					popScope()
 				}
+			}
+			if inLetTypeAnn && len(braceStack) < letTypeAnnBrace {
+				inLetTypeAnn = false
+			}
+			for len(fnHeadStack) > 0 && len(braceStack) < fnHeadStack[len(fnHeadStack)-1].braceDepth {
+				fnHeadStack = fnHeadStack[:len(fnHeadStack)-1]
 			}
 			continue
 		}
@@ -834,7 +1017,10 @@ func cleanDialectTokens(src string) (string, bool) {
 					top.expectParam = false
 				} else if top.expectParam && tok.kind == l1Ident && tok.text != "mut" && next == ":" {
 					if top.kind == l1ParenFnParams {
-						pendingFnParams = append(pendingFnParams, tok.text)
+						if !top.isTypeFn && len(fnHeadStack) > 0 {
+							fnIdx := len(fnHeadStack) - 1
+							fnHeadStack[fnIdx].params = append(fnHeadStack[fnIdx].params, tok.text)
+						}
 					} else {
 						defineLocal(tok.text)
 					}
@@ -843,37 +1029,60 @@ func cleanDialectTokens(src string) (string, bool) {
 			}
 		}
 
-		// 记录 let / for 变量声明进作用域
-		if tok.kind == l1Ident && (prev == "let" || (prev == "mut" && i >= 2 && toks[i-2].text == "let") || prev == "for") {
-			if tok.text != "mut" {
+		// 记录 let 变量声明进当前作用域；for 循环变量暂存至其块作用域入栈时再注入，严防泄漏至外层
+		if tok.kind == l1Ident && tok.text != "mut" {
+			if prev == "let" || (prev == "mut" && i >= 2 && toks[i-2].text == "let") {
 				defineLocal(tok.text)
+			} else if prev == "for" && ctrlHeadKind == "for" {
+				pendingForVar = tok.text
 			}
 		}
 		if tok.text == ":" && curBraceKind() == l1BraceCode && curParenDepth() == 0 && curBracketDepth() == 0 {
-			// 检测 let [mut] x: <Type> = ...
-			if i >= 2 && (toks[i-2].text == "let" || (i >= 3 && toks[i-2].text == "mut" && toks[i-3].text == "let")) {
-				inLetTypeAnn = true
+			// 检测 let [mut] x: <Type> = ... 或 const/var x: <Type> = ...
+			isDeclColon := false
+			if i >= 2 && (toks[i-2].text == "let" || toks[i-2].text == "const" || toks[i-2].text == "var") {
+				isDeclColon = true
+			} else if i >= 3 && toks[i-2].text == "mut" && toks[i-3].text == "let" {
+				isDeclColon = true
 			}
-		} else if tok.text == "=" || (i > 0 && tok.line > toks[i-1].line && curParenDepth() == 0 && curBracketDepth() == 0) {
-			inLetTypeAnn = false
+			if isDeclColon {
+				inLetTypeAnn = true
+				letTypeAnnBrace = len(braceStack)
+				letTypeAnnParen = curParenDepth()
+				letTypeAnnBracket = curBracketDepth()
+			}
+		} else if inLetTypeAnn && len(braceStack) == letTypeAnnBrace && curParenDepth() == letTypeAnnParen && curBracketDepth() == letTypeAnnBracket {
+			if tok.text == "=" || (i > 0 && tok.line > toks[i-1].line) {
+				inLetTypeAnn = false
+			}
 		}
 
-		// 跟踪控制流头部关键字
+		// 跟踪控制流头部关键字与 fn 闭包/函数类型
 		if tok.kind == l1Ident {
 			switch tok.text {
 			case "if", "while", "for", "match", "else":
 				if prev != "." && next != ":" {
 					ctrlHeadKind = tok.text
+					ctrlHeadBrace = len(braceStack)
 					ctrlHeadParen = curParenDepth()
 					ctrlHeadBracket = curBracketDepth()
+					if tok.text == "for" {
+						pendingForVar = ""
+					}
 				}
 			case "fn":
 				if prev != "." && next != ":" {
+					isTypeFn := inTypePos()
 					awaitFnParen = true
+					awaitFnIsType = isTypeFn
 					fnTypeBracketDepth = 0
-					ctrlHeadKind = "fn"
-					ctrlHeadParen = curParenDepth()
-					ctrlHeadBracket = curBracketDepth()
+					if !isTypeFn {
+						fnHeadStack = append(fnHeadStack, l1FnHead{
+							braceDepth:   len(braceStack),
+							parenDepth:   curParenDepth(),
+							bracketDepth: curBracketDepth(),
+						})
+					}
 				}
 			}
 		}
@@ -890,9 +1099,10 @@ func cleanDialectTokens(src string) (string, bool) {
 
 		// ---------- 规则 1.2b: elseif / elif -> else if ----------
 		if tok.kind == l1Ident && (tok.text == "elseif" || tok.text == "elif") {
-			if prev == "}" && !isBound(tok.text) && next != ":" {
+			if prev == "}" && !isBound(tok.text) && next != ":" && next != "." && next != "=" {
 				edits = append(edits, byteEdit{start: tok.start, end: tok.end, repl: "else if"})
 				ctrlHeadKind = "if"
+				ctrlHeadBrace = len(braceStack)
 				ctrlHeadParen = curParenDepth()
 				ctrlHeadBracket = curBracketDepth()
 			}
@@ -905,7 +1115,7 @@ func cleanDialectTokens(src string) (string, bool) {
 				prev != "." && prev != "let" && prev != "mut" && prev != "for" &&
 				next != ":" && next != "=" && next != "." &&
 				curBraceKind() != l1BraceTypeDecl && curBraceKind() != l1BraceDataLit &&
-				!inParamNameOrTypePos() {
+				!inTypePos() {
 				atStmtPos := prev == "{" || prev == "=>" || prev == "->" || prev == "??" || prev == ";" ||
 					(i > 0 && tok.line > toks[i-1].line && curBraceKind() == l1BraceCode && curParenDepth() == 0 && curBracketDepth() == 0)
 				if atStmtPos {
@@ -935,15 +1145,13 @@ func cleanDialectTokens(src string) (string, bool) {
 		// ---------- 规则 1.2e: 独立值位置 True/False/None/null/nil ----------
 		if tok.kind == l1Ident {
 			if repl, ok := valueDialectMap[tok.text]; ok {
+				sameLineCallParen := next == "(" && i+1 < len(toks) && toks[i+1].line == tok.line
 				if !isBound(tok.text) &&
-					curBraceKind() != l1BraceTypeDecl &&
-					!inUnitTypeParams &&
-					!inParamNameOrTypePos() &&
-					!inLetTypeAnn &&
+					!inTypePos() &&
 					prev != "." && prev != "let" && prev != "mut" && prev != "for" &&
 					prev != "type" && prev != "sealed" && prev != "data" && prev != "pack" &&
 					prev != "bridge" && prev != "app" && prev != "test" && prev != "out" &&
-					next != ":" && next != "." && next != "(" && next != "{" && next != "=" {
+					next != ":" && next != "." && !sameLineCallParen && next != "=" {
 					edits = append(edits, byteEdit{start: tok.start, end: tok.end, repl: repl})
 				}
 				continue
@@ -986,37 +1194,29 @@ func cleanDialectTokens(src string) (string, bool) {
 
 func classifyLBrace(
 	toks []l1Tok, i int,
-	unitKind string, inUnitHeader bool, braceDepth int,
-	ctrlHeadKind string, ctrlHeadParen, ctrlHeadBracket int,
-	curParen, curBracket int,
+	ctrlHeadKind string, ctrlHeadBrace, ctrlHeadParen, ctrlHeadBracket int,
+	curBrace, curParen, curBracket int,
 ) l1BraceKind {
 	prev := ""
 	if i > 0 {
 		prev = toks[i-1].text
 	}
-	if braceDepth == 0 && inUnitHeader {
-		switch unitKind {
-		case "type":
-			return l1BraceTypeDecl
-		case "data":
-			return l1BraceDataLit
-		default:
-			return l1BraceCode
-		}
-	}
 	if prev == "defaults" || prev == "enum" {
 		return l1BraceTypeDecl
 	}
-	if ctrlHeadKind != "" && curParen == ctrlHeadParen && curBracket == ctrlHeadBracket {
+	if prev == "rec" || prev == "list" || prev == "map" {
+		return l1BraceDataLit
+	}
+	if ctrlHeadKind != "" && curBrace == ctrlHeadBrace && curParen == ctrlHeadParen && curBracket == ctrlHeadBracket {
 		if ctrlHeadKind == "match" {
 			return l1BraceMatch
 		}
 		return l1BraceCode
 	}
-	if prev == "rec" || prev == "list" || prev == "map" || prev == "]" {
+	if prev == "]" {
 		return l1BraceDataLit
 	}
-	// Type { ... } 或 .Variant { ... }（前面为 area.Type 或 .Variant）
+	// area.Type { ... } 或 .Variant { ... }
 	if i >= 2 && toks[i-1].kind == l1Ident && toks[i-2].text == "." {
 		return l1BraceDataLit
 	}

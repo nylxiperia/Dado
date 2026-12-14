@@ -416,3 +416,211 @@ dado.Manifest {
 		}
 	})
 }
+
+func TestAuditRegressionCLIFindings(t *testing.T) {
+	t.Run("P0_1_与_P0_2_CLI端到端_损坏文件绝不误覆写且合法闭包返回值零篡改", func(t *testing.T) {
+		// 1. P0-1: 含语法错误 + 第 2 层调用的文件跑 dado check 必须失败报错且原文件一字不改
+		brokenOrig := `pack demo.broken "坏文件"
+  in (s: str, xs: list[int])
+  out int
+{
+  let a = xs[0]
+  let let = 1
+  s.len()
+}
+`
+		r1 := makeTempProject(t, map[string]string{
+			"src/demo/broken.dado": brokenOrig,
+		})
+		code1, _, err1 := runCLI("--dir", r1, "check")
+		if code1 == 0 {
+			t.Fatalf("含语法错误的文件 dado check 绝不可返回 0")
+		}
+		if !strings.Contains(err1, "[INDEX_SYNTAX_REMOVED]") {
+			t.Fatalf("应原样报告语法错误 [INDEX_SYNTAX_REMOVED]，实际:\n%s", err1)
+		}
+		gotBroken, _ := os.ReadFile(filepath.Join(r1, "src/demo/broken.dado"))
+		if string(gotBroken) != brokenOrig {
+			t.Fatalf("损坏文件被意外覆写!\n期望:\n%s\n实际:\n%s", brokenOrig, string(gotBroken))
+		}
+
+		// 2. P0-2: 同项目存在触发清洗的文件时，合法闭包形参 None 的运行时返回值必须保持 some(42)
+		appOrig := `app demo.app_main "合法入口"
+  in ()
+  out int?
+{
+  let id = fn(None: int?) -> rec { v: int? } { rec { v: None } }
+  id(some(42)).v
+}
+`
+		r2 := makeTempProject(t, map[string]string{
+			"src/demo/app_main.dado": appOrig,
+			"src/demo/other.dado": `pack demo.other "触发器"
+  in (x: int)
+  out bool
+{
+  x === 1
+}
+`,
+		})
+		code2, out2, err2 := runCLI("--dir", r2, "run", "demo.app_main")
+		if code2 != 0 || strings.TrimSpace(err2) != "" {
+			t.Fatalf("dado run 应静默成功，code=%d err=%s", code2, err2)
+		}
+		if strings.TrimSpace(out2) != "some(42)" {
+			t.Fatalf("合法闭包形参 None 被篡改! 期望输出 some(42)，实际输出: %q", strings.TrimSpace(out2))
+		}
+		gotApp, _ := os.ReadFile(filepath.Join(r2, "src/demo/app_main.dado"))
+		if string(gotApp) != appOrig {
+			t.Fatalf("100%% 合法且规范排版的 app_main.dado 不应被改写:\n%s", string(gotApp))
+		}
+	})
+
+	t.Run("P0_4_与_P2_3_no_fix前后置只读铁律绝不创建改写或删除锁文件且run保持透传", func(t *testing.T) {
+		// 1. 含外部依赖且无锁文件：--no-fix check 与 check --no-fix 均绝不创建 dado.lock.dado
+		depDir := makeTempProject(t, map[string]string{
+			"src/ext/hi.dado": `pack ext.hi "外部包"
+  in ()
+  out int
+{
+  7
+}
+`,
+		})
+		mainWithDep := makeTempProject(t, map[string]string{
+			"dado.dado": `data dado.manifest "主项目"
+dado.Manifest {
+  name: "app",
+  version: "0.1.0",
+  deps: map[str, str] { "extlib": "path:` + filepath.ToSlash(depDir) + `" },
+  aliases: map[str, str] {},
+  bridges: map[str, map[str, str]] {},
+  linters: list[str] {},
+  linter_config: map[str, map[str, str]] {},
+}
+`,
+			"src/demo/u.dado": `pack demo.u "调用外部依赖"
+  in ()
+  out int
+{
+  ext.hi()
+}
+`,
+		})
+		lockPath1 := filepath.Join(mainWithDep, "dado.lock.dado")
+		if code, _, errOut := runCLI("--dir", mainWithDep, "--no-fix", "check"); code != 0 {
+			t.Fatalf("--no-fix check 应校验通过，code=%d err=%s", code, errOut)
+		}
+		if _, err := os.Stat(lockPath1); !os.IsNotExist(err) {
+			t.Fatalf("--no-fix 只读模式下绝不应创建 dado.lock.dado")
+		}
+		if code, _, errOut := runCLI("--dir", mainWithDep, "check", "--no-fix"); code != 0 {
+			t.Fatalf("check --no-fix 应校验通过，code=%d err=%s", code, errOut)
+		}
+		if _, err := os.Stat(lockPath1); !os.IsNotExist(err) {
+			t.Fatalf("check --no-fix 只读模式下绝不应创建 dado.lock.dado")
+		}
+
+		// 2. 无外部依赖但目录存在残留 dado.lock.dado：--no-fix check 绝不删除该文件
+		residualLock := `data dado.lock "Dado 自动生成的依赖与符号绑定锁文件"
+rec {
+  deps: map[str, rec { source: str, commit: str }] {},
+  symbols: map[str, str] {},
+}
+`
+		mainNoDep := makeTempProject(t, map[string]string{
+			"dado.lock.dado": residualLock,
+			"src/demo/good.dado": `pack demo.good "无外部依赖"
+  in ()
+  out int
+{
+  1
+}
+`,
+		})
+		lockPath2 := filepath.Join(mainNoDep, "dado.lock.dado")
+		if code, _, errOut := runCLI("--dir", mainNoDep, "--no-fix", "check"); code != 0 {
+			t.Fatalf("--no-fix check 应通过，code=%d err=%s", code, errOut)
+		}
+		gotLock, err := os.ReadFile(lockPath2)
+		if err != nil || string(gotLock) != residualLock {
+			t.Fatalf("--no-fix 只读模式下绝不应删除或修改已有 dado.lock.dado，err=%v", err)
+		}
+
+		// 3. P2-3: 子命令后置 --no-fix 在 check / test / build 中均严格只读，且 dado --no-fix run <app> --no-fix 完好透传
+		dirtySrc := `import "str"
+app demo.dirty_app "含方言"
+  in ()
+  out int
+{
+  return "ab".len()
+}
+`
+		dirtyTest := `test demo.t "测试" {
+  assert.eq(1, 1)
+}
+`
+		postFlagDir := makeTempProject(t, map[string]string{
+			"src/demo/dirty_app.dado": dirtySrc,
+			"src/demo/t.dado":         dirtyTest,
+		})
+		for _, argv := range [][]string{
+			{"--dir", postFlagDir, "check", "--no-fix"},
+			{"--dir", postFlagDir, "test", "--no-fix"},
+			{"--dir", postFlagDir, "build", "demo.dirty_app", "--no-fix"},
+		} {
+			if code, _, _ := runCLI(argv...); code == 0 {
+				t.Fatalf("后置 --no-fix (%v) 应拒绝自动修复并报错", argv)
+			}
+			got, _ := os.ReadFile(filepath.Join(postFlagDir, "src/demo/dirty_app.dado"))
+			if string(got) != dirtySrc {
+				t.Fatalf("后置 --no-fix (%v) 意外修改了磁盘文件!", argv)
+			}
+		}
+
+		passDir := makeTempProject(t, map[string]string{
+			"src/demo/echo_args.dado": `app demo.echo_args "回显参数"
+  in ()
+  out list[str]
+{
+  sys.args()
+}
+`,
+		})
+		pCode, pOut, pErr := runCLI("--dir", passDir, "--no-fix", "run", "demo.echo_args", "--no-fix", "val")
+		if pCode != 0 || strings.TrimSpace(pErr) != "" {
+			t.Fatalf("dado --no-fix run 应成功，code=%d err=%s", pCode, pErr)
+		}
+		if !strings.Contains(pOut, `"--no-fix"`) || !strings.Contains(pOut, `"val"`) {
+			t.Fatalf("run <app> 之后的 --no-fix 必须 100%% 透传给目标 app，实际输出: %s", pOut)
+		}
+	})
+
+	t.Run("P1_5_CLI端到端_6级深层链式方法调用单次dado_check直接静默通过且幂等", func(t *testing.T) {
+		root := makeTempProject(t, map[string]string{
+			"src/demo/deep.dado": `pack demo.deep "6级链式调用"
+  in (raw: str)
+  out str
+{
+  raw.trim().to_lower().replace(",", ";").split(";").reverse().len().to_str()
+}
+`,
+		})
+		code, _, errOut := runCLI("--dir", root, "check")
+		if code != 0 || strings.TrimSpace(errOut) != "" {
+			t.Fatalf("6 级链式方法调用应单次 dado check 直接静默通过，实际 code=%d err:\n%s", code, errOut)
+		}
+		fp := filepath.Join(root, "src/demo/deep.dado")
+		oldTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+		_ = os.Chtimes(fp, oldTime, oldTime)
+		st1, _ := os.Stat(fp)
+		code2, _, errOut2 := runCLI("--dir", root, "check")
+		if code2 != 0 || strings.TrimSpace(errOut2) != "" {
+			t.Fatalf("第 2 次 check 应直接快路径通过，code=%d err=%s", code2, errOut2)
+		}
+		st2, _ := os.Stat(fp)
+		if !st2.ModTime().Equal(st1.ModTime()) {
+			t.Fatalf("第 2 次 check 不应写盘，mtime 发生变化")
+		}
+	})
+}

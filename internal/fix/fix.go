@@ -3,7 +3,6 @@ package fix
 import (
 	"dado/internal/checker"
 	"dado/internal/format"
-	"dado/internal/lexer"
 	"dado/internal/loader"
 	"dado/internal/parser"
 	"io/fs"
@@ -13,10 +12,10 @@ import (
 	"strings"
 )
 
-const maxLayer2Rounds = 4
+const maxLayer2Rounds = 8
 
-// AutoFixProject 对主项目自有 .dado 文件执行双层自动清洗（先第 1 层预解析方言清洗，再第 2 层 AST+类型迭代收敛，最多 4 轮）。
-// 严禁触碰外部依赖（deps）与 .dado/ 缓存目录；任何清洗后仍无法通过解析的文件绝不写回磁盘。
+// AutoFixProject 对主项目自有 .dado 文件执行双层自动清洗（先第 1 层预解析方言清洗，再第 2 层 AST+类型迭代收敛，最多 8 轮）。
+// 严禁触碰外部依赖（deps）与 .dado/ 缓存目录；任何包含词法/语法错误而无法完整解析的文件绝不写回磁盘。
 // 返回本轮实际改写过磁盘内容的文件列表（相对 projectDir 的正斜杠路径，已排序）。
 func AutoFixProject(dir, target string) []string {
 	files := collectMainProjectFiles(dir)
@@ -66,7 +65,7 @@ func AutoFixProject(dir, target string) []string {
 		}
 	}
 
-	// 阶段 2：第 2 层 AST + 类型感知语义纠偏（最多迭代 4 轮直至收敛）
+	// 阶段 2：第 2 层 AST + 类型感知语义纠偏（最多迭代 8 轮直至收敛）
 	for round := 0; round < maxLayer2Rounds; round++ {
 		prog, loadErrs := loader.LoadProject(dir)
 		if prog == nil {
@@ -86,13 +85,14 @@ func AutoFixProject(dir, target string) []string {
 			if err != nil || !fileSet[absFile] {
 				continue
 			}
+			// 安全红线（P0-1）：先校验 u.Source 自身 0 词法/语法错误，严禁将 Parser 错误恢复产出的残缺 AST 写回磁盘
+			_, comments, parseErrs := parser.ParseFileWithComments(u.File, u.Source)
+			if len(parseErrs) > 0 {
+				continue
+			}
 			if !fixUnitLayer2(prog, res, u) {
 				continue
 			}
-			// 复用 u.Source 精确提取原始注释，结合修改后 AST 规范格式化（100% 保留注释）
-			l := lexer.NewWithOptions(u.File, u.Source, true)
-			_ = l.Tokenize()
-			comments := l.Comments()
 
 			formatted := format.Unit(u, comments)
 			f2, errs2 := format.Source(u.File, formatted)

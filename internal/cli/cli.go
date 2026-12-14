@@ -102,6 +102,8 @@ func Run(args []string, opts Options) int {
 		for _, a := range extra {
 			if a == "--frozen" {
 				frozen = true
+			} else if a == "--no-fix" {
+				noFix = true
 			} else {
 				badExtra = append(badExtra, a)
 			}
@@ -175,24 +177,38 @@ func Run(args []string, opts Options) int {
 		return cmdInit(dir, posArgs[0], isLib, opts)
 	case "test":
 		dir, target, outFmt, extra := extractCommonFlags(globalDir, hasGlobalDir, globalTarget, hasGlobalTarget, rest)
+		var posExtra []string
 		for _, a := range extra {
+			if a == "--no-fix" {
+				noFix = true
+				continue
+			}
 			if strings.HasPrefix(a, "-") {
 				fmt.Fprintf(opts.Stderr, "test 未知选项: %s\n", a)
 				return 1
 			}
+			posExtra = append(posExtra, a)
 		}
-		if len(extra) > 1 {
-			fmt.Fprintf(opts.Stderr, "test 最多接受 1 个名称或前缀过滤参数，得到: %v\n", extra)
+		if len(posExtra) > 1 {
+			fmt.Fprintf(opts.Stderr, "test 最多接受 1 个名称或前缀过滤参数，得到: %v\n", posExtra)
 			return 1
 		}
 		filter := ""
-		if len(extra) == 1 {
-			filter = extra[0]
+		if len(posExtra) == 1 {
+			filter = posExtra[0]
 		}
 		return cmdTest(dir, target, filter, noFix, outFmt, opts)
 	case "build":
 		dir, target, outFmt, extra := extractCommonFlags(globalDir, hasGlobalDir, globalTarget, hasGlobalTarget, rest)
-		bo, err := parseBuildOptions(extra)
+		var buildArgs []string
+		for _, a := range extra {
+			if a == "--no-fix" {
+				noFix = true
+			} else {
+				buildArgs = append(buildArgs, a)
+			}
+		}
+		bo, err := parseBuildOptions(buildArgs)
 		if err != nil {
 			fmt.Fprintf(opts.Stderr, "build 参数错误: %v\n", err)
 			return 1
@@ -471,8 +487,8 @@ func cmdCheck(dir, target string, frozen, noFix bool, outFmt outputFormat, opts 
 	}
 
 	var lintIssues []runtime.LintIssueResult
-	if ok && prog != nil && res != nil {
-		// 1. 若存在外部依赖，维护或校验 dado.lock.dado（无外部 deps 绝不生成）
+	if ok && prog != nil && res != nil && (!noFix || frozen) {
+		// 1. 若存在外部依赖，维护或校验 dado.lock.dado（无外部 deps 绝不生成；--no-fix 只读模式下绝不写删锁文件）
 		if _, lockErr := loader.SyncLockFile(prog, res.ResolvedMainSymbols, frozen); lockErr != nil {
 			ok = false
 			errs = append(errs, lockErr.Error())
