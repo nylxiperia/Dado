@@ -251,8 +251,10 @@ func (dl *depLoader) registerUnit(pkg *PackageInfo, unit *ast.Unit, fullPath str
 	dl.prog.Units = append(dl.prog.Units, unit)
 	dl.prog.ByID[unit.ID()] = unit
 	if pkg.ID == PkgStdlib {
-		dl.stdlibNames[fullName] = fullPath
-		dl.prog.ByName[fullName] = unit
+		if unit.Area != "internal" {
+			dl.stdlibNames[fullName] = fullPath
+			dl.prog.ByName[fullName] = unit
+		}
 	} else if pkg.ID == PkgMain {
 		dl.prog.ByName[fullName] = unit
 	}

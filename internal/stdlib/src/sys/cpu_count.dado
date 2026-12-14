@@ -1,0 +1,3 @@
+bridge sys.cpu_count "获取当前宿主可用逻辑 CPU 核数（恒 >= 1）"
+  in ()
+  out int

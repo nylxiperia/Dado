@@ -73,6 +73,41 @@ func buildNativeBinary(
 	absOutBin string,
 	emitIRPath string,
 ) (emitMs int64, goBuildMs int64, err error) {
+	return buildNativeBinaryTarget(irProg, genDir, rawKeepGen, projectDir, isExplicitGen, retainGenDir, absOutBin, emitIRPath, "", "")
+}
+
+func withGoTargetEnv(baseEnv []string, targetOS, targetArch string) []string {
+	if targetOS == "" && targetArch == "" {
+		return nil
+	}
+	goos := targetOS
+	if goos == "" {
+		goos = stdruntime.GOOS
+	}
+	goarch := targetArch
+	if goarch == "" {
+		goarch = stdruntime.GOARCH
+	}
+	out := make([]string, 0, len(baseEnv)+2)
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, "GOOS=") || strings.HasPrefix(kv, "GOARCH=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GOOS="+goos, "GOARCH="+goarch)
+	return out
+}
+
+func buildNativeBinaryTarget(
+	irProg *irbuild.Program,
+	genDir, rawKeepGen, projectDir string,
+	isExplicitGen bool,
+	retainGenDir bool,
+	absOutBin string,
+	emitIRPath string,
+	targetOS, targetArch string,
+) (emitMs int64, goBuildMs int64, err error) {
 	// 优先校验 --keep-gen 目录安全性（早于 --emit-ir 与任何写盘操作）
 	if err := validateGenDir(genDir, rawKeepGen, projectDir, isExplicitGen); err != nil {
 		return 0, 0, fmt.Errorf("准备构建目录失败: %w", err)
@@ -153,8 +188,11 @@ func buildNativeBinary(
 	}
 
 	tGoStart := time.Now()
-	cmd := exec.Command("go", "build", "-o", absOutBin, ".")
+	cmd := exec.Command("go", "build", "-ldflags=-s -w", "-o", absOutBin, ".")
 	cmd.Dir = genDir
+	if env := withGoTargetEnv(os.Environ(), targetOS, targetArch); env != nil {
+		cmd.Env = env
+	}
 	outBytes, err := cmd.CombinedOutput()
 	goBuildMs = time.Since(tGoStart).Milliseconds()
 	if err != nil {
@@ -231,15 +269,15 @@ func getToolchainFingerprint() (string, error) {
 	return toolchainFPVal, toolchainFPErr
 }
 
-// computeNativeCacheKey 计算涵盖内嵌工具链、环境变量、全部 .dado 源码、清单、锁文件、host/go/ 及主项目本地 replace 目录的内容指纹（128 位）。
-func computeNativeCacheKey(prog *loader.Program, mode string) (string, error) {
+// computeNativeCacheKey 计算涵盖内嵌工具链、探针开关、环境变量、全部 .dado 源码、清单、锁文件、host/go/ 及主项目本地 replace 目录的内容指纹（128 位）。
+func computeNativeCacheKey(prog *loader.Program, mode string, perfEnabled bool) (string, error) {
 	tfp, err := getToolchainFingerprint()
 	if err != nil {
 		return "", fmt.Errorf("计算工具链指纹失败: %w", err)
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "v=2\nmode=%s\ntoolchain=%s\ngo=%s\nos=%s/%s\ngoflags=%s\ncgo=%s\n",
-		mode, tfp, stdruntime.Version(), stdruntime.GOOS, stdruntime.GOARCH,
+	fmt.Fprintf(h, "v=3\nmode=%s\nperf=%t\ntoolchain=%s\ngo=%s\nos=%s/%s\ngoflags=%s\ncgo=%s\n",
+		mode, perfEnabled, tfp, stdruntime.Version(), stdruntime.GOOS, stdruntime.GOARCH,
 		os.Getenv("GOFLAGS"), os.Getenv("CGO_ENABLED"))
 
 	for _, pkgID := range prog.PackageOrder {
@@ -433,12 +471,33 @@ func writeCacheMeta(binPath, metaPath, key string) error {
 	return nil
 }
 
-func ensureCachedNativeBin(prog *loader.Program, res *checker.Result, mode, appName string) (string, bool, error) {
-	key, err := computeNativeCacheKey(prog, mode)
+func withPerfChildEnv(baseEnv []string, perfEnabled bool, perfFmt string) []string {
+	out := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, "DADO_PERF=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	if perfEnabled {
+		if perfFmt == "" {
+			perfFmt = "text"
+		}
+		out = append(out, "DADO_PERF="+perfFmt)
+	}
+	return out
+}
+
+func ensureCachedNativeBin(prog *loader.Program, res *checker.Result, mode, appName string, perfEnabled bool) (string, bool, error) {
+	key, err := computeNativeCacheKey(prog, mode, perfEnabled)
 	if err != nil {
 		return "", false, err
 	}
-	slug := sanitizeBuildSlug(mode) + "_" + key
+	slug := sanitizeBuildSlug(mode)
+	if perfEnabled {
+		slug += "_perf"
+	}
+	slug += "_" + key
 	cacheDir := filepath.Join(prog.RootDir, ".dado", "cache", slug)
 	binName := "bin"
 	if stdruntime.GOOS == "windows" {
@@ -455,9 +514,9 @@ func ensureCachedNativeBin(prog *loader.Program, res *checker.Result, mode, appN
 
 	var irProg *irbuild.Program
 	if mode == "test" {
-		irProg, err = irbuild.BuildTests(prog, res)
+		irProg, err = irbuild.BuildTestsWithPerf(prog, res, perfEnabled)
 	} else {
-		irProg, err = irbuild.Build(prog, res, appName)
+		irProg, err = irbuild.BuildWithPerf(prog, res, appName, perfEnabled)
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("IR 构建失败: %w", err)
@@ -488,14 +547,15 @@ func ensureCachedNativeBin(prog *loader.Program, res *checker.Result, mode, appN
 	return binPath, false, nil
 }
 
-func runNativeApp(prog *loader.Program, res *checker.Result, appName string, cliArgs []string, opts Options) int {
-	binPath, _, err := ensureCachedNativeBin(prog, res, "app:"+appName, appName)
+func runNativeApp(prog *loader.Program, res *checker.Result, appName string, perfEnabled bool, perfFmt string, cliArgs []string, opts Options) int {
+	binPath, _, err := ensureCachedNativeBin(prog, res, "app:"+appName, appName, perfEnabled)
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "原生桥接编译失败: %v\n", err)
 		return 1
 	}
 	cmd := exec.Command(binPath, cliArgs...)
 	cmd.Dir = prog.RootDir
+	cmd.Env = withPerfChildEnv(os.Environ(), perfEnabled, perfFmt)
 	configureNativeChildProc(cmd)
 	if opts.Stdin != nil {
 		cmd.Stdin = opts.Stdin
@@ -555,7 +615,7 @@ func emitNativeTestFailure(outFmt outputFormat, opts Options, msg string) int {
 	return 1
 }
 
-func runNativeTests(prog *loader.Program, res *checker.Result, filter string, outFmt outputFormat, opts Options) int {
+func runNativeTests(prog *loader.Program, res *checker.Result, filter string, perfEnabled bool, perfFmt string, outFmt outputFormat, opts Options) int {
 	var expectedNames []string
 	expectedSet := make(map[string]bool)
 	for _, u := range prog.Units {
@@ -571,7 +631,7 @@ func runNativeTests(prog *loader.Program, res *checker.Result, filter string, ou
 		return emitNativeTestFailure(outFmt, opts, fmt.Sprintf("未匹配到名称或前缀为 %q 的测试包", filter))
 	}
 
-	binPath, _, err := ensureCachedNativeBin(prog, res, "test", "")
+	binPath, _, err := ensureCachedNativeBin(prog, res, "test", "", perfEnabled)
 	if err != nil {
 		return emitNativeTestFailure(outFmt, opts, fmt.Sprintf("原生测试引导编译失败: %v", err))
 	}
@@ -584,12 +644,27 @@ func runNativeTests(prog *loader.Program, res *checker.Result, filter string, ou
 	_ = resFile.Close()
 	defer os.Remove(resPath)
 
+	var perfPath string
+	if perfEnabled {
+		pf, pfErr := os.CreateTemp("", "dado-native-perf-*.out")
+		if pfErr != nil {
+			return emitNativeTestFailure(outFmt, opts, fmt.Sprintf("创建临时性能采样文件失败: %v", pfErr))
+		}
+		perfPath = pf.Name()
+		_ = pf.Close()
+		defer os.Remove(perfPath)
+	}
+
 	args := []string{"--result-file", resPath}
 	if filter != "" {
 		args = append(args, "--filter", filter)
 	}
+	if perfPath != "" {
+		args = append(args, "--perf-out", perfPath)
+	}
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = prog.RootDir
+	cmd.Env = withPerfChildEnv(os.Environ(), perfEnabled, perfFmt)
 	if opts.Stdin != nil {
 		cmd.Stdin = opts.Stdin
 	}
@@ -601,6 +676,11 @@ func runNativeTests(prog *loader.Program, res *checker.Result, filter string, ou
 		cmd.Stderr = io.Discard
 	}
 	runErr := cmd.Run()
+	if perfPath != "" && opts.Stderr != nil {
+		if perfRaw, pErr := os.ReadFile(perfPath); pErr == nil && len(perfRaw) > 0 {
+			_, _ = opts.Stderr.Write(perfRaw)
+		}
+	}
 
 	raw, readErr := os.ReadFile(resPath)
 	if readErr != nil || len(raw) == 0 {

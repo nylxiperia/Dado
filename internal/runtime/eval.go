@@ -139,6 +139,7 @@ type sharedState struct {
 	dataCache map[ast.UnitID]Value
 	handleSeq atomic.Int64
 	shutdown  *ShutdownController
+	perf      *perfCollector
 }
 
 type callFrame struct {
@@ -167,6 +168,7 @@ type Runtime struct {
 	typeSub       map[string]checker.Type
 	frames        []callFrame
 	callDepth     int
+	perfFrame     *rtPerfFrame
 }
 
 func New(prog *loader.Program, checked *checker.Result) *Runtime {
@@ -207,6 +209,7 @@ func (rt *Runtime) withCtx(ctx context.Context) *Runtime {
 		curUnit:       rt.curUnit,
 		typeSub:       rt.typeSub,
 		frames:        cpFrames,
+		perfFrame:     rt.perfFrame,
 	}
 }
 
@@ -251,6 +254,11 @@ func (rt *Runtime) InvokePack(pkgID, fullName string, args map[string]Value) (Va
 }
 
 func (rt *Runtime) RunTest(u *ast.Unit) error {
+	var pf *rtPerfFrame
+	if rt.shared.perf != nil {
+		pf = rt.perfEnterUnit(u.ID())
+		defer rt.perfExitUnit(pf)
+	}
 	prevPkg := rt.curPkgID
 	prevUnit := rt.curUnit
 	rt.curPkgID = u.PackageID
@@ -282,6 +290,11 @@ func (rt *Runtime) evalData(uid ast.UnitID) (Value, error) {
 	u, ok := rt.Prog.ByID[uid]
 	if !ok {
 		return nil, fmt.Errorf("运行时未找到 data 单元 %s", uid)
+	}
+	var pf *rtPerfFrame
+	if rt.shared.perf != nil && u.PackageID != loader.PkgStdlib {
+		pf = rt.perfEnterUnit(uid)
+		defer rt.perfExitUnit(pf)
 	}
 	prevPkg := rt.curPkgID
 	prevUnit := rt.curUnit
@@ -352,6 +365,10 @@ func (rt *Runtime) invokeUnitWithTypes(u *ast.Unit, args map[string]Value, mutTa
 		rt.curUnit = prevUnit
 		rt.typeSub = prevTypeSub
 	}()
+	if rt.shared.perf != nil && u.Kind != ast.UnitBridge && u.PackageID != loader.PkgStdlib {
+		pf := rt.perfEnterUnit(u.ID())
+		defer rt.perfExitUnit(pf)
+	}
 	if u.Kind == ast.UnitBridge {
 		fullArgs := make(map[string]Value, len(u.Params))
 		for k, v := range args {

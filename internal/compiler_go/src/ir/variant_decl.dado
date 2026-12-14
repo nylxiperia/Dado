@@ -5,5 +5,6 @@ type ir.VariantDecl "枚举变体声明"
   kind: str,
   tuple_ty: ir.TypeRef?,
   tuple_needs_freeze: bool,
+  tuple_is_boxed: bool,
   fields: list[ir.FieldDecl],
 }

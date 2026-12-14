@@ -325,7 +325,7 @@ func TaskScope[T any](parentCtx context.Context, body func(context.Context, *Tas
 	return out
 }
 
-func TaskSpawn[T any](_ context.Context, group *TaskGroup, work func(context.Context) Res[T, CoreFail], failFast bool) *TaskJob[T] {
+func TaskSpawn[T any](spawnCtx context.Context, group *TaskGroup, work func(context.Context) Res[T, CoreFail], failFast bool) *TaskJob[T] {
 	job := &TaskJob[T]{
 		done:     make(chan struct{}),
 		failFast: failFast,
@@ -343,6 +343,7 @@ func TaskSpawn[T any](_ context.Context, group *TaskGroup, work func(context.Con
 	group.wg.Add(1)
 	group.mu.Unlock()
 
+	ownerPerfUnit := perfActiveUnitIdx(spawnCtx, group.ctx)
 	go func() {
 		defer group.wg.Done()
 		defer close(job.done)
@@ -350,13 +351,15 @@ func TaskSpawn[T any](_ context.Context, group *TaskGroup, work func(context.Con
 		var out Res[T, CoreFail]
 		var abortMsg *string
 		func() {
+			childCtx, spawnPF := perfEnterSpawnRoot(WithFreshDepth(group.ctx), ownerPerfUnit)
+			defer PerfExitUnit(spawnPF)
 			defer func() {
 				if r := recover(); r != nil {
 					s := FormatAbort(r)
 					abortMsg = &s
 				}
 			}()
-			out = work(WithFreshDepth(group.ctx))
+			out = work(childCtx)
 		}()
 
 		if abortMsg != nil {
@@ -465,7 +468,13 @@ func SyncBoxGet[T any](ctx context.Context, box *SyncBox[T]) T {
 	if hasActiveBox(ctx, box) {
 		RaiseAbort("[BOX_REENTRANT] 禁止在 sync.box_update 回调内对同一个 sync.Box 重入调用 sync.box_get")
 	}
-	box.mu.RLock()
+	if perfActive.Load() {
+		t0 := time.Now()
+		box.mu.RLock()
+		PerfRecordBoxWait(ctx, time.Since(t0).Nanoseconds())
+	} else {
+		box.mu.RLock()
+	}
 	v := box.val
 	box.mu.RUnlock()
 	return v
@@ -475,7 +484,13 @@ func SyncBoxUpdate[T any, R any](ctx context.Context, box *SyncBox[T], f func(co
 	if hasActiveBox(ctx, box) {
 		RaiseAbort("[BOX_REENTRANT] 禁止在 sync.box_update 回调内对同一个 sync.Box 重入调用 sync.box_update")
 	}
-	box.mu.Lock()
+	if perfActive.Load() {
+		t0 := time.Now()
+		box.mu.Lock()
+		PerfRecordBoxWait(ctx, time.Since(t0).Nanoseconds())
+	} else {
+		box.mu.Lock()
+	}
 	defer box.mu.Unlock()
 	tmp := box.val // 值拷贝；底层 List/Map 已冻结，遇硬中止直接丢弃 tmp 即 O(1) 回滚
 	res := f(withActiveBox(ctx, box), &tmp)

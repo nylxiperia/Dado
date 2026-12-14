@@ -19,10 +19,10 @@ pack goemit.emit_field_pats "递归生成记录或变体记录的字段拆包条
     target: target,
     body: body,
   )
-  goemit.emit_pattern(
-    mut ctx: ctx,
-    pat: fp.pat,
-    target: f"{target}.{fp.go_name}",
-    body: rest,
-  )
+  let ftgt = if fp.is_boxed {
+    f"dado_rt.Unbox({target}.{fp.go_name})"
+  } else {
+    f"{target}.{fp.go_name}"
+  }
+  goemit.emit_pattern(mut ctx: ctx, pat: fp.pat, target: ftgt, body: rest)
 }

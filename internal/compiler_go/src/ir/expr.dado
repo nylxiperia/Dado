@@ -12,7 +12,12 @@ enum {
   Local { go_name: str, is_mut_ptr: bool, ty: ir.TypeRef },
   DataRef { go_name: str, type_args: list[ir.TypeRef], ty: ir.TypeRef },
   FnRef { go_name: str, type_args: list[ir.TypeRef], ty: ir.TypeRef },
-  Field { target: ir.Expr, go_field: str, ty: ir.TypeRef },
+  Field {
+    target: ir.Expr,
+    go_field: str,
+    is_boxed: bool,
+    ty: ir.TypeRef,
+  },
   Unary { op: str, val: ir.Expr, ty: ir.TypeRef },
   Binary {
     op: str,
@@ -22,15 +27,7 @@ enum {
     ty: ir.TypeRef,
   },
   Coalesce { left: ir.Expr, right: ir.Expr, ty: ir.TypeRef },
-  Try {
-    val: ir.Expr,
-    kind: str,
-    wrap_core_fail: bool,
-    frame: ir.TryFrame,
-    ret_ok_ty: ir.TypeRef,
-    ret_err_ty: ir.TypeRef,
-    out_ty: ir.TypeRef,
-  },
+  Try(ir.TryInfo),
   ListLit { elem_ty: ir.TypeRef, elems: list[ir.Expr] },
   MapLit {
     key_ty: ir.TypeRef,
@@ -48,18 +45,13 @@ enum {
     type_args: list[ir.TypeRef],
     ty: ir.TypeRef,
   },
-  EnumTuple {
-    variant_go: str,
-    type_args: list[ir.TypeRef],
-    val: ir.Expr,
-    needs_freeze: bool,
-    ty: ir.TypeRef,
-  },
+  EnumTuple(ir.EnumTupleInfo),
   EnumTupleCtor {
     variant_go: str,
     type_args: list[ir.TypeRef],
     param_ty: ir.TypeRef,
     ret_ty: ir.TypeRef,
+    is_boxed: bool,
   },
   EnumRecord {
     variant_go: str,

@@ -17,12 +17,17 @@ pack goemit.emit_enum_variant "生成单个枚举变体结构体及其相等与�
       some(let t) => goemit.emit_type_ref(t),
       none => "dado_rt.Unit",
     }
-    list.push(mut items: buf, val: f"type {vgo}{tp_decl} struct {{ V {tt} }}")
+    let vdecl = if v.tuple_is_boxed { f"*{tt}" } else { tt }
+    list.push(
+      mut items: buf,
+      val: f"type {vgo}{tp_decl} struct {{ V {vdecl} }}",
+    )
   } else {
     list.push(mut items: buf, val: f"type {vgo}{tp_decl} struct {{")
     for fld in v.fields {
       let ft = goemit.emit_type_ref(fld.ty)
-      list.push(mut items: buf, val: f"\t{fld.go_name} {ft}")
+      let fdecl = if fld.is_boxed { f"*{ft}" } else { ft }
+      list.push(mut items: buf, val: f"\t{fld.go_name} {fdecl}")
     }
     list.push(mut items: buf, val: "}")
   }
@@ -39,12 +44,24 @@ pack goemit.emit_enum_variant "生成单个枚举变体结构体及其相等与�
   list.push(mut items: buf, val: f"\to, ok := other.({recv})")
   list.push(mut items: buf, val: "\tif !ok { return false }")
   if v.kind == "tuple" {
-    list.push(mut items: buf, val: "\treturn dado_rt.Equal(v.V, o.V)")
+    let vv = if v.tuple_is_boxed { "dado_rt.Unbox(v.V)" } else { "v.V" }
+    let ov = if v.tuple_is_boxed { "dado_rt.Unbox(o.V)" } else { "o.V" }
+    list.push(mut items: buf, val: f"\treturn dado_rt.Equal({vv}, {ov})")
   } else if v.kind == "record" {
     for fld in v.fields {
+      let vf = if fld.is_boxed {
+        f"dado_rt.Unbox(v.{fld.go_name})"
+      } else {
+        f"v.{fld.go_name}"
+      }
+      let of = if fld.is_boxed {
+        f"dado_rt.Unbox(o.{fld.go_name})"
+      } else {
+        f"o.{fld.go_name}"
+      }
       list.push(
         mut items: buf,
-        val: f"\tif !dado_rt.Equal(v.{fld.go_name}, o.{fld.go_name}) {{ return false }}",
+        val: f"\tif !dado_rt.Equal({vf}, {of}) {{ return false }}",
       )
     }
     list.push(mut items: buf, val: "\treturn true")
@@ -56,15 +73,21 @@ pack goemit.emit_enum_variant "生成单个枚举变体结构体及其相等与�
   list.push(mut items: buf, val: f"func (v {recv}) DadoHash() uint64 {{")
   list.push(mut items: buf, val: f"\th := dado_rt.HashString({qerr})")
   if v.kind == "tuple" {
+    let vv = if v.tuple_is_boxed { "dado_rt.Unbox(v.V)" } else { "v.V" }
     list.push(
       mut items: buf,
-      val: "\th = dado_rt.HashCombine(h, dado_rt.HashValue(v.V))",
+      val: f"\th = dado_rt.HashCombine(h, dado_rt.HashValue({vv}))",
     )
   } else if v.kind == "record" {
     for fld in v.fields {
+      let vf = if fld.is_boxed {
+        f"dado_rt.Unbox(v.{fld.go_name})"
+      } else {
+        f"v.{fld.go_name}"
+      }
       list.push(
         mut items: buf,
-        val: f"\th = dado_rt.HashCombine(h, dado_rt.HashValue(v.{fld.go_name}))",
+        val: f"\th = dado_rt.HashCombine(h, dado_rt.HashValue({vf}))",
       )
     }
   }

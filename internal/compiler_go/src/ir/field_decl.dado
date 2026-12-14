@@ -4,4 +4,5 @@ type ir.FieldDecl "记录或变体字段声明"
   go_name: str,
   ty: ir.TypeRef,
   needs_freeze: bool,
+  is_boxed: bool,
 }

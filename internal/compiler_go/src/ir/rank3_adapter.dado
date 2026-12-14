@@ -4,6 +4,7 @@ type ir.Rank3Adapter "第 3 阶零大小适配器结构体声明"
   iface_name: str,
   target_go: str,
   is_variant_ctor: bool,
+  is_boxed: bool,
   variant_go: str,
   methods: list[ir.Rank3AdapterMethod],
 }

@@ -1,0 +1,44 @@
+pack goemit.emit_unit_data "生成单个 data 单元的 Go sync.OnceValue 或泛型构造代码"
+  in (mut ctx: goemit.Ctx, u: ir.UnitDecl, perf_enabled: bool)
+  out str
+{
+  let tp_decl = goemit.type_params_decl(u.type_params)
+  let rstr = goemit.emit_type_ref(u.ret_type)
+  let de = match u.data_expr {
+    some(let e) => goemit.emit_expr(mut ctx: ctx, expr: e),
+    none => goemit.ExprOut { prelude: list {}, expr: f"dado_rt.Zero[{rstr}]()" },
+  }
+  let mut lines: list[str] = list {}
+  if list.len(u.type_params) == 0 {
+    list.push(
+      mut items: lines,
+      val: f"var {u.go_name} = sync.OnceValue(func() {rstr} {{",
+    )
+  } else {
+    list.push(mut items: lines, val: f"func {u.go_name}{tp_decl}() {rstr} {{")
+  }
+  list.push(
+    mut items: lines,
+    val: "\tctx := dado_rt.WithFreshDepth(context.Background())",
+  )
+  if perf_enabled && u.perf_idx >= 0 {
+    list.push(
+      mut items: lines,
+      val: f"\tctx, _pf := dado_rt.PerfEnterUnit(ctx, {u.perf_idx})",
+    )
+    list.push(mut items: lines, val: "\tdefer dado_rt.PerfExitUnit(_pf)")
+  }
+  list.push(mut items: lines, val: "\t_ = ctx")
+  for ln in de.prelude {
+    list.push(mut items: lines, val: f"\t{ln}")
+  }
+  list.push(mut items: lines, val: f"\t_v := {de.expr}")
+  list.push(mut items: lines, val: "\tdado_rt.FreezeVal(_v)")
+  list.push(mut items: lines, val: "\treturn _v")
+  if list.len(u.type_params) == 0 {
+    list.push(mut items: lines, val: "})")
+  } else {
+    list.push(mut items: lines, val: "}")
+  }
+  str.join(items: lines, sep: "\n")
+}

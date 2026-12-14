@@ -13,9 +13,10 @@ pack goemit.emit_variant_fmt "生成枚举变体的 DadoDebugStr、DadoString �
     if v.kind == "unit" {
       list.push(mut items: buf, val: f"\treturn {qbase}")
     } else if v.kind == "tuple" {
+      let vv = if v.tuple_is_boxed { "dado_rt.Unbox(v.V)" } else { "v.V" }
       list.push(
         mut items: buf,
-        val: f"\treturn {qbase} + \"(\" + {md.fn_call}(v.V) + \")\"",
+        val: f"\treturn {qbase} + \"(\" + {md.fn_call}({vv}) + \")\"",
       )
     } else if list.len(v.fields) == 0 {
       let qe = goemit.quote(f"{full_tag} {{}}")
@@ -31,11 +32,13 @@ pack goemit.emit_variant_fmt "生成枚举变体的 DadoDebugStr、DadoString �
           list.push(mut items: buf, val: "\tsb.WriteString(\", \")")
         }
         let qf = goemit.quote(f"{fld.name}: ")
+        let vf = if fld.is_boxed {
+          f"dado_rt.Unbox(v.{fld.go_name})"
+        } else {
+          f"v.{fld.go_name}"
+        }
         list.push(mut items: buf, val: f"\tsb.WriteString({qf})")
-        list.push(
-          mut items: buf,
-          val: f"\tsb.WriteString({md.fn_call}(v.{fld.go_name}))",
-        )
+        list.push(mut items: buf, val: f"\tsb.WriteString({md.fn_call}({vf}))")
         i = i + 1
       }
       list.push(mut items: buf, val: "\tsb.WriteString(\" }\")")
@@ -45,11 +48,28 @@ pack goemit.emit_variant_fmt "生成枚举变体的 DadoDebugStr、DadoString �
   }
   list.push(mut items: buf, val: f"func (v {recv}) DadoFreeze() {{")
   if v.kind == "tuple" && v.tuple_needs_freeze {
-    list.push(mut items: buf, val: "\tdado_rt.FreezeVal(v.V)")
+    if v.tuple_is_boxed {
+      list.push(
+        mut items: buf,
+        val: "\tif v.V != nil { dado_rt.FreezeVal(*v.V) }",
+      )
+    } else {
+      list.push(mut items: buf, val: "\tdado_rt.FreezeVal(v.V)")
+    }
   } else if v.kind == "record" {
     for fld in v.fields {
       if fld.needs_freeze {
-        list.push(mut items: buf, val: f"\tdado_rt.FreezeVal(v.{fld.go_name})")
+        if fld.is_boxed {
+          list.push(
+            mut items: buf,
+            val: f"\tif v.{fld.go_name} != nil {{ dado_rt.FreezeVal(*v.{fld.go_name}) }}",
+          )
+        } else {
+          list.push(
+            mut items: buf,
+            val: f"\tdado_rt.FreezeVal(v.{fld.go_name})",
+          )
+        }
       }
     }
   }

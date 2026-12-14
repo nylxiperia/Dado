@@ -16,8 +16,16 @@ enum {
   Map { k: ir.TypeRef, v: ir.TypeRef },
   Opt(ir.TypeRef),
   Res { ok_ty: ir.TypeRef, err_ty: ir.TypeRef },
-  Named { go_name: str, type_args: list[ir.TypeRef] },
-  AnonRec { go_name: str, type_args: list[ir.TypeRef] },
+  Named {
+    go_name: str,
+    type_args: list[ir.TypeRef],
+    needs_freeze: bool,
+  },
+  AnonRec {
+    go_name: str,
+    type_args: list[ir.TypeRef],
+    needs_freeze: bool,
+  },
   Handle { kind: str, type_args: list[ir.TypeRef] },
   Fn { params: list[ir.FnParam], ret_ty: ir.TypeRef },
   Rank3(str),

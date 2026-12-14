@@ -1,0 +1,3 @@
+bridge internal.__dado_bytes_clone "标准库内部字节序列独立拷贝原语"
+  in (raw: bytes.Bytes)
+  out bytes.Bytes

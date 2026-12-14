@@ -277,12 +277,14 @@ func (b *builder) ensureCompositeCodec(ty checker.Type, customSubs map[string]Co
 		} else {
 			decl.Kind = "record"
 			decl.TypeName = t.FullName
+			recUID := t.UnitID()
 			for _, f := range t.Fields {
 				decl.Fields = append(decl.Fields, CodecField{
-					Name:   f.Name,
-					GoName: MangleField(f.Name),
-					Ty:     b.lowerType(f.Type),
-					Codec:  b.buildCodecExprForType(f.Type, innerCustom, innerActive),
+					Name:    f.Name,
+					GoName:  MangleField(f.Name),
+					Ty:      b.lowerType(f.Type),
+					IsBoxed: isRecordFieldDadoBoxed(b.checked, recUID, f.Name),
+					Codec:   b.buildCodecExprForType(f.Type, innerCustom, innerActive),
 				})
 			}
 		}
@@ -302,16 +304,18 @@ func (b *builder) ensureCompositeCodec(ty checker.Type, customSubs map[string]Co
 				cv.Kind = "tuple"
 				tt := b.lowerType(v.TupleType)
 				tc := b.buildCodecExprForType(v.TupleType, innerCustom, innerActive)
+				cv.TupleIsBoxed = isEnumTupleDadoBoxed(b.checked, uid, v.Name)
 				cv.TupleTy = &tt
 				cv.TupleCodec = &tc
 			case ast.VariantRecord:
 				cv.Kind = "record"
 				for _, f := range v.Fields {
 					cv.Fields = append(cv.Fields, CodecField{
-						Name:   f.Name,
-						GoName: MangleField(f.Name),
-						Ty:     b.lowerType(f.Type),
-						Codec:  b.buildCodecExprForType(f.Type, innerCustom, innerActive),
+						Name:    f.Name,
+						GoName:  MangleField(f.Name),
+						Ty:      b.lowerType(f.Type),
+						IsBoxed: isEnumFieldDadoBoxed(b.checked, uid, v.Name, f.Name),
+						Codec:   b.buildCodecExprForType(f.Type, innerCustom, innerActive),
 					})
 				}
 			}

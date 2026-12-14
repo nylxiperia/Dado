@@ -3,6 +3,7 @@ type ir.CodecVariant "Codec 枚举变体配方"
   name: str,
   go_name: str,
   kind: str,
+  tuple_is_boxed: bool,
   tuple_ty: ir.TypeRef?,
   tuple_codec: ir.CodecExpr?,
   fields: list[ir.CodecField],

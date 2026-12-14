@@ -50,6 +50,7 @@ pack goemit.emit_rank3 "生成第 3 阶多态 fn[T] 闭世界接口与零大小�
       let rstr = goemit.emit_type_ref(m.ret_ty)
       let ta = goemit.emit_type_args(m.type_args)
       if a.is_variant_ctor {
+        let pay = if a.is_boxed { "dado_rt.Box(a0)" } else { "a0" }
         list.push(
           mut items: lines,
           val: f"func ({a.go_name}) {m.method_name}({pstr}) {rstr} {{",
@@ -58,7 +59,7 @@ pack goemit.emit_rank3 "生成第 3 阶多态 fn[T] 闭世界接口与零大小�
         list.push(mut items: lines, val: "\tdado_rt.FreezeVal(a0)")
         list.push(
           mut items: lines,
-          val: f"\treturn {a.variant_go}{ta}{{V: a0}}",
+          val: f"\treturn {a.variant_go}{ta}{{V: {pay}}}",
         )
         list.push(mut items: lines, val: "}")
       } else {

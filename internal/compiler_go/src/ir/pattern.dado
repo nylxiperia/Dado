@@ -11,6 +11,7 @@ enum {
     variant_go: str,
     type_args: list[ir.TypeRef],
     kind: str,
+    tuple_is_boxed: bool,
     inner: ir.Pattern?,
     inner_ty: ir.TypeRef?,
     fields: list[ir.FieldPat],

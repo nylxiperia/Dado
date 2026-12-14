@@ -17,11 +17,34 @@ import (
 )
 
 type buildOptions struct {
-	appName   string
-	outputBin string
-	emitIR    string
-	keepGen   string
-	outFmt    outputFormat
+	appName     string
+	outputBin   string
+	emitIR      string
+	keepGen     string
+	targetOS    string
+	targetArch  string
+	perfEnabled bool
+	outFmt      outputFormat
+}
+
+func validateTargetOS(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "linux", "windows", "darwin":
+		return v, nil
+	default:
+		return "", fmt.Errorf("--os 仅支持 linux、windows 或 darwin，实际得到: %q", raw)
+	}
+}
+
+func validateTargetArch(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "amd64", "arm64":
+		return v, nil
+	default:
+		return "", fmt.Errorf("--arch 仅支持 amd64 或 arm64，实际得到: %q", raw)
+	}
 }
 
 func parseBuildOptions(args []string) (buildOptions, error) {
@@ -56,6 +79,38 @@ func parseBuildOptions(args []string) (buildOptions, error) {
 			i++
 		case strings.HasPrefix(a, "--keep-gen="):
 			bo.keepGen = strings.TrimPrefix(a, "--keep-gen=")
+		case a == "--os":
+			if i+1 >= len(args) {
+				return bo, fmt.Errorf("--os 缺少目标操作系统（linux|windows|darwin）")
+			}
+			v, err := validateTargetOS(args[i+1])
+			if err != nil {
+				return bo, err
+			}
+			bo.targetOS = v
+			i++
+		case strings.HasPrefix(a, "--os="):
+			v, err := validateTargetOS(strings.TrimPrefix(a, "--os="))
+			if err != nil {
+				return bo, err
+			}
+			bo.targetOS = v
+		case a == "--arch":
+			if i+1 >= len(args) {
+				return bo, fmt.Errorf("--arch 缺少目标架构（amd64|arm64）")
+			}
+			v, err := validateTargetArch(args[i+1])
+			if err != nil {
+				return bo, err
+			}
+			bo.targetArch = v
+			i++
+		case strings.HasPrefix(a, "--arch="):
+			v, err := validateTargetArch(strings.TrimPrefix(a, "--arch="))
+			if err != nil {
+				return bo, err
+			}
+			bo.targetArch = v
 		case strings.HasPrefix(a, "-"):
 			return bo, fmt.Errorf("build 未知选项: %s", a)
 		default:
@@ -99,8 +154,8 @@ func cmdBuild(dir, hostTarget string, noFix bool, bo buildOptions, opts Options)
 		appName = apps[0]
 	}
 
-	// 1. Go 单真相前端构建闭合 Typed IR
-	irProg, err := irbuild.Build(prog, res, appName)
+	// 1. Go 单真相前端构建闭合 Typed IR（可选注入 --perf 探针）
+	irProg, err := irbuild.BuildWithPerf(prog, res, appName, bo.perfEnabled)
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "IR 构建失败: %v\n", err)
 		return 1
@@ -125,10 +180,14 @@ func cmdBuild(dir, hostTarget string, noFix bool, bo buildOptions, opts Options)
 		genDir = filepath.Join(dir, genDir)
 	}
 
+	effectiveOS := bo.targetOS
+	if effectiveOS == "" {
+		effectiveOS = stdruntime.GOOS
+	}
 	outBin := bo.outputBin
 	if outBin == "" {
 		base := strings.ReplaceAll(appName, ".", "_")
-		if stdruntime.GOOS == "windows" {
+		if effectiveOS == "windows" {
 			base += ".exe"
 		}
 		outBin = filepath.Join(dir, base)
@@ -141,8 +200,8 @@ func cmdBuild(dir, hostTarget string, noFix bool, bo buildOptions, opts Options)
 		return 1
 	}
 
-	// 2-4. 纯 Dado 转译 + host/go/ 隔离拷贝与 go.mod MVS 合并 + go build
-	emitMs, goBuildMs, err := buildNativeBinary(irProg, genDir, bo.keepGen, dir, isExplicitGen, isExplicitGen, absOutBin, irPath)
+	// 2-4. 纯 Dado 转译 + host/go/ 隔离拷贝与 go.mod MVS 合并 + go build（默认附带 -ldflags="-s -w" 及可选交叉编译目标）
+	emitMs, goBuildMs, err := buildNativeBinaryTarget(irProg, genDir, bo.keepGen, dir, isExplicitGen, isExplicitGen, absOutBin, irPath, bo.targetOS, bo.targetArch)
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "%v\n", err)
 		return 1

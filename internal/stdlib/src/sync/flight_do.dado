@@ -1,0 +1,67 @@
+pack sync.flight_do[K, V] "合并同键并发调用：领跑者执行一次 work，等待者排队共享结果或随取消独立退出"
+  in (flight: sync.Flight[K, V], key: K, work: fn() -> V!)
+  out V!
+{
+  let ticket = sync.box_update(box: flight.state, f: fn(
+    mut st: rec {
+      next_id: int,
+      inflight: map[K, rec { id: int, done: sync.Chan[()], res: sync.Box[V!?] }],
+    },
+  ) -> rec {
+    is_leader: bool,
+    entry: rec { id: int, done: sync.Chan[()], res: sync.Box[V!?] },
+  } {
+    match map.get(items: st.inflight, key: key) {
+      some(let existing) => rec { is_leader: false, entry: existing },
+      none => {
+        let cid = st.next_id
+        st.next_id = cid + 1
+        let entry = rec {
+          id: cid,
+          done: sync.chan_new[()](cap: 0),
+          res: sync.box_new[V!?](none),
+        }
+        map.set(mut items: st.inflight, key: key, val: entry)
+        rec { is_leader: true, entry: entry }
+      },
+    }
+  })
+
+  if !ticket.is_leader {
+    let _ = sync.chan_recv(ch: ticket.entry.done)?
+    ret match sync.box_get(ticket.entry.res) {
+      some(let r) => r,
+      none => err(core.fail(
+        code: "FLIGHT_LEADER_ABORTED",
+        msg: "sync.Flight 领跑任务触发硬中止",
+      )),
+    }
+  }
+
+  let entry = ticket.entry
+  core.with_cleanup(
+    work: fn() -> V! {
+      let r = work()
+      sync.box_update(box: entry.res, f: fn(mut slot: V!?) -> () {
+        slot = some(r)
+      })
+      r
+    },
+    cleanup: fn() -> () {
+      sync.box_update(box: flight.state, f: fn(
+        mut st: rec {
+          next_id: int,
+          inflight: map[K, rec { id: int, done: sync.Chan[()], res: sync.Box[V!?] }],
+        },
+      ) -> () {
+        match map.get(items: st.inflight, key: key) {
+          some(let cur) => if cur.id == entry.id {
+            map.del(mut items: st.inflight, key: key)
+          },
+          none => (),
+        }
+      })
+      sync.chan_close(entry.done)
+    },
+  )
+}

@@ -316,10 +316,11 @@ func CheckCoreFailUTF8Depth(bridgeName string, f CoreFail, startDepth int) CoreF
 		}
 		CheckUTF8(bridgeName, cur.F_code)
 		CheckUTF8(bridgeName, cur.F_msg)
-		if !cur.F_cause.IsSome() {
+		ca := Unbox(cur.F_cause)
+		if !ca.IsSome() {
 			break
 		}
-		cur = cur.F_cause.Unwrap()
+		cur = ca.Unwrap()
 		depth++
 	}
 	return f

@@ -1,4 +1,4 @@
-pack goemit.emit_main "生成 main.go：CLI 参数解析、sys.args() 透传、硬中止捕获与退出码"
+pack goemit.emit_main "生成 main.go：CLI 参数解析、sys.args() 透传、硬中止捕获、--perf 吐表与退出码"
   in (prog: ir.Program)
   out str
 {
@@ -7,17 +7,38 @@ pack goemit.emit_main "生成 main.go：CLI 参数解析、sys.args() 透传、�
   }
   let mut buf: list[str] = list {
     "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"os\"\n\t\"strings\"\n\t\"dado_gen/dado_rt\"\n)\n\nvar _ = strings.TrimPrefix\n\nfunc main() {",
-    "\trawCtx, stopSignals := dado_rt.SetupProcessSignals(context.Background())",
-    "\tdefer stopSignals()",
-    "\tctx := dado_rt.WithFreshDepth(rawCtx)",
-    "\tcliArgs := os.Args[1:]",
-    "\tdefer func() {",
-    "\t\tif r := recover(); r != nil {",
-    "\t\t\tfmt.Fprintf(os.Stderr, \"运行时错误: %s\\n\", dado_rt.FormatAbort(r))",
-    "\t\t\tos.Exit(1)",
-    "\t\t}",
-    "\t}()",
   }
+  if prog.perf_enabled {
+    let mut qus: list[str] = list {}
+    for pu in prog.perf_units {
+      list.push(mut items: qus, val: goemit.quote(pu))
+    }
+    let ustr = str.join(items: qus, sep: ", ")
+    list.push(
+      mut items: buf,
+      val: f"\tdado_rt.InitPerfFromEnv([]string{{{ustr}}})",
+    )
+    list.push(mut items: buf, val: "\tdefer dado_rt.FlushPerf()")
+  }
+  list.push(
+    mut items: buf,
+    val: "\trawCtx, stopSignals := dado_rt.SetupProcessSignals(context.Background())",
+  )
+  list.push(mut items: buf, val: "\tdefer stopSignals()")
+  list.push(mut items: buf, val: "\tctx := dado_rt.WithFreshDepth(rawCtx)")
+  list.push(mut items: buf, val: "\tcliArgs := os.Args[1:]")
+  list.push(mut items: buf, val: "\tdefer func() {")
+  list.push(mut items: buf, val: "\t\tif r := recover(); r != nil {")
+  list.push(
+    mut items: buf,
+    val: "\t\t\tfmt.Fprintf(os.Stderr, \"运行时错误: %s\\n\", dado_rt.FormatAbort(r))",
+  )
+  if prog.perf_enabled {
+    list.push(mut items: buf, val: "\t\t\tdado_rt.FlushPerf()")
+  }
+  list.push(mut items: buf, val: "\t\t\tos.Exit(1)")
+  list.push(mut items: buf, val: "\t\t}")
+  list.push(mut items: buf, val: "\t}()")
 
   let mut call_args: list[str] = list { "ctx" }
   if list.len(prog.app_params) == 0 {
@@ -76,6 +97,9 @@ pack goemit.emit_main "生成 main.go：CLI 参数解析、sys.args() 透传、�
     mut items: buf,
     val: "\t\tif traceText != \"\" { fmt.Fprintln(os.Stderr, traceText) }",
   )
+  if prog.perf_enabled {
+    list.push(mut items: buf, val: "\t\tdado_rt.FlushPerf()")
+  }
   list.push(mut items: buf, val: "\t\tos.Exit(1)")
   list.push(mut items: buf, val: "\t}")
   list.push(mut items: buf, val: "}")

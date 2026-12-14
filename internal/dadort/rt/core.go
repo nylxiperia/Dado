@@ -33,6 +33,11 @@ func RaiseAbort(msg string) {
 	panic(Abort{Msg: strings.ToValidUTF8(msg, "\uFFFD")})
 }
 
+func InternalAbort(_ context.Context, msg string) Unit {
+	RaiseAbort(msg)
+	return Unit{}
+}
+
 func FormatAbort(r any) string {
 	if a, ok := r.(Abort); ok {
 		return strings.ToValidUTF8(a.Msg, "\uFFFD")
@@ -83,6 +88,36 @@ func ExitCall(d *CallDepth) {
 func Zero[T any]() T {
 	var z T
 	return z
+}
+
+func Box[T any](v T) *T {
+	return &v
+}
+
+func Unbox[T any](p *T) T {
+	if p == nil {
+		var z T
+		return z
+	}
+	return *p
+}
+
+func CloneBox[T any](p **T) *T {
+	if *p == nil {
+		var z T
+		*p = &z
+		return *p
+	}
+	cp := **p
+	*p = &cp
+	return *p
+}
+
+func UnboxBridgeNonNil[T any](bridgeName string, p *T) T {
+	if p == nil {
+		RaiseAbort(fmt.Sprintf("[BRIDGE_CONTRACT_VIOLATION] bridge %s 返回了空递归结构体指针", bridgeName))
+	}
+	return *p
 }
 
 type DadoEqualer interface {
@@ -251,15 +286,18 @@ func DisplayAppResult(v any) (text string, shouldPrint bool, isErrRes bool) {
 	return FormatVal(v), true, isErrRes
 }
 
-// CoreFail 对应内置标准类型 core.Fail
+// CoreFail 对应内置标准类型 core.Fail（F_cause 使用指针间接层适配内联 Opt[T]）
 type CoreFail struct {
 	F_code  string
 	F_msg   string
-	F_cause Opt[CoreFail]
+	F_cause *Opt[CoreFail]
 }
 
 func MakeFail(code, msg string, cause Opt[CoreFail]) CoreFail {
-	return CoreFail{F_code: code, F_msg: msg, F_cause: cause}
+	if !cause.IsSome() {
+		return CoreFail{F_code: code, F_msg: msg}
+	}
+	return CoreFail{F_code: code, F_msg: msg, F_cause: Box(cause)}
 }
 
 func (f CoreFail) DadoEqual(other any) bool {
@@ -267,29 +305,29 @@ func (f CoreFail) DadoEqual(other any) bool {
 	if !ok {
 		return false
 	}
-	return f.F_code == o.F_code && f.F_msg == o.F_msg && f.F_cause.DadoEqual(o.F_cause)
+	return f.F_code == o.F_code && f.F_msg == o.F_msg && Unbox(f.F_cause).DadoEqual(Unbox(o.F_cause))
 }
 
 func (f CoreFail) DadoHash() uint64 {
 	h := HashString("stdlib::core.Fail")
 	h = HashCombine(h, HashString(f.F_code))
 	h = HashCombine(h, HashString(f.F_msg))
-	h = HashCombine(h, f.F_cause.DadoHash())
+	h = HashCombine(h, Unbox(f.F_cause).DadoHash())
 	return h
 }
 
 func (f CoreFail) DadoDebugStr() string {
 	return fmt.Sprintf("core.Fail { code: %s, msg: %s, cause: %s }",
-		DebugStr(f.F_code), DebugStr(f.F_msg), f.F_cause.DadoDebugStr())
+		DebugStr(f.F_code), DebugStr(f.F_msg), Unbox(f.F_cause).DadoDebugStr())
 }
 
 func (f CoreFail) DadoString() string {
 	return fmt.Sprintf("core.Fail { code: %s, msg: %s, cause: %s }",
-		FormatVal(f.F_code), FormatVal(f.F_msg), f.F_cause.DadoString())
+		FormatVal(f.F_code), FormatVal(f.F_msg), Unbox(f.F_cause).DadoString())
 }
 
 func (f CoreFail) DadoErrCode() string { return "core.Fail" }
-func (f CoreFail) DadoFreeze()         { f.F_cause.DadoFreeze() }
+func (f CoreFail) DadoFreeze()         {}
 
 // WrapTryErr 将任意领域错误按 ? 规则装入 core.Fail（保留完整领域前缀与外部依赖 <dep>:: 前缀，并对 sealed 脱敏）。
 func WrapTryErr(errVal any) CoreFail {

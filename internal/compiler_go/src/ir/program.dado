@@ -8,6 +8,8 @@ type ir.Program "Dado 前端导出的完整带类型中间表示"
   has_codecs: bool,
   has_node_bridge: bool,
   is_test_runner: bool,
+  perf_enabled: bool,
+  perf_units: list[str],
   tests: list[ir.TestEntry],
   types: list[ir.TypeDecl],
   anon_recs: list[ir.AnonRecDecl],

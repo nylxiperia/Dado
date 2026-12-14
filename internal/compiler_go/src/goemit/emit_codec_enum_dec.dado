@@ -33,6 +33,11 @@ pack goemit.emit_codec_enum_dec "生成枚举 Codec 的 from_node 解码逻辑"
         some(let ce) => goemit.emit_codec_expr(ce: ce, ctx_var: "c"),
         none => "C__unit(c)",
       }
+      let rval = if vr.tuple_is_boxed {
+        "dado_rt.Box(r.UnwrapOk())"
+      } else {
+        "r.UnwrapOk()"
+      }
       list.push(
         mut items: buf,
         val: f"\t\t\t\tif !hasPay {{ return dado_rt.Err[{tgt}, dado_rt.CoreFail](dado_rt.MakeFail(\"CODEC_MISSING_PAYLOAD\", \"枚举变体缺少载荷\", dado_rt.None[dado_rt.CoreFail]())) }}",
@@ -43,7 +48,7 @@ pack goemit.emit_codec_enum_dec "生成枚举 Codec 的 from_node 解码逻辑"
       )
       list.push(
         mut items: buf,
-        val: f"\t\t\t\treturn dado_rt.Ok[{tgt}, dado_rt.CoreFail]({vty}{{V: r.UnwrapOk()}})",
+        val: f"\t\t\t\treturn dado_rt.Ok[{tgt}, dado_rt.CoreFail]({vty}{{V: {rval}}})",
       )
     } else {
       list.push(

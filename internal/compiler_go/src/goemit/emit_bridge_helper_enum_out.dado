@@ -12,17 +12,23 @@ pack goemit.emit_bridge_helper_enum_out "生成强类型 Enum 的 host/go/ -> Da
     } else if v.kind == "Tuple" {
       let tc = v.tuple_conv ?? ir.BridgeConv.Direct
       let e = goemit.emit_bridge_out(conv: tc, expr: "_hv.Value", qbridge: "_bn", depth_expr: "_d")
-      list.push(mut items: lines, val: f"\t\treturn {dvt}{{V: {e}}}")
+      let dval = if v.dado_boxed { f"dado_rt.Box({e})" } else { e }
+      list.push(mut items: lines, val: f"\t\treturn {dvt}{{V: {dval}}}")
     } else {
       let mut fls: list[str] = list {}
       for f in v.fields {
-        let fe = goemit.emit_bridge_out(
-          conv: f.conv,
-          expr: f"_hv.{f.host_field_go}",
-          qbridge: "_bn",
-          depth_expr: "_d",
-        )
-        list.push(mut items: fls, val: f"{f.dado_field_go}: {fe}")
+        let src_e = if f.host_boxed {
+          if f.host_is_opt {
+            f"dado_rt.Unbox(_hv.{f.host_field_go})"
+          } else {
+            f"dado_rt.UnboxBridgeNonNil(_bn, _hv.{f.host_field_go})"
+          }
+        } else {
+          f"_hv.{f.host_field_go}"
+        }
+        let fe = goemit.emit_bridge_out(conv: f.conv, expr: src_e, qbridge: "_bn", depth_expr: "_d")
+        let dval = if f.dado_boxed { f"dado_rt.Box({fe})" } else { fe }
+        list.push(mut items: fls, val: f"{f.dado_field_go}: {dval}")
       }
       let fs = str.join(items: fls, sep: ", ")
       list.push(mut items: lines, val: f"\t\treturn {dvt}{{{fs}}}")

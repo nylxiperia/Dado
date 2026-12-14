@@ -13,39 +13,33 @@ pack goemit.emit_expr "将 ir.Expr 分发转译为前导语句与 Go 表达式"
       goemit.ExprOut { prelude: list {}, expr: f"dado_rt.None[{it}]()" }
     },
     .SomeExpr { let val, let inner_ty } => {
-      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
-      if vo.expr == "" {
-        ret vo
-      }
       let it = goemit.emit_type_ref(inner_ty)
-      goemit.ExprOut {
-        prelude: vo.prelude,
-        expr: f"dado_rt.Some[{it}]({vo.expr})",
-      }
+      goemit.emit_wrap_val(
+        mut ctx: ctx,
+        val: val,
+        pay_ty: inner_ty,
+        ctor_prefix: f"dado_rt.Some[{it}]",
+      )
     },
     .OkExpr { let val, let ok_ty, let err_ty } => {
-      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
-      if vo.expr == "" {
-        ret vo
-      }
       let ot = goemit.emit_type_ref(ok_ty)
       let et = goemit.emit_type_ref(err_ty)
-      goemit.ExprOut {
-        prelude: vo.prelude,
-        expr: f"dado_rt.Ok[{ot}, {et}]({vo.expr})",
-      }
+      goemit.emit_wrap_val(
+        mut ctx: ctx,
+        val: val,
+        pay_ty: ok_ty,
+        ctor_prefix: f"dado_rt.Ok[{ot}, {et}]",
+      )
     },
     .ErrExpr { let val, let ok_ty, let err_ty } => {
-      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
-      if vo.expr == "" {
-        ret vo
-      }
       let ot = goemit.emit_type_ref(ok_ty)
       let et = goemit.emit_type_ref(err_ty)
-      goemit.ExprOut {
-        prelude: vo.prelude,
-        expr: f"dado_rt.Err[{ot}, {et}]({vo.expr})",
-      }
+      goemit.emit_wrap_val(
+        mut ctx: ctx,
+        val: val,
+        pay_ty: err_ty,
+        ctor_prefix: f"dado_rt.Err[{ot}, {et}]",
+      )
     },
     .Local { let go_name, let is_mut_ptr } => {
       if is_mut_ptr {
@@ -61,10 +55,16 @@ pack goemit.emit_expr "将 ir.Expr 分发转译为前导语句与 Go 表达式"
       let ta = goemit.emit_type_args(type_args)
       goemit.ExprOut { prelude: list {}, expr: f"{go_name}{ta}" }
     },
-    .Field { let target, let go_field } => {
+    .Field { let target, let go_field, let is_boxed } => {
       let to = goemit.emit_expr(mut ctx: ctx, expr: target)
       if to.expr == "" {
         ret to
+      }
+      if is_boxed {
+        ret goemit.ExprOut {
+          prelude: to.prelude,
+          expr: f"dado_rt.Unbox({to.expr}.{go_field})",
+        }
       }
       goemit.ExprOut { prelude: to.prelude, expr: f"{to.expr}.{go_field}" }
     },
@@ -77,13 +77,13 @@ pack goemit.emit_expr "将 ir.Expr 分发转译为前导语句与 Go 表达式"
     .MapLit {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
     .RecordLit {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
     .EnumUnit {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
-    .EnumTuple {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
+    .EnumTuple(_) => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
     .EnumTupleCtor {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
     .EnumRecord {} => goemit.emit_expr_ctor(mut ctx: ctx, expr: expr),
     .Unary {} => goemit.emit_expr_bin(mut ctx: ctx, expr: expr),
     .Binary {} => goemit.emit_expr_bin(mut ctx: ctx, expr: expr),
     .Coalesce {} => goemit.emit_expr_bin(mut ctx: ctx, expr: expr),
-    .Try {} => goemit.emit_expr_bin(mut ctx: ctx, expr: expr),
+    .Try(_) => goemit.emit_expr_bin(mut ctx: ctx, expr: expr),
     .Call {} => goemit.emit_expr_call(mut ctx: ctx, expr: expr),
     .Rank3Call {} => goemit.emit_expr_call(mut ctx: ctx, expr: expr),
     .Rank3MethodRef {} => goemit.emit_expr_call(mut ctx: ctx, expr: expr),

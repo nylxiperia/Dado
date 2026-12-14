@@ -25,9 +25,14 @@ pack goemit.emit_codec_rec "生成具名记录或匿名记录的静态强类型 
   for fld in d.fields {
     let qf = goemit.quote(fld.name)
     let fc = goemit.emit_codec_expr(ce: fld.codec, ctx_var: "c")
+    let fval = if fld.is_boxed {
+      f"dado_rt.Unbox(x.{fld.go_name})"
+    } else {
+      f"x.{fld.go_name}"
+    }
     list.push(
       mut items: buf,
-      val: f"\t\t\tdado_rt.ListPush(c, &fs, Rec_name__val[string, {n}]{{F_name: {qf}, F_val: {fc}.F_to_unode(c, x.{fld.go_name})}})",
+      val: f"\t\t\tdado_rt.ListPush(c, &fs, Rec_name__val[string, {n}]{{F_name: {qf}, F_val: {fc}.F_to_unode(c, {fval})}})",
     )
   }
   list.push(

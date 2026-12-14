@@ -69,7 +69,8 @@ pack goemit.emit_expr_ctor "转译容器、记录与枚举构造表达式（严�
       while i < list.len(fields) {
         let fld = list.at(items: fields, at: i)
         let ve = list.at(items: ev.exprs, at: i)
-        list.push(mut items: ps, val: f"{fld.go_name}: {ve}")
+        let fval = if fld.is_boxed { f"dado_rt.Box({ve})" } else { ve }
+        list.push(mut items: ps, val: f"{fld.go_name}: {fval}")
         i = i + 1
       }
       let pstr = str.join(items: ps, sep: ", ")

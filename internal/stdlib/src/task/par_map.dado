@@ -1,0 +1,99 @@
+pack task.par_map[T, U] "按原顺序并发映射列表元素（支持纯计算与 I/O，workers=0 自动按 CPU 核数）"
+  in (items: list[T], f: fn(T) -> U, workers: int = 0)
+  out list[U]
+{
+  if workers < 0 {
+    internal.__dado_rt_abort(
+      f"[INVALID_WORKERS] task.par_map 的 workers 不能为负数: {int.to_str(workers)}",
+    )
+  }
+  let n = list.len(items)
+  if n == 0 {
+    ret list {}
+  }
+  let cpu = sys.cpu_count()
+  let w_req = if workers == 0 {
+    if cpu < 1 { 1 } else { cpu }
+  } else {
+    workers
+  }
+  let w = if w_req > n { n } else { w_req }
+  let buf_cap = if w * 2 > n { n } else { w * 2 }
+
+  let res = task.scope(body: fn(g: task.Group) -> list[U]! {
+    let job_ch = sync.chan_new[int](cap: buf_cap)
+    let res_ch = sync.chan_new[rec { idx: int, val: U }](cap: buf_cap)
+
+    let _ = task.spawn(
+      group: g,
+      work: fn() -> ()! {
+        core.with_cleanup(
+          work: fn() -> ()! {
+            let mut i = 0
+            while i < n {
+              sync.chan_send(ch: job_ch, val: i)?
+              i = i + 1
+            }
+            ok(())
+          },
+          cleanup: fn() -> () { sync.chan_close(job_ch) },
+        )
+      },
+      fail_fast: true,
+    )
+
+    let mut wi = 0
+    while wi < w {
+      let _ = task.spawn(
+        group: g,
+        work: fn() -> ()! {
+          while true {
+            match sync.chan_recv(ch: job_ch)? {
+              some(let idx) => {
+                let val = f(list.at(items: items, at: idx))
+                sync.chan_send(ch: res_ch, val: rec { idx: idx, val: val })?
+              },
+              none => break,
+            }
+          }
+          ok(())
+        },
+        fail_fast: true,
+      )
+      wi = wi + 1
+    }
+
+    let mut slots: list[U?] = list {}
+    let mut si = 0
+    while si < n {
+      list.push(mut items: slots, val: none)
+      si = si + 1
+    }
+    let mut got = 0
+    while got < n {
+      match sync.chan_recv(ch: res_ch)? {
+        some(let pair) => {
+          list.set(mut items: slots, at: pair.idx, val: some(pair.val))
+          got = got + 1
+        },
+        none => break,
+      }
+    }
+    let mut results: list[U] = list {}
+    for s in slots {
+      match s {
+        some(let v) => list.push(mut items: results, val: v),
+        none => (),
+      }
+    }
+    ok(results)
+  })
+
+  match res {
+    ok(let results) => results,
+    err(let fail) => {
+      internal.__dado_rt_abort(f"[{fail.code}] {fail.msg}")
+      list {}
+    },
+  }
+}

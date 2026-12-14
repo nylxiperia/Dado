@@ -86,6 +86,10 @@ type builder struct {
 
 // Build 从已检查通过的 Program + checker.Result 构建面向指定 app 的闭合 Typed IR（单真相前端）。
 func Build(prog *loader.Program, checked *checker.Result, appName string) (*Program, error) {
+	return BuildWithPerf(prog, checked, appName, false)
+}
+
+func BuildWithPerf(prog *loader.Program, checked *checker.Result, appName string, perfEnabled bool) (*Program, error) {
 	appUID := ast.UnitID{PackageID: loader.PkgMain, FullName: appName}
 	appUnit, ok := prog.ByID[appUID]
 	if !ok || appUnit.Kind != ast.UnitApp {
@@ -114,6 +118,7 @@ func Build(prog *loader.Program, checked *checker.Result, appName string) (*Prog
 	}
 
 	b.sortOutputs()
+	perfUnits := b.analyzeCallGraphAndPerf(perfEnabled)
 
 	return &Program{
 		AppName:       appName,
@@ -123,6 +128,8 @@ func Build(prog *loader.Program, checked *checker.Result, appName string) (*Prog
 		HasCoreNode:   b.hasCoreNode,
 		HasCodecs:     b.hasCodecs,
 		HasNodeBridge: b.hasNodeBridge,
+		PerfEnabled:   perfEnabled,
+		PerfUnits:     perfUnits,
 		Types:         b.types,
 		AnonRecs:      b.anonRecs,
 		Rank3Ifaces:   b.rank3Ifaces,
@@ -137,6 +144,10 @@ func Build(prog *loader.Program, checked *checker.Result, appName string) (*Prog
 
 // BuildTests 构建面向主项目全部 test 单元的原生测试引导程序 Typed IR（次中层规范 §3.3）。
 func BuildTests(prog *loader.Program, checked *checker.Result) (*Program, error) {
+	return BuildTestsWithPerf(prog, checked, false)
+}
+
+func BuildTestsWithPerf(prog *loader.Program, checked *checker.Result, perfEnabled bool) (*Program, error) {
 	b := newBuilder(prog, checked)
 	b.isTestRunner = true
 	var testUnits []*ast.Unit
@@ -161,6 +172,7 @@ func BuildTests(prog *loader.Program, checked *checker.Result) (*Program, error)
 		return nil, err
 	}
 	b.sortOutputs()
+	perfUnits := b.analyzeCallGraphAndPerf(perfEnabled)
 
 	return &Program{
 		AppName:       "dado.test_runner",
@@ -170,6 +182,8 @@ func BuildTests(prog *loader.Program, checked *checker.Result) (*Program, error)
 		HasCodecs:     b.hasCodecs,
 		HasNodeBridge: b.hasNodeBridge,
 		IsTestRunner:  true,
+		PerfEnabled:   perfEnabled,
+		PerfUnits:     perfUnits,
 		Tests:         tests,
 		Types:         b.types,
 		AnonRecs:      b.anonRecs,
@@ -306,11 +320,25 @@ func (b *builder) enqueueUnit(uid ast.UnitID) {
 	b.unitQueue = append(b.unitQueue, uid)
 }
 
+func perfCanonicalUnitLabel(uid ast.UnitID) string {
+	if uid.PackageID == loader.PkgStdlib {
+		return ""
+	}
+	if uid.PackageID == "" || uid.PackageID == loader.PkgMain {
+		return uid.FullName
+	}
+	if dep := loader.DepNameOf(uid.PackageID); dep != "" {
+		return dep + "::" + uid.FullName
+	}
+	return uid.PackageID + "::" + uid.FullName
+}
+
 func (b *builder) processUnit(uid ast.UnitID) {
 	u, ok := b.prog.ByID[uid]
 	if !ok {
 		return
 	}
+	perfLabel := perfCanonicalUnitLabel(uid)
 	prevPkg := b.curUnitPkgID
 	prevUnit := b.curUnit
 	b.curUnitPkgID = uid.PackageID
@@ -337,6 +365,8 @@ func (b *builder) processUnit(uid ast.UnitID) {
 		b.units = append(b.units, UnitDecl{
 			Kind:       "data",
 			GoName:     MangleUnit(uid),
+			PerfLabel:  perfLabel,
+			PerfIdx:    -1,
 			TypeParams: tp,
 			RetType:    b.lowerType(dt),
 			DataExpr:   &expr,
@@ -348,10 +378,12 @@ func (b *builder) processUnit(uid ast.UnitID) {
 		blk := b.lowerBlock(u.Body, scope, checker.TypeUnit, nil)
 		b.inTestTop = prevTestTop
 		b.units = append(b.units, UnitDecl{
-			Kind:    "test",
-			GoName:  MangleUnit(uid),
-			RetType: TypeRef{Kind: "Unit"},
-			Body:    &blk,
+			Kind:      "test",
+			GoName:    MangleUnit(uid),
+			PerfLabel: perfLabel,
+			PerfIdx:   -1,
+			RetType:   TypeRef{Kind: "Unit"},
+			Body:      &blk,
 		})
 	case ast.UnitPack, ast.UnitApp:
 		sig := b.checked.UnitSigs[uid]
@@ -384,6 +416,8 @@ func (b *builder) processUnit(uid ast.UnitID) {
 		b.units = append(b.units, UnitDecl{
 			Kind:       kind,
 			GoName:     MangleUnit(uid),
+			PerfLabel:  perfLabel,
+			PerfIdx:    -1,
 			TypeParams: tp,
 			Params:     params,
 			RetType:    b.lowerType(sig.Return),

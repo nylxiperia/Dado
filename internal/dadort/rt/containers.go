@@ -16,7 +16,8 @@ type DadoOptMarker interface {
 }
 
 type Opt[T any] struct {
-	ptr *T
+	val  T
+	some bool
 }
 
 func (Opt[T]) DadoIsOpt() {}
@@ -26,86 +27,75 @@ func None[T any]() Opt[T] {
 }
 
 func Some[T any](v T) Opt[T] {
-	FreezeVal(v)
-	cp := v
-	return Opt[T]{ptr: &cp}
+	return Opt[T]{val: v, some: true}
 }
 
-func (o Opt[T]) IsSome() bool { return o.ptr != nil }
+func (o Opt[T]) IsSome() bool { return o.some }
 
 func (o Opt[T]) Unwrap() T {
-	if o.ptr == nil {
+	if !o.some {
 		RaiseAbort("[NONE_UNWRAP] 尝试解包 none")
 	}
-	return *o.ptr
+	return o.val
 }
 
 func (o Opt[T]) DadoEqual(other any) bool {
 	x, ok := other.(Opt[T])
-	if !ok {
+	if !ok || o.some != x.some {
 		return false
 	}
-	if o.ptr == nil && x.ptr == nil {
+	if !o.some {
 		return true
 	}
-	if o.ptr == nil || x.ptr == nil {
-		return false
-	}
-	return Equal(*o.ptr, *x.ptr)
+	return Equal(o.val, x.val)
 }
 
 func (o Opt[T]) DadoHash() uint64 {
-	if o.ptr == nil {
+	if !o.some {
 		return 0x1a2b3c4d5e6f7081
 	}
-	return HashCombine(0x2b3c4d5e6f708192, HashValue(*o.ptr))
+	return HashCombine(0x2b3c4d5e6f708192, HashValue(o.val))
 }
 
 func (o Opt[T]) DadoDebugStr() string {
-	if o.ptr == nil {
+	if !o.some {
 		return "none"
 	}
-	return "some(" + DebugStr(*o.ptr) + ")"
+	return "some(" + DebugStr(o.val) + ")"
 }
 
 func (o Opt[T]) DadoString() string {
-	if o.ptr == nil {
+	if !o.some {
 		return "none"
 	}
-	return "some(" + FormatVal(*o.ptr) + ")"
+	return "some(" + FormatVal(o.val) + ")"
 }
 
 func (o Opt[T]) DadoFreeze() {
-	if o.ptr != nil {
-		FreezeVal(*o.ptr)
+	if o.some {
+		FreezeVal(o.val)
 	}
 }
 
 // ---------- Res[T, E] ----------
 
 type Res[T any, E any] struct {
+	val   T
+	err   E
 	ok    bool
-	val   *T
-	err   *E
 	trace *ErrTrace // 隐藏不可变夹层（ok 路径恒为 nil；== / DadoHash / Codec / match 忽略）
 }
 
 func Ok[T any, E any](v T) Res[T, E] {
-	FreezeVal(v)
-	cp := v
-	return Res[T, E]{ok: true, val: &cp}
+	return Res[T, E]{val: v, ok: true}
 }
 
 func Err[T any, E any](e E) Res[T, E] {
-	FreezeVal(e)
-	cp := e
-	return Res[T, E]{ok: false, err: &cp}
+	return Res[T, E]{err: e, ok: false}
 }
 
 func ErrWithTrace[T any, E any](e E, trace *ErrTrace) Res[T, E] {
-	FreezeVal(e)
-	cp := e
-	return Res[T, E]{ok: false, err: &cp, trace: trace}
+	return Res[T, E]{err: e, ok: false, trace: trace}
 }
 
 // ForwardErr 在解码器/容器转发内层业务错误时原样保留隐藏 ? 错误传播链。
@@ -118,17 +108,17 @@ func (r Res[T, E]) IsResErr() bool      { return !r.ok }
 func (r Res[T, E]) ErrTrace() *ErrTrace { return r.trace }
 
 func (r Res[T, E]) UnwrapOk() T {
-	if !r.ok || r.val == nil {
+	if !r.ok {
 		RaiseAbort("[RES_UNWRAP] 尝试从 err 解包 ok 值")
 	}
-	return *r.val
+	return r.val
 }
 
 func (r Res[T, E]) UnwrapErr() E {
-	if r.ok || r.err == nil {
+	if r.ok {
 		RaiseAbort("[RES_UNWRAP] 尝试从 ok 解包 err 值")
 	}
-	return *r.err
+	return r.err
 }
 
 func (r Res[T, E]) DadoEqual(other any) bool {
@@ -137,37 +127,37 @@ func (r Res[T, E]) DadoEqual(other any) bool {
 		return false
 	}
 	if r.ok {
-		return Equal(r.UnwrapOk(), x.UnwrapOk())
+		return Equal(r.val, x.val)
 	}
-	return Equal(r.UnwrapErr(), x.UnwrapErr())
+	return Equal(r.err, x.err)
 }
 
 func (r Res[T, E]) DadoHash() uint64 {
 	if r.ok {
-		return HashCombine(0x3c4d5e6f708192a3, HashValue(r.UnwrapOk()))
+		return HashCombine(0x3c4d5e6f708192a3, HashValue(r.val))
 	}
-	return HashCombine(0x4d5e6f708192a3b4, HashValue(r.UnwrapErr()))
+	return HashCombine(0x4d5e6f708192a3b4, HashValue(r.err))
 }
 
 func (r Res[T, E]) DadoDebugStr() string {
 	if r.ok {
-		return "ok(" + DebugStr(r.UnwrapOk()) + ")"
+		return "ok(" + DebugStr(r.val) + ")"
 	}
-	return "err(" + DebugStr(r.UnwrapErr()) + ")"
+	return "err(" + DebugStr(r.err) + ")"
 }
 
 func (r Res[T, E]) DadoString() string {
 	if r.ok {
-		return "ok(" + FormatVal(r.UnwrapOk()) + ")"
+		return "ok(" + FormatVal(r.val) + ")"
 	}
-	return "err(" + FormatVal(r.UnwrapErr()) + ")"
+	return "err(" + FormatVal(r.err) + ")"
 }
 
 func (r Res[T, E]) DadoFreeze() {
-	if r.ok && r.val != nil {
-		FreezeVal(*r.val)
-	} else if !r.ok && r.err != nil {
-		FreezeVal(*r.err)
+	if r.ok {
+		FreezeVal(r.val)
+	} else {
+		FreezeVal(r.err)
 	}
 }
 
@@ -286,14 +276,16 @@ func ListAt[T any](_ context.Context, items List[T], at int64) T {
 	return v
 }
 
-func ListPush[T any](_ context.Context, items *List[T], val T) Unit {
+func ListPush[T any](ctx context.Context, items *List[T], val T) Unit {
 	FreezeVal(val)
 	if items.d == nil {
 		items.d = &listData[T]{elems: []T{val}}
 		return Unit{}
 	}
 	if items.d.shared.Load() {
-		cp := make([]T, len(items.d.elems), len(items.d.elems)+1)
+		n := len(items.d.elems)
+		PerfRecordCOW(ctx, n)
+		cp := make([]T, n, n+1)
 		copy(cp, items.d.elems)
 		cp = append(cp, val)
 		items.d = &listData[T]{elems: cp}
@@ -303,15 +295,17 @@ func ListPush[T any](_ context.Context, items *List[T], val T) Unit {
 	return Unit{}
 }
 
-func ListPop[T any](_ context.Context, items *List[T]) Opt[T] {
+func ListPop[T any](ctx context.Context, items *List[T]) Opt[T] {
 	if items.d == nil || len(items.d.elems) == 0 {
 		return None[T]()
 	}
 	last := items.d.elems[len(items.d.elems)-1]
 	FreezeVal(last)
 	if items.d.shared.Load() {
-		cp := make([]T, len(items.d.elems)-1)
-		copy(cp, items.d.elems[:len(items.d.elems)-1])
+		n := len(items.d.elems) - 1
+		PerfRecordCOW(ctx, n)
+		cp := make([]T, n)
+		copy(cp, items.d.elems[:n])
 		items.d = &listData[T]{elems: cp}
 		return Some(last)
 	}
@@ -321,13 +315,14 @@ func ListPop[T any](_ context.Context, items *List[T]) Opt[T] {
 	return Some(last)
 }
 
-func ListSet[T any](_ context.Context, items *List[T], at int64, val T) Unit {
+func ListSet[T any](ctx context.Context, items *List[T], at int64, val T) Unit {
 	es := items.rawElems()
 	if at < 0 || at >= int64(len(es)) {
 		RaiseAbort(fmt.Sprintf("[INDEX_OUT_OF_BOUNDS] list.set 下标越界: at=%d, len=%d", at, len(es)))
 	}
 	FreezeVal(val)
 	if items.d.shared.Load() {
+		PerfRecordCOW(ctx, len(es))
 		cp := make([]T, len(es))
 		copy(cp, es)
 		cp[at] = val
@@ -370,7 +365,7 @@ func NewMap[K any, V any](entries ...MapEntry[K, V]) Map[K, V] {
 	return m
 }
 
-func (m *Map[K, V]) ensureMutable() {
+func (m *Map[K, V]) ensureMutable(ctx context.Context) {
 	if m.d == nil {
 		m.d = &mapData[K, V]{buckets: make(map[uint64][]int)}
 		return
@@ -378,6 +373,7 @@ func (m *Map[K, V]) ensureMutable() {
 	if !m.d.shared.Load() {
 		return
 	}
+	PerfRecordCOW(ctx, len(m.d.entries))
 	cpEntries := make([]MapEntry[K, V], len(m.d.entries))
 	copy(cpEntries, m.d.entries)
 	cpBuckets := make(map[uint64][]int, len(m.d.buckets))
@@ -530,18 +526,18 @@ func (items Map[K, V]) Get(key K) Opt[V] {
 	return Some(v)
 }
 
-func MapSet[K any, V any](_ context.Context, items *Map[K, V], key K, val V) Unit {
-	items.ensureMutable()
+func MapSet[K any, V any](ctx context.Context, items *Map[K, V], key K, val V) Unit {
+	items.ensureMutable(ctx)
 	items.setInPlace(key, val)
 	return Unit{}
 }
 
-func MapDel[K any, V any](_ context.Context, items *Map[K, V], key K) Unit {
+func MapDel[K any, V any](ctx context.Context, items *Map[K, V], key K) Unit {
 	idx, ok := items.lookup(key)
 	if !ok {
 		return Unit{}
 	}
-	items.ensureMutable()
+	items.ensureMutable(ctx)
 	copy(items.d.entries[idx:], items.d.entries[idx+1:])
 	var zero MapEntry[K, V]
 	items.d.entries[len(items.d.entries)-1] = zero
@@ -681,8 +677,14 @@ func BytesSlice(_ context.Context, raw Bytes, start, end int64) Bytes {
 	if start == end {
 		return Bytes{}
 	}
-	// 必须独立拷贝，避免小切片永久钉死大底层数组
-	buf := make([]byte, end-start)
-	copy(buf, raw.Data[start:end])
+	return Bytes{Data: raw.Data[start:end:end]}
+}
+
+func BytesClone(_ context.Context, raw Bytes) Bytes {
+	if len(raw.Data) == 0 {
+		return Bytes{}
+	}
+	buf := make([]byte, len(raw.Data))
+	copy(buf, raw.Data)
 	return Bytes{Data: buf}
 }

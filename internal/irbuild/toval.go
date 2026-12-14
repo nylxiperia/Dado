@@ -17,6 +17,8 @@ func ToRuntimeValue(p *Program) runtime.Value {
 		"has_codecs", boolV(p.HasCodecs),
 		"has_node_bridge", boolV(p.HasNodeBridge),
 		"is_test_runner", boolV(p.IsTestRunner),
+		"perf_enabled", boolV(p.PerfEnabled),
+		"perf_units", strListV(p.PerfUnits),
 		"tests", listV(mapSlice(p.Tests, testEntryToVal)),
 		"types", listV(mapSlice(p.Types, typeDeclToVal)),
 		"anon_recs", listV(mapSlice(p.AnonRecs, anonRecDeclToVal)),
@@ -139,9 +141,9 @@ func typeRefToVal(t TypeRef) runtime.Value {
 	case "Res":
 		return enumRecV("ir.TypeRef", "Res", "ok_ty", typeRefToVal(*t.OkTy), "err_ty", typeRefToVal(*t.ErrTy))
 	case "Named":
-		return enumRecV("ir.TypeRef", "Named", "go_name", strV(t.GoName), "type_args", listV(mapSlice(t.TypeArgs, typeRefToVal)))
+		return enumRecV("ir.TypeRef", "Named", "go_name", strV(t.GoName), "type_args", listV(mapSlice(t.TypeArgs, typeRefToVal)), "needs_freeze", boolV(t.NeedsFreeze))
 	case "AnonRec":
-		return enumRecV("ir.TypeRef", "AnonRec", "go_name", strV(t.GoName), "type_args", listV(mapSlice(t.TypeArgs, typeRefToVal)))
+		return enumRecV("ir.TypeRef", "AnonRec", "go_name", strV(t.GoName), "type_args", listV(mapSlice(t.TypeArgs, typeRefToVal)), "needs_freeze", boolV(t.NeedsFreeze))
 	case "Handle":
 		return enumRecV("ir.TypeRef", "Handle", "kind", strV(t.HandleKind), "type_args", listV(mapSlice(t.TypeArgs, typeRefToVal)))
 	case "Fn":
@@ -162,6 +164,7 @@ func fieldDeclToVal(f FieldDecl) runtime.Value {
 		"go_name", strV(f.GoName),
 		"ty", typeRefToVal(f.Ty),
 		"needs_freeze", boolV(f.NeedsFreeze),
+		"is_boxed", boolV(f.IsBoxed),
 	)
 }
 
@@ -176,6 +179,7 @@ func variantDeclToVal(v VariantDecl) runtime.Value {
 		"kind", strV(v.Kind),
 		"tuple_ty", tOpt,
 		"tuple_needs_freeze", boolV(v.TupleNeedsFreeze),
+		"tuple_is_boxed", boolV(v.TupleIsBoxed),
 		"fields", listV(mapSlice(v.Fields, fieldDeclToVal)),
 	)
 }
@@ -220,6 +224,7 @@ func rank3AdapterToVal(a Rank3Adapter) runtime.Value {
 		"iface_name", strV(a.IfaceName),
 		"target_go", strV(a.TargetGo),
 		"is_variant_ctor", boolV(a.IsVariantCtor),
+		"is_boxed", boolV(a.IsBoxed),
 		"variant_go", strV(a.VariantGo),
 		"methods", listV(mapSlice(a.Methods, func(m Rank3AdapterMethod) runtime.Value {
 			return recVal("ir.Rank3AdapterMethod",
@@ -267,6 +272,7 @@ func codecFieldToVal(f CodecField) runtime.Value {
 		"name", strV(f.Name),
 		"go_name", strV(f.GoName),
 		"ty", typeRefToVal(f.Ty),
+		"is_boxed", boolV(f.IsBoxed),
 		"codec", codecExprToVal(f.Codec),
 	)
 }
@@ -284,6 +290,7 @@ func codecVariantToVal(v CodecVariant) runtime.Value {
 		"name", strV(v.Name),
 		"go_name", strV(v.GoName),
 		"kind", strV(v.Kind),
+		"tuple_is_boxed", boolV(v.TupleIsBoxed),
 		"tuple_ty", tOpt,
 		"tuple_codec", cOpt,
 		"fields", listV(mapSlice(v.Fields, codecFieldToVal)),
@@ -362,6 +369,7 @@ func fieldInitToVal(f FieldInit) runtime.Value {
 		"go_name", strV(f.GoName),
 		"val", exprToVal(f.Val),
 		"needs_freeze", boolV(f.NeedsFreeze),
+		"is_boxed", boolV(f.IsBoxed),
 	)
 }
 
@@ -370,7 +378,7 @@ func mapEntryToVal(m MapEntry) runtime.Value {
 }
 
 func fieldPatToVal(f FieldPat) runtime.Value {
-	return recVal("ir.FieldPat", "go_name", strV(f.GoName), "pat", patternToVal(f.Pat))
+	return recVal("ir.FieldPat", "go_name", strV(f.GoName), "is_boxed", boolV(f.IsBoxed), "pat", patternToVal(f.Pat))
 }
 
 func patternToVal(p Pattern) runtime.Value {
@@ -402,6 +410,7 @@ func patternToVal(p Pattern) runtime.Value {
 			"variant_go", strV(p.VariantGo),
 			"type_args", listV(mapSlice(p.TypeArgs, typeRefToVal)),
 			"kind", strV(p.EnumKind),
+			"tuple_is_boxed", boolV(p.TupleIsBoxed),
 			"inner", inOpt,
 			"inner_ty", tyOpt,
 			"fields", listV(mapSlice(p.Fields, fieldPatToVal)),
@@ -451,7 +460,7 @@ func exprToVal(e Expr) runtime.Value {
 	case "FnRef":
 		return enumRecV("ir.Expr", "FnRef", "go_name", strV(e.GoName), "type_args", listV(mapSlice(e.TypeArgs, typeRefToVal)), "ty", typeRefToVal(e.Ty))
 	case "Field":
-		return enumRecV("ir.Expr", "Field", "target", exprToVal(*e.Target), "go_field", strV(e.GoField), "ty", typeRefToVal(e.Ty))
+		return enumRecV("ir.Expr", "Field", "target", exprToVal(*e.Target), "go_field", strV(e.GoField), "is_boxed", boolV(e.IsBoxed), "ty", typeRefToVal(e.Ty))
 	case "Unary":
 		return enumRecV("ir.Expr", "Unary", "op", strV(e.Op), "val", exprToVal(*e.Val), "ty", typeRefToVal(e.Ty))
 	case "Binary":
@@ -459,7 +468,7 @@ func exprToVal(e Expr) runtime.Value {
 	case "Coalesce":
 		return enumRecV("ir.Expr", "Coalesce", "left", exprToVal(*e.Left), "right", exprToVal(*e.Right), "ty", typeRefToVal(e.Ty))
 	case "Try":
-		return enumRecV("ir.Expr", "Try",
+		return enumTupleV("ir.Expr", "Try", recVal("ir.TryInfo",
 			"val", exprToVal(*e.Val),
 			"kind", strV(e.TryKind),
 			"wrap_core_fail", boolV(e.WrapCoreFail),
@@ -473,7 +482,7 @@ func exprToVal(e Expr) runtime.Value {
 			"ret_ok_ty", typeRefToVal(e.OkTy),
 			"ret_err_ty", typeRefToVal(e.ErrTy),
 			"out_ty", typeRefToVal(e.Ty),
-		)
+		))
 	case "ListLit":
 		return enumRecV("ir.Expr", "ListLit", "elem_ty", typeRefToVal(e.InnerTy), "elems", listV(mapSlice(e.Elems, exprToVal)))
 	case "MapLit":
@@ -483,9 +492,9 @@ func exprToVal(e Expr) runtime.Value {
 	case "EnumUnit":
 		return enumRecV("ir.Expr", "EnumUnit", "variant_go", strV(e.VariantGo), "type_args", listV(mapSlice(e.TypeArgs, typeRefToVal)), "ty", typeRefToVal(e.Ty))
 	case "EnumTuple":
-		return enumRecV("ir.Expr", "EnumTuple", "variant_go", strV(e.VariantGo), "type_args", listV(mapSlice(e.TypeArgs, typeRefToVal)), "val", exprToVal(*e.Val), "needs_freeze", boolV(e.NeedsFreeze), "ty", typeRefToVal(e.Ty))
+		return enumTupleV("ir.Expr", "EnumTuple", recVal("ir.EnumTupleInfo", "variant_go", strV(e.VariantGo), "type_args", listV(mapSlice(e.TypeArgs, typeRefToVal)), "val", exprToVal(*e.Val), "needs_freeze", boolV(e.NeedsFreeze), "is_boxed", boolV(e.IsBoxed), "ty", typeRefToVal(e.Ty)))
 	case "EnumTupleCtor":
-		return enumRecV("ir.Expr", "EnumTupleCtor", "variant_go", strV(e.VariantGo), "type_args", listV(mapSlice(e.TypeArgs, typeRefToVal)), "param_ty", typeRefToVal(e.ParamTy), "ret_ty", typeRefToVal(e.RetTy))
+		return enumRecV("ir.Expr", "EnumTupleCtor", "variant_go", strV(e.VariantGo), "type_args", listV(mapSlice(e.TypeArgs, typeRefToVal)), "param_ty", typeRefToVal(e.ParamTy), "ret_ty", typeRefToVal(e.RetTy), "is_boxed", boolV(e.IsBoxed))
 	case "EnumRecord":
 		return enumRecV("ir.Expr", "EnumRecord", "variant_go", strV(e.VariantGo), "type_args", listV(mapSlice(e.TypeArgs, typeRefToVal)), "fields", listV(mapSlice(e.Fields, fieldInitToVal)), "ty", typeRefToVal(e.Ty))
 	case "Call":
@@ -545,6 +554,8 @@ func unitDeclToVal(u UnitDecl) runtime.Value {
 		"type_params", strListV(u.TypeParams),
 		"params", listV(mapSlice(u.Params, paramDeclToVal)),
 		"ret_type", typeRefToVal(u.RetType),
+		"skip_depth_check", boolV(u.SkipDepthCheck),
+		"perf_idx", intV(int64(u.PerfIdx)),
 		"body", bOpt,
 		"data_expr", dOpt,
 	)
@@ -624,6 +635,9 @@ func bridgeHelperFieldToVal(f BridgeHelperField) runtime.Value {
 	return recVal("ir.BridgeHelperField",
 		"dado_field_go", strV(f.DadoFieldGo),
 		"host_field_go", strV(f.HostFieldGo),
+		"dado_boxed", boolV(f.DadoBoxed),
+		"host_boxed", boolV(f.HostBoxed),
+		"host_is_opt", boolV(f.HostIsOpt),
 		"conv", bridgeConvToVal(f.Conv),
 	)
 }
@@ -637,6 +651,7 @@ func bridgeHelperVariantToVal(v BridgeHelperVariant) runtime.Value {
 		"kind", strV(v.Kind),
 		"dado_var_go", strV(v.DadoVarGo),
 		"host_var_go", strV(v.HostVarGo),
+		"dado_boxed", boolV(v.DadoBoxed),
 		"tuple_conv", tcOpt,
 		"fields", listV(mapSlice(v.Fields, bridgeHelperFieldToVal)),
 	)

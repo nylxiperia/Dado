@@ -38,6 +38,9 @@ pack goemit.emit_bridges "生成 bridges.go：自定义 host/go/ 强类型双向
     let out_e = goemit.emit_bridge_out(conv: bd.ret_conv, expr: "_raw", qbridge: qb, depth_expr: "0")
     let mut lines: list[str] = list { f"func {bd.go_name}({pstr}) {rstr} {{", "\t_ = ctx" }
     goemit.push_all(mut dst: lines, src: in_lines)
+    if prog.perf_enabled {
+      list.push(mut items: lines, val: "\t_pbt := dado_rt.PerfBridgeStart()")
+    }
     let mut body: list[str] = list {
       f"\tvar _raw {bd.ret_host_ty}",
       "\tvar _panicked bool",
@@ -48,9 +51,12 @@ pack goemit.emit_bridges "生成 bridges.go：自定义 host/go/ 强类型双向
       "\t\t}()",
       f"\t\t_raw = {bd.pkg_alias}.{bd.host_func}({cstr})",
       "\t}()",
-      "\tif _panicked {",
     }
     goemit.push_all(mut dst: lines, src: body)
+    if prog.perf_enabled {
+      list.push(mut items: lines, val: "\tdado_rt.PerfBridgeEnd(ctx, _pbt)")
+    }
+    list.push(mut items: lines, val: "\tif _panicked {")
     if bd.ret_is_cf_res {
       let ok_s = goemit.emit_type_ref(bd.ret_ok_ty)
       list.push(

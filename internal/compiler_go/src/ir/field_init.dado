@@ -3,4 +3,5 @@ type ir.FieldInit "记录或变体字段初始化节点"
   go_name: str,
   val: ir.Expr,
   needs_freeze: bool,
+  is_boxed: bool,
 }

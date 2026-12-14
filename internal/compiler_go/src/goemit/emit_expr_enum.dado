@@ -8,32 +8,39 @@ pack goemit.emit_expr_enum "转译枚举变体构造表达式（严格从左到�
       let ts = goemit.emit_type_ref(ty)
       goemit.ExprOut { prelude: list {}, expr: f"{ts}({variant_go}{ta}{{}})" }
     },
-    .EnumTuple { let variant_go, let type_args, let val, let needs_freeze, let ty } => {
-      let ta = goemit.emit_type_args(type_args)
-      let ts = goemit.emit_type_ref(ty)
-      let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
+    .EnumTuple(let et) => {
+      let ta = goemit.emit_type_args(et.type_args)
+      let ts = goemit.emit_type_ref(et.ty)
+      let vo = goemit.emit_expr(mut ctx: ctx, expr: et.val)
       if vo.expr == "" {
         ret vo
       }
       let mut pre = vo.prelude
       let mut vexpr = vo.expr
-      if needs_freeze && !goemit.is_fresh_val(val) {
+      if et.needs_freeze && !goemit.is_fresh_val(et.val) {
         let id = goemit.next_id(mut ctx: ctx)
         let tmp = f"_et_{id}"
         list.push(mut items: pre, val: f"{tmp} := {vo.expr}")
         list.push(mut items: pre, val: f"dado_rt.FreezeVal({tmp})")
         vexpr = tmp
       }
+      let pay = if et.is_boxed { f"dado_rt.Box({vexpr})" } else { vexpr }
       goemit.ExprOut {
         prelude: pre,
-        expr: f"{ts}({variant_go}{ta}{{V: {vexpr}}})",
+        expr: f"{ts}({et.variant_go}{ta}{{V: {pay}}})",
       }
     },
-    .EnumTupleCtor { let variant_go, let type_args, let param_ty, let ret_ty } => {
+    .EnumTupleCtor { let variant_go, let type_args, let param_ty, let ret_ty, let is_boxed } => {
       let ta = goemit.emit_type_args(type_args)
       let pt = goemit.emit_type_ref(param_ty)
       let rt = goemit.emit_type_ref(ret_ty)
-      let fn_s = f"func(_ context.Context, _v {pt}) {rt} {{ dado_rt.FreezeVal(_v); return {variant_go}{ta}{{V: _v}} }}"
+      let pay = if is_boxed { "dado_rt.Box(_v)" } else { "_v" }
+      let frz = if goemit.needs_freeze_ty(param_ty) {
+        "dado_rt.FreezeVal(_v); "
+      } else {
+        ""
+      }
+      let fn_s = f"func(_ context.Context, _v {pt}) {rt} {{ {frz}return {variant_go}{ta}{{V: {pay}}} }}"
       goemit.ExprOut { prelude: list {}, expr: fn_s }
     },
     .EnumRecord { let variant_go, let type_args, let fields, let ty } => {
@@ -52,7 +59,8 @@ pack goemit.emit_expr_enum "转译枚举变体构造表达式（严格从左到�
       while i < list.len(fields) {
         let fld = list.at(items: fields, at: i)
         let ve = list.at(items: ev.exprs, at: i)
-        list.push(mut items: ps, val: f"{fld.go_name}: {ve}")
+        let fval = if fld.is_boxed { f"dado_rt.Box({ve})" } else { ve }
+        list.push(mut items: ps, val: f"{fld.go_name}: {fval}")
         i = i + 1
       }
       let pstr = str.join(items: ps, sep: ", ")

@@ -3,5 +3,6 @@ type ir.CodecField "Codec 记录字段配方"
   name: str,
   go_name: str,
   ty: ir.TypeRef,
+  is_boxed: bool,
   codec: ir.CodecExpr,
 }

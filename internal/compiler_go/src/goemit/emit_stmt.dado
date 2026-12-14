@@ -26,7 +26,7 @@ pack goemit.emit_stmt "将单条 ir.Stmt 转译为 Go 语句行列表"
       buf
     },
     .Assign { let target, let val } => {
-      let to = goemit.emit_expr(mut ctx: ctx, expr: target)
+      let to = goemit.emit_lvalue(mut ctx: ctx, expr: target)
       let mut buf = to.prelude
       if to.expr == "" {
         ret buf

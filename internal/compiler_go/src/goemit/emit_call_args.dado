@@ -23,10 +23,14 @@ pack goemit.emit_call_args "按严格源码求值序转译调用实参（含 mut
   i = 0
   while i < n {
     let a = list.at(items: args, at: list.at(items: order, at: i))
-    let eo = if a.is_mut && a.is_direct_ptr {
-      match a.val {
-        .Local { let go_name } => goemit.ExprOut { prelude: list {}, expr: go_name },
-        _ => goemit.emit_expr(mut ctx: ctx, expr: a.val),
+    let eo = if a.is_mut {
+      if a.is_direct_ptr {
+        match a.val {
+          .Local { let go_name } => goemit.ExprOut { prelude: list {}, expr: go_name },
+          _ => goemit.emit_lvalue(mut ctx: ctx, expr: a.val),
+        }
+      } else {
+        goemit.emit_lvalue(mut ctx: ctx, expr: a.val)
       }
     } else {
       goemit.emit_expr(mut ctx: ctx, expr: a.val)
@@ -50,8 +54,7 @@ pack goemit.emit_call_args "按严格源码求值序转译调用实参（含 mut
       }
       k = k + 1
     }
-    let deo = list.at(items: eos, at: div_step)
-    goemit.push_all(mut dst: pre, src: deo.prelude)
+    goemit.push_all(mut dst: pre, src: list.at(items: eos, at: div_step).prelude)
     ret rec { prelude: pre, args: list {}, diverged: true }
   }
   let mut later_pre: list[bool] = list {}

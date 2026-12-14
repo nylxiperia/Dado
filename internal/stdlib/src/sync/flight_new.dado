@@ -1,0 +1,7 @@
+pack sync.flight_new[K, V] "创建并发同键请求合并器"
+  in ()
+  out sync.Flight[K, V]
+{
+  let empty: map[K, rec { id: int, done: sync.Chan[()], res: sync.Box[V!?] }] = map {}
+  sync.Flight[K, V] { state: sync.box_new(rec { next_id: 1, inflight: empty }) }
+}

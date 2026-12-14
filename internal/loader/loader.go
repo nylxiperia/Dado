@@ -114,9 +114,11 @@ func (p *Program) ResolveInPkg(fromPkgID, fullName string) ResolveOutcome {
 		}
 	}
 
-	// 3a. 内置标准库 stdlib（规矩 C 保证全局唯一不被外部覆盖）
+	// 3a. 内置标准库 stdlib（规矩 C 保证全局唯一不被外部覆盖；stdlib 内部 src/internal/ 仅对 stdlib 自身可见）
 	if u, ok := p.ByID[ast.UnitID{PackageID: PkgStdlib, FullName: fullName}]; ok {
-		return ResolveOutcome{Kind: ResolveStdlib, Unit: u}
+		if u.Area != "internal" || fromPkgID == PkgStdlib {
+			return ResolveOutcome{Kind: ResolveStdlib, Unit: u}
+		}
 	}
 
 	// 3b. 当前包直接声明的 deps（外部库绝不可见 main 或其未声明的兄弟依赖）

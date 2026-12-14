@@ -36,14 +36,32 @@ const (
 	fmtJSON
 )
 
+func parsePerfFlag(arg string) (matched bool, perfFmt string, err error) {
+	if arg == "--perf" {
+		return true, "text", nil
+	}
+	if !strings.HasPrefix(arg, "--perf=") {
+		return false, "", nil
+	}
+	v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--perf=")))
+	switch v {
+	case "text", "data", "json":
+		return true, v, nil
+	default:
+		return true, "", fmt.Errorf("--perf 仅支持 text、data 或 json 格式，实际得到: %q", strings.TrimPrefix(arg, "--perf="))
+	}
+}
+
 func Run(args []string, opts Options) int {
-	// 规范 6.2：dado 自身全局参数（如 --dir / --target / --no-fix）严格解析于子命令之前，
-	// 保证 `dado --dir <path> run <app> ...` 中 <app> 之后的全部参数 100% 透传给目标 app
+	// 规范 6.2 & 次底层规范 §1.1：dado 自身全局参数（--dir / --target / --no-fix / --perf）严格解析于子命令之前，
+	// 保证 `dado [--perf] [--dir <path>] run <app> ...` 中 <app> 之后的全部参数 100% 透传给目标 app
 	globalDir := "."
 	hasGlobalDir := false
 	globalTarget := "go"
 	hasGlobalTarget := false
 	noFix := false
+	perfEnabled := false
+	perfFmt := "text"
 	i := 0
 	for i < len(args) {
 		if args[i] == "--dir" {
@@ -83,6 +101,16 @@ func Run(args []string, opts Options) int {
 			i++
 			continue
 		}
+		if matched, pf, err := parsePerfFlag(args[i]); matched {
+			if err != nil {
+				fmt.Fprintln(opts.Stderr, err)
+				return 1
+			}
+			perfEnabled = true
+			perfFmt = pf
+			i++
+			continue
+		}
 		break
 	}
 
@@ -93,6 +121,10 @@ func Run(args []string, opts Options) int {
 
 	cmd := args[i]
 	rest := args[i+1:]
+	if perfEnabled && cmd != "run" && cmd != "test" && cmd != "build" {
+		fmt.Fprintf(opts.Stderr, "--perf 仅支持 run、test 与 build 子命令（不支持 %s）\n", cmd)
+		return 1
+	}
 
 	switch cmd {
 	case "check":
@@ -183,6 +215,15 @@ func Run(args []string, opts Options) int {
 				noFix = true
 				continue
 			}
+			if matched, pf, err := parsePerfFlag(a); matched {
+				if err != nil {
+					fmt.Fprintln(opts.Stderr, err)
+					return 1
+				}
+				perfEnabled = true
+				perfFmt = pf
+				continue
+			}
 			if strings.HasPrefix(a, "-") {
 				fmt.Fprintf(opts.Stderr, "test 未知选项: %s\n", a)
 				return 1
@@ -197,16 +238,25 @@ func Run(args []string, opts Options) int {
 		if len(posExtra) == 1 {
 			filter = posExtra[0]
 		}
-		return cmdTest(dir, target, filter, noFix, outFmt, opts)
+		return cmdTest(dir, target, filter, noFix, perfEnabled, perfFmt, outFmt, opts)
 	case "build":
 		dir, target, outFmt, extra := extractCommonFlags(globalDir, hasGlobalDir, globalTarget, hasGlobalTarget, rest)
 		var buildArgs []string
 		for _, a := range extra {
 			if a == "--no-fix" {
 				noFix = true
-			} else {
-				buildArgs = append(buildArgs, a)
+				continue
 			}
+			if matched, pf, err := parsePerfFlag(a); matched {
+				if err != nil {
+					fmt.Fprintln(opts.Stderr, err)
+					return 1
+				}
+				perfEnabled = true
+				perfFmt = pf
+				continue
+			}
+			buildArgs = append(buildArgs, a)
 		}
 		bo, err := parseBuildOptions(buildArgs)
 		if err != nil {
@@ -214,14 +264,15 @@ func Run(args []string, opts Options) int {
 			return 1
 		}
 		bo.outFmt = outFmt
+		bo.perfEnabled = perfEnabled
 		return cmdBuild(dir, target, noFix, bo, opts)
 	case "run":
-		// 严格透传：run <app> 之后所有参数 100% 原封不动交给目标 app，绝不拦截 --dir / --target / --data / --no-fix
+		// 严格透传：run <app> 之后所有参数 100% 原封不动交给目标 app，绝不拦截 --dir / --target / --data / --no-fix / --perf
 		if len(rest) < 1 {
-			fmt.Fprintln(opts.Stderr, "用法: dado [--dir <项目目录>] [--target <宿主>] [--no-fix] run <领域.app名> [--参数名 值 ...]")
+			fmt.Fprintln(opts.Stderr, "用法: dado [--dir <项目目录>] [--target <宿主>] [--no-fix] [--perf[=text|data|json]] run <领域.app名> [--参数名 值 ...]")
 			return 1
 		}
-		return cmdRun(globalDir, globalTarget, rest[0], noFix, rest[1:], opts)
+		return cmdRun(globalDir, globalTarget, rest[0], noFix, perfEnabled, perfFmt, rest[1:], opts)
 	case "-h", "--help", "help":
 		printUsage(opts.Stdout)
 		return 0
@@ -240,11 +291,12 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  dado [--dir <path>] [--no-fix] check [--frozen] [--target <host>] [--data|--json]")
 	fmt.Fprintln(w, "  dado [--dir <path>] find [关键词...] [--kind <kind>] [--in <Type>] [--out <Type>] [--host go] [--limit N] [--page P] [--all] [--data|--json]")
 	fmt.Fprintln(w, "  dado [--dir <path>] callers <领域.名称 | 领域.类型.成员> [--data|--json]")
-	fmt.Fprintln(w, "  dado [--dir <path>] [--no-fix] test [名称或前缀] [--target <host>] [--data|--json]")
-	fmt.Fprintln(w, "  dado [--dir <path>] [--target <host>] [--no-fix] run <app名> [--参数 值 ...]")
-	fmt.Fprintln(w, "  dado [--dir <path>] [--no-fix] build [<app名>] [-o <输出路径>] [--emit-ir <文件>] [--keep-gen <目录>] [--data|--json]")
+	fmt.Fprintln(w, "  dado [--dir <path>] [--no-fix] [--perf[=text|data|json]] test [名称或前缀] [--target <host>] [--data|--json]")
+	fmt.Fprintln(w, "  dado [--dir <path>] [--target <host>] [--no-fix] [--perf[=text|data|json]] run <app名> [--参数 值 ...]")
+	fmt.Fprintln(w, "  dado [--dir <path>] [--no-fix] [--perf] build [<app名>] [-o <输出路径>] [--os <linux|windows|darwin>] [--arch <amd64|arm64>] [--emit-ir <文件>] [--keep-gen <目录>] [--data|--json]")
 	fmt.Fprintln(w, "全局选项:")
-	fmt.Fprintln(w, "  --no-fix   禁用 check/test/run/build 遇到方言或笔误时的自动规范化写盘（只读模式）")
+	fmt.Fprintln(w, "  --no-fix                  禁用 check/test/run/build 遇到方言或笔误时的自动规范化写盘（只读模式）")
+	fmt.Fprintln(w, "  --perf[=text|data|json]   开启业务包性能热力图与 COW/bridge/锁等待采样（run/test 直接输出至 stderr；build 编译探针二进制响应 DADO_PERF=1|text|data|json）")
 }
 
 func printInitUsage(w io.Writer) {
@@ -1211,7 +1263,7 @@ type testItem struct {
 	Error  string `json:"error"`
 }
 
-func cmdTest(dir, hostTarget, filter string, noFix bool, outFmt outputFormat, opts Options) int {
+func cmdTest(dir, hostTarget, filter string, noFix bool, perfEnabled bool, perfFmt string, outFmt outputFormat, opts Options) int {
 	var errWriter io.Writer = opts.Stderr
 	if outFmt != fmtText {
 		errWriter = nil
@@ -1232,9 +1284,12 @@ func cmdTest(dir, hostTarget, filter string, noFix bool, outFmt outputFormat, op
 	}
 	// 次中层规范 §3.3：检测到项目或外部依赖包含自定义 host/go/ 桥接时，自动切至缓存原生测试引导运行
 	if hasCustomHostGoBridges(prog, hostTarget) {
-		return runNativeTests(prog, res, filter, outFmt, opts)
+		return runNativeTests(prog, res, filter, perfEnabled, perfFmt, outFmt, opts)
 	}
 	rt := runtime.New(prog, res)
+	if perfEnabled {
+		rt.EnablePerf(perfFmt)
+	}
 	rt.Target = hostTarget
 	if opts.Stdin != nil {
 		rt.Stdin = opts.Stdin
@@ -1290,6 +1345,10 @@ func cmdTest(dir, hostTarget, filter string, noFix bool, outFmt outputFormat, op
 		}
 	}
 
+	if perfEnabled {
+		rt.FlushPerf(opts.Stderr)
+	}
+
 	switch outFmt {
 	case fmtData:
 		entries := make([]string, len(results))
@@ -1319,7 +1378,7 @@ func cmdTest(dir, hostTarget, filter string, noFix bool, outFmt outputFormat, op
 	return 0
 }
 
-func cmdRun(dir, hostTarget, appName string, noFix bool, cliArgs []string, opts Options) int {
+func cmdRun(dir, hostTarget, appName string, noFix bool, perfEnabled bool, perfFmt string, cliArgs []string, opts Options) int {
 	prog, res, _, ok := loadAndCheck(dir, hostTarget, !noFix, true, opts.Stderr)
 	if !ok {
 		return 1
@@ -1331,7 +1390,7 @@ func cmdRun(dir, hostTarget, appName string, noFix bool, cliArgs []string, opts 
 	}
 	// 次中层规范 §3.3：检测到项目或外部依赖包含自定义 host/go/ 桥接时，自动经内容哈希缓存编译并运行原生二进制
 	if hasCustomHostGoBridges(prog, hostTarget) {
-		return runNativeApp(prog, res, appName, cliArgs, opts)
+		return runNativeApp(prog, res, appName, perfEnabled, perfFmt, cliArgs, opts)
 	}
 	sig := res.UnitSigs[u.ID()]
 	valArgs := make(map[string]runtime.Value)
@@ -1389,6 +1448,10 @@ func cmdRun(dir, hostTarget, appName string, noFix bool, cliArgs []string, opts 
 	rt.Stdout = opts.Stdout
 	rt.Stderr = opts.Stderr
 	rt.Args = passThroughArgs
+	if perfEnabled {
+		rt.EnablePerf(perfFmt)
+		defer rt.FlushPerf(opts.Stderr)
+	}
 
 	// 底层规范 §1.2：解释器入口安装局部可清理的两级停机信号处理器（defer signal.Stop 防污染 Go 单测）
 	runCtx, cancelRun := context.WithCancel(context.Background())
@@ -1407,6 +1470,9 @@ func cmdRun(dir, hostTarget, appName string, noFix bool, cliArgs []string, opts 
 			case <-sigCh:
 				if rt.HandleShutdownSignal(cancelRun) {
 					signal.Stop(sigCh)
+					if perfEnabled {
+						rt.FlushPerf(opts.Stderr)
+					}
 					os.Exit(130)
 				}
 			}

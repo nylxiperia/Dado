@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	stdruntime "runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -101,6 +102,11 @@ func extractBytesFromVal(v Value) []byte {
 
 // callIOPrimitive 实现次中层规范 §1 & §2 的官方内置最小 fs.* / sys.* 原子原语
 func (rt *Runtime) callIOPrimitive(name string, args map[string]Value) (Value, bool, error) {
+	if name != "fs.with_open" && (strings.HasPrefix(name, "fs.") || strings.HasPrefix(name, "sys.")) {
+		if t0 := rt.perfBridgeStart(); t0 != 0 {
+			defer rt.perfBridgeEnd(t0)
+		}
+	}
 	switch name {
 	// ---------- fs.* 便捷一次性操作 ----------
 	case "fs.read_text":
@@ -311,6 +317,13 @@ func (rt *Runtime) callIOPrimitive(name string, args map[string]Value) (Value, b
 	case "sys.clock_now":
 		return &IntVal{V: time.Now().UnixMilli()}, true, nil
 
+	case "sys.cpu_count":
+		n := int64(stdruntime.NumCPU())
+		if n < 1 {
+			n = 1
+		}
+		return &IntVal{V: n}, true, nil
+
 	case "sys.exec":
 		v, err := rt.primSysExec(args["cmd"].(*StrVal).V, args["args"].(*ListVal), args["timeout_ms"].(*IntVal).V)
 		return v, true, err
@@ -344,13 +357,21 @@ func (rt *Runtime) primFSWithOpen(rawPath string, modeEnum *EnumVal, cb *FnVal, 
 		return &ResVal{IsOk: false, Val: MakeCoreFail("FS_OPEN", fmt.Sprintf("未知打开模式: %s", modeEnum.Variant), nil)}, nil
 	}
 
+	tOpen := rt.perfBridgeStart()
 	f, err := os.OpenFile(p, flag, 0644)
+	rt.perfBridgeEnd(tOpen)
 	if err != nil {
 		return &ResVal{IsOk: false, Val: MakeCoreFail("FS_OPEN", err.Error(), nil)}, nil
 	}
 
 	// Write 模式发生新建或截断，dirty 初值为 true；其余模式初值为 false
 	fh := &fsFileHandle{f: f, mode: modeEnum.Variant, dirty: modeEnum.Variant == "Write"}
+	closeTimed := func(syncFirst bool) error {
+		tc := rt.perfBridgeStart()
+		cerr := fh.close(syncFirst)
+		rt.perfBridgeEnd(tc)
+		return cerr
+	}
 	handle := &HandleVal{
 		PackageID: loader.PkgStdlib,
 		TypeName:  "fs.File",
@@ -364,7 +385,7 @@ func (rt *Runtime) primFSWithOpen(rawPath string, modeEnum *EnumVal, cb *FnVal, 
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				_ = fh.close(false)
+				_ = closeTimed(false)
 				panic(r)
 			}
 		}()
@@ -373,18 +394,18 @@ func (rt *Runtime) primFSWithOpen(rawPath string, modeEnum *EnumVal, cb *FnVal, 
 
 	// 若回调触发运行时硬中止，无条件关闭句柄并保留主硬中止错误
 	if cbErr != nil {
-		_ = fh.close(false)
+		_ = closeTimed(false)
 		return nil, cbErr
 	}
 
 	// 若回调返回业务 err(e)，无条件关闭句柄并保留主错误不被关闭错误覆盖
 	if rv, isRes := out.(*ResVal); isRes && !rv.IsOk {
-		_ = fh.close(false)
+		_ = closeTimed(false)
 		return out, nil
 	}
 
 	// 回调正常返回 ok(v)：按 syncOnClose 与 dirty 标记决定是否刷盘，再关闭；失败则转为 err(core.Fail) 上报
-	if closeErr := fh.close(syncOnClose); closeErr != nil {
+	if closeErr := closeTimed(syncOnClose); closeErr != nil {
 		return &ResVal{IsOk: false, Val: MakeCoreFail("FS_CLOSE", closeErr.Error(), nil)}, nil
 	}
 	return out, nil

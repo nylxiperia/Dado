@@ -49,9 +49,10 @@ type BridgeGenType struct {
 }
 
 type BridgeGenField struct {
-	DadoName string
-	GoName   string
-	DadoType checker.Type
+	DadoName  string
+	GoName    string
+	DadoType  checker.Type
+	HostBoxed bool
 }
 
 type BridgeGenVariant struct {
@@ -433,6 +434,9 @@ func buildPkgBridgeSchema(prog *loader.Program, checked *checker.Result, pkgID s
 		case *checker.RecordType:
 			goTPs := makeBridgeTypeParams(t.TypeParams)
 			fields := assignExportFields(t.Fields)
+			for fi := range fields {
+				fields[fi].HostBoxed = isRecordFieldHostBoxed(checked, uid, fields[fi].DadoName)
+			}
 			gt := &BridgeGenType{
 				Kind:           "Record",
 				Key:            uid.String(),
@@ -1058,7 +1062,11 @@ func (s *PkgBridgeSchema) renderGenType(b *strings.Builder, gt *BridgeGenType, w
 		} else {
 			fmt.Fprintf(b, "type %s%s struct {\n", gt.GoName, tpDecl)
 			for _, f := range gt.Fields {
-				fmt.Fprintf(b, "\t%s %s\n", f.GoName, s.FormatHostType(f.DadoType, "", tpMap))
+				ht := s.FormatHostType(f.DadoType, "", tpMap)
+				if f.HostBoxed {
+					ht = "*" + ht
+				}
+				fmt.Fprintf(b, "\t%s %s\n", f.GoName, ht)
 			}
 			b.WriteString("}\n")
 		}
@@ -1072,14 +1080,22 @@ func (s *PkgBridgeSchema) renderGenType(b *strings.Builder, gt *BridgeGenType, w
 			} else {
 				conds := make([]string, len(gt.Fields))
 				for i, f := range gt.Fields {
-					conds[i] = fmt.Sprintf("dado_rt.Equal(v.%s, o.%s)", f.GoName, f.GoName)
+					if f.HostBoxed {
+						conds[i] = fmt.Sprintf("dado_rt.Equal(dado_rt.Unbox(v.%s), dado_rt.Unbox(o.%s))", f.GoName, f.GoName)
+					} else {
+						conds[i] = fmt.Sprintf("dado_rt.Equal(v.%s, o.%s)", f.GoName, f.GoName)
+					}
 				}
 				fmt.Fprintf(b, "\treturn %s\n}\n", strings.Join(conds, " && "))
 			}
 			fmt.Fprintf(b, "\nfunc (v %s) DadoHash() uint64 {\n", recv)
 			fmt.Fprintf(b, "\th := dado_rt.HashString(%q)\n", gt.Key)
 			for _, f := range gt.Fields {
-				fmt.Fprintf(b, "\th = dado_rt.HashCombine(h, dado_rt.HashValue(v.%s))\n", f.GoName)
+				if f.HostBoxed {
+					fmt.Fprintf(b, "\th = dado_rt.HashCombine(h, dado_rt.HashValue(dado_rt.Unbox(v.%s)))\n", f.GoName)
+				} else {
+					fmt.Fprintf(b, "\th = dado_rt.HashCombine(h, dado_rt.HashValue(v.%s))\n", f.GoName)
+				}
 			}
 			b.WriteString("\treturn h\n}\n")
 		}

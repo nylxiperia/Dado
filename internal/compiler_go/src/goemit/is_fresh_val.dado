@@ -13,7 +13,7 @@ pack goemit.is_fresh_val "判断表达式是否为全新构造值（无需在 le
     .MapLit {} => true,
     .RecordLit {} => true,
     .EnumUnit {} => true,
-    .EnumTuple {} => true,
+    .EnumTuple(_) => true,
     .EnumRecord {} => true,
     .SomeExpr {} => true,
     .OkExpr {} => true,

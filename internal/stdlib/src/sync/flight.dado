@@ -1,0 +1,7 @@
+sealed type sync.Flight[K, V] "并发同键请求合并器（仅首位领跑者执行一次计算，其余等待者共享结果）"
+{
+  state: sync.Box[rec {
+    next_id: int,
+    inflight: map[K, rec { id: int, done: sync.Chan[()], res: sync.Box[V!?] }],
+  }],
+}

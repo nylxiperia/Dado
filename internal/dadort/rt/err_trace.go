@@ -85,7 +85,7 @@ func FormatErrTrace(t *ErrTrace) string {
 
 func formatCoreFailCauses(errVal any) string {
 	cf, ok := errVal.(CoreFail)
-	if !ok || !cf.F_cause.IsSome() {
+	if !ok || !Unbox(cf.F_cause).IsSome() {
 		return ""
 	}
 	var b strings.Builder
@@ -93,14 +93,15 @@ func formatCoreFailCauses(errVal any) string {
 	cur := cf
 	for depth := 0; depth < 64; depth++ {
 		fmt.Fprintf(&b, "\n  - [%s] %s", cur.F_code, cur.F_msg)
-		if !cur.F_cause.IsSome() {
+		ca := Unbox(cur.F_cause)
+		if !ca.IsSome() {
 			break
 		}
 		if depth == 63 {
 			b.WriteString("\n  ... (更多 cause 链已截断)")
 			break
 		}
-		cur = cur.F_cause.Unwrap()
+		cur = ca.Unwrap()
 	}
 	return b.String()
 }

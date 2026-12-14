@@ -1,4 +1,4 @@
-pack goemit.emit_test_main "生成原生 dado test 引导程序 main.go（支持前缀过滤与结构化结果回报）"
+pack goemit.emit_test_main "生成原生 dado test 引导程序 main.go（支持前缀过滤、结构化回报与可选 --perf 吐表）"
   in (prog: ir.Program)
   out str
 {
@@ -19,13 +19,27 @@ pack goemit.emit_test_main "生成原生 dado test 引导程序 main.go（支持
     "\tdado_rt.SetCLIArgs(nil)",
     "\tfilter := \"\"",
     "\tresultFile := \"\"",
+    "\tperfOut := \"\"",
     "\targs := os.Args[1:]",
     "\tfor i := 0; i < len(args); i++ {",
     "\t\tif args[i] == \"--filter\" && i+1 < len(args) { filter = args[i+1]; i++ }",
     "\t\tif args[i] == \"--result-file\" && i+1 < len(args) { resultFile = args[i+1]; i++ }",
+    "\t\tif args[i] == \"--perf-out\" && i+1 < len(args) { perfOut = args[i+1]; i++ }",
     "\t}",
-    "\tallTests := []dadoTestCase{",
+    "\t_ = perfOut",
   }
+  if prog.perf_enabled {
+    let mut qus: list[str] = list {}
+    for pu in prog.perf_units {
+      list.push(mut items: qus, val: goemit.quote(pu))
+    }
+    let ustr = str.join(items: qus, sep: ", ")
+    list.push(
+      mut items: buf,
+      val: f"\tdado_rt.InitPerfFromEnvWithFile([]string{{{ustr}}}, perfOut)",
+    )
+  }
+  list.push(mut items: buf, val: "\tallTests := []dadoTestCase{")
   for t in prog.tests {
     let qn = goemit.quote(t.name)
     let qd = goemit.quote(t.doc)
@@ -57,6 +71,11 @@ pack goemit.emit_test_main "生成原生 dado test 引导程序 main.go（支持
     "\t\t\tresults = append(results, dadoTestItem{Name: tc.Name, Doc: tc.Doc, Passed: true})",
     "\t\t}",
     "\t}",
+  }
+  if prog.perf_enabled {
+    list.push(mut items: tail, val: "\tdado_rt.FlushPerf()")
+  }
+  let tail2: list[str] = list {
     "\tif resultFile != \"\" {",
     "\t\traw, _ := json.Marshal(results)",
     "\t\tif err := os.WriteFile(resultFile, raw, 0644); err != nil {",
@@ -68,5 +87,6 @@ pack goemit.emit_test_main "生成原生 dado test 引导程序 main.go（支持
     "}",
   }
   goemit.push_all(mut dst: buf, src: tail)
+  goemit.push_all(mut dst: buf, src: tail2)
   str.join(items: buf, sep: "\n") + "\n"
 }

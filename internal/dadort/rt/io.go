@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -113,7 +114,10 @@ func (fh *FSFile) close(syncFirst bool) error {
 
 // ---------- fs.* 原语 ----------
 
-func FSReadText(_ context.Context, path string) Res[string, CoreFail] {
+func FSReadText(ctx context.Context, path string) Res[string, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Err[string, CoreFail](MakeFail("FS_READ", err.Error(), None[CoreFail]()))
@@ -124,14 +128,20 @@ func FSReadText(_ context.Context, path string) Res[string, CoreFail] {
 	return Ok[string, CoreFail](string(data))
 }
 
-func FSWriteText(_ context.Context, path, text string) Res[Unit, CoreFail] {
+func FSWriteText(ctx context.Context, path, text string) Res[Unit, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	if err := os.WriteFile(path, []byte(text), 0644); err != nil {
 		return Err[Unit, CoreFail](MakeFail("FS_WRITE", err.Error(), None[CoreFail]()))
 	}
 	return Ok[Unit, CoreFail](Unit{})
 }
 
-func FSReadBytes(_ context.Context, path string) Res[Bytes, CoreFail] {
+func FSReadBytes(ctx context.Context, path string) Res[Bytes, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Err[Bytes, CoreFail](MakeFail("FS_READ", err.Error(), None[CoreFail]()))
@@ -139,19 +149,28 @@ func FSReadBytes(_ context.Context, path string) Res[Bytes, CoreFail] {
 	return Ok[Bytes, CoreFail](Bytes{Data: data})
 }
 
-func FSWriteBytes(_ context.Context, path string, raw Bytes) Res[Unit, CoreFail] {
+func FSWriteBytes(ctx context.Context, path string, raw Bytes) Res[Unit, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	if err := os.WriteFile(path, raw.Data, 0644); err != nil {
 		return Err[Unit, CoreFail](MakeFail("FS_WRITE", err.Error(), None[CoreFail]()))
 	}
 	return Ok[Unit, CoreFail](Unit{})
 }
 
-func FSExists(_ context.Context, path string) bool {
+func FSExists(ctx context.Context, path string) bool {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	_, err := os.Stat(path)
 	return err == nil
 }
 
-func FSListDir(_ context.Context, path string) Res[List[string], CoreFail] {
+func FSListDir(ctx context.Context, path string) Res[List[string], CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		return Err[List[string], CoreFail](MakeFail("FS_LIST_DIR", err.Error(), None[CoreFail]()))
@@ -164,21 +183,30 @@ func FSListDir(_ context.Context, path string) Res[List[string], CoreFail] {
 	return Ok[List[string], CoreFail](NewList(names...))
 }
 
-func FSMkdirAll(_ context.Context, path string) Res[Unit, CoreFail] {
+func FSMkdirAll(ctx context.Context, path string) Res[Unit, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	if err := os.MkdirAll(path, 0755); err != nil {
 		return Err[Unit, CoreFail](MakeFail("FS_MKDIR", err.Error(), None[CoreFail]()))
 	}
 	return Ok[Unit, CoreFail](Unit{})
 }
 
-func FSRemove(_ context.Context, path string) Res[Unit, CoreFail] {
+func FSRemove(ctx context.Context, path string) Res[Unit, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	if err := os.Remove(path); err != nil {
 		return Err[Unit, CoreFail](MakeFail("FS_REMOVE", err.Error(), None[CoreFail]()))
 	}
 	return Ok[Unit, CoreFail](Unit{})
 }
 
-func FSRename(_ context.Context, from, to string) Res[Unit, CoreFail] {
+func FSRename(ctx context.Context, from, to string) Res[Unit, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	if err := os.Rename(from, to); err != nil {
 		return Err[Unit, CoreFail](MakeFail("FS_RENAME", err.Error(), None[CoreFail]()))
 	}
@@ -200,32 +228,43 @@ func FSWithOpen[T any](ctx context.Context, path string, mode OpenMode, f func(c
 	default:
 		return Err[T, CoreFail](MakeFail("FS_OPEN", fmt.Sprintf("未知打开模式: %s", modeName), None[CoreFail]()))
 	}
+	openStart := PerfBridgeStart()
 	osFile, err := os.OpenFile(path, flag, 0644)
+	PerfBridgeEnd(ctx, openStart)
 	if err != nil {
 		return Err[T, CoreFail](MakeFail("FS_OPEN", err.Error(), None[CoreFail]()))
 	}
 	// Write 模式发生新建或截断，dirty 初值为 true；其余模式初值为 false
 	fh := &FSFile{f: osFile, mode: modeName, dirty: modeName == "Write"}
+	closeTimed := func(syncFirst bool) error {
+		cs := PerfBridgeStart()
+		cerr := fh.close(syncFirst)
+		PerfBridgeEnd(ctx, cs)
+		return cerr
+	}
 	var res Res[T, CoreFail]
 	panicked := true
 	defer func() {
 		if panicked {
-			_ = fh.close(false)
+			_ = closeTimed(false)
 		}
 	}()
 	res = f(ctx, fh)
 	panicked = false
 	if res.IsOk() {
-		if closeErr := fh.close(syncOnClose); closeErr != nil {
+		if closeErr := closeTimed(syncOnClose); closeErr != nil {
 			return Err[T, CoreFail](MakeFail("FS_CLOSE", closeErr.Error(), None[CoreFail]()))
 		}
 		return res
 	}
-	_ = fh.close(false)
+	_ = closeTimed(false)
 	return res
 }
 
-func FSRead(_ context.Context, file *FSFile, maxBytes int64) Res[Bytes, CoreFail] {
+func FSRead(ctx context.Context, file *FSFile, maxBytes int64) Res[Bytes, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	if file == nil {
 		return Err[Bytes, CoreFail](MakeFail("FS_INVALID_HANDLE", "非法 fs.File 句柄", None[CoreFail]()))
 	}
@@ -247,7 +286,10 @@ func FSRead(_ context.Context, file *FSFile, maxBytes int64) Res[Bytes, CoreFail
 	return Ok[Bytes, CoreFail](Bytes{Data: data})
 }
 
-func FSWrite(_ context.Context, file *FSFile, raw Bytes) Res[int64, CoreFail] {
+func FSWrite(ctx context.Context, file *FSFile, raw Bytes) Res[int64, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	if file == nil {
 		return Err[int64, CoreFail](MakeFail("FS_INVALID_HANDLE", "非法 fs.File 句柄", None[CoreFail]()))
 	}
@@ -266,7 +308,10 @@ func FSWrite(_ context.Context, file *FSFile, raw Bytes) Res[int64, CoreFail] {
 	return Ok[int64, CoreFail](int64(n))
 }
 
-func FSFlush(_ context.Context, file *FSFile) Res[Unit, CoreFail] {
+func FSFlush(ctx context.Context, file *FSFile) Res[Unit, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	if file == nil {
 		return Err[Unit, CoreFail](MakeFail("FS_INVALID_HANDLE", "非法 fs.File 句柄", None[CoreFail]()))
 	}
@@ -330,21 +375,30 @@ func SetCLIArgs(args []string) {
 	cliArgs = append([]string(nil), args...)
 }
 
-func SysPrint(_ context.Context, text string) Unit {
+func SysPrint(ctx context.Context, text string) Unit {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	stdoutMu.Lock()
 	defer stdoutMu.Unlock()
 	fmt.Fprintln(os.Stdout, text)
 	return Unit{}
 }
 
-func SysEprint(_ context.Context, text string) Unit {
+func SysEprint(ctx context.Context, text string) Unit {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	stdoutMu.Lock()
 	defer stdoutMu.Unlock()
 	fmt.Fprintln(os.Stderr, text)
 	return Unit{}
 }
 
-func SysReadStdin(_ context.Context) Res[string, CoreFail] {
+func SysReadStdin(ctx context.Context) Res[string, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	stdinMu.Lock()
 	data, err := io.ReadAll(os.Stdin)
 	stdinMu.Unlock()
@@ -357,14 +411,20 @@ func SysReadStdin(_ context.Context) Res[string, CoreFail] {
 	return Ok[string, CoreFail](string(data))
 }
 
-func SysEnv(_ context.Context, key string) Opt[string] {
+func SysEnv(ctx context.Context, key string) Opt[string] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	if val, ok := os.LookupEnv(key); ok {
 		return Some(strings.ToValidUTF8(val, "\uFFFD"))
 	}
 	return None[string]()
 }
 
-func SysArgs(_ context.Context) List[string] {
+func SysArgs(ctx context.Context) List[string] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	if len(cliArgs) == 0 {
 		return List[string]{}
 	}
@@ -375,11 +435,28 @@ func SysArgs(_ context.Context) List[string] {
 	return NewList(out...)
 }
 
-func SysClockNow(_ context.Context) int64 {
+func SysClockNow(ctx context.Context) int64 {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	return time.Now().UnixMilli()
 }
 
+func SysCpuCount(ctx context.Context) int64 {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
+	n := int64(runtime.NumCPU())
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
 func SysExec(parentCtx context.Context, cmd string, args List[string], timeoutMs int64) Res[ExecResult, CoreFail] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(parentCtx, _pbt)
+	}
 	if strings.TrimSpace(cmd) == "" {
 		return Err[ExecResult, CoreFail](MakeFail("SYS_EXEC", "命令名不能为空", None[CoreFail]()))
 	}

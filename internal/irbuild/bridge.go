@@ -42,6 +42,9 @@ type BridgeConv struct {
 type BridgeHelperField struct {
 	DadoFieldGo string
 	HostFieldGo string
+	DadoBoxed   bool
+	HostBoxed   bool
+	HostIsOpt   bool
 	Conv        BridgeConv
 }
 
@@ -49,6 +52,7 @@ type BridgeHelperVariant struct {
 	Kind      string // Unit, Tuple, Record
 	DadoVarGo string
 	HostVarGo string
+	DadoBoxed bool
 	TupleConv *BridgeConv
 	Fields    []BridgeHelperField
 }
@@ -552,9 +556,13 @@ func (b *builder) ensureBridgeHelper(bridgeU *ast.Unit, pkgAlias string, schema 
 	case "Record", "AnonRec":
 		helper.Fields = make([]BridgeHelperField, len(gt.Fields))
 		for i, f := range gt.Fields {
+			_, isOpt := f.DadoType.(*checker.OptType)
 			helper.Fields[i] = BridgeHelperField{
 				DadoFieldGo: MangleField(f.DadoName),
 				HostFieldGo: f.GoName,
+				DadoBoxed:   gt.Kind == "Record" && isRecordFieldDadoBoxed(b.checked, gt.UID, f.DadoName),
+				HostBoxed:   f.HostBoxed,
+				HostIsOpt:   isOpt,
 				Conv:        b.buildBridgeConv(subCtx, f.DadoType),
 			}
 		}
@@ -570,15 +578,20 @@ func (b *builder) ensureBridgeHelper(bridgeU *ast.Unit, pkgAlias string, schema 
 				hv.Kind = "Unit"
 			case ast.VariantTuple:
 				hv.Kind = "Tuple"
+				hv.DadoBoxed = isEnumTupleDadoBoxed(b.checked, gt.UID, v.DadoName)
 				tc := b.buildBridgeConv(subCtx, v.TupleType)
 				hv.TupleConv = &tc
 			case ast.VariantRecord:
 				hv.Kind = "Record"
 				hv.Fields = make([]BridgeHelperField, len(v.Fields))
 				for j, f := range v.Fields {
+					_, isOpt := f.DadoType.(*checker.OptType)
 					hv.Fields[j] = BridgeHelperField{
 						DadoFieldGo: MangleField(f.DadoName),
 						HostFieldGo: f.GoName,
+						DadoBoxed:   isEnumFieldDadoBoxed(b.checked, gt.UID, v.DadoName, f.DadoName),
+						HostBoxed:   f.HostBoxed,
+						HostIsOpt:   isOpt,
 						Conv:        b.buildBridgeConv(subCtx, f.DadoType),
 					}
 				}

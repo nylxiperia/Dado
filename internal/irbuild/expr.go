@@ -544,10 +544,15 @@ func (b *builder) lowerFieldExpr(e *ast.FieldExpr, scope *localScope, expected c
 	objTy := b.resolveExprType(e.X, nil)
 	obj := b.lowerExpr(e.X, scope, objTy, curRet)
 	fieldTy := b.resolveExprType(e, expected)
+	isBoxed := false
+	if rec, isRec := objTy.(*checker.RecordType); isRec && rec.FullName != "" {
+		isBoxed = isRecordFieldDadoBoxed(b.checked, rec.UnitID(), e.Field)
+	}
 	fe := Expr{
 		Kind:    "Field",
 		Target:  &obj,
 		GoField: MangleField(e.Field),
+		IsBoxed: isBoxed,
 		Ty:      b.lowerType(fieldTy),
 	}
 	// 若字段本身是第 3 阶 fn[T] 且被隐式实例化为具体函数：生成方法值引用
@@ -618,6 +623,7 @@ func (b *builder) lowerEnumVariantRef(e *ast.FieldExpr, uid ast.UnitID, enumTmpl
 			TypeArgs:  ta,
 			ParamTy:   b.lowerType(paramTy),
 			RetTy:     b.lowerType(retTy),
+			IsBoxed:   isEnumTupleDadoBoxed(b.checked, uid, v.Name),
 			Ty:        b.lowerType(et),
 		}
 	}
@@ -675,7 +681,8 @@ func (b *builder) lowerRecordLit(e *ast.RecordLit, scope *localScope, expected c
 				inits = append(inits, FieldInit{
 					GoName:      MangleField(sf.Name),
 					Val:         b.lowerExpr(fi.Value, scope, sf.Type, curRet),
-					NeedsFreeze: needsFreezeType(sf.Type),
+					NeedsFreeze: b.needsFreeze(sf.Type),
+					IsBoxed:     isEnumFieldDadoBoxed(b.checked, uid, e.Variant, sf.Name),
 				})
 			}
 		}
@@ -704,7 +711,7 @@ func (b *builder) lowerRecordLit(e *ast.RecordLit, scope *localScope, expected c
 			inits = append(inits, FieldInit{
 				GoName:      MangleField(sf.Name),
 				Val:         b.lowerExpr(fi.Value, scope, sf.Type, curRet),
-				NeedsFreeze: needsFreezeType(sf.Type),
+				NeedsFreeze: b.needsFreeze(sf.Type),
 			})
 		}
 		return Expr{
@@ -739,7 +746,8 @@ func (b *builder) lowerRecordLit(e *ast.RecordLit, scope *localScope, expected c
 		inits = append(inits, FieldInit{
 			GoName:      MangleField(sf.Name),
 			Val:         b.lowerExpr(fi.Value, scope, sf.Type, curRet),
-			NeedsFreeze: needsFreezeType(sf.Type),
+			NeedsFreeze: b.needsFreeze(sf.Type),
+			IsBoxed:     isRecordFieldDadoBoxed(b.checked, uid, sf.Name),
 		})
 	}
 	return Expr{
@@ -816,7 +824,8 @@ func (b *builder) lowerCallExpr(e *ast.CallExpr, pipedExpr ast.Expr, scope *loca
 							VariantGo:   MangleEnumVariant(uid, vSpec.Name),
 							TypeArgs:    b.lowerTypeList(enumTy.TypeArgs, nil),
 							Val:         &v,
-							NeedsFreeze: needsFreezeType(vSpec.TupleType),
+							NeedsFreeze: b.needsFreeze(vSpec.TupleType),
+							IsBoxed:     isEnumTupleDadoBoxed(b.checked, uid, vSpec.Name),
 							Ty:          b.lowerType(enumTy),
 						}
 					}
@@ -1289,6 +1298,7 @@ func (b *builder) lowerPattern(pat ast.Pattern, targetTy checker.Type, armScope 
 			out.EnumKind = "unit"
 		case ast.VariantTuple:
 			out.EnumKind = "tuple"
+			out.TupleIsBoxed = isEnumTupleDadoBoxed(b.checked, uid, p.Variant)
 			var tTy checker.Type = checker.TypeUnit
 			if vSpec != nil {
 				tTy = vSpec.TupleType
@@ -1307,14 +1317,19 @@ func (b *builder) lowerPattern(pat ast.Pattern, targetTy checker.Type, armScope 
 					}
 				}
 				out.Fields = append(out.Fields, FieldPat{
-					GoName: MangleField(fp.Name),
-					Pat:    b.lowerPattern(fp.Pat, fTy, armScope),
+					GoName:  MangleField(fp.Name),
+					IsBoxed: isEnumFieldDadoBoxed(b.checked, uid, p.Variant, fp.Name),
+					Pat:     b.lowerPattern(fp.Pat, fTy, armScope),
 				})
 			}
 		}
 		return out
 	case *ast.RecordPat:
 		recTy, _ := targetTy.(*checker.RecordType)
+		var recUID ast.UnitID
+		if recTy != nil && recTy.FullName != "" {
+			recUID = recTy.UnitID()
+		}
 		fields := make([]FieldPat, len(p.Fields))
 		for i, fp := range p.Fields {
 			var fTy checker.Type = checker.TypeUnit
@@ -1324,8 +1339,9 @@ func (b *builder) lowerPattern(pat ast.Pattern, targetTy checker.Type, armScope 
 				}
 			}
 			fields[i] = FieldPat{
-				GoName: MangleField(fp.Name),
-				Pat:    b.lowerPattern(fp.Pat, fTy, armScope),
+				GoName:  MangleField(fp.Name),
+				IsBoxed: isRecordFieldDadoBoxed(b.checked, recUID, fp.Name),
+				Pat:     b.lowerPattern(fp.Pat, fTy, armScope),
 			}
 		}
 		return Pattern{Kind: "Record", Fields: fields}

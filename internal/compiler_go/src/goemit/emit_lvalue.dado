@@ -1,0 +1,27 @@
+pack goemit.emit_lvalue "转译可寻址左值表达式（遇到递归装箱指针字段时自动 CloneBox 保真值语义）"
+  in (mut ctx: goemit.Ctx, expr: ir.Expr)
+  out goemit.ExprOut
+{
+  match expr {
+    .Local { let go_name, let is_mut_ptr } => {
+      if is_mut_ptr {
+        ret goemit.ExprOut { prelude: list {}, expr: f"(*{go_name})" }
+      }
+      goemit.ExprOut { prelude: list {}, expr: go_name }
+    },
+    .Field { let target, let go_field, let is_boxed } => {
+      let to = goemit.emit_lvalue(mut ctx: ctx, expr: target)
+      if to.expr == "" {
+        ret to
+      }
+      if is_boxed {
+        ret goemit.ExprOut {
+          prelude: to.prelude,
+          expr: f"(*dado_rt.CloneBox(&({to.expr}.{go_field})))",
+        }
+      }
+      goemit.ExprOut { prelude: to.prelude, expr: f"{to.expr}.{go_field}" }
+    },
+    _ => goemit.emit_expr(mut ctx: ctx, expr: expr),
+  }
+}

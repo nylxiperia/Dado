@@ -254,12 +254,16 @@ func TestM11_RT_A3_Select_Unbuffered_RaceStress(t *testing.T) {
 func TestM11_RT_A4_BytesIndependentCopy_And_WithOpenDirtySync(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. bytes.slice 必须返回独立拷贝，不共享底层数组
+	// 1. M14 §2.2：bytes.slice 为 O(1) 纯零拷贝共享不可变底层切片，bytes.clone 显式拷贝独立副本
 	orig := rt.Bytes{Data: []byte("abcdef")}
 	sl := rt.BytesSlice(ctx, orig, 1, 4)
+	cl := rt.BytesClone(ctx, sl)
 	orig.Data[2] = 'Z'
-	if string(sl.Data) != "bcd" {
-		t.Fatalf("bytes.slice 共享了原切片底层数组: got %q, want %q", string(sl.Data), "bcd")
+	if string(sl.Data) != "bZd" {
+		t.Fatalf("bytes.slice 期望零拷贝共享底层数组: got %q, want %q", string(sl.Data), "bZd")
+	}
+	if string(cl.Data) != "bcd" {
+		t.Fatalf("bytes.clone 必须返回独立拷贝: got %q, want %q", string(cl.Data), "bcd")
 	}
 
 	// 2. fs.with_open sync: false / sync: true / Write 截断 dirty=true / fs.flush 去重验证

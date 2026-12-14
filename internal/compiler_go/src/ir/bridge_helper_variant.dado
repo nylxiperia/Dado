@@ -3,6 +3,7 @@ type ir.BridgeHelperVariant "命名强类型桥接转换辅助函数的枚举变
   kind: str,
   dado_var_go: str,
   host_var_go: str,
+  dado_boxed: bool,
   tuple_conv: ir.BridgeConv?,
   fields: list[ir.BridgeHelperField],
 }

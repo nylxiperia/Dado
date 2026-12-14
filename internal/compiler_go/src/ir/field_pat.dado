@@ -1,5 +1,6 @@
 type ir.FieldPat "记录或变体字段拆包模式"
 {
   go_name: str,
+  is_boxed: bool,
   pat: ir.Pattern,
 }

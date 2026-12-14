@@ -13,7 +13,7 @@ pack goemit.expr_needs_freeze "判断表达式结果是否需要 COW 冻结（�
     .Unary { let ty } => goemit.needs_freeze_ty(ty),
     .Binary { let ty } => goemit.needs_freeze_ty(ty),
     .Coalesce { let ty } => goemit.needs_freeze_ty(ty),
-    .Try { let out_ty } => goemit.needs_freeze_ty(out_ty),
+    .Try(let ti) => goemit.needs_freeze_ty(ti.out_ty),
     .Call { let ty } => goemit.needs_freeze_ty(ty),
     .Rank3Call { let ty } => goemit.needs_freeze_ty(ty),
     .Rank3Wrap {} => false,

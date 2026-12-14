@@ -141,7 +141,9 @@ func (rt *Runtime) callBridge(u *ast.Unit, args map[string]Value, mutTargets map
 		if !exists {
 			return nil, fmt.Errorf("[BRIDGE_HOST_SYMBOL_MISSING] bridge %s 绑定的宿主符号 %q 未在 %s 宿主运行时注册", name, sym, target)
 		}
+		t0 := rt.perfBridgeStart()
 		val, err = hostFn(rt, args, mutTargets)
+		rt.perfBridgeEnd(t0)
 	}
 	if err != nil {
 		return nil, err
@@ -589,14 +591,32 @@ func (rt *Runtime) callStdlibPrimitive(name string, args map[string]Value, mutTa
 		if start < 0 || end < 0 || start > end || end > n {
 			return nil, fmt.Errorf("[INDEX_OUT_OF_BOUNDS] bytes.slice 区间越界: start=%d, end=%d, len=%d", start, end, n)
 		}
-		cp := make([]Value, end-start)
-		copy(cp, elems[start:end])
+		var sub []Value
+		if start < end {
+			sub = elems[start:end:end]
+		}
+		return &RecordVal{
+			PackageID: loader.PkgStdlib,
+			TypeName:  "bytes.Bytes",
+			Order:     []string{"raw"},
+			Fields:    map[string]Value{"raw": &ListVal{Elems: sub}},
+		}, nil
+	case "internal.__dado_bytes_clone":
+		rec := args["raw"].(*RecordVal)
+		elems := rec.Fields["raw"].(*ListVal).Elems
+		var cp []Value
+		if len(elems) > 0 {
+			cp = make([]Value, len(elems))
+			copy(cp, elems)
+		}
 		return &RecordVal{
 			PackageID: loader.PkgStdlib,
 			TypeName:  "bytes.Bytes",
 			Order:     []string{"raw"},
 			Fields:    map[string]Value{"raw": &ListVal{Elems: cp}},
 		}, nil
+	case "internal.__dado_rt_abort":
+		return nil, fmt.Errorf("%s", args["msg"].(*StrVal).V)
 
 	// 4. 容器底层原子原语
 	case "list.len":
@@ -612,6 +632,7 @@ func (rt *Runtime) callStdlibPrimitive(name string, args map[string]Value, mutTa
 		lv := args["items"].(*ListVal)
 		val := Freeze(args["val"])
 		if lv.shared.Load() {
+			rt.perfRecordCOW(len(lv.Elems))
 			cp := make([]Value, len(lv.Elems), len(lv.Elems)+1)
 			copy(cp, lv.Elems)
 			lv = &ListVal{Elems: append(cp, val)}
@@ -629,6 +650,7 @@ func (rt *Runtime) callStdlibPrimitive(name string, args map[string]Value, mutTa
 		}
 		last := Freeze(lv.Elems[len(lv.Elems)-1])
 		if lv.shared.Load() {
+			rt.perfRecordCOW(len(lv.Elems) - 1)
 			cp := make([]Value, len(lv.Elems)-1)
 			copy(cp, lv.Elems[:len(lv.Elems)-1])
 			lv = &ListVal{Elems: cp}
@@ -648,6 +670,7 @@ func (rt *Runtime) callStdlibPrimitive(name string, args map[string]Value, mutTa
 		}
 		val := Freeze(args["val"])
 		if lv.shared.Load() {
+			rt.perfRecordCOW(len(lv.Elems))
 			cp := make([]Value, len(lv.Elems))
 			copy(cp, lv.Elems)
 			cp[idx] = val
@@ -670,6 +693,7 @@ func (rt *Runtime) callStdlibPrimitive(name string, args map[string]Value, mutTa
 	case "map.set":
 		mv := args["items"].(*MapVal)
 		if mv.shared.Load() {
+			rt.perfRecordCOW(len(mv.Entries))
 			mv = mv.shallowClone()
 		}
 		mv.Set(args["key"], args["val"])
@@ -679,7 +703,11 @@ func (rt *Runtime) callStdlibPrimitive(name string, args map[string]Value, mutTa
 		return Unit, nil
 	case "map.del":
 		mv := args["items"].(*MapVal)
+		if _, exists := mv.Get(args["key"]); !exists {
+			return Unit, nil
+		}
 		if mv.shared.Load() {
+			rt.perfRecordCOW(len(mv.Entries))
 			mv = mv.shallowClone()
 		}
 		mv.Delete(args["key"])

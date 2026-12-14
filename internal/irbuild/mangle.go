@@ -134,8 +134,10 @@ var stdlibBridgeGoMap = map[string]string{
 	"bytes.from_str":     "dado_rt.BytesFromStr",
 	"bytes.from_list":    "dado_rt.BytesFromList",
 	"bytes.to_str":       "dado_rt.BytesToStr",
-	"bytes.concat":       "dado_rt.BytesConcat",
-	"bytes.slice":        "dado_rt.BytesSlice",
+	"bytes.concat":                 "dado_rt.BytesConcat",
+	"bytes.slice":                  "dado_rt.BytesSlice",
+	"internal.__dado_bytes_clone":  "dado_rt.BytesClone",
+	"internal.__dado_rt_abort":     "dado_rt.InternalAbort",
 	"list.len":           "dado_rt.ListLen",
 	"list.at":            "dado_rt.ListAt",
 	"list.push":          "dado_rt.ListPush",
@@ -166,6 +168,7 @@ var stdlibBridgeGoMap = map[string]string{
 	"sys.env":            "dado_rt.SysEnv",
 	"sys.args":           "dado_rt.SysArgs",
 	"sys.clock_now":      "dado_rt.SysClockNow",
+	"sys.cpu_count":      "dado_rt.SysCpuCount",
 	"sys.exec":           "dado_rt.SysExec",
 	"sys.stop_chan":      "dado_rt.SysStopChan",
 	"task.scope":         "dado_rt.TaskScope",
@@ -202,7 +205,7 @@ func isReadOnlyNoFreezeBridge(uid ast.UnitID) bool {
 		return false
 	}
 	switch uid.FullName {
-	case "list.len", "list.at", "map.len", "map.get", "bytes.len", "bytes.at", "bytes.concat", "bytes.slice":
+	case "list.len", "list.at", "map.len", "map.get", "bytes.len", "bytes.at", "bytes.concat", "bytes.slice", "internal.__dado_bytes_clone":
 		return true
 	}
 	return false

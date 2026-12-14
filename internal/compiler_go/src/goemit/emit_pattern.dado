@@ -4,12 +4,12 @@ pack goemit.emit_pattern "将任意深度嵌套模式转译为嵌套 Go 条件�
 {
   match pat {
     .Wild => body,
-    .Bind { let go_name } => {
-      let mut buf: list[str] = list {
-        f"{go_name} := {target}",
-        f"dado_rt.FreezeVal({go_name})",
-        f"_ = {go_name}",
+    .Bind { let go_name, let ty } => {
+      let mut buf: list[str] = list { f"{go_name} := {target}" }
+      if goemit.needs_freeze_ty(ty) {
+        list.push(mut items: buf, val: f"dado_rt.FreezeVal({go_name})")
       }
+      list.push(mut items: buf, val: f"_ = {go_name}")
       list.concat(a: buf, b: body)
     },
     .None => {
@@ -74,45 +74,6 @@ pack goemit.emit_pattern "将任意深度嵌套模式转译为嵌套 Go 条件�
       list.push(mut items: buf, val: "}")
       buf
     },
-    .Enum { let variant_go, let type_args, let kind, let inner, let fields } => {
-      let id = goemit.next_id(mut ctx: ctx)
-      let tmp = f"_ev_{id}"
-      let ta = goemit.emit_type_args(type_args)
-      let vty = f"{variant_go}{ta}"
-      let inner_lines = if kind == "tuple" {
-        match inner {
-          some(let ip) => goemit.emit_pattern(mut ctx: ctx, pat: ip, target: f"{tmp}.V", body: body),
-          none => body,
-        }
-      } else if kind == "record" {
-        goemit.emit_field_pats(
-          mut ctx: ctx,
-          fields: fields,
-          idx: 0,
-          target: tmp,
-          body: body,
-        )
-      } else {
-        body
-      }
-      let mut buf: list[str] = list {
-        f"if {tmp}, _ok_{id} := ({target}).({vty}); _ok_{id} {{",
-        f"\t_ = {tmp}",
-      }
-      for ln in inner_lines {
-        list.push(mut items: buf, val: f"\t{ln}")
-      }
-      list.push(mut items: buf, val: "}")
-      buf
-    },
-    .Record { let fields } => {
-      goemit.emit_field_pats(
-        mut ctx: ctx,
-        fields: fields,
-        idx: 0,
-        target: target,
-        body: body,
-      )
-    },
+    _ => goemit.emit_pattern_comp(mut ctx: ctx, pat: pat, target: target, body: body),
   }
 }

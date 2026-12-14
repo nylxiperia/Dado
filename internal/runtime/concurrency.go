@@ -487,7 +487,13 @@ func (rt *Runtime) callConcurrencyPrimitive(name string, args map[string]Value) 
 		if hasActiveBox(rt.Ctx, box) {
 			return nil, true, fmt.Errorf("[BOX_REENTRANT] 禁止在 sync.box_update 回调内对同一个 sync.Box 重入调用 sync.box_get")
 		}
-		box.mu.RLock()
+		if rt.shared.perf != nil && rt.perfFrame != nil {
+			t0 := time.Now()
+			box.mu.RLock()
+			rt.perfRecordBoxWait(time.Since(t0).Nanoseconds())
+		} else {
+			box.mu.RLock()
+		}
 		v := box.val
 		box.mu.RUnlock()
 		return v, true, nil
@@ -703,7 +709,7 @@ func (rt *Runtime) primTaskSpawn(scopeHandle *HandleVal, work *FnVal, failFast b
 	grp.wg.Add(1)
 	grp.mu.Unlock()
 
-	childRT := rt.withCtx(grp.ctx)
+	childRT, spawnPF := rt.withCtxForSpawn(grp.ctx)
 	go func() {
 		defer grp.wg.Done()
 		defer close(job.done)
@@ -711,6 +717,7 @@ func (rt *Runtime) primTaskSpawn(scopeHandle *HandleVal, work *FnVal, failFast b
 		var out Value
 		var runErr error
 		func() {
+			defer childRT.perfExitUnit(spawnPF)
 			defer func() {
 				if r := recover(); r != nil {
 					runErr = fmt.Errorf("子任务异常: %v", r)
@@ -828,7 +835,13 @@ func (rt *Runtime) primSyncBoxUpdate(boxHandle *HandleVal, fn *FnVal) (Value, er
 	if hasActiveBox(rt.Ctx, box) {
 		return nil, fmt.Errorf("[BOX_REENTRANT] 禁止在 sync.box_update 回调内对同一个 sync.Box 重入调用 sync.box_update")
 	}
-	box.mu.Lock()
+	if rt.shared.perf != nil && rt.perfFrame != nil {
+		t0 := time.Now()
+		box.mu.Lock()
+		rt.perfRecordBoxWait(time.Since(t0).Nanoseconds())
+	} else {
+		box.mu.Lock()
+	}
 	defer box.mu.Unlock()
 
 	snapshot := Freeze(box.val)

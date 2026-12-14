@@ -208,9 +208,9 @@ func BadNilExpr(_ context.Context) Expr {
 }
 
 func DeepChain(_ context.Context) Chain {
-	cur := Chain{Val: 0, Next: dado_rt.None[Chain]()}
+	cur := Chain{Val: 0, Next: dado_rt.Box(dado_rt.None[Chain]())}
 	for i := 1; i <= 520; i++ {
-		cur = Chain{Val: int64(i), Next: dado_rt.Some(cur)}
+		cur = Chain{Val: int64(i), Next: dado_rt.Box(dado_rt.Some(cur))}
 	}
 	return cur
 }

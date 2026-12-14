@@ -1,0 +1,19 @@
+pack goemit.emit_wrap_val "在构造 some/ok/err 值内联结构前按需冻结可变容器载荷"
+  in (mut ctx: goemit.Ctx, val: ir.Expr, pay_ty: ir.TypeRef, ctor_prefix: str)
+  out goemit.ExprOut
+{
+  let vo = goemit.emit_expr(mut ctx: ctx, expr: val)
+  if vo.expr == "" {
+    ret vo
+  }
+  let mut pre = vo.prelude
+  let mut vexpr = vo.expr
+  if goemit.needs_freeze_ty(pay_ty) && !goemit.is_fresh_val(val) {
+    let id = goemit.next_id(mut ctx: ctx)
+    let tmp = f"_wv_{id}"
+    list.push(mut items: pre, val: f"{tmp} := {vo.expr}")
+    list.push(mut items: pre, val: f"dado_rt.FreezeVal({tmp})")
+    vexpr = tmp
+  }
+  goemit.ExprOut { prelude: pre, expr: f"{ctor_prefix}({vexpr})" }
+}

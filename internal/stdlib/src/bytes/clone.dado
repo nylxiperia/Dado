@@ -1,0 +1,6 @@
+pack bytes.clone "拷贝独立字节副本以释放原大块底层内存"
+  in (raw: bytes.Bytes)
+  out bytes.Bytes
+{
+  internal.__dado_bytes_clone(raw)
+}

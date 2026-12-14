@@ -12,6 +12,11 @@ pack goemit.emit_codec_field_dec "生成单个记录/变体字段的解码代码
   let qf = goemit.quote(fld.name)
   let qmsg = goemit.quote(miss_msg)
   let fc = goemit.emit_codec_expr(ce: fld.codec, ctx_var: "c")
+  let rval = if fld.is_boxed {
+    f"dado_rt.Box(fr_{idx}.UnwrapOk())"
+  } else {
+    f"fr_{idx}.UnwrapOk()"
+  }
   let mut buf: list[str] = list { f"{indent}fn_{idx}, ok_{idx} := fm[{qf}]" }
   match fld.ty {
     .Opt(_) => {
@@ -26,7 +31,7 @@ pack goemit.emit_codec_field_dec "生成单个记录/变体字段的解码代码
       )
       list.push(
         mut items: buf,
-        val: f"{indent}\t{target_var}.{fld.go_name} = fr_{idx}.UnwrapOk()",
+        val: f"{indent}\t{target_var}.{fld.go_name} = {rval}",
       )
       list.push(mut items: buf, val: f"{indent}}}")
     },
@@ -48,7 +53,7 @@ pack goemit.emit_codec_field_dec "生成单个记录/变体字段的解码代码
       )
       list.push(
         mut items: buf,
-        val: f"{indent}\t{target_var}.{fld.go_name} = fr_{idx}.UnwrapOk()",
+        val: f"{indent}\t{target_var}.{fld.go_name} = {rval}",
       )
       list.push(mut items: buf, val: f"{indent}}}")
     },
@@ -67,7 +72,7 @@ pack goemit.emit_codec_field_dec "生成单个记录/变体字段的解码代码
       )
       list.push(
         mut items: buf,
-        val: f"{indent}{target_var}.{fld.go_name} = fr_{idx}.UnwrapOk()",
+        val: f"{indent}{target_var}.{fld.go_name} = {rval}",
       )
     },
   }

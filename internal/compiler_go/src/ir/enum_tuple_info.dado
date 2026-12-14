@@ -1,0 +1,9 @@
+type ir.EnumTupleInfo "单载荷枚举变体构造节点"
+{
+  variant_go: str,
+  type_args: list[ir.TypeRef],
+  val: ir.Expr,
+  needs_freeze: bool,
+  is_boxed: bool,
+  ty: ir.TypeRef,
+}

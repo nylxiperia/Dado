@@ -44,9 +44,10 @@ pack goemit.emit_codec_enum "生成枚举类型的静态强类型 Codec 函数"
         some(let ce) => goemit.emit_codec_expr(ce: ce, ctx_var: "c"),
         none => "C__unit(c)",
       }
+      let tval = if vr.tuple_is_boxed { "dado_rt.Unbox(xv.V)" } else { "xv.V" }
       list.push(
         mut items: buf,
-        val: f"\t\t\t\treturn {v}Variant{{F_type_uname: {qtn}, F_tag: {qvn}, F_payload: dado_rt.Some({tc}.F_to_unode(c, xv.V))}}",
+        val: f"\t\t\t\treturn {v}Variant{{F_type_uname: {qtn}, F_tag: {qvn}, F_payload: dado_rt.Some({tc}.F_to_unode(c, {tval}))}}",
       )
     } else {
       list.push(
@@ -56,9 +57,14 @@ pack goemit.emit_codec_enum "生成枚举类型的静态强类型 Codec 函数"
       for fld in vr.fields {
         let qf = goemit.quote(fld.name)
         let fc = goemit.emit_codec_expr(ce: fld.codec, ctx_var: "c")
+        let fval = if fld.is_boxed {
+          f"dado_rt.Unbox(xv.{fld.go_name})"
+        } else {
+          f"xv.{fld.go_name}"
+        }
         list.push(
           mut items: buf,
-          val: f"\t\t\t\tdado_rt.ListPush(c, &fs, Rec_name__val[string, {n}]{{F_name: {qf}, F_val: {fc}.F_to_unode(c, xv.{fld.go_name})}})",
+          val: f"\t\t\t\tdado_rt.ListPush(c, &fs, Rec_name__val[string, {n}]{{F_name: {qf}, F_val: {fc}.F_to_unode(c, {fval})}})",
         )
       }
       list.push(

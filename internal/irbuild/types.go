@@ -11,18 +11,19 @@ import (
 // ---------- Go 侧 IR 结构定义（与 internal/compiler_go/src/ir/*.dado 1:1 精确同构） ----------
 
 type TypeRef struct {
-	Kind       string // Int, Float, Bool, Str, Unit, Bytes, CoreFail, ExecResult, OpenMode, SendStatus, RecvStatus, TypeParam, List, Map, Opt, Res, Named, AnonRec, Handle, Fn, Rank3
-	Name       string // TypeParam / Rank3 go_name
-	GoName     string // Named / AnonRec go_name
-	HandleKind string // TaskGroup, TaskJob, SyncBox, SyncChan, SyncCase, FSFile
-	Inner      *TypeRef
-	KeyTy      *TypeRef
-	ValTy      *TypeRef
-	OkTy       *TypeRef
-	ErrTy      *TypeRef
-	TypeArgs   []TypeRef
-	FnParams   []FnParam
-	FnRet      *TypeRef
+	Kind        string // Int, Float, Bool, Str, Unit, Bytes, CoreFail, ExecResult, OpenMode, SendStatus, RecvStatus, TypeParam, List, Map, Opt, Res, Named, AnonRec, Handle, Fn, Rank3
+	Name        string // TypeParam / Rank3 go_name
+	GoName      string // Named / AnonRec go_name
+	HandleKind  string // TaskGroup, TaskJob, SyncBox, SyncChan, SyncCase, FSFile
+	NeedsFreeze bool
+	Inner       *TypeRef
+	KeyTy       *TypeRef
+	ValTy       *TypeRef
+	OkTy        *TypeRef
+	ErrTy       *TypeRef
+	TypeArgs    []TypeRef
+	FnParams    []FnParam
+	FnRet       *TypeRef
 }
 
 type FnParam struct {
@@ -35,6 +36,7 @@ type FieldDecl struct {
 	GoName      string
 	Ty          TypeRef
 	NeedsFreeze bool
+	IsBoxed     bool
 }
 
 type VariantDecl struct {
@@ -43,6 +45,7 @@ type VariantDecl struct {
 	Kind             string // unit, tuple, record
 	TupleTy          *TypeRef
 	TupleNeedsFreeze bool
+	TupleIsBoxed     bool
 	Fields           []FieldDecl
 }
 
@@ -86,6 +89,7 @@ type Rank3Adapter struct {
 	IfaceName     string
 	TargetGo      string
 	IsVariantCtor bool
+	IsBoxed       bool
 	VariantGo     string
 	Methods       []Rank3AdapterMethod
 }
@@ -104,19 +108,21 @@ type CodecExpr struct {
 }
 
 type CodecField struct {
-	Name   string
-	GoName string
-	Ty     TypeRef
-	Codec  CodecExpr
+	Name    string
+	GoName  string
+	Ty      TypeRef
+	IsBoxed bool
+	Codec   CodecExpr
 }
 
 type CodecVariant struct {
-	Name       string
-	GoName     string
-	Kind       string // unit, tuple, record
-	TupleTy    *TypeRef
-	TupleCodec *CodecExpr
-	Fields     []CodecField
+	Name         string
+	GoName       string
+	Kind         string // unit, tuple, record
+	TupleIsBoxed bool
+	TupleTy      *TypeRef
+	TupleCodec   *CodecExpr
+	Fields       []CodecField
 }
 
 type CodecSubParam struct {
@@ -178,6 +184,7 @@ type FieldInit struct {
 	GoName      string
 	Val         Expr
 	NeedsFreeze bool
+	IsBoxed     bool
 }
 
 type MapEntry struct {
@@ -186,21 +193,23 @@ type MapEntry struct {
 }
 
 type FieldPat struct {
-	GoName string
-	Pat    Pattern
+	GoName  string
+	IsBoxed bool
+	Pat     Pattern
 }
 
 type Pattern struct {
-	Kind      string // Wild, Bind, None, Some, Ok, Err, Lit, Enum, Record
-	GoName    string
-	Ty        TypeRef
-	Inner     *Pattern
-	InnerTy   *TypeRef
-	LitExpr   *Expr
-	VariantGo string
-	TypeArgs  []TypeRef
-	EnumKind  string // unit, tuple, record
-	Fields    []FieldPat
+	Kind         string // Wild, Bind, None, Some, Ok, Err, Lit, Enum, Record
+	GoName       string
+	Ty           TypeRef
+	Inner        *Pattern
+	InnerTy      *TypeRef
+	LitExpr      *Expr
+	VariantGo    string
+	TypeArgs     []TypeRef
+	EnumKind     string // unit, tuple, record
+	TupleIsBoxed bool
+	Fields       []FieldPat
 }
 
 type MatchArm struct {
@@ -240,6 +249,7 @@ type Expr struct {
 	TryFrame     TryFrame
 	IsMutPtr     bool
 	IsMap        bool
+	IsBoxed      bool
 	NeedsFreeze  bool
 	Ty           TypeRef
 	InnerTy      TypeRef
@@ -274,13 +284,16 @@ type Expr struct {
 }
 
 type UnitDecl struct {
-	Kind       string // pack, app, data
-	GoName     string
-	TypeParams []string
-	Params     []ParamDecl
-	RetType    TypeRef
-	Body       *Block
-	DataExpr   *Expr
+	Kind           string // pack, app, data, test
+	GoName         string
+	PerfLabel      string `json:"-"`
+	TypeParams     []string
+	Params         []ParamDecl
+	RetType        TypeRef
+	SkipDepthCheck bool
+	PerfIdx        int
+	Body           *Block
+	DataExpr       *Expr
 }
 
 type TestEntry struct {
@@ -298,6 +311,8 @@ type Program struct {
 	HasCodecs     bool
 	HasNodeBridge bool
 	IsTestRunner  bool
+	PerfEnabled   bool
+	PerfUnits     []string
 	Tests         []TestEntry
 	Types         []TypeDecl
 	AnonRecs      []AnonRecDecl
@@ -311,6 +326,10 @@ type Program struct {
 }
 
 // ---------- 类型降低与去重登记 ----------
+
+func (b *builder) needsFreeze(ty checker.Type) bool {
+	return typeNeedsFreezeChecked(b.checked, ty, make(map[string]bool))
+}
 
 func needsFreezeType(ty checker.Type) bool {
 	switch t := ty.(type) {
@@ -396,9 +415,10 @@ func (b *builder) lowerType(ty checker.Type) TypeRef {
 		uid := t.UnitID()
 		b.enqueueType(uid)
 		return TypeRef{
-			Kind:     "Named",
-			GoName:   MangleUnit(uid),
-			TypeArgs: b.lowerTypeList(t.TypeArgs, t.TypeParams),
+			Kind:        "Named",
+			GoName:      MangleUnit(uid),
+			TypeArgs:    b.lowerTypeList(t.TypeArgs, t.TypeParams),
+			NeedsFreeze: b.needsFreeze(t),
 		}
 	case *checker.EnumType:
 		if t.PackageID == loader.PkgStdlib {
@@ -422,9 +442,10 @@ func (b *builder) lowerType(ty checker.Type) TypeRef {
 		}
 		b.enqueueType(uid)
 		return TypeRef{
-			Kind:     "Named",
-			GoName:   MangleUnit(uid),
-			TypeArgs: b.lowerTypeList(t.TypeArgs, t.TypeParams),
+			Kind:        "Named",
+			GoName:      MangleUnit(uid),
+			TypeArgs:    b.lowerTypeList(t.TypeArgs, t.TypeParams),
+			NeedsFreeze: b.needsFreeze(t),
 		}
 	case *checker.FnType:
 		if len(t.TypeParams) > 0 {
@@ -481,7 +502,7 @@ func (b *builder) lowerAnonRecType(t *checker.RecordType) TypeRef {
 			GoFields: goFields,
 		})
 	}
-	return TypeRef{Kind: "AnonRec", GoName: goName, TypeArgs: typeArgs}
+	return TypeRef{Kind: "AnonRec", GoName: goName, TypeArgs: typeArgs, NeedsFreeze: b.needsFreeze(t)}
 }
 
 func (b *builder) enqueueType(uid ast.UnitID) {
@@ -533,7 +554,8 @@ func (b *builder) processTypeDecl(uid ast.UnitID) {
 				Name:        f.Name,
 				GoName:      MangleField(f.Name),
 				Ty:          b.lowerType(f.Type),
-				NeedsFreeze: needsFreezeType(f.Type),
+				NeedsFreeze: b.needsFreeze(f.Type),
+				IsBoxed:     isRecordFieldDadoBoxed(b.checked, uid, f.Name),
 			}
 		}
 		b.types = append(b.types, TypeDecl{
@@ -563,7 +585,8 @@ func (b *builder) processTypeDecl(uid ast.UnitID) {
 				vd.Kind = "tuple"
 				tt := b.lowerType(v.TupleType)
 				vd.TupleTy = &tt
-				vd.TupleNeedsFreeze = needsFreezeType(v.TupleType)
+				vd.TupleNeedsFreeze = b.needsFreeze(v.TupleType)
+				vd.TupleIsBoxed = isEnumTupleDadoBoxed(b.checked, uid, v.Name)
 			case ast.VariantRecord:
 				vd.Kind = "record"
 				vd.Fields = make([]FieldDecl, len(v.Fields))
@@ -572,7 +595,8 @@ func (b *builder) processTypeDecl(uid ast.UnitID) {
 						Name:        f.Name,
 						GoName:      MangleField(f.Name),
 						Ty:          b.lowerType(f.Type),
-						NeedsFreeze: needsFreezeType(f.Type),
+						NeedsFreeze: b.needsFreeze(f.Type),
+						IsBoxed:     isEnumFieldDadoBoxed(b.checked, uid, v.Name, f.Name),
 					}
 				}
 			}
@@ -702,14 +726,17 @@ func (b *builder) ensureRank3Adapter(expFn *checker.FnType, targetUID ast.UnitID
 		}
 	}
 	varGo := ""
+	isBoxed := false
 	if isVariantCtor {
 		varGo = MangleEnumVariant(targetUID, variantName)
+		isBoxed = isEnumTupleDadoBoxed(b.checked, targetUID, variantName)
 	}
 	b.rank3Adapters = append(b.rank3Adapters, Rank3Adapter{
 		GoName:        goName,
 		IfaceName:     ifaceName,
 		TargetGo:      targetGo,
 		IsVariantCtor: isVariantCtor,
+		IsBoxed:       isBoxed,
 		VariantGo:     varGo,
 		Methods:       methods,
 	})

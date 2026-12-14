@@ -1,0 +1,92 @@
+pack goemit.emit_record_fmt "生成具名记录的 DadoDebugStr、DadoString、DadoErrCode 与 DadoFreeze 方法"
+  in (d: ir.TypeDecl, recv: str, qcode: str)
+  out list[str]
+{
+  let mut buf: list[str] = list {}
+  list.push(mut items: buf, val: f"func (r {recv}) DadoDebugStr() string {{")
+  if d.is_sealed {
+    let qseal = goemit.quote(f"{d.full_name} (sealed)")
+    list.push(mut items: buf, val: f"\treturn {qseal}")
+  } else if list.len(d.fields) == 0 {
+    let qemp = goemit.quote(f"{d.full_name} {{}}")
+    list.push(mut items: buf, val: f"\treturn {qemp}")
+  } else {
+    list.push(mut items: buf, val: "\tvar sb strings.Builder")
+    let qhead = goemit.quote(f"{d.full_name} {{ ")
+    list.push(mut items: buf, val: f"\tsb.WriteString({qhead})")
+    let mut i = 0
+    while i < list.len(d.fields) {
+      let fld = list.at(items: d.fields, at: i)
+      if i > 0 {
+        list.push(mut items: buf, val: "\tsb.WriteString(\", \")")
+      }
+      let qfn = goemit.quote(f"{fld.name}: ")
+      let rf = if fld.is_boxed {
+        f"dado_rt.Unbox(r.{fld.go_name})"
+      } else {
+        f"r.{fld.go_name}"
+      }
+      list.push(mut items: buf, val: f"\tsb.WriteString({qfn})")
+      list.push(
+        mut items: buf,
+        val: f"\tsb.WriteString(dado_rt.DebugStr({rf}))",
+      )
+      i = i + 1
+    }
+    list.push(mut items: buf, val: "\tsb.WriteString(\" }\")")
+    list.push(mut items: buf, val: "\treturn sb.String()")
+  }
+  list.push(mut items: buf, val: "}")
+
+  list.push(mut items: buf, val: f"func (r {recv}) DadoString() string {{")
+  if list.len(d.fields) == 0 {
+    let qemp = goemit.quote(f"{d.full_name} {{}}")
+    list.push(mut items: buf, val: f"\treturn {qemp}")
+  } else {
+    list.push(mut items: buf, val: "\tvar sb strings.Builder")
+    let qhead = goemit.quote(f"{d.full_name} {{ ")
+    list.push(mut items: buf, val: f"\tsb.WriteString({qhead})")
+    let mut i = 0
+    while i < list.len(d.fields) {
+      let fld = list.at(items: d.fields, at: i)
+      if i > 0 {
+        list.push(mut items: buf, val: "\tsb.WriteString(\", \")")
+      }
+      let qfn = goemit.quote(f"{fld.name}: ")
+      let rf = if fld.is_boxed {
+        f"dado_rt.Unbox(r.{fld.go_name})"
+      } else {
+        f"r.{fld.go_name}"
+      }
+      list.push(mut items: buf, val: f"\tsb.WriteString({qfn})")
+      list.push(
+        mut items: buf,
+        val: f"\tsb.WriteString(dado_rt.FormatVal({rf}))",
+      )
+      i = i + 1
+    }
+    list.push(mut items: buf, val: "\tsb.WriteString(\" }\")")
+    list.push(mut items: buf, val: "\treturn sb.String()")
+  }
+  list.push(mut items: buf, val: "}")
+
+  list.push(
+    mut items: buf,
+    val: f"func (r {recv}) DadoErrCode() string {{ return {qcode} }}",
+  )
+  list.push(mut items: buf, val: f"func (r {recv}) DadoFreeze() {{")
+  for fld in d.fields {
+    if fld.needs_freeze {
+      if fld.is_boxed {
+        list.push(
+          mut items: buf,
+          val: f"\tif r.{fld.go_name} != nil {{ dado_rt.FreezeVal(*r.{fld.go_name}) }}",
+        )
+      } else {
+        list.push(mut items: buf, val: f"\tdado_rt.FreezeVal(r.{fld.go_name})")
+      }
+    }
+  }
+  list.push(mut items: buf, val: "}")
+  buf
+}

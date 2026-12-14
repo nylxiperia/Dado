@@ -129,7 +129,10 @@ func (sc *ShutdownController) OnSignal(cancelRoot context.CancelFunc) (forceExit
 var defaultShutdown = NewShutdownController()
 
 // SysStopChan 对应标准库 bridge sys.stop_chan() -> sync.Chan[()]。
-func SysStopChan(_ context.Context) *SyncChan[Unit] {
+func SysStopChan(ctx context.Context) *SyncChan[Unit] {
+	if _pbt := PerfBridgeStart(); _pbt != 0 {
+		defer PerfBridgeEnd(ctx, _pbt)
+	}
 	return defaultShutdown.Subscribe()
 }
 
@@ -154,6 +157,7 @@ func SetupProcessSignals(parent context.Context) (context.Context, func()) {
 			case <-sigCh:
 				if defaultShutdown.OnSignal(cancel) {
 					signal.Stop(sigCh)
+					FlushPerf()
 					os.Exit(130)
 				}
 			}

@@ -1,0 +1,3 @@
+bridge internal.__dado_rt_abort "标准库内部硬中止原语"
+  in (msg: str)
+  out ()
